@@ -55,7 +55,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install cross
-        uses: taiki-e/install-action@v2.88.0
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cross
 
