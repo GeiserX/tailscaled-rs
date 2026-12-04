@@ -9,6 +9,7 @@
   <a href="https://github.com/GeiserX/tailscaled-rs/actions/workflows/ci.yml"><img src="https://github.com/GeiserX/tailscaled-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GeiserX/tailscaled-rs" alt="License"></a>
   <a href="docs/how-it-works.md#status"><img src="https://img.shields.io/badge/status-experimental-orange.svg" alt="Status: experimental"></a>
+  <a href="https://owndata.club/projects/tailscale-rs/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 
 An independent, from-scratch **Rust system daemon** that joins a WireGuard-based mesh
