@@ -8714,7 +8714,12 @@ fn cert_demo_tls_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerC
     let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
         .context("parsing the issued private-key PEM")?
         .ok_or_else(|| anyhow!("the daemon returned no private key"))?;
-    rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    // rustls 0.23.48 deprecated the ring provider because ring has no post-quantum key exchange. This
+    // build keeps ring on purpose (one provider across the whole tree, see Cargo.toml), so the use is
+    // allowed here instead of pulling in aws-lc-rs as a second provider.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .context("selecting TLS protocol versions")?
         .with_no_client_auth()
