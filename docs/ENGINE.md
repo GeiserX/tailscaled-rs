@@ -27,7 +27,7 @@ The pin is the same `rev` on four lines in [`Cargo.toml`](../Cargo.toml): the fa
 engine crates the daemon names directly. The facade line is:
 
 ```toml
-tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "12d63f89588b5eff7648ef2f7d4278b747459945" }
+tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "4fbc0776b8268ea62d27969563b9a8c1bee8188d" }
 ```
 
 and `ts_control`, `ts_capabilityversion` and `ts_tka` follow it with the same `rev`. Three things to
@@ -47,8 +47,8 @@ note:
 
 | Field                              | Value                                                                 |
 | ---------------------------------- | --------------------------------------------------------------------- |
-| Pinned engine `rev`                | `12d63f89588b5eff7648ef2f7d4278b747459945`                            |
-| Engine version at that rev         | `0.58.5` (tag `v0.58.5`)                                              |
+| Pinned engine `rev`                | `4fbc0776b8268ea62d27969563b9a8c1bee8188d`                            |
+| Engine version at that rev         | `0.60.0` (tag `v0.60.0`)                                              |
 | Engine `CapabilityVersion::CURRENT`| `125` (see [§2](#2-capability-version-tracking-discipline))           |
 
 ### Step-by-step
@@ -119,9 +119,14 @@ Do these in order. Do not commit until the gate suite passes.
    run against production Tailscale with a real `tskey-auth-` key is still worth doing when you
    have one; it is optional, not a gate ([Tier C](development.md#tier-c--live-e2e-against-real-tailscale-optional)).
 
-6. **Only now, commit.** Commit `Cargo.toml` and `Cargo.lock` **together** in one change — the
-   manifest and lockfile must never disagree about the engine rev. Note the engine version and the
-   capver in the commit message if either moved.
+6. **Update this document.** Put the new SHA in the `Cargo.toml` example and the current-pin table
+   above, and the short SHA and engine version in [§2](#2-capability-version-tracking-discipline).
+   Keep the version note in `Cargo.toml` and the capver line in
+   [`development.md`](development.md) in step.
+
+7. **Only now, commit.** Commit `Cargo.toml`, `Cargo.lock` and this document **together** in one
+   change — the manifest, lockfile and docs must never disagree about the engine rev. Note the
+   engine version and the capver in the commit message if either moved.
 
 ### Checklist
 
@@ -137,7 +142,8 @@ A maintainer can follow this on every bump:
 - [ ] `cargo build --release --bins` succeeds.
 - [ ] Smoke test: the `headscale e2e` CI job is green on the pull request (or `cargo test --test headscale_e2e -- --ignored` passed locally against the test-support Headscale). A real-key run against production Tailscale is optional.
 - [ ] Engine `CapabilityVersion::CURRENT` re-checked; any move understood (see [§2](#2-capability-version-tracking-discipline)).
-- [ ] `Cargo.toml` + `Cargo.lock` committed **together**.
+- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note and `docs/development.md` show the new rev and engine version.
+- [ ] `Cargo.toml` + `Cargo.lock` + docs committed **together**.
 
 ### Local iteration (co-developing the engine)
 
@@ -180,7 +186,7 @@ in turn decides which response semantics to use.
 
 ### The current value
 
-As of the pinned engine rev (`12d63f89`, engine `0.58.5`), the engine advertises:
+As of the pinned engine rev (`4fbc0776`, engine `0.60.0`), the engine advertises:
 
 ```rust
 /// The capability version this node declares to control.
@@ -208,7 +214,7 @@ reached at least **133** when this rev was cut.
 flowchart LR
     GO["Upstream Go <code>tailcfg.go</code><br/>CurrentCapabilityVersion<br/><i>(the moving target)</i>"]
       -->|"hand-ported,<br/>kept in sync"| ENG_SRC["Engine <code>ts_capabilityversion</code><br/>CapabilityVersion::CURRENT = V125"]
-    ENG_SRC -->|"compiled into"| REV["Pinned engine rev<br/><code>12d63f89</code> (v0.58.5)"]
+    ENG_SRC -->|"compiled into"| REV["Pinned engine rev<br/><code>4fbc0776</code> (v0.60.0)"]
     REV -->|"linked via Cargo.toml + Cargo.lock"| DAEMON["tailscaled-rs daemon<br/><i>inherits capver 125</i>"]
     DAEMON -->|"advertises 125 in<br/>register / map poll"| CTRL["Control server<br/><i>selects response semantics</i>"]
 ```
