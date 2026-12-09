@@ -124,8 +124,8 @@ Do these in order. Do not commit until the gate suite passes.
    If `CURRENT` moved, also update each §2 value that states the effective capver, and the capver
    in the table. Update the highest defined constant in §2 too; leave the descriptions of individual
    upstream versions alone unless their facts change.
-   Keep the version note in `Cargo.toml` and the capver line in
-   [`development.md`](development.md) in step.
+   Keep the version note in `Cargo.toml`, the capver line in [`development.md`](development.md)
+   and the current-pin header of [`ENGINE_ASKS.md`](ENGINE_ASKS.md) in step.
 
 7. **Only now, commit.** Commit `Cargo.toml`, `Cargo.lock` and this document **together** in one
    change — the manifest, lockfile and docs must never disagree about the engine rev. Note the
@@ -145,7 +145,7 @@ A maintainer can follow this on every bump:
 - [ ] `cargo build --release --bins` succeeds.
 - [ ] Smoke test: the `headscale e2e` CI job is green on the pull request (or `cargo test --test headscale_e2e -- --ignored` passed locally against the test-support Headscale). A real-key run against production Tailscale is optional.
 - [ ] Engine `CapabilityVersion::CURRENT` re-checked; any move understood (see [§2](#2-capability-version-tracking-discipline)).
-- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note and `docs/development.md` show the new rev and engine version, each effective capver value matches the new `CURRENT`, and §2 names the highest defined constant.
+- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note, `docs/development.md` and the `docs/ENGINE_ASKS.md` header show the new rev and engine version, each effective capver value matches the new `CURRENT`, and §2 names the highest defined constant.
 - [ ] `Cargo.toml` + `Cargo.lock` + docs committed **together**.
 
 ### Local iteration (co-developing the engine)
