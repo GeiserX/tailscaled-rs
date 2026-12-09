@@ -121,6 +121,7 @@ Do these in order. Do not commit until the gate suite passes.
 
 6. **Update this document.** Put the new SHA in the `Cargo.toml` example and the current-pin table
    above, and the short SHA and engine version in [§2](#2-capability-version-tracking-discipline).
+   If `CURRENT` moved, also update every capability-version value in §2 and the capver in the table.
    Keep the version note in `Cargo.toml` and the capver line in
    [`development.md`](development.md) in step.
 
@@ -142,7 +143,7 @@ A maintainer can follow this on every bump:
 - [ ] `cargo build --release --bins` succeeds.
 - [ ] Smoke test: the `headscale e2e` CI job is green on the pull request (or `cargo test --test headscale_e2e -- --ignored` passed locally against the test-support Headscale). A real-key run against production Tailscale is optional.
 - [ ] Engine `CapabilityVersion::CURRENT` re-checked; any move understood (see [§2](#2-capability-version-tracking-discipline)).
-- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note and `docs/development.md` show the new rev and engine version.
+- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note and `docs/development.md` show the new rev and engine version, and every capver value matches the new `CURRENT`.
 - [ ] `Cargo.toml` + `Cargo.lock` + docs committed **together**.
 
 ### Local iteration (co-developing the engine)
