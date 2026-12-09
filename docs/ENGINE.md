@@ -121,7 +121,9 @@ Do these in order. Do not commit until the gate suite passes.
 
 6. **Update this document.** Put the new SHA in the `Cargo.toml` example and the current-pin table
    above, and the short SHA and engine version in [§2](#2-capability-version-tracking-discipline).
-   If `CURRENT` moved, also update every capability-version value in §2 and the capver in the table.
+   If `CURRENT` moved, also update each §2 value that states the effective capver, and the capver
+   in the table. Update the highest defined constant in §2 too; leave the descriptions of individual
+   upstream versions alone unless their facts change.
    Keep the version note in `Cargo.toml` and the capver line in
    [`development.md`](development.md) in step.
 
@@ -143,7 +145,7 @@ A maintainer can follow this on every bump:
 - [ ] `cargo build --release --bins` succeeds.
 - [ ] Smoke test: the `headscale e2e` CI job is green on the pull request (or `cargo test --test headscale_e2e -- --ignored` passed locally against the test-support Headscale). A real-key run against production Tailscale is optional.
 - [ ] Engine `CapabilityVersion::CURRENT` re-checked; any move understood (see [§2](#2-capability-version-tracking-discipline)).
-- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note and `docs/development.md` show the new rev and engine version, and every capver value matches the new `CURRENT`.
+- [ ] `docs/ENGINE.md` (example, current-pin table, §2), the `Cargo.toml` version note and `docs/development.md` show the new rev and engine version, each effective capver value matches the new `CURRENT`, and §2 names the highest defined constant.
 - [ ] `Cargo.toml` + `Cargo.lock` + docs committed **together**.
 
 ### Local iteration (co-developing the engine)
@@ -199,15 +201,15 @@ So the daemon's effective capability version is **125**, dated `2025-08-11` in t
 declares.
 
 The engine's source file *defines constants past the one it advertises*: it carries `V126` to
-`V133` (the last dated `2026-02-17`) as known points on the upstream timeline, but `CURRENT` is
+`V152` (the last dated `2026-11-17`) as known points on the upstream timeline, but `CURRENT` is
 deliberately held at **V125**. Its doc comment gives the reason: 126 is seamless key renewal, 127 is
 c2n `/debug/netmap` and 128 is c2n `/debug/health`, and the engine implements none of them. Defining
 a constant is not the same as claiming it: the engine only asserts the capabilities it has actually
 implemented. The exact upstream Go `CurrentCapabilityVersion` is not vendored into this repo, so
 compare against the
 [upstream `tailcfg` source](https://github.com/tailscale/tailscale/blob/main/tailcfg/tailcfg.go)
-directly when you need the live upstream number; the `V126` to `V133` constants show upstream had
-reached at least **133** when this rev was cut.
+directly when you need the live upstream number; the `V126` to `V152` constants show upstream had
+reached at least **152** when this rev was cut.
 
 ### The version flow
 
@@ -249,7 +251,7 @@ fully implement — invites **silent control-plane mis-negotiation**: the contro
 `MapResponse` (packet filters, DNS config, peer-change patches, and similar) to a contract the
 client does not actually honor, and the failure mode is quiet wrong behavior rather than a clean
 error. This is why the engine holds `CURRENT` at **125** even though it *defines* constants up to
-**133**: it refuses to claim more than it implements.
+**152**: it refuses to claim more than it implements.
 
 Crucially, this correctness boundary is **fundamentally an engine concern that the daemon
 consumes**. The daemon's job is not to manage capver — it is to (a) inherit it from a deliberately
