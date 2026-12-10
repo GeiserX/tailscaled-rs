@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `4fbc0776` (engine 0.60.0, tag `v0.60.0`, since 2026-12-06) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `0d258b7c` (engine 0.62.0, tag `v0.62.0`, since 2026-12-10) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -24,6 +24,17 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump 4fbc0776 (v0.60.0) → 0d258b7c (v0.62.0), 2026-12-10.** No ask. Engine #760 decodes a
+> node's key signature from its wire form and names a node key in Go's binary form, so a node under
+> Tailnet Lock keeps the peers control signed, and a `tnet lock sign` signature now verifies on Go
+> nodes. A signature an older daemon made with `tnet lock sign` does not; sign that node again.
+> Engine #765 gives a peer a fresh `PeerId` when its node key or node ID changes, #748 withdraws a node
+> key from its old tunnel peer first, and #754, #739 and #718 make the tunnel keep its keypair slots,
+> cancel its timers and drop repeated handshakes the way wireguard-go does. Engine #740 renames `MapChange::Frame` to
+> `Rebuild` and adds `Error::ProfileBusy`; the daemon uses neither, and it sets no netmap cache
+> directory, so it never takes the profile lock that returns `ProfileBusy`. The daemon needed no code
+> change. Capver stays 125.
 
 > **Pin bump d92b8598 (v0.58.4) → 12d63f89 (v0.58.5), 2026-11-01.** No ask. Engine #666 moves russh
 > to 0.65 and pageant to 0.2.5, and engine #668 moves crypto-bigint to 0.7.10, which clears five russh/pageant
