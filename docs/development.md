@@ -193,13 +193,13 @@ not the genuine one — and the two can disagree.
 The Tailscale control protocol is a moving target keyed by a single integer, the
 **`CapabilityVersion`** (capver): every behavioral change to the client⇄control contract bumps it.
 The daemon **inherits** whatever capver its pinned engine advertises — currently **125** (engine
-`0.60.0`); the full mechanism and discipline are documented in
+`0.62.0`); the full mechanism and discipline are documented in
 [`docs/ENGINE.md` §2](ENGINE.md#2-capability-version-tracking-discipline).
 
 Two independent fidelity gaps stack here:
 
 - **The engine advertises a capped capver.** It *defines* constants past the one it claims (up to
-  V133) but deliberately holds `CURRENT = V125`, asserting only the semantics it actually implements
+  V152) but deliberately holds `CURRENT = V125`, asserting only the semantics it actually implements
   (see [ENGINE.md §2 "The risk"](ENGINE.md#the-risk)). So the daemon is already behind live upstream.
 - **Headscale itself lags upstream.** Headscale is an independent, best-effort reimplementation with
   a deliberately narrow scope (a single tailnet, for self-hosters); it does not advertise capability
