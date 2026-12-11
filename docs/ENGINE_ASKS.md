@@ -25,6 +25,17 @@ v0.40.0 header below, each clippy+test-verified.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
 
+> **Pin bump 4fbc0776 (v0.60.0) → 0d258b7c (v0.62.0), 2026-12-10.** No ask. Engine #760 decodes a
+> node's key signature from its wire form and names a node key in Go's binary form, so a node under
+> Tailnet Lock keeps the peers control signed, and a `tnet lock sign` signature now verifies on Go
+> nodes. A signature an older daemon made with `tnet lock sign` does not; sign that node again.
+> Engine #765 gives a peer a fresh `PeerId` when its node key or node ID changes, #748 withdraws a node
+> key from its old tunnel peer first, and #754, #739 and #718 make the tunnel keep its keypair slots,
+> cancel its timers and drop repeated handshakes the way wireguard-go does. Engine #740 renames `MapChange::Frame` to
+> `Rebuild` and adds `Error::ProfileBusy`; the daemon uses neither, and it sets no netmap cache
+> directory, so it never takes the profile lock that returns `ProfileBusy`. The daemon needed no code
+> change. Capver stays 125.
+
 > **Pin bump d92b8598 (v0.58.4) → 12d63f89 (v0.58.5), 2026-11-01.** No ask. Engine #666 moves russh
 > to 0.65 and pageant to 0.2.5, and engine #668 moves crypto-bigint to 0.7.10, which clears five russh/pageant
 > advisories and RUSTSEC-2026-0387 from the ssh feature the release binaries ship. Capver stays 125.
