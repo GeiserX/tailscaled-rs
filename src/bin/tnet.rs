@@ -21155,6 +21155,18 @@ mod tests {
             format_ping_line("100.64.0.2", 50.0, None, None, 3, 0),
             "pong from 100.64.0.2 via DERP in 50.0 ms  (seq 3)"
         );
+        // Peer-relay path: the line names the relay path the daemon sent (Go `ping.go:154-159`).
+        assert_eq!(
+            format_ping_line(
+                "100.64.0.3",
+                8.0,
+                None,
+                Some("192.0.2.9:7777:vni:42"),
+                2,
+                10
+            ),
+            "pong from 100.64.0.3 via peer-relay(192.0.2.9:7777:vni:42) in 8.0 ms  (seq 2/10)"
+        );
     }
 
     #[test]

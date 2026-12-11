@@ -6774,6 +6774,33 @@ mod tests {
         assert_eq!(never.key_expiry, None);
     }
 
+    /// A peer that goes over a confirmed peer relay keeps that path, and the DERP region the
+    /// engine reports beside it, in the `PeerReport` that `status` and the `watch` netmap share.
+    #[test]
+    fn peer_report_carries_the_peer_relay_path() {
+        let node = tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId("nRELAY1".to_string()),
+            display_name: "relayed.tail0123.ts.net".to_string(),
+            ipv4: "100.64.0.3".parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::3".parse().unwrap(),
+            tailscale_ips: vec!["100.64.0.3".parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: Some("192.0.2.9:7777:vni:42".to_string()),
+            relay: Some("nyc".to_string()),
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+
+        let report = peer_report_from_status_node(node);
+        assert_eq!(report.cur_addr, None);
+        assert_eq!(report.peer_relay.as_deref(), Some("192.0.2.9:7777:vni:42"));
+        assert_eq!(report.relay.as_deref(), Some("nyc"));
+    }
+
     /// The engine's self-node query waits for the first netmap rather than answering "none", so a
     /// netmap tick must not ask in a pre-netmap state — unless this epoch already produced a self
     /// node, which the engine never clears (the mid-session re-auth `NeedsLogin`).
