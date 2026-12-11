@@ -1414,8 +1414,8 @@ pub fn identity_federation_built() -> bool {
 /// projection and the `watch`-notify stream's `net_map` projection (see
 /// [`crate::server`]'s `stream_notify`). Factored out so a one-shot `status` and the streamed
 /// notification feed can never describe the same peer differently: both render identical
-/// `name`/`ipv4`/`ipv6`/`stable_id`/`online`/`allowed_routes`/`last_seen`/`cur_addr`/`relay` fields
-/// from the same engine node.
+/// `name`/`ipv4`/`ipv6`/`stable_id`/`online`/`allowed_routes`/`last_seen`/`cur_addr`/`peer_relay`/`relay`
+/// fields from the same engine node.
 pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerReport {
     PeerReport {
         name: p.display_name,
@@ -1436,8 +1436,11 @@ pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerRepo
         // `2026-06-11 05:19:14 UTC`, space-separated — is NOT RFC3339; `to_rfc3339` is an inherent
         // method on the type, no chrono feature needed.)
         last_seen: p.last_seen.map(|t| t.to_rfc3339()),
-        // Direct endpoint vs DERP relay (Go CurAddr/Relay; mutually exclusive).
+        // The path (Go CurAddr/PeerRelay/Relay): a trusted direct endpoint, else a confirmed
+        // peer-relay path, else the inferred DERP region. The engine fills `peer_relay` only when
+        // `cur_addr` is empty, and may fill `relay` beside `peer_relay`.
         cur_addr: p.cur_addr.map(|a| a.to_string()),
+        peer_relay: p.peer_relay,
         relay: p.relay,
         // The peer's advertised SSH host keys (known_hosts format) → Go PeerStatus.SSH_HostKeys.
         // Carried so `tnet ssh` can pin the host key; empty when control advertised none (the engine
@@ -6748,6 +6751,7 @@ mod tests {
             allowed_routes: Vec::new(),
             is_exit_node: false,
             cur_addr: None,
+            peer_relay: None,
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,

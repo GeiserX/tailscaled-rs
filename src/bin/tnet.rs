@@ -919,7 +919,8 @@ enum Command {
     ///
     /// By default this stops after 10 pings OR as soon as a **direct** (non-DERP) path is
     /// established, whichever comes first — matching Go. Each result line reports the path the pong
-    /// took: `via <ip:port>` for a direct connection, `via DERP` when the overlay is still relayed.
+    /// took: `via <ip:port>` for a direct connection, `via peer-relay(<path>)` over a peer relay,
+    /// `via DERP` when the overlay is still relayed through DERP.
     ///
     /// The argument is Go's `<hostname-or-IP>`: an IP literal is pinged as-is, anything else is
     /// resolved against the netmap by MagicDNS name and then, failing that, through the host
@@ -6521,6 +6522,7 @@ async fn run_ping(
                 rtt_ms,
                 ip,
                 endpoint,
+                peer_relay,
             }) => {
                 received += 1;
                 let direct = endpoint.is_some();
@@ -6529,7 +6531,14 @@ async fn run_ping(
                 }
                 println!(
                     "{}",
-                    format_ping_line(&ip, rtt_ms, endpoint.as_deref(), seq, count)
+                    format_ping_line(
+                        &ip,
+                        rtt_ms,
+                        endpoint.as_deref(),
+                        peer_relay.as_deref(),
+                        seq,
+                        count
+                    )
                 );
                 // Early stop: a direct (non-DERP) path is exactly what `--until-direct` waits for
                 // (Go returns success here without sending the rest of the count).
@@ -7016,12 +7025,15 @@ fn ping_verdict(received: u32, went_direct: bool, until_direct: bool) -> PingVer
     }
 }
 
-/// Render the `via …` path descriptor for a ping result line. `Some(endpoint)` ⇒ a direct path
-/// (Go prints `via <ip:port>`); `None` ⇒ the overlay is DERP-relayed (Go prints `via DERP`). Pure.
-fn ping_via(endpoint: Option<&str>) -> String {
-    match endpoint {
-        Some(ep) => format!("via {ep}"),
-        None => "via DERP".to_string(),
+/// Render the `via …` path descriptor for a ping result line, in Go's order
+/// (`cmd/tailscale/cli/ping.go:154-159`): a peer-relay path ⇒ `via peer-relay(<path>)`; else
+/// `Some(endpoint)` ⇒ a direct path (`via <ip:port>`); else the overlay is DERP-relayed
+/// (`via DERP`). Pure.
+fn ping_via(endpoint: Option<&str>, peer_relay: Option<&str>) -> String {
+    match (peer_relay, endpoint) {
+        (Some(path), _) => format!("via peer-relay({path})"),
+        (None, Some(ep)) => format!("via {ep}"),
+        (None, None) => "via DERP".to_string(),
     }
 }
 
@@ -7038,10 +7050,17 @@ fn ping_seq_label(seq: u32, count: u32) -> String {
 /// Format a successful-pong result line: the peer IP, the path (`via …`), the RTT, and the attempt
 /// label. Pure → unit-testable. (Go also prints the node name; our `Response::Ping` carries only the
 /// IP, so the IP stands in — the path + RTT, the operationally meaningful parts, match Go.)
-fn format_ping_line(ip: &str, rtt_ms: f64, endpoint: Option<&str>, seq: u32, count: u32) -> String {
+fn format_ping_line(
+    ip: &str,
+    rtt_ms: f64,
+    endpoint: Option<&str>,
+    peer_relay: Option<&str>,
+    seq: u32,
+    count: u32,
+) -> String {
     format!(
         "pong from {ip} {} in {rtt_ms:.1} ms  (seq {})",
-        ping_via(endpoint),
+        ping_via(endpoint, peer_relay),
         ping_seq_label(seq, count)
     )
 }
@@ -11406,10 +11425,14 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport) -> String {
 /// Pure → unit-testable. Empty when there is nothing informative to add (online peer, no path known).
 fn peer_status_cell(p: &tailscaled_rs::localapi::PeerReport) -> String {
     let mut parts: Vec<String> = Vec::new();
-    // Path: a confirmed direct endpoint, else the DERP relay region (mutually exclusive, like Go's
-    // CurAddr-vs-Relay). Quote the relay region to match Go's `relay "nyc"`.
+    // Path, in Go `printPS`'s order (`cmd/tailscale/cli/status.go:196-202`): a confirmed direct
+    // endpoint, else a confirmed peer-relay path, else the DERP region. The engine can report the
+    // region beside a peer relay, so the region names the path only when neither of the others is
+    // set. Quote the region to match Go's `relay "nyc"`.
     if let Some(addr) = p.cur_addr.as_deref() {
         parts.push(format!("direct {addr}"));
+    } else if let Some(path) = p.peer_relay.as_deref() {
+        parts.push(format!("peer-relay {path}"));
     } else if let Some(region) = p.relay.as_deref() {
         parts.push(format!("relay {region:?}"));
     }
@@ -11528,6 +11551,9 @@ fn format_status_json(s: &tailscaled_rs::localapi::StatusReport) -> Result<Strin
         }
         if let Some(region) = &p.relay {
             pm.insert("Relay".into(), json!(region));
+        }
+        if let Some(path) = &p.peer_relay {
+            pm.insert("PeerRelay".into(), json!(path));
         }
         peers.insert(key, Value::Object(pm));
     }
@@ -12573,7 +12599,11 @@ fn render_status_html(s: &tailscaled_rs::localapi::StatusReport) -> String {
                 html_escape(p.ipv6.as_deref().unwrap_or("")),
                 online,
                 if p.is_exit_node { "yes" } else { "" },
-                html_escape(p.relay.as_deref().unwrap_or("")),
+                // A confirmed peer relay is the path; the DERP region names it only without one.
+                html_escape(&match p.peer_relay.as_deref() {
+                    Some(path) => format!("peer-relay {path}"),
+                    None => p.relay.clone().unwrap_or_default(),
+                }),
                 html_escape(p.last_seen.as_deref().unwrap_or("")),
             ));
         }
@@ -21094,8 +21124,16 @@ mod tests {
     #[test]
     fn ping_via_distinguishes_direct_and_derp() {
         // A direct endpoint → `via <ip:port>`; no endpoint → `via DERP` (relayed).
-        assert_eq!(ping_via(Some("100.64.0.2:41641")), "via 100.64.0.2:41641");
-        assert_eq!(ping_via(None), "via DERP");
+        assert_eq!(
+            ping_via(Some("100.64.0.2:41641"), None),
+            "via 100.64.0.2:41641"
+        );
+        assert_eq!(ping_via(None, None), "via DERP");
+        // A confirmed peer relay is named as Go names it, not as DERP.
+        assert_eq!(
+            ping_via(None, Some("192.0.2.9:7777:vni:42")),
+            "via peer-relay(192.0.2.9:7777:vni:42)"
+        );
     }
 
     #[test]
@@ -21109,12 +21147,12 @@ mod tests {
     fn format_ping_line_reports_path_and_rtt() {
         // Direct path.
         assert_eq!(
-            format_ping_line("100.64.0.2", 12.34, Some("100.64.0.2:41641"), 1, 10),
+            format_ping_line("100.64.0.2", 12.34, Some("100.64.0.2:41641"), None, 1, 10),
             "pong from 100.64.0.2 via 100.64.0.2:41641 in 12.3 ms  (seq 1/10)"
         );
         // DERP-relayed path, infinite count (no denominator).
         assert_eq!(
-            format_ping_line("100.64.0.2", 50.0, None, 3, 0),
+            format_ping_line("100.64.0.2", 50.0, None, None, 3, 0),
             "pong from 100.64.0.2 via DERP in 50.0 ms  (seq 3)"
         );
     }
@@ -22374,6 +22412,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(peer_status_cell(&plain), "");
+    }
+
+    /// A peer that sends over a confirmed peer relay: the engine sets `peer_relay` and may set the
+    /// inferred DERP region beside it. Go's `printPS` prints `peer-relay <path>` then, and the
+    /// region only when both `CurAddr` and `PeerRelay` are empty (`cmd/tailscale/cli/status.go:196-202`).
+    #[test]
+    fn peer_status_cell_shows_a_peer_relay_path_over_the_derp_region() {
+        use tailscaled_rs::localapi::PeerReport;
+        let via_relay = PeerReport {
+            peer_relay: Some("192.0.2.9:7777:vni:42".to_string()),
+            relay: Some("nyc".to_string()),
+            online: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            peer_status_cell(&via_relay),
+            "  (peer-relay 192.0.2.9:7777:vni:42)"
+        );
+        // The JSON view carries Go's `PeerRelay` key beside `Relay`.
+        let report = tailscaled_rs::localapi::StatusReport {
+            state: "Running".to_string(),
+            peers: vec![PeerReport {
+                stable_id: "nRELAY1".to_string(),
+                ..via_relay.clone()
+            }],
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&format_status_json(&report).unwrap())
+            .expect("status --json must be valid JSON");
+        assert_eq!(
+            v["Peer"]["nRELAY1"]["PeerRelay"],
+            serde_json::json!("192.0.2.9:7777:vni:42")
+        );
+        assert_eq!(v["Peer"]["nRELAY1"]["Relay"], serde_json::json!("nyc"));
+        // The web page's path column names the peer relay, not the DERP region.
+        let html = render_status_html(&report);
+        assert!(
+            html.contains("peer-relay 192.0.2.9:7777:vni:42"),
+            "the path column must show the peer relay: {html}"
+        );
+        assert!(
+            !html.contains("<td>nyc</td>"),
+            "the DERP region is not the active path: {html}"
+        );
     }
 
     #[tokio::test]
