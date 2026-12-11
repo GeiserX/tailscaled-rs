@@ -793,10 +793,21 @@ pub(super) async fn ping(dev: &tailscale::Device, ip: &str, timeout_ms: Option<u
                 Ok(Some((addr, _rtt))) => Some(addr.to_string()),
                 Ok(None) | Err(_) => None,
             };
+            // Without a direct path the peer may still send over a confirmed peer relay. The engine
+            // reports that path only on its status snapshot, so read it there; a status failure
+            // degrades to "no peer relay" (rendered `via DERP`) for the same reason as above.
+            let peer_relay = match endpoint {
+                Some(_) => None,
+                None => match dev.status().await {
+                    Ok(status) => ping_peer_relay(&status.peers, dst),
+                    Err(_) => None,
+                },
+            };
             Response::Ping {
                 rtt_ms: rtt.as_secs_f64() * 1000.0,
                 ip: ip.to_string(),
                 endpoint,
+                peer_relay,
             }
         }
         // Bare cause only (no `ping <ip> failed:` prefix): the `tnet ping` CLI wraps this with its own
@@ -806,6 +817,16 @@ pub(super) async fn ping(dev: &tailscale::Device, ip: &str, timeout_ms: Option<u
             message: format!("{e:?}"),
         },
     }
+}
+
+/// The confirmed peer-relay path of the peer that owns tailnet address `dst`, from an engine
+/// status snapshot (Go `PingResult.PeerRelay`). `None` when no peer owns `dst` or its traffic does
+/// not go over a peer relay. Pure → unit-testable.
+fn ping_peer_relay(peers: &[tailscale::StatusNode], dst: std::net::IpAddr) -> Option<String> {
+    peers
+        .iter()
+        .find(|p| p.tailscale_ips.contains(&dst))
+        .and_then(|p| p.peer_relay.clone())
 }
 
 /// Send a local file to a tailnet peer via Taildrop (the `tnet file cp` / Go `tailscale file cp`
@@ -936,8 +957,22 @@ pub(super) async fn file_cp(
             message: format!("sent {name} ({content_length} bytes) to {peer}"),
         },
         Err(e) => Response::Error {
-            message: format!("taildrop send failed: {e:?}"),
+            message: taildrop_send_error(peer, &e),
         },
+    }
+}
+
+/// The message for a failed Taildrop send. Since engine 0.63.0, `send_file` answers `NotFound`
+/// only when a received netmap no longer has the peer: control withdrew it and may have given its
+/// old address to another node, so the engine refuses rather than dial it. Go answers that case
+/// with "node not found" (`feature/taildrop/localapi.go:115-117`); say so, and name the peer.
+/// Every other failure keeps the engine's reason. Pure → unit-testable.
+fn taildrop_send_error(peer: &str, e: &tailscale::Error) -> String {
+    match e {
+        tailscale::Error::Internal(tailscale::InternalErrorKind::NotFound) => format!(
+            "taildrop send failed: node not found: {peer:?} is no longer in this node's netmap"
+        ),
+        _ => format!("taildrop send failed: {e:?}"),
     }
 }
 
@@ -1945,6 +1980,61 @@ pub(super) async fn services(dev: &tailscale::Device) -> Response {
 
 #[cfg(test)]
 mod tests {
+    /// The engine refuses a send to a peer a received netmap withdrew with `NotFound`, since
+    /// control may have given its old address to another node (Go answers "node not found",
+    /// `feature/taildrop/localapi.go:115-117`). The message must say that, not `Internal(NotFound)`.
+    #[test]
+    fn a_withdrawn_taildrop_peer_says_node_not_found() {
+        let withdrawn = tailscale::Error::Internal(tailscale::InternalErrorKind::NotFound);
+        assert_eq!(
+            super::taildrop_send_error("laptop", &withdrawn),
+            "taildrop send failed: node not found: \"laptop\" is no longer in this node's netmap"
+        );
+        // Every other failure keeps its engine reason.
+        assert_eq!(
+            super::taildrop_send_error("laptop", &tailscale::Error::Timeout),
+            "taildrop send failed: Timeout"
+        );
+    }
+
+    /// `tnet ping` names the peer-relay path of the peer that owns the pinged address, read from
+    /// the same status snapshot as `tnet status`.
+    #[test]
+    fn ping_peer_relay_reads_the_owning_peer() {
+        let node = |ip: &str, peer_relay: Option<&str>| tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId("nPEER".to_string()),
+            display_name: "peer".to_string(),
+            ipv4: ip.parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            tailscale_ips: vec![ip.parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: peer_relay.map(str::to_string),
+            relay: Some("nyc".to_string()),
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+        let peers = vec![
+            node("100.64.0.2", None),
+            node("100.64.0.3", Some("192.0.2.9:7777:vni:42")),
+        ];
+        assert_eq!(
+            super::ping_peer_relay(&peers, "100.64.0.3".parse().unwrap()).as_deref(),
+            Some("192.0.2.9:7777:vni:42")
+        );
+        assert_eq!(
+            super::ping_peer_relay(&peers, "100.64.0.2".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            super::ping_peer_relay(&peers, "100.64.0.4".parse().unwrap()),
+            None
+        );
+    }
+
     // After the lock-across-await fix (tsd), `ip_report`/`whois`/`ping`/`file_cp`/`file_list`/
     // `file_get` are free fns taking `&tailscale::Device` and the LocalAPI server runs them OFF
     // the backend lock: it clones the engine handle via `device_handle()` under a brief lock, drops

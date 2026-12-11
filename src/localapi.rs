@@ -1257,6 +1257,13 @@ pub enum Response {
         /// follow-up (see the ping backlog bead).
         #[serde(default)]
         endpoint: Option<String>,
+        /// The confirmed peer-relay path the peer's traffic goes over when there is no direct path,
+        /// in Go's `"{ip}:{port}:vni:{vni}"` form (Go `ipnstate.PingResult.PeerRelay`; the CLI prints
+        /// `via peer-relay(<path>)`). Taken from the same engine status snapshot as `tnet status`.
+        /// A peer-relay path is not direct, so `--until-direct` keeps waiting. Left out of the JSON
+        /// when `None`, so an older CLI reads the reply unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_relay: Option<String>,
     },
     /// The waiting Taildrop files (reply to [`Request::FileList`]).
     Files {
@@ -2724,13 +2731,19 @@ pub struct PeerReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
     /// The peer's current direct UDP endpoint (`host:port`) when a direct path is confirmed (Go
-    /// `PeerStatus.CurAddr`). `Some` ⇒ traffic flows directly; `None` ⇒ it relays via DERP (see
-    /// [`relay`](PeerReport::relay)). Mutually exclusive with `relay` for a routed peer.
+    /// `PeerStatus.CurAddr`). `Some` ⇒ traffic flows directly; `None` ⇒ it goes over a peer relay
+    /// (see [`peer_relay`](PeerReport::peer_relay)) or DERP (see [`relay`](PeerReport::relay)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cur_addr: Option<String>,
-    /// The DERP region code the peer relays through when there is no direct path (Go
-    /// `PeerStatus.Relay`, e.g. `"nyc"`). `Some` ⇔ [`cur_addr`](PeerReport::cur_addr) is `None` and
-    /// the home DERP region is known.
+    /// The confirmed peer-relay path the peer's traffic goes over when there is no direct path, in
+    /// Go's `"{ip}:{port}:vni:{vni}"` form (Go `PeerStatus.PeerRelay`). Set only when
+    /// [`cur_addr`](PeerReport::cur_addr) is `None`. `#[serde(default)]` keeps the wire
+    /// backward-compatible with clients and daemons that predate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay: Option<String>,
+    /// The peer's DERP region code when there is no direct path (Go `PeerStatus.Relay`, e.g.
+    /// `"nyc"`). It can be set beside [`peer_relay`](PeerReport::peer_relay), so it names the
+    /// active path only when `cur_addr` and `peer_relay` are both `None`, as in Go's `printPS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
     /// The peer's advertised SSH host public keys, in `known_hosts` format (Go

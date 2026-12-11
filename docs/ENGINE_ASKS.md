@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `0d258b7c` (engine 0.62.0, tag `v0.62.0`, since 2026-12-10) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `eeeac732` (engine 0.63.0, tag `v0.63.0`, since 2026-12-11) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -24,6 +24,20 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump 0d258b7c (v0.62.0) → eeeac732 (v0.63.0), 2026-12-11.** No ask. Engine #784 sends a
+> peer with only a confirmed peer-relay path over the relay instead of DERP, and adds
+> `StatusNode::peer_relay`, the path in Go's `{ip}:{port}:vni:{vni}` form. The engine can still fill
+> the DERP region beside it, so the daemon now names the path as Go's CLI does: `tnet status` prints
+> `peer-relay <path>`, `status --json` carries `PeerRelay`, the web page's path column shows it, and
+> `tnet ping` prints `via peer-relay(<path>)`. Engine #779 refuses a Taildrop send to a peer a received
+> netmap withdrew with `NotFound`; `tnet file cp` now says `node not found` and names the peer, as Go
+> does. Engine #780 and #785 hold a Tailnet Lock map until the first lock sync ends, so on a locked
+> tailnet with no stored chain the first peers appear only after that sync. Engine #788 reads Go's
+> zero `KeyExpiry` as no expiry, so a node that never expires no longer shows as expired. Engine #773
+> changes `ts_control::register` and `RegisterRequest::node_key_signature`, and #771 adds
+> `ts_tunnel::NodePrivateKey`; the daemon calls neither. Engine #783 installs a patch-only map in
+> place. Capver stays 125.
 
 > **Pin bump 4fbc0776 (v0.60.0) → 0d258b7c (v0.62.0), 2026-12-10.** No ask. Engine #760 decodes a
 > node's key signature from its wire form and names a node key in Go's binary form, so a node under

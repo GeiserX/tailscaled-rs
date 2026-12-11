@@ -1414,8 +1414,8 @@ pub fn identity_federation_built() -> bool {
 /// projection and the `watch`-notify stream's `net_map` projection (see
 /// [`crate::server`]'s `stream_notify`). Factored out so a one-shot `status` and the streamed
 /// notification feed can never describe the same peer differently: both render identical
-/// `name`/`ipv4`/`ipv6`/`stable_id`/`online`/`allowed_routes`/`last_seen`/`cur_addr`/`relay` fields
-/// from the same engine node.
+/// `name`/`ipv4`/`ipv6`/`stable_id`/`online`/`allowed_routes`/`last_seen`/`cur_addr`/`peer_relay`/`relay`
+/// fields from the same engine node.
 pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerReport {
     PeerReport {
         name: p.display_name,
@@ -1436,8 +1436,11 @@ pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerRepo
         // `2026-06-11 05:19:14 UTC`, space-separated — is NOT RFC3339; `to_rfc3339` is an inherent
         // method on the type, no chrono feature needed.)
         last_seen: p.last_seen.map(|t| t.to_rfc3339()),
-        // Direct endpoint vs DERP relay (Go CurAddr/Relay; mutually exclusive).
+        // The path (Go CurAddr/PeerRelay/Relay): a trusted direct endpoint, else a confirmed
+        // peer-relay path, else the inferred DERP region. The engine fills `peer_relay` only when
+        // `cur_addr` is empty, and may fill `relay` beside `peer_relay`.
         cur_addr: p.cur_addr.map(|a| a.to_string()),
+        peer_relay: p.peer_relay,
         relay: p.relay,
         // The peer's advertised SSH host keys (known_hosts format) → Go PeerStatus.SSH_HostKeys.
         // Carried so `tnet ssh` can pin the host key; empty when control advertised none (the engine
@@ -6748,6 +6751,7 @@ mod tests {
             allowed_routes: Vec::new(),
             is_exit_node: false,
             cur_addr: None,
+            peer_relay: None,
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
@@ -6768,6 +6772,33 @@ mod tests {
 
         let never = self_report_from_status_node(node, None);
         assert_eq!(never.key_expiry, None);
+    }
+
+    /// A peer that goes over a confirmed peer relay keeps that path, and the DERP region the
+    /// engine reports beside it, in the `PeerReport` that `status` and the `watch` netmap share.
+    #[test]
+    fn peer_report_carries_the_peer_relay_path() {
+        let node = tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId("nRELAY1".to_string()),
+            display_name: "relayed.tail0123.ts.net".to_string(),
+            ipv4: "100.64.0.3".parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::3".parse().unwrap(),
+            tailscale_ips: vec!["100.64.0.3".parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: Some("192.0.2.9:7777:vni:42".to_string()),
+            relay: Some("nyc".to_string()),
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+
+        let report = peer_report_from_status_node(node);
+        assert_eq!(report.cur_addr, None);
+        assert_eq!(report.peer_relay.as_deref(), Some("192.0.2.9:7777:vni:42"));
+        assert_eq!(report.relay.as_deref(), Some("nyc"));
     }
 
     /// The engine's self-node query waits for the first netmap rather than answering "none", so a
