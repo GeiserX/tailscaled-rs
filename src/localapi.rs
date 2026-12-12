@@ -1982,7 +1982,8 @@ pub struct StatusReport {
     /// human-readable texts Go's `health.Tracker.Strings()` emits. Empty means "nothing known to be
     /// wrong" — the same meaning as Go's empty slice.
     ///
-    /// This list covers captive portals and removal of the device by control. The
+    /// This list covers captive portals, removal of the device by control and, with a netmap,
+    /// Go's accept-routes-off line (`ipn/ipnlocal/local.go:1588-1591`). The
     /// container-level `#[serde(default)]` plus `skip_serializing_if` keep the wire backward-compatible
     /// with clients that predate this field, and keep a healthy node's status line unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
