@@ -1548,17 +1548,31 @@ enum DebugCmd {
         #[arg(long)]
         auto_update: Option<bool>,
     },
-    /// Stream the daemon's IPN notification bus as JSON, one object per line (Go `tailscale debug
-    /// watch-ipn-bus`). Subscribes to the **masked** `watch` path with every initial snapshot
-    /// requested, so the first lines are the current state + peer set + prefs + effective system
-    /// policy, and each subsequent line carries only what changed (state transitions, the full peer set
-    /// on a netmap change, interactive-login / consent URLs, a fresh prefs snapshot on every prefs
-    /// write, and a fresh policy snapshot whenever the effective system policy actually changes —
-    /// which, since this daemon's only policy source is read once at startup, means the front-loaded
-    /// one is normally the only policy line you will see). Read-only and long-lived — it runs until interrupted (Ctrl-C) or the daemon
-    /// closes the stream (node torn down / shutdown). Distinct from `tnet status --watch`, which stays
-    /// on the bare status-stream path.
-    WatchIpn,
+    /// Stream IPN notifications as one JSON object per line. By default the daemon sends
+    /// initial state, peers, preferences, policy and an exit-node suggestion when available,
+    /// then streams changes until interrupted or disconnected. Peer updates are full snapshots.
+    WatchIpn {
+        /// Include the current status report in the first notification.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial_status"
+        )]
+        initial_status: Option<bool>,
+        /// Exit after printing this many notifications. Zero keeps watching indefinitely.
+        #[arg(
+            long,
+            default_value_t = 0,
+            allow_hyphen_values = true,
+            value_parser = |s: &str| parse_go_base0_int(s).ok_or("invalid count"),
+            overrides_with = "count"
+        )]
+        count: i64,
+    },
     /// Print how to reach the daemon's LocalAPI by hand (Go `tailscale debug local-creds`). Purely
     /// local — emits a ready-to-run `curl` command for the resolved LocalAPI socket; no daemon
     /// round-trip and nothing is mutated. On this fork the LocalAPI is a Unix-domain socket, so the
@@ -3007,7 +3021,10 @@ async fn main() -> Result<()> {
             }
             // `debug watch-ipn` streams the IPN-bus notify path (masked watch) — a long-lived
             // read-only stream printing one JSON `Notify` per line.
-            DebugCmd::WatchIpn => run_debug_watch_ipn(&socket).await,
+            DebugCmd::WatchIpn {
+                initial_status,
+                count,
+            } => run_debug_watch_ipn(&socket, initial_status.unwrap_or(false), count).await,
             // `debug local-creds` prints the `curl` command for the resolved LocalAPI socket — purely
             // local (it describes the socket the CLI WOULD talk to; no round-trip).
             DebugCmd::LocalCreds => {
@@ -11710,36 +11727,26 @@ async fn watch_status(socket: &std::path::Path, json: bool, filter: StatusFilter
     Ok(())
 }
 
-/// `debug watch-ipn` (Go `tailscale debug watch-ipn-bus`): stream the daemon's IPN notification bus,
-/// printing one JSON [`NotifyView`](tailscaled_rs::localapi::NotifyView) per line. Sends the **masked**
-/// `watch` request with the `initial_state`, `initial_netmap`, `prefs`, `policy` and
-/// `suggested_exit_node` bits set so the first frames are the current state + peer set + prefs +
-/// effective policy + exit-node suggestion, and each later frame carries only what changed.
-/// `initial_status` is left off, as Go's `watch-ipn-bus --initial` leaves `NotifyInitialStatus` off:
-/// the state and peer frames already cover what this command prints. Reuses `watch_status`'s
-/// streaming-read shape — connect, write the one request line, then read [`Response`] lines until the
-/// daemon closes the stream — but on the Notify path: `Notify` frames print as JSON, an `Error` frame
-/// exits non-zero, and any other reply (impossible on this connection) is noted and skipped.
-async fn run_debug_watch_ipn(socket: &std::path::Path) -> Result<()> {
+/// Go v1.106.0 cmd/tailscale/cli/debug.go:275,284,666-718 adds NotifyInitialStatus to
+/// the watch mask and counts printed notifications. Keep tnet's existing snapshots and
+/// line-oriented JSON. This daemon sends full peer sets instead of Go's peer deltas.
+async fn run_debug_watch_ipn(
+    socket: &std::path::Path,
+    initial_status: bool,
+    count: i64,
+) -> Result<()> {
     let stream = UnixStream::connect(socket)
         .await
         .context("connect (is tailnetd running?)")?;
     let (read_half, mut write_half) = stream.into_split();
 
-    // The MASKED watch: all snapshots requested → the daemon streams `Response::Notify` frames (not
-    // `Response::Status`), front-loading the current state + peer set + prefs + effective policy +
-    // exit-node suggestion, then streaming each change (a fresh prefs frame on every
-    // up/set/logout/switch/reload-config, a fresh policy snapshot whenever the effective policy
-    // actually moves — a `syspolicy reload` that re-resolves the same rows pushes nothing, matching
-    // Go's `reloadNow` change-callback guard — and the exit-node suggestion whenever a computed one
-    // differs from the last published).
     let mut line = serde_json::to_vec(&Request::Watch {
         initial_state: true,
         initial_netmap: true,
         prefs: true,
         policy: true,
         suggested_exit_node: true,
-        initial_status: false,
+        initial_status,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;
@@ -11747,7 +11754,8 @@ async fn run_debug_watch_ipn(socket: &std::path::Path) -> Result<()> {
 
     let mut reader = BufReader::new(read_half);
     let mut buf = String::new();
-    loop {
+    let mut seen = 0;
+    while count == 0 || seen < count {
         buf.clear();
         let n = reader.read_line(&mut buf).await?;
         if n == 0 {
@@ -11767,6 +11775,7 @@ async fn run_debug_watch_ipn(socket: &std::path::Path) -> Result<()> {
                 // frames; echo the daemon's exact bytes rather than decode→re-encode (which would
                 // re-order/normalize the JSON and add a dead serialize-error branch).
                 println!("{trimmed}");
+                seen += 1;
             }
             Response::Error { message } => {
                 eprintln!("error: {message}");
