@@ -789,24 +789,15 @@ enum Command {
     /// Show daemon and netmap status.
     Status {
         /// Stream status continuously, re-printing on every state transition, until interrupted
-        /// (Ctrl-C). Like `tailscale status --watch`.
+        /// (Ctrl-C).
         #[arg(long)]
         watch: bool,
         /// Output as JSON, in the shape of Go's `ipnstate.Status` (a faithful subset). Mirrors
         /// `tailscale status --json`.
         #[arg(long)]
         json: bool,
-        /// Show only active peers (Go `--active`). NOTE: Go's "active" means recent traffic; this
-        /// fork has no per-peer traffic signal, so it approximates it with the peer's *online*
-        /// (control-plane-connected) state — peers with unknown liveness are hidden.
-        #[arg(long)]
-        active: bool,
-        /// Hide the peer list (Go `--peers=false`). Use `--no-peers`.
-        #[arg(long = "no-peers")]
-        no_peers: bool,
-        /// Hide this node's own line/object (Go `--self=false`). Use `--no-self`.
-        #[arg(long = "no-self")]
-        no_self: bool,
+        #[command(flatten)]
+        filter: StatusFilter,
         /// Serve an HTML status page from an embedded web server instead of printing (Go `tailscale
         /// status --web`). Runs until interrupted (Ctrl-C); each page load reflects the live status.
         /// Mutually exclusive with `--json`/`--watch`.
@@ -3145,9 +3136,7 @@ async fn main() -> Result<()> {
         Command::Status {
             watch,
             json,
-            active,
-            no_peers,
-            no_self,
+            filter,
             web,
             listen,
             no_browser,
@@ -3157,9 +3146,7 @@ async fn main() -> Result<()> {
                 &socket,
                 watch,
                 json,
-                active,
-                no_peers,
-                no_self,
+                filter,
                 web,
                 listen,
                 resolve_browser(browser, no_browser),
@@ -4267,16 +4254,12 @@ async fn run_set(
 
 /// `status` (Go `tailscale status`): render the node + peer table. `--web` serves a long-lived
 /// embedded HTTP page and `--watch` streams updates (both return without the one-shot path); plain
-/// `status` round-trips one `Status`, applies the client-side `--active`/`--no-peers`/`--no-self`
-/// filters, then renders the human table or (`--json`) the Go `ipnstate.Status`-shaped object.
-#[allow(clippy::too_many_arguments)]
+/// `status` round-trips one `Status` and applies the same filters as each watch snapshot.
 async fn run_status(
     socket: &std::path::Path,
     watch: bool,
     json: bool,
-    active: bool,
-    no_peers: bool,
-    no_self: bool,
+    filter: StatusFilter,
     web: bool,
     listen: Option<String>,
     browser: bool,
@@ -4292,16 +4275,8 @@ async fn run_status(
             .await
             .with_context(|| format!("serving status --web on {listen}"));
     }
-    let status_filter = StatusFilter {
-        active_only: active,
-        hide_peers: no_peers,
-        hide_self: no_self,
-    };
     if watch {
-        // `--watch` honors `--json` and the `--active`/`--no-peers`/`--no-self` filters per frame,
-        // matching Go (`tailscale status --watch --json` streams JSON; the filters apply to each
-        // pushed snapshot). The filter is moved in (it is not used again on this path).
-        return watch_status(socket, json, status_filter)
+        return watch_status(socket, json, filter)
             .await
             .with_context(|| format!("watching status at {}", socket.display()));
     }
@@ -4310,21 +4285,7 @@ async fn run_status(
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
     match response {
         Response::Status(s) => {
-            // Apply the client-side --active / --no-peers / --no-self filters before rendering, so
-            // both the human and --json paths honor them identically.
-            let s = status_filter.apply(s);
-            if json {
-                // Go `status --json`: the ipnstate.Status-shaped object (faithful subset).
-                match format_status_json(&s) {
-                    Ok(out) => print!("{out}"),
-                    Err(e) => {
-                        eprintln!("error: serializing status: {e}");
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                print_status(&s);
-            }
+            print_status(s, json, filter);
             Ok(())
         }
         Response::Error { message } => {
@@ -11293,9 +11254,15 @@ fn format_whois(w: &tailscaled_rs::localapi::WhoisReport, ip: &str) -> String {
     out
 }
 
-/// Render a [`StatusReport`] to stdout (the shared one-shot + watch formatter).
-fn print_status(s: &tailscaled_rs::localapi::StatusReport) {
-    print!("{}", format_status(s));
+/// One-shot and watch mode render each snapshot with the same filters.
+fn print_status(s: tailscaled_rs::localapi::StatusReport, json: bool, filter: StatusFilter) {
+    match filter.render(s, json) {
+        Ok(out) => print!("{out}"),
+        Err(e) => {
+            eprintln!("error: serializing status: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Render the human-readable `tnet status` text (a [`StatusReport`]). Pure (returns the whole block,
@@ -11305,24 +11272,26 @@ fn print_status(s: &tailscaled_rs::localapi::StatusReport) {
 /// single-line cells, so an embedded `\t`/`\n` can neither forge a fake status line / peer row nor
 /// break a fixed-width column — except the free-form registration `reason`, which uses
 /// `sanitize_multiline` (multi-line message; see THREAT_MODEL §4.8).
-fn format_status(s: &tailscaled_rs::localapi::StatusReport) -> String {
+fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     // `writeln!` into a String is infallible; the `let _ =` keeps clippy quiet without `.unwrap()`.
     let _ = writeln!(out, "state:        {}", s.state);
     let _ = writeln!(out, "want_running: {}", s.want_running);
-    // `self_name` is this node's control-supplied display name (netmap ComputedName); sanitize it so
-    // it can't smuggle terminal escapes or, via an embedded `\n`, forge extra status lines (e.g. a
-    // spoofed `registration failed:` / `peers:` line). Same hardening as the peer list; §4.8.
-    let _ = writeln!(
-        out,
-        "self:         {} {}",
-        s.self_name
-            .as_deref()
-            .map(sanitize_for_terminal)
-            .unwrap_or_else(|| "(unknown)".to_string()),
-        s.self_ipv4.as_deref().unwrap_or("-")
-    );
+    if !filter.hide_self && filter.show_self != Some(false) {
+        // `self_name` is this node's control-supplied display name (netmap ComputedName); sanitize it so
+        // it can't smuggle terminal escapes or, via an embedded `\n`, forge extra status lines (e.g. a
+        // spoofed `registration failed:` / `peers:` line). Same hardening as the peer list; §4.8.
+        let _ = writeln!(
+            out,
+            "self:         {} {}",
+            s.self_name
+                .as_deref()
+                .map(sanitize_for_terminal)
+                .unwrap_or_else(|| "(unknown)".to_string()),
+            s.self_ipv4.as_deref().unwrap_or("-")
+        );
+    }
     // Configured posture (the node's persisted prefs), so `tnet status` shows what `up`/`set` left
     // in effect — the analogue of the config Go's `tailscale status` reflects. Each line is printed
     // only when it carries non-default information, to keep a plain node's status uncluttered.
@@ -11388,19 +11357,21 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport) -> String {
             sanitize_for_terminal(active)
         );
     }
-    let _ = writeln!(out, "peers:        {}", s.peers.len());
-    for p in &s.peers {
-        // `p.name` is the peer's control-supplied hostname: sanitize before display so it cannot
-        // smuggle terminal escapes or, via an embedded `\t`/`\n`, forge a fake peer row or break the
-        // fixed-width column layout (same hardening as the other listings; §4.8).
-        let _ = writeln!(
-            out,
-            "  - {:<28} {:<16}{}{}",
-            sanitize_for_terminal(&p.name),
-            p.ipv4,
-            if p.is_exit_node { "  [exit]" } else { "" },
-            peer_status_cell(p),
-        );
+    if !filter.hide_peers && filter.peers != Some(false) {
+        let _ = writeln!(out, "peers:        {}", s.peers.len());
+        for p in &s.peers {
+            // `p.name` is the peer's control-supplied hostname: sanitize before display so it cannot
+            // smuggle terminal escapes or, via an embedded `\t`/`\n`, forge a fake peer row or break the
+            // fixed-width column layout (same hardening as the other listings; §4.8).
+            let _ = writeln!(
+                out,
+                "  - {:<28} {:<16}{}{}",
+                sanitize_for_terminal(&p.name),
+                p.ipv4,
+                if p.is_exit_node { "  [exit]" } else { "" },
+                peer_status_cell(p),
+            );
+        }
     }
     // Health warnings last, in Go's `printHealth` shape (`cmd/tailscale/cli/status.go`):
     //
@@ -11451,26 +11422,54 @@ fn peer_status_cell(p: &tailscaled_rs::localapi::PeerReport) -> String {
     }
 }
 
-/// Client-side filters for `tnet status` (Go's `--active` / `--peers=false` / `--self=false`),
-/// applied to the [`StatusReport`] before either renderer so the human and `--json` outputs honor
-/// them identically. Default = show everything.
-#[derive(Default, Clone, Copy)]
+/// Go cmd/tailscale/cli/status.go:53-55 defaults both visibility flags to true.
+#[derive(clap::Args, Default, Clone, Copy)]
 struct StatusFilter {
-    /// Show only "active" peers. Go's `--active` means recent traffic; this fork has no per-peer
-    /// traffic signal, so it approximates with the peer's *online* (control-connected) state —
-    /// peers whose liveness is unknown (`online: None`) are hidden.
+    /// Show only active peers. This build approximates recent traffic with online status.
+    #[arg(long = "active")]
     active_only: bool,
-    /// Hide the peer list entirely (Go `--peers=false`).
+    /// Show peers (default true). Use `--peers=false` to omit peer details.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "hide_peers"
+    )]
+    peers: Option<bool>,
+    /// Hide peers. Keeps an empty peer map in JSON.
+    #[arg(long = "no-peers")]
     hide_peers: bool,
-    /// Hide this node's own self info (Go `--self=false`).
+    /// Show this node's row in text output (default true). Ignored with `--json`.
+    #[arg(
+        long = "self",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "hide_self"
+    )]
+    show_self: Option<bool>,
+    /// Hide this node's row and clear its name and addresses in JSON.
+    #[arg(long = "no-self")]
     hide_self: bool,
 }
 
 impl StatusFilter {
-    /// Apply the filters to a [`StatusReport`], returning the projected report. Pure (consumes +
-    /// returns), so it is unit-testable. `hide_self` blanks the self fields so both renderers omit
-    /// the self line/object; `hide_peers` empties the peer list; `active_only` keeps only peers
-    /// reported online.
+    // Go cmd/tailscale/cli/status.go:80-101,213-239 applies --peers before JSON, but
+    // --self only when printing the table. Keep the fork's --no-self JSON behavior.
+    fn render(self, s: tailscaled_rs::localapi::StatusReport, json: bool) -> Result<String> {
+        let s = self.apply(s);
+        if json {
+            format_status_json(&s, self)
+        } else {
+            Ok(format_status(&s, self))
+        }
+    }
+
     fn apply(
         &self,
         mut s: tailscaled_rs::localapi::StatusReport,
@@ -11480,7 +11479,7 @@ impl StatusFilter {
             s.self_name = None;
             s.self_ipv6 = None;
         }
-        if self.hide_peers {
+        if self.hide_peers || self.peers == Some(false) {
             s.peers.clear();
         } else if self.active_only {
             // "active" ≈ online (the only liveness signal we have). Unknown liveness → hidden.
@@ -11503,7 +11502,10 @@ impl StatusFilter {
 /// fork keys it by the engine's **StableNodeID** instead, since that is the durable per-peer
 /// identifier the daemon surfaces (see [`tailscaled_rs::localapi::PeerReport::stable_id`]). A peer
 /// missing a stable id (older daemon) falls back to its name as the key.
-fn format_status_json(s: &tailscaled_rs::localapi::StatusReport) -> Result<String> {
+fn format_status_json(
+    s: &tailscaled_rs::localapi::StatusReport,
+    filter: StatusFilter,
+) -> Result<String> {
     use serde_json::{Map, Value, json};
 
     // The self/peer TailscaleIPs slice: IPv4 then (if known) IPv6, like Go's TailscaleIPs.
@@ -11608,7 +11610,14 @@ fn format_status_json(s: &tailscaled_rs::localapi::StatusReport) -> Result<Strin
     // to be wrong). DEVIATION: Go emits `null` for its nil slice, we always emit an array, so
     // `jq '.Health | length'` works without a null guard.
     root.insert("Health".into(), json!(s.health));
-    root.insert("Peer".into(), Value::Object(peers));
+    // Go StatusWithoutPeers leaves the map nil (ipn/ipnlocal/local.go:1540-1543,1662-1664
+    // and ipn/ipnstate/ipnstate.go:81,471-476). Preserve the existing --no-peers empty object.
+    let peers = if filter.peers == Some(false) {
+        Value::Null
+    } else {
+        Value::Object(peers)
+    };
+    root.insert("Peer".into(), peers);
 
     Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
 }
@@ -11656,25 +11665,10 @@ async fn watch_status(socket: &std::path::Path, json: bool, filter: StatusFilter
             .with_context(|| format!("parsing daemon stream line: {trimmed:?}"))?
         {
             Response::Status(s) => {
-                // Honor the same client-side filters as the one-shot path (per pushed frame).
-                let s = filter.apply(s);
-                if json {
-                    // Stream one JSON object per snapshot (no `---` separator — a JSON consumer
-                    // reads object-by-object). On a (practically impossible) serialize error, surface
-                    // it and stop rather than emit a half object into the stream.
-                    match format_status_json(&s) {
-                        Ok(out) => print!("{out}"),
-                        Err(e) => {
-                            eprintln!("error: serializing status: {e}");
-                            std::process::exit(1);
-                        }
-                    }
-                } else {
-                    if !first {
-                        println!("---");
-                    }
-                    print_status(&s);
+                if !json && !first {
+                    println!("---");
                 }
+                print_status(s, json, filter);
                 first = false;
             }
             Response::Error { message } => {
@@ -19770,7 +19764,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let out = format_status(&s);
+        let out = format_status(&s, StatusFilter::default());
         // No escape survives.
         assert!(!out.contains('\x1b'), "ESC must be stripped: {out:?}");
         // None of the injected newlines created a real line: every line must start with one of the
@@ -21805,6 +21799,73 @@ mod tests {
         );
     }
 
+    fn status_output(args: &[&str]) -> String {
+        let cli = Cli::try_parse_from(["tnet", "status"].into_iter().chain(args.iter().copied()))
+            .expect("status flags should parse");
+        let Command::Status { filter, json, .. } = cli.command else {
+            panic!("expected status");
+        };
+        filter.render(ping_status(), json).unwrap()
+    }
+
+    #[test]
+    fn status_visibility_flags_hide_rows_without_placeholders() {
+        let all = status_output(&[]);
+        assert!(all.contains("self:") && all.contains("peers:"));
+        assert_eq!(status_output(&["--self", "--peers=True"]), all);
+        assert_eq!(status_output(&["--self=1", "--peers"]), all);
+
+        let peers = status_output(&["--self=false"]);
+        assert!(!peers.contains("self:") && !peers.contains("my-desktop"));
+        assert!(peers.contains("my-laptop"));
+        assert_eq!(status_output(&["--no-self"]), peers);
+
+        let local = status_output(&["--peers=false"]);
+        assert!(!local.contains("peers:") && !local.contains("my-laptop"));
+        assert!(local.contains("my-desktop"));
+        assert_eq!(status_output(&["--no-peers"]), local);
+        let neither = status_output(&["--watch", "--self=F", "--peers=0"]);
+        assert!(!neither.contains("self:") && !neither.contains("peers:"));
+        assert!(neither.contains("state:"));
+    }
+
+    #[test]
+    fn status_visibility_flags_preserve_go_and_legacy_json_semantics() {
+        let json = |args: &[&str]| {
+            serde_json::from_str::<serde_json::Value>(&status_output(args)).unwrap()
+        };
+        let all = json(&["--json"]);
+        assert_eq!(json(&["--json", "--self=false"]), all);
+        let local = json(&["--json", "--self=false", "--peers=false", "--active"]);
+        assert_eq!(local["Self"], all["Self"]);
+        assert_eq!(local["TailscaleIPs"], all["TailscaleIPs"]);
+        assert_eq!(local.get("Peer"), Some(&serde_json::Value::Null));
+
+        let legacy = json(&["--json", "--no-self", "--no-peers"]);
+        assert_eq!(legacy["Self"], serde_json::Value::Null);
+        assert_eq!(legacy["TailscaleIPs"], serde_json::json!([]));
+        assert_eq!(legacy["Peer"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn status_visibility_flags_reject_invalid_values_and_conflicts() {
+        for args in [
+            &["--self=maybe"][..],
+            &["--peers="],
+            &["--self", "false"],
+            &["--peers", "true"],
+            &["--self=true", "--no-self"],
+            &["--peers=false", "--no-peers"],
+            &["--peers", "--peers=false"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["tnet", "status"].into_iter().chain(args.iter().copied()))
+                    .is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
     #[test]
     fn status_filter_active_self_peers() {
         use tailscaled_rs::localapi::{PeerReport, PrefsView, StatusReport};
@@ -21937,7 +21998,7 @@ mod tests {
             have_node_key: true,
             health: Vec::new(),
         };
-        let out = format_status_json(&report).unwrap();
+        let out = format_status_json(&report, StatusFilter::default()).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&out).expect("status --json must be valid JSON");
 
@@ -22011,7 +22072,7 @@ mod tests {
             want_running: true,
             ..Default::default()
         };
-        let out = format_status(&healthy);
+        let out = format_status(&healthy, StatusFilter::default());
         assert!(
             !out.contains("# Health check:"),
             "a healthy node's status block must be unchanged: {out}"
@@ -22023,7 +22084,7 @@ mod tests {
             health: vec!["This network requires you to log in using your web browser.".to_string()],
             ..Default::default()
         };
-        let out = format_status(&warned);
+        let out = format_status(&warned, StatusFilter::default());
         assert!(
             out.contains(
                 "# Health check:\n#     - This network requires you to log in using your web \
@@ -22044,7 +22105,8 @@ mod tests {
             ..Default::default()
         };
         let v: serde_json::Value =
-            serde_json::from_str(&format_status_json(&report).unwrap()).unwrap();
+            serde_json::from_str(&format_status_json(&report, StatusFilter::default()).unwrap())
+                .unwrap();
         assert_eq!(
             v["Health"],
             serde_json::json!(["This network requires you to log in using your web browser."])
@@ -22057,7 +22119,8 @@ mod tests {
             ..Default::default()
         };
         let v: serde_json::Value =
-            serde_json::from_str(&format_status_json(&healthy).unwrap()).unwrap();
+            serde_json::from_str(&format_status_json(&healthy, StatusFilter::default()).unwrap())
+                .unwrap();
         assert_eq!(v["Health"], serde_json::json!([]));
     }
 
@@ -22072,7 +22135,7 @@ mod tests {
             version: Some("0.36.0".to_string()),
             ..Default::default()
         };
-        let out = format_status_json(&report).unwrap();
+        let out = format_status_json(&report, StatusFilter::default()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(
             v.get("HaveNodeKey").is_none(),
@@ -22451,8 +22514,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let v: serde_json::Value = serde_json::from_str(&format_status_json(&report).unwrap())
-            .expect("status --json must be valid JSON");
+        let v: serde_json::Value =
+            serde_json::from_str(&format_status_json(&report, StatusFilter::default()).unwrap())
+                .expect("status --json must be valid JSON");
         assert_eq!(
             v["Peer"]["nRELAY1"]["PeerRelay"],
             serde_json::json!("192.0.2.9:7777:vni:42")
