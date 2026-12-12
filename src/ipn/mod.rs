@@ -104,7 +104,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The link-change monitor loop (Go `tailscaled`'s netmon → magicsock `Rebind`): every
 /// [`POLL_INTERVAL`](linkmon::POLL_INTERVAL), snapshot the host's interface addresses and, when the
-/// network path changed since the last poll, call [`Device::rebind`](tailscale::Device::rebind) so
+/// network path differs from the baseline, call [`Device::rebind`](tailscale::Device::rebind) so
 /// magicsock re-STUNs / re-DERPs / re-binds its UDP sockets to the new path. Runs until the task is
 /// aborted (in `stop_device`). The first poll establishes the baseline — the node's own address
 /// coming up during bring-up sets the baseline rather than triggering a spurious rebind. A `rebind`
@@ -116,14 +116,14 @@ async fn link_monitor_loop(device: std::sync::Arc<tailscale::Device>) {
     loop {
         tokio::time::sleep(linkmon::POLL_INTERVAL).await;
         let now = linkmon::snapshot();
-        if last.changed(&now) {
-            tracing::info!("linkmon: host network path changed; rebinding the engine");
-            if let Err(e) = device.rebind().await {
-                // Non-fatal: a transient rebind failure must not stop the monitor; the next change
-                // (or the next poll if this one's effect didn't land) will retry.
-                tracing::warn!(error = %e, "linkmon: rebind failed (will keep monitoring)");
-            }
-            last = now;
+        if let Err(e) = last
+            .rebind_if_changed(now, async || {
+                tracing::info!("linkmon: host network path changed; rebinding the engine");
+                device.rebind().await
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "linkmon: rebind failed (will retry if still changed)");
         }
     }
 }
