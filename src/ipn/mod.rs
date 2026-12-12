@@ -1499,15 +1499,19 @@ fn self_report_from_status_node(
 ///
 /// `had_self` is whether this stream already got a self node from the same engine epoch. The cell is
 /// only ever set, never cleared, so once one was seen every later query answers at once. That covers
-/// the one pre-netmap state that can also occur mid-session: control pushing a re-auth URL flips the
-/// state to `NeedsLogin` while the self node is still there, and Go still sends it.
+/// both a re-auth URL and a removal after the first map. Either can also precede the first map
+/// (Go v1.106.0 `ipn/ipnlocal/local.go:7278-7284`).
 ///
 /// Every other state asks. `Reauthenticating` and `Expired` come from a self node control sent, so
 /// one exists. `Failed` is left to the timeout backstop: it can follow either a first registration
 /// (no self node) or a lost session (a self node), and the state alone does not say which.
 pub(crate) fn should_query_self_node(ds: &tailscale::DeviceState, had_self: bool) -> bool {
     use tailscale::DeviceState as D;
-    had_self || !matches!(ds, D::Connecting | D::NeedsLogin(_) | D::NeedsMachineAuth)
+    had_self
+        || !matches!(
+            ds,
+            D::Connecting | D::NeedsLogin(_) | D::NeedsMachineAuth | D::NodeRemoved
+        )
 }
 
 /// Fetch this node's [`SelfReport`] for one `watch` netmap frame, or `None` if the engine has no self
@@ -5255,8 +5259,10 @@ impl Backend {
         // Cheap, non-blocking watch borrow → authoritative connection state + any interactive-login
         // URL. `DeviceState::Running` already means "registered, netmap live", so it maps straight to
         // `Running`; the address fill-in below is best-effort on top of that.
-        let (state, auth_url, error) = match self.device.as_ref() {
-            Some(dev) => state_from_device(dev.device_state()),
+        let device_state = self.device.as_ref().map(|dev| dev.device_state());
+        let health = self.health_warnings(device_state.as_ref());
+        let (state, auth_url, error) = match device_state {
+            Some(ds) => state_from_device(ds),
             None => (self.derive_state(false), None, None),
         };
 
@@ -5372,22 +5378,19 @@ impl Backend {
             // `stream_watch` hot path fires on EVERY engine state transition, where this fact never
             // changes (it only moves on key persist/wipe — see the `has_node_key` field invariant).
             have_node_key: self.has_node_key,
-            // Go `ipnstate.Status.Health`: the text of every health warning currently raised. Go's
-            // `health.Tracker.Strings()` emits one entry per unhealthy warnable; the captive-portal
-            // warnable is the only one this fork raises, so the list is either empty or that one
-            // message.
-            health: self.health_warnings(),
+            health,
         }
     }
 
-    /// The health-warning texts `status` reports (Go `health.Tracker.Strings()`, whose output lands in
-    /// `ipnstate.Status.Health` and is what `tailscale status` prints under `# Health check:`).
-    ///
-    /// This fork registers exactly one warnable — Go's `captivePortalWarnable` — so the list is empty
-    /// on a healthy node and carries that single message when a portal was detected. The string is
-    /// Go's verbatim, so `tnet status` and `tailscale status` read identically.
-    fn health_warnings(&self) -> Vec<String> {
+    /// Use the same snapshot as the IPN state so recovery clears both together.
+    fn health_warnings(&self, state: Option<&tailscale::DeviceState>) -> Vec<String> {
         let mut health = Vec::new();
+        // Go v1.106.0 ipn/ipnlocal/local.go:1912-1932,1954-1958,2002.
+        if matches!(state, Some(tailscale::DeviceState::NodeRemoved)) {
+            health.push(
+                "This device has been removed from the tailnet. Log in again to reconnect.".into(),
+            );
+        }
         if self.captive_portal_detected {
             health.push(captive::WARNABLE_TEXT.to_string());
         }
@@ -6809,7 +6812,12 @@ mod tests {
         use tailscale::DeviceState as D;
         let url: url::Url = "https://login.example.com/a/1".parse().unwrap();
 
-        for pre_netmap in [D::Connecting, D::NeedsLogin(url), D::NeedsMachineAuth] {
+        for pre_netmap in [
+            D::Connecting,
+            D::NeedsLogin(url),
+            D::NeedsMachineAuth,
+            D::NodeRemoved,
+        ] {
             assert!(
                 !should_query_self_node(&pre_netmap, false),
                 "{pre_netmap:?} has no self node yet; asking only runs out the timeout"
@@ -7633,6 +7641,29 @@ mod tests {
             be.connectivity_impacted().await,
             None,
             "a node still coming up is not the node upstream probes"
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_warning_clears_on_recovery_without_clearing_a_portal() {
+        use tailscale::DeviceState as D;
+        let dir = std::env::temp_dir().join(format!("tailnetd-removed-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        assert_eq!(
+            notify_state_from_device(D::NodeRemoved),
+            ("NeedsLogin".to_string(), None)
+        );
+        be.set_captive_portal_detected(true);
+        assert_eq!(
+            be.health_warnings(Some(&D::NodeRemoved)),
+            [
+                "This device has been removed from the tailnet. Log in again to reconnect.",
+                captive::WARNABLE_TEXT,
+            ]
+        );
+        assert_eq!(
+            be.health_warnings(Some(&D::Running)),
+            [captive::WARNABLE_TEXT]
         );
     }
 
