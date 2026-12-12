@@ -8,12 +8,14 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_with::{DefaultOnNull, serde_as};
 
 /// The node's persisted preferences.
 ///
 /// Container-level `#[serde(default)]`: any field missing from an on-disk `prefs.json` falls back
 /// to [`Prefs::default`], so adding fields in future releases stays backward-compatible with older
 /// files (and forward-compatible — an old daemon ignores unknown fields).
+#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -72,10 +74,14 @@ pub struct Prefs {
     /// Subnet routes (CIDRs) this node advertises to the tailnet so peers can reach the LANs behind
     /// it (Go `--advertise-routes`). Stored as raw CIDR strings, parsed into `ipnet::IpNet` in
     /// `build_config`. Empty = advertise nothing. v6 prefixes are dropped by the engine (v4-only).
+    // Go persists nil route and tag slices as null and considers them equal to empty slices
+    // (ipn/prefs.go:170,204,679-684,720-721,1024-1028). Keep writing arrays on disk.
+    #[serde_as(deserialize_as = "DefaultOnNull")]
     pub advertise_routes: Vec<String>,
     /// ACL tags this node requests at registration (Go `--advertise-tags`), each `tag:<name>`.
     /// Mapped to the engine's `Config.requested_tags`. Empty = request no tags (a user-owned node).
     /// A tagged node is owned by the tailnet policy rather than a user; control must approve the tags.
+    #[serde_as(deserialize_as = "DefaultOnNull")]
     pub advertise_tags: Vec<String>,
     /// Run the Tailscale SSH server on this node (Go `--ssh`): accept tailnet SSH connections on
     /// `<tailnet-ip>:22`, authorized by the control-pushed SSH policy (fail-closed). Requires a
@@ -534,6 +540,25 @@ mod tests {
         assert!(loaded.accept_routes);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn null_advertisement_lists_round_trip_as_empty_without_losing_other_prefs() {
+        let prefs: Prefs = serde_json::from_str(
+            r#"{"want_running":true,"accept_dns":false,"advertise_routes":null,"advertise_tags":null}"#,
+        )
+        .expect("null is a valid empty list");
+        let saved = serde_json::to_value(prefs).unwrap();
+        assert_eq!(saved["want_running"], true);
+        assert_eq!(saved["accept_dns"], false);
+        assert_eq!(saved["advertise_routes"], serde_json::json!([]));
+        assert_eq!(saved["advertise_tags"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn malformed_advertisement_lists_are_still_rejected() {
+        assert!(serde_json::from_str::<Prefs>(r#"{"advertise_routes":"bad"}"#).is_err());
+        assert!(serde_json::from_str::<Prefs>(r#"{"advertise_tags":[null]}"#).is_err());
     }
 
     #[test]
