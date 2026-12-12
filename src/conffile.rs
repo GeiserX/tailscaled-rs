@@ -97,6 +97,7 @@ pub struct ConfigVAlpha {
     // (`AdvertiseExitNode`, `RemoteConfig`, `RelayServerPort`, `RelayServerStaticEndpoints`) were
     // found in the first place.
     /// Schema version; `"alpha0"` today. Gated in [`load`] before this struct is decoded.
+    #[serde(alias = "version")]
     pub version: String,
     /// WARNED. Go `Locked`: whether the config is locked from out-of-band `tnet set` mutations. NOT
     /// enforced by this fork (`tnet set` remains free to mutate prefs), so it is surfaced by
@@ -439,9 +440,11 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
 
     // Gate the version BEFORE decoding the whole body (Go decodes a {version} probe first), so an
     // unsupported version yields a precise message rather than a confusing field error.
+    // Go v1.106.0 uses "version" in the probe (ipn/conffile/conffile.go:88-108) and "Version"
+    // in ConfigVAlpha (ipn/conf.go:18-19). Both passes must accept either spelling.
     #[derive(Deserialize)]
     struct VersionProbe {
-        #[serde(default)]
+        #[serde(default, alias = "Version")]
         version: String,
     }
     let probe: VersionProbe = serde_json::from_slice(&raw)
@@ -864,6 +867,7 @@ mod tests {
     fn minimal_config_parses() {
         let c = cfg(r#"{"version":"alpha0"}"#);
         assert_eq!(c.version, "alpha0");
+        assert_eq!(c.parsed.version, "alpha0");
         let mut p = Prefs::default();
         let before = p.clone();
         let key = c.apply_to_prefs(&mut p).unwrap();
@@ -876,6 +880,14 @@ mod tests {
         );
         // Every other unset field is left untouched (here accept_dns keeps its default).
         assert_eq!(p.accept_dns, before.accept_dns);
+    }
+
+    #[test]
+    fn go_version_field_loads_in_both_passes() {
+        // Go v1.106.0 ipn/conffile/conffile_test.go:48-59 (TestLoadValid).
+        let c = cfg(r#"{"Version":"alpha0"}"#);
+        assert_eq!(c.version, "alpha0");
+        assert_eq!(c.parsed.version, "alpha0");
     }
 
     #[test]
@@ -1241,13 +1253,18 @@ mod tests {
         std::fs::write(&path, r#"{"Hostname":"x"}"#).unwrap();
         let err = err_str(&path);
         assert!(err.contains("no \"version\""), "{err}");
-        // Unknown version.
-        std::fs::write(&path, r#"{"version":"beta9"}"#).unwrap();
-        let err = err_str(&path);
-        assert!(
-            err.contains("unsupported") && err.contains("beta9"),
-            "{err}"
-        );
+        // Both spellings go through the version gate before decoding the body.
+        for json in [
+            r#"{"version":"beta9"}"#,
+            r#"{"Version":"beta9","Enabled":42}"#,
+        ] {
+            std::fs::write(&path, json).unwrap();
+            let err = err_str(&path);
+            assert!(
+                err.contains("unsupported") && err.contains("beta9"),
+                "{err}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
