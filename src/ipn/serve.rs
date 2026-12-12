@@ -46,7 +46,7 @@ pub fn is_web_serve(h: &TcpPortHandler) -> bool {
 /// [`ServeConfig`] (so it sees the top-level `Web` map, unlike the handler-only [`is_web_serve`]). A
 /// port is a web serve if its handler carries a legacy web aspect ([`is_web_serve`]) OR it has an
 /// `HTTPS`/`HTTP` flag set AND a matching `Web[host:port]` entry exists (any `host`, matched by the
-/// `:port` suffix — the LANE dispatch doesn't resolve the node FQDN, and a port is unique per config).
+/// `:port` suffix — the LANE dispatch doesn't resolve the node FQDN, and only checks for presence).
 pub fn port_is_web_serve(cfg: &ServeConfig, port_str: &str, h: &TcpPortHandler) -> bool {
     if is_web_serve(h) {
         return true;
@@ -58,27 +58,34 @@ pub fn port_is_web_serve(cfg: &ServeConfig, port_str: &str, h: &TcpPortHandler) 
     false
 }
 
+/// Group and match Web entries using the same port spelling as Go's lookup
+/// (ipn/serve.go:93-100,446-448 and ipn/ipnlocal/serve.go:1528-1529).
+/// For example, a key ending in ":0443" cannot match a lookup for ":443".
+fn web_entries(
+    cfg: &ServeConfig,
+) -> impl Iterator<Item = (u16, tailscale::HostPort, &WebServerConfig)> {
+    cfg.web.iter().filter_map(|(key, wsc)| {
+        let hp = tailscale::HostPort(key.clone());
+        let port = hp.port().ok()?;
+        key.ends_with(&format!(":{port}"))
+            .then_some((port, hp, wsc))
+    })
+}
+
 /// Resolve the single proxy backend to splice for a **funnel** (or any raw-TCP-after-TLS) on `port`,
 /// judged against the WHOLE [`ServeConfig`]. Funnel terminates TLS and splices L4 to one backend, so
 /// it needs exactly one `host:port`.
 ///
-/// This MUST consult both shapes a serve can take, in the same precedence the web lane
-/// ([`build_web_serve_state`]) uses, because the two have drifted apart over the serve work:
-/// - **Legacy** (pre-Web-map): the backend lived on the per-port handler as
-///   [`TcpPortHandler::tcp_forward`] alongside the `HTTPS`/`HTTP` flag.
-/// - **Go `Web` map** (current — what `build_web_serve` writes): the per-port handler is a bare
-///   `{HTTPS:true}` flag with an EMPTY `tcp_forward`, and the real backend is the `proxy` of the
-///   **root (`/`) handler** of the matching `Web[host:port]` entry.
-///
-/// Reading only `tcp_forward` (the old code path) therefore finds NOTHING for any serve created by
-/// the current CLI, so funnel silently never arms. Prefer the legacy field when present (an older
-/// on-disk config), else fall back to the `Web` map root proxy. Returns `None` when the port has no
-/// proxy backend (e.g. a `text:`/`redirect`-only web entry, which has nothing to L4-splice — funnel
-/// over such an entry is refused by the caller). The `Web` key is matched by `:port` suffix across
-/// any host (the lane dispatch doesn't resolve the node FQDN, and a port is unique per config), the
-/// same rule [`port_is_web_serve`] uses.
+/// Refuse multiple Web names on the same port, just as the engine does. Funnel cannot
+/// select a backend by SNI, so choosing the first map key could publish the wrong proxy.
+/// For a single name, retain the legacy per-port backend or use the Go root proxy.
 pub fn web_proxy_backend(cfg: &ServeConfig, port: u16) -> Option<String> {
     let port_str = port.to_string();
+    let mut entries = web_entries(cfg).filter(|(p, _, _)| *p == port);
+    let first = entries.next();
+    if entries.next().is_some() {
+        return None;
+    }
     // 1. Legacy: a non-empty `tcp_forward` on the per-port handler (with the web flag set).
     if let Some(h) = cfg.tcp.get(&port_str)
         && is_web_serve(h)
@@ -87,12 +94,7 @@ pub fn web_proxy_backend(cfg: &ServeConfig, port: u16) -> Option<String> {
         return Some(h.tcp_forward.clone());
     }
     // 2. Go `Web` map: the root (`/`) handler's proxy of the matching `Web[*:port]` entry.
-    let suffix = format!(":{port_str}");
-    let wsc = cfg
-        .web
-        .iter()
-        .find(|(k, _)| k.ends_with(&suffix))
-        .map(|(_, v)| v)?;
+    let (_, _, wsc) = first?;
     let root = wsc.handlers.get("/")?;
     if root.proxy.is_empty() {
         return None; // a text:/redirect: root has no L4 backend to splice.
@@ -221,7 +223,7 @@ fn legacy_web_handlers(
     Ok(handlers)
 }
 
-/// The engine's Go-shaped config for one port of `cfg`, or `None` when the port belongs to no
+/// The engine's Go-shaped config for one port, or `None` when the port belongs to no
 /// engine lane: a plain TCP forward (served by the daemon's own accept loop) or a handler with
 /// nothing set.
 ///
@@ -231,7 +233,7 @@ fn legacy_web_handlers(
 ///   this config's `Web` entry for `host:port`, else migrated from the legacy per-port body;
 /// - a TLS-terminated forward is `TCP[port] = {TCPForward, TerminateTLS, ProxyProtocol}`.
 fn engine_port(
-    cfg: &ServeConfig,
+    web: &[(tailscale::HostPort, &WebServerConfig)],
     host: &str,
     port: u16,
     h: &TcpPortHandler,
@@ -265,21 +267,32 @@ fn engine_port(
             ..Default::default()
         },
     );
-    let handlers = match cfg.web.get(&format!("{host}:{port}")) {
-        Some(wsc) => wsc
-            .handlers
-            .iter()
-            .map(|(mount, hh)| Ok((mount.clone(), engine_http_handler(hh)?)))
-            .collect::<Result<_, tailscale::ServeConfigError>>()?,
-        None => legacy_web_handlers(h)?,
-    };
-    // No handlers at all: leave `Web` out, so the engine names the gap itself ("HTTPS port N with
-    // no Web config for it") rather than serving nothing quietly.
-    if !handlers.is_empty() {
-        state.web.insert(
-            tailscale::HostPort::new(host, port),
-            tailscale::WebServerConfig { handlers },
-        );
+    // Go selects by SNI and port (ipn/serve.go:59-61, ipn/ipnlocal/serve.go:1544-1548).
+    // Keep every name on a shared port so serve_plan can refuse it instead of silently
+    // serving just the node's entry. Never use a lone stale name after a node rename.
+    let node = tailscale::HostPort::new(host, port);
+    if web.is_empty() || (web.len() == 1 && web[0].0 != node) {
+        let handlers = legacy_web_handlers(h)?;
+        if !handlers.is_empty() {
+            state
+                .web
+                .insert(node, tailscale::WebServerConfig { handlers });
+        }
+    } else {
+        for (hp, wsc) in web {
+            if web.len() == 1 && wsc.handlers.is_empty() {
+                // Preserve the existing "no Web config" refusal for an empty single entry.
+                continue;
+            }
+            let handlers = wsc
+                .handlers
+                .iter()
+                .map(|(mount, hh)| Ok((mount.clone(), engine_http_handler(hh)?)))
+                .collect::<Result<_, tailscale::ServeConfigError>>()?;
+            state
+                .web
+                .insert(hp.clone(), tailscale::WebServerConfig { handlers });
+        }
     }
     Ok(Some(state))
 }
@@ -290,7 +303,8 @@ fn engine_port(
 /// refuses.
 ///
 /// `name` is the node's MagicDNS name (e.g. `host.tailnet.ts.net`, a trailing dot is dropped): the
-/// host of each `Web` key, and so the certificate each HTTPS port terminates with.
+/// certificate name for a single-host HTTPS port. Multiple names on a port go to the
+/// engine together so it can report that it cannot serve them.
 ///
 /// What goes to the engine: web ports and TLS-terminated forwards (see [`engine_port`]). What does
 /// not: plain TCP forwards, which the daemon serves itself, and `AllowFunnel`, which the funnel lane
@@ -307,13 +321,19 @@ fn engine_port(
 /// which is how a previously armed web serve is cleared.
 pub fn build_web_serve_state(cfg: &ServeConfig, name: &str) -> EngineServe {
     let host = name.trim_end_matches('.');
+    // Index once for all TCP listeners.
+    let mut by_port = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (port, hp, wsc) in web_entries(cfg) {
+        by_port.entry(port).or_default().push((hp, wsc));
+    }
     let mut out = EngineServe::default();
     for (port_str, h) in &cfg.tcp {
         let Ok(port) = port_str.parse::<u16>() else {
             // A non-numeric key can't be a tailnet port; skip (the persistence layer keeps it).
             continue;
         };
-        let checked = engine_port(cfg, host, port, h).and_then(|one| match one {
+        let web = by_port.get(&port).map(Vec::as_slice).unwrap_or_default();
+        let checked = engine_port(web, host, port, h).and_then(|one| match one {
             Some(one) => one.serve_plan().map(|_| Some(one)),
             None => Ok(None),
         });
@@ -883,7 +903,7 @@ mod tests {
             },
         );
         // The mapped port is Go's handler, field for field.
-        let one = engine_port(&cfg, "host.ts.net", 9001, &cfg.tcp["9001"])
+        let one = engine_port(&[], "host.ts.net", 9001, &cfg.tcp["9001"])
             .unwrap()
             .expect("a TLS-terminated forward goes to the engine lane");
         assert_eq!(
@@ -948,6 +968,68 @@ mod tests {
         );
         // And the engine's state is the same document Go would store.
         assert_eq!(serde_json::to_string(&built.state).unwrap(), go_json);
+    }
+
+    #[test]
+    fn multiple_sni_names_refuse_only_the_shared_https_port() {
+        let mut cfg = ServeConfig::default();
+        go_web(&mut cfg, "host.ts.net", 443, true, "127.0.0.1:3000");
+        go_web(&mut cfg, "alias.ts.net", 443, true, "127.0.0.1:4000");
+        go_web(&mut cfg, "host.ts.net", 8443, true, "127.0.0.1:5000");
+
+        let built = build_web_serve_state(&cfg, "host.ts.net.");
+        assert_eq!(
+            built.refused,
+            vec![RefusedPort {
+                port: 443,
+                error: tailscale::ServeConfigError::Unsupported(
+                    "more than one SNI name on HTTPS port 443".into()
+                ),
+            }]
+        );
+        assert!(!built.state.tcp.contains_key(&443));
+        assert_eq!(built.state.web.len(), 1);
+        assert_eq!(
+            engine_web(&built.state, "host.ts.net", 8443).get("/"),
+            Some(&engine_proxy("127.0.0.1:5000"))
+        );
+        assert!(built.state.serve_plan().unwrap().contains_key(&8443));
+        assert_eq!(web_proxy_backend(&cfg, 443), None);
+        // A legacy field must not bypass the same restriction on a stored config.
+        cfg.tcp.get_mut("443").unwrap().tcp_forward = "127.0.0.1:6000".into();
+        assert_eq!(web_proxy_backend(&cfg, 443), None);
+    }
+
+    #[test]
+    fn non_matching_web_keys_do_not_add_an_sni_name() {
+        let mut cfg = ServeConfig::default();
+        go_web(&mut cfg, "host.ts.net", 443, true, "127.0.0.1:3000");
+        for key in ["other.ts.net:0443", "other.ts.net", "bad:key:443"] {
+            cfg.web.insert(key.into(), WebServerConfig::default());
+        }
+
+        let built = build_web_serve_state(&cfg, "host.ts.net");
+        assert!(built.refused.is_empty(), "{:?}", built.refused);
+        assert_eq!(built.state.web.len(), 1);
+        assert_eq!(
+            web_proxy_backend(&cfg, 443).as_deref(),
+            Some("127.0.0.1:3000")
+        );
+    }
+
+    #[test]
+    fn a_single_stale_web_name_does_not_become_the_certificate_name() {
+        let mut cfg = ServeConfig::default();
+        go_web(&mut cfg, "old.ts.net", 443, true, "127.0.0.1:3000");
+        let built = build_web_serve_state(&cfg, "new.ts.net");
+        assert!(built.state.tcp.is_empty());
+        assert!(built.state.web.is_empty());
+        assert_eq!(
+            built.refused[0].error,
+            tailscale::ServeConfigError::Unsupported(
+                "HTTPS port 443 with no Web config for it".into()
+            )
+        );
     }
 
     #[test]
