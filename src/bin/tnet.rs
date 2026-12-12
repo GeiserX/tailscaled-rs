@@ -336,24 +336,48 @@ enum Command {
         hostname: Option<String>,
         /// Accept (and route to) subnet routes advertised by peers. Mutually exclusive with
         /// `--no-accept-routes`; omitting both leaves the persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_accept_routes")]
-        accept_routes: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_accept_routes"
+        )]
+        accept_routes: Option<bool>,
         /// Stop accepting subnet routes advertised by peers. Mutually exclusive with
         /// `--accept-routes`; omitting both leaves the persisted setting unchanged.
         #[arg(long)]
         no_accept_routes: bool,
         /// Accept the tailnet's MagicDNS configuration (Go `tailscale set --accept-dns`). Mutually
         /// exclusive with `--no-accept-dns`; omitting both leaves the persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_accept_dns")]
-        accept_dns: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_accept_dns"
+        )]
+        accept_dns: Option<bool>,
         /// Ignore the tailnet's MagicDNS configuration (keep the system resolver). Mutually exclusive
         /// with `--accept-dns`; omitting both leaves the persisted setting unchanged.
         #[arg(long)]
         no_accept_dns: bool,
         /// Block incoming connections from other nodes. Mutually exclusive with `--no-shields-up`;
         /// omitting both leaves the persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_shields_up")]
-        shields_up: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_shields_up"
+        )]
+        shields_up: Option<bool>,
         /// Allow incoming connections from other nodes (default). Mutually exclusive with
         /// `--shields-up`; omitting both leaves the persisted setting unchanged.
         #[arg(long)]
@@ -364,16 +388,22 @@ enum Command {
         /// exit-node setting unchanged.
         #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
         exit_node: Option<String>,
-        /// Stop routing through any exit node (clears the exit-node setting). Use this instead of an
-        /// empty `--exit-node`, which clap can't tell apart from the flag being unset. Mutually
-        /// exclusive with `--exit-node`.
+        /// Stop routing through any exit node. Equivalent to `--exit-node=`.
         #[arg(long)]
         clear_exit_node: bool,
         /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
         /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
         /// persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_advertise_exit_node")]
-        advertise_exit_node: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_advertise_exit_node"
+        )]
+        advertise_exit_node: Option<bool>,
         /// Stop offering this node as an exit node. Mutually exclusive with
         /// `--advertise-exit-node`; omitting both leaves the persisted setting unchanged.
         #[arg(long)]
@@ -384,9 +414,7 @@ enum Command {
         /// none; passing neither leaves the persisted set unchanged.
         #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
         advertise_routes: Vec<String>,
-        /// Stop advertising any subnet routes (clears the advertised set). Use this instead of an
-        /// empty `--advertise-routes`, since clap can't distinguish "advertise none" from the flag
-        /// being unset.
+        /// Stop advertising any subnet routes. Equivalent to `--advertise-routes=`.
         // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
         // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
         #[arg(long = "clear-advertise-routes", alias = "advertise-routes-clear")]
@@ -398,15 +426,22 @@ enum Command {
         /// unchanged.
         #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
         advertise_tags: Vec<String>,
-        /// Stop advertising any ACL tags (clears the set). Use this instead of an empty
-        /// `--advertise-tags`, since clap can't distinguish "request none" from the flag being unset.
+        /// Stop advertising any ACL tags. Equivalent to `--advertise-tags=`.
         #[arg(long = "clear-advertise-tags")]
         advertise_tags_clear: bool,
         /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
         /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
         /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_ssh")]
-        ssh: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_ssh"
+        )]
+        ssh: Option<bool>,
         /// Stop running the Tailscale SSH server on this node. Mutually exclusive with `--ssh`;
         /// omitting both leaves the setting unchanged.
         #[arg(long)]
@@ -418,8 +453,16 @@ enum Command {
         /// a route for a connector domain and `tnet appc-routes` has only the routes you set yourself
         /// to report. Mutually exclusive with
         /// `--no-advertise-connector`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_advertise_connector")]
-        advertise_connector: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_advertise_connector"
+        )]
+        advertise_connector: Option<bool>,
         /// Stop advertising this node as an app connector. Mutually exclusive with
         /// `--advertise-connector`; omitting both leaves the setting unchanged.
         #[arg(long)]
@@ -433,8 +476,16 @@ enum Command {
         /// has no published release artifact), the daemon rejects the opt-in rather than advertise a
         /// promise it cannot keep. `--no-auto-update` is always accepted.
         /// Mutually exclusive with `--no-auto-update`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_auto_update")]
-        auto_update: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_auto_update"
+        )]
+        auto_update: Option<bool>,
         /// Decline admin-console-triggered auto-updates. Distinct from never having stated a
         /// preference (Go's `opt.Bool` tri-state). Mutually exclusive with `--auto-update`; omitting
         /// both leaves the setting unchanged.
@@ -443,8 +494,16 @@ enum Command {
         /// Enable background checks for available updates (Go `tailscale set --update-check`; on by
         /// default). Recorded only: this daemon runs no background check loop — use `tnet update`.
         /// Mutually exclusive with `--no-update-check`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_update_check")]
-        update_check: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_update_check"
+        )]
+        update_check: Option<bool>,
         /// Disable background update checks. Mutually exclusive with `--update-check`; omitting both
         /// leaves the setting unchanged.
         #[arg(long)]
@@ -467,8 +526,16 @@ enum Command {
         /// Allow the management plane to gather device-posture information (Go `tailscale set
         /// --report-posture`). Recorded only: posture is a control-to-node pull this build does not
         /// answer. Mutually exclusive with `--no-report-posture`; omitting both leaves it unchanged.
-        #[arg(long, conflicts_with = "no_report_posture")]
-        report_posture: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_report_posture"
+        )]
+        report_posture: Option<bool>,
         /// Stop allowing device-posture collection. Mutually exclusive with `--report-posture`;
         /// omitting both leaves the setting unchanged.
         #[arg(long)]
@@ -476,8 +543,16 @@ enum Command {
         /// Run the local web management client (Go `tailscale set --webclient`, served on port 5252).
         /// Recorded only: this build ships no web client, so nothing is served. Mutually exclusive
         /// with `--no-webclient`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_webclient")]
-        webclient: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_webclient"
+        )]
+        webclient: Option<bool>,
         /// Do not run the local web management client. Mutually exclusive with `--webclient`;
         /// omitting both leaves the setting unchanged.
         #[arg(long)]
@@ -486,8 +561,16 @@ enum Command {
         /// `tailscale set --exit-node-allow-lan-access`). Recorded only: an OS-router route-shaping
         /// pref with no effect on this build's userspace-netstack data path. Mutually exclusive with
         /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_exit_node_allow_lan_access")]
-        exit_node_allow_lan_access: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            conflicts_with = "no_exit_node_allow_lan_access"
+        )]
+        exit_node_allow_lan_access: Option<bool>,
         /// Stop allowing exit-node clients to reach this node's local LAN. Mutually exclusive with
         /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
         #[arg(long)]
@@ -778,11 +861,11 @@ enum Command {
         #[arg(value_name = "SETTING")]
         setting: Option<String>,
         /// Output as JSON (a flattened `{ "setting-name": value }` map, matching Go `get --json`).
-        #[arg(long, conflicts_with = "set_flags")]
+        #[arg(long)]
         json: bool,
-        /// Output every setting as a single re-appliable `tnet set …` flag-argument line (Go
-        /// `get --set-flags`), e.g. `--accept-routes=true --hostname=node-a …`. Mutually exclusive
-        /// with `--json`; a single-`SETTING` query is ignored for this mode (it emits all flags).
+        /// Output the selected preferences as shell arguments for `tnet set`, e.g.
+        /// `--accept-routes --accept-dns=false`. Excludes the `up`-only `tun` setting.
+        /// If both output flags are present, `--json` takes precedence.
         #[arg(long)]
         set_flags: bool,
     },
@@ -2897,14 +2980,17 @@ async fn main() -> Result<()> {
             // flags into wire sentinels by NAME here, rather than growing `run_set`'s positional list
             // by another fourteen booleans.
             let set_prefs = SetPrefFlags {
-                advertise_connector: resolve_tristate(advertise_connector, no_advertise_connector),
-                auto_update: resolve_tristate(auto_update, no_auto_update),
-                update_check: resolve_tristate(update_check, no_update_check),
+                advertise_connector: resolve_go_bool_tristate(
+                    advertise_connector,
+                    no_advertise_connector,
+                ),
+                auto_update: resolve_go_bool_tristate(auto_update, no_auto_update),
+                update_check: resolve_go_bool_tristate(update_check, no_update_check),
                 operator: resolve_clearable_string(operator),
                 nickname: resolve_clearable_string(nickname),
-                report_posture: resolve_tristate(report_posture, no_report_posture),
-                webclient: resolve_tristate(webclient, no_webclient),
-                exit_node_allow_lan_access: resolve_tristate(
+                report_posture: resolve_go_bool_tristate(report_posture, no_report_posture),
+                webclient: resolve_go_bool_tristate(webclient, no_webclient),
+                exit_node_allow_lan_access: resolve_go_bool_tristate(
                     exit_node_allow_lan_access,
                     no_exit_node_allow_lan_access,
                 ),
@@ -2920,22 +3006,17 @@ async fn main() -> Result<()> {
             run_set(
                 &socket,
                 hostname,
-                accept_routes,
-                no_accept_routes,
-                accept_dns,
-                no_accept_dns,
-                shields_up,
-                no_shields_up,
+                resolve_go_bool_tristate(accept_routes, no_accept_routes),
+                resolve_go_bool_tristate(accept_dns, no_accept_dns),
+                resolve_go_bool_tristate(shields_up, no_shields_up),
                 exit_node,
                 clear_exit_node,
-                advertise_exit_node,
-                no_advertise_exit_node,
+                resolve_go_bool_tristate(advertise_exit_node, no_advertise_exit_node),
                 advertise_routes,
                 advertise_routes_clear,
                 advertise_tags,
                 advertise_tags_clear,
-                ssh,
-                no_ssh,
+                resolve_go_bool_tristate(ssh, no_ssh),
                 set_prefs,
                 unmodelled,
                 accept_risk,
@@ -4169,6 +4250,16 @@ async fn run_login(
     }
 }
 
+/// Clap splits `--advertise-routes=` and `--advertise-tags=` into one empty item.
+/// Only that exact spelling means clear. Leave malformed mixed lists for validation.
+fn resolve_set_list(items: Vec<String>, clear: bool) -> Option<Vec<String>> {
+    if matches!(items.as_slice(), [item] if item.is_empty()) {
+        Some(Vec::new())
+    } else {
+        resolve_list_or_clear(items, clear)
+    }
+}
+
 /// `set` (Go `tailscale set`): patch individual prefs on an already-configured node — never
 /// (re)authenticates, never changes up/down. Runs the SSH-toggle risk gate and then the unmodelled-
 /// flag gate ([`check_unmodelled_set_flags`]) BEFORE building the request (so a refusal changes
@@ -4179,22 +4270,17 @@ async fn run_login(
 async fn run_set(
     socket: &std::path::Path,
     hostname: Option<String>,
-    accept_routes: bool,
-    no_accept_routes: bool,
-    accept_dns: bool,
-    no_accept_dns: bool,
-    shields_up: bool,
-    no_shields_up: bool,
+    accept_routes: Option<bool>,
+    accept_dns: Option<bool>,
+    shields_up: Option<bool>,
     exit_node: Option<String>,
     clear_exit_node: bool,
-    advertise_exit_node: bool,
-    no_advertise_exit_node: bool,
+    advertise_exit_node: Option<bool>,
     advertise_routes: Vec<String>,
     advertise_routes_clear: bool,
     advertise_tags: Vec<String>,
     advertise_tags_clear: bool,
-    ssh: bool,
-    no_ssh: bool,
+    ssh: Option<bool>,
     set_prefs: SetPrefFlags,
     unmodelled: UnmodelledSetFlags,
     accept_risk: Option<String>,
@@ -4204,8 +4290,7 @@ async fn run_set(
     // `--accept-risk=lose-ssh`. Short-circuits (no daemon call) unless `--ssh`/`--no-ssh` is
     // mentioned, we're over SSH, and the risk wasn't accepted. Runs before the request is
     // built, so a refusal changes nothing. (bead tsd-eqx — same enforcement as the `up` path.)
-    refuse_ssh_toggle_risk_if_needed(socket, resolve_ssh(ssh, no_ssh), accept_risk.as_deref())
-        .await?;
+    refuse_ssh_toggle_risk_if_needed(socket, ssh, accept_risk.as_deref()).await?;
     // The four Go `set` pref flags this build models no pref for: Go's own parsing, then this
     // build's named refusal. Go's `runSet` runs the same parses AFTER the risk gate above and
     // before `EditPrefs`, so the ordering — and the fact that a refusal here changes nothing on the
@@ -4213,28 +4298,15 @@ async fn run_set(
     check_unmodelled_set_flags(&unmodelled)?;
     let request = Request::Set {
         hostname,
-        // `--accept-routes`/`--no-accept-routes` tri-state (mirrors `--tun`).
-        accept_routes: resolve_accept_routes(accept_routes, no_accept_routes),
-        // `--accept-dns`/`--no-accept-dns` tri-state (default-on).
-        accept_dns: resolve_accept_dns(accept_dns, no_accept_dns),
-        // `--shields-up`/`--no-shields-up` tri-state (mirrors `--tun`).
-        shields_up: resolve_shields_up(shields_up, no_shields_up),
-        // `--exit-node <sel>` sets, `--clear-exit-node` stops using one, neither leaves it
-        // unchanged; clap's `conflicts_with` guarantees the two are never both set. Reuses the
-        // same resolver as the `up` arm.
-        exit_node: resolve_exit_node(exit_node, clear_exit_node),
-        // `--advertise-exit-node`/`--no-advertise-exit-node` tri-state (mirrors `--tun`).
-        advertise_exit_node: resolve_advertise_exit_node(
-            advertise_exit_node,
-            no_advertise_exit_node,
-        ),
-        // Passed routes replace the set; `--advertise-routes-clear` empties it; neither leaves
-        // the persisted set unchanged.
-        advertise_routes: resolve_list_or_clear(advertise_routes, advertise_routes_clear),
-        // Passed tags replace the set; `--clear-advertise-tags` empties it; neither unchanged.
-        advertise_tags: resolve_list_or_clear(advertise_tags, advertise_tags_clear),
-        // `--ssh`/`--no-ssh` tri-state (mirrors `--tun`).
-        ssh: resolve_ssh(ssh, no_ssh),
+        accept_routes,
+        accept_dns,
+        shields_up,
+        // Go cmd/tailscale/cli/set.go:80-85 accepts an empty selector or route list to clear.
+        exit_node: resolve_clearable_string(exit_node).or(clear_exit_node.then_some(None)),
+        advertise_exit_node,
+        advertise_routes: resolve_set_list(advertise_routes, advertise_routes_clear),
+        advertise_tags: resolve_set_list(advertise_tags, advertise_tags_clear),
+        ssh,
         // The eight newer Go `set` pref flags, already resolved into their wire sentinels in `main`'s
         // `Command::Set` arm and carried here by name (see `SetPrefFlags`).
         advertise_connector: set_prefs.advertise_connector,
@@ -5850,14 +5922,7 @@ async fn run_get(
             return Err(e).with_context(|| format!("getting prefs at {}", socket.display()));
         }
     };
-    // `--set-flags` (Go `get --set-flags`): emit every setting as one re-appliable `set` arg line,
-    // regardless of a single-SETTING arg (Go's set-flags mode always emits all). clap's
-    // `conflicts_with` guarantees `json` is false here.
-    if set_flags {
-        println!("{}", format_get_set_flags(&view));
-        return Ok(());
-    }
-    match format_get(&view, setting.as_deref(), json) {
+    match format_get(&view, setting.as_deref(), json, set_flags) {
         Ok(out) => print!("{out}"),
         Err(e) => {
             eprintln!("error: {e}");
@@ -10451,10 +10516,8 @@ fn format_profiles_json(profiles: &[tailscaled_rs::localapi::ProfileEntry]) -> S
 /// `set`-only flags this fork parses but stores no pref for — `relay-server-port`,
 /// `relay-server-static-endpoints`, `remote-config` and `sync` (see [`UnmodelledSetFlags`]). Those
 /// four have no row here on purpose: there is no persisted value to report, and inventing a
-/// hard-coded row would claim a pref the daemon does not hold. One entry, `tun`, is a fork-specific
-/// extension
-/// (selecting the kernel-TUN vs userspace datapath) that Go's `get` has no counterpart for; it is
-/// intentionally surfaced because it is a real `tnet set` flag in this build.
+/// hard-coded row would claim a pref the daemon does not hold. The fork-specific `tun` entry
+/// is readable but only `up` can set it, so `--set-flags` excludes it.
 fn get_settings(
     view: &tailscaled_rs::localapi::PrefsView,
 ) -> Vec<(&'static str, serde_json::Value)> {
@@ -10537,50 +10600,42 @@ fn get_value_display(v: &serde_json::Value) -> String {
     }
 }
 
-/// Render every setting as a single re-appliable `tnet set …` flag-argument line (Go
-/// `get --set-flags` / `getOutputSetFlags`): `--<name>=<value>` per setting, space-joined. Each
-/// value uses the explicit `=value` form (Go's `fmtFlagValueArg`) — `--accept-routes=true`,
-/// `--hostname=node-a`, `--exit-node=` for an unset/empty value — so the line is unambiguous and
-/// re-pasteable into `tnet set`. Pure → unit-testable. (The names are the canonical set-flag names
-/// the `get` table already uses, from [`get_settings`].)
-fn format_get_set_flags(view: &tailscaled_rs::localapi::PrefsView) -> String {
-    get_settings(view)
-        .into_iter()
-        .map(|(name, value)| format!("--{name}={}", get_value_display(&value)))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Go cmd/tailscale/cli/up.go:1265-1273 (fmtFlagValueArg). Keep simple values readable
+/// and quote shell syntax, including spaces and apostrophes in profile nicknames.
+fn format_get_flag(name: &str, value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Bool(true) => format!("--{name}"),
+        // Go get.go:171-172 tests whether Apply is explicitly true. JSON retains this
+        // fork's null for an unstated preference, but `set` requires a boolean.
+        serde_json::Value::Null if name == "auto-update" => "--auto-update=false".into(),
+        serde_json::Value::String(s)
+            if !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./,:+-".contains(&b)) =>
+        {
+            format!("--{name}={}", shell_quote(s))
+        }
+        _ => format!("--{name}={}", get_value_display(value)),
+    }
 }
 
-/// Render `tnet get` output from a [`PrefsView`] (Go `tailscale get`). `setting` selects a single
-/// setting by its set-flag name (`None` or `"all"` = every setting); `json` selects the flattened
-/// `{ "name": value }` map form (matching Go `get --json`, a name→value map — NOT a raw prefs-struct
-/// dump — with **typed** values: bare booleans, not quoted). Default (no json) is a `NAME  VALUE`
-/// table; a single named setting prints just its value. Returns `Err` for an unknown setting name (Go
-/// errors too). Pure → unit-testable.
+/// Go cmd/tailscale/cli/get.go:67-104,220-239 selects before rendering. A named
+/// query returns a scalar only in text mode. JSON always takes precedence.
 fn format_get(
     view: &tailscaled_rs::localapi::PrefsView,
     setting: Option<&str>,
     json: bool,
+    set_flags: bool,
 ) -> Result<String> {
-    let settings = get_settings(view);
-
-    // Single named setting (not "all"): print just that value, or error on an unknown name.
-    if let Some(name) = setting
-        && name != "all"
-    {
-        let (_, value) = settings.iter().find(|(n, _)| *n == name).ok_or_else(|| {
-            anyhow::anyhow!("unknown setting {name:?} (try `tnet get` to list all)")
-        })?;
-        return Ok(if json {
-            // The single value as JSON (bare bool / quoted string / null), serde-encoded so escaping
-            // is correct.
-            format!("{}\n", serde_json::to_string(value)?)
-        } else {
-            format!("{}\n", get_value_display(value))
-        });
+    let mut settings = get_settings(view);
+    let named = setting.filter(|&name| name != "all");
+    if let Some(name) = named {
+        settings.retain(|(n, _)| *n == name);
+        if settings.is_empty() {
+            anyhow::bail!("unknown setting {name:?}; see \"tnet set --help\" for valid settings");
+        }
     }
 
-    // All settings.
     if json {
         // Flattened name→value map, built via serde (a `Map` preserves insertion order with the
         // `preserve_order` feature; even without it the keys are stable and the values are correct).
@@ -10591,6 +10646,18 @@ fn format_get(
             .map(|(name, value)| (name.to_string(), value))
             .collect();
         Ok(format!("{}\n", serde_json::to_string_pretty(&map)?))
+    } else if set_flags {
+        if named == Some("tun") {
+            anyhow::bail!("setting \"tun\" is only available with `tnet up`");
+        }
+        let flags = settings
+            .iter()
+            .filter(|(name, _)| *name != "tun")
+            .map(|(name, value)| format_get_flag(name, value))
+            .collect::<Vec<_>>();
+        Ok(format!("{}\n", flags.join(" ")))
+    } else if named.is_some() {
+        Ok(format!("{}\n", get_value_display(&settings[0].1)))
     } else {
         // NAME/VALUE table. Go `getOutputTable` emits a `NAME\tVALUE` header through a `tabwriter`
         // (tab-elastic columns, 2-space padding); we produce the visually-equivalent layout by
@@ -12397,9 +12464,9 @@ fn parse_go_bool(s: &str) -> std::result::Result<bool, String> {
     }
 }
 
-/// Fold the two spellings of one Go `set` boolean into the tri-state [`check_unmodelled_set_flags`]
-/// reads: Go's own `--flag[=BOOL]` (already parsed to `Option<bool>` by [`parse_go_bool`]) and this
-/// fork's `--no-flag`. Both spellings of "off" land on `Some(false)`, so `--sync=false` and
+/// Fold the two spellings of one Go `set` boolean into the wire tri-state
+/// (Go cmd/tailscale/cli/set.go:77-95). Both Go's `--flag=false` (parsed by [`parse_go_bool`])
+/// and this fork's `--no-flag` map to `Some(false)`, so `--sync=false` and
 /// `--no-sync` reach the same named refusal, and `--remote-config=false` and `--no-remote-config`
 /// the same acceptance. clap's `conflicts_with` guarantees at most one of the pair is given (and,
 /// defensively, `--no-flag` wins).
@@ -17951,48 +18018,148 @@ mod tests {
         assert_eq!(minor_of("garbage"), None);
     }
 
+    // Go cmd/tailscale/cli/get.go:67-104,220-239 selects before choosing the output mode.
     #[test]
-    fn format_get_set_flags_emits_reappliable_line() {
-        use tailscaled_rs::localapi::PrefsView;
-        let view = PrefsView {
-            hostname: Some("node-a".into()),
-            exit_node: None,
-            advertise_exit_node: false,
-            advertise_routes: vec!["10.0.0.0/8".into()],
-            advertise_tags: vec![],
-            accept_routes: true,
-            accept_dns: false,
-            shields_up: true,
-            ssh: false,
-            ssh_running: false,
-            tun: false,
-            advertise_connector: false,
-            auto_update: None,
-            update_check: true,
-            operator: None,
-            nickname: None,
-            report_posture: false,
-            webclient: false,
-            exit_node_allow_lan_access: false,
+    fn format_get_named_json() {
+        let view = tailscaled_rs::localapi::PrefsView::default();
+        let out = format_get(&view, Some("accept-dns"), true, false).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"accept-dns": false})
+        );
+        let Command::Get {
+            setting,
+            json,
+            set_flags,
+        } = Cli::try_parse_from(["tnet", "get", "--set-flags", "--json", "accept-dns"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected get")
         };
-        let line = format_get_set_flags(&view);
-        // Every setting is `--name=value`, space-joined (Go getOutputSetFlags / fmtFlagValueArg).
-        assert!(line.contains("--hostname=node-a"), "{line}");
-        assert!(line.contains("--accept-routes=true"), "{line}");
-        assert!(line.contains("--accept-dns=false"), "{line}");
-        assert!(line.contains("--shields-up=true"), "{line}");
-        assert!(line.contains("--advertise-routes=10.0.0.0/8"), "{line}");
-        // Unset/empty values render as a bare `--name=` (Go's explicit empty form), not omitted.
-        assert!(
-            line.contains("--exit-node= "),
-            "unset exit-node → empty: {line}"
+        assert_eq!(
+            format_get(&view, setting.as_deref(), json, set_flags).unwrap(),
+            out
         );
-        assert!(
-            line.contains("--advertise-tags= "),
-            "empty tags → empty: {line}"
+        assert!(Cli::try_parse_from(["tnet", "get", "ssh", "hostname"]).is_err());
+    }
+
+    #[test]
+    fn format_get_named_set_flag() {
+        let view = tailscaled_rs::localapi::PrefsView {
+            accept_routes: true,
+            nickname: Some("Sam's $work".into()),
+            advertise_routes: vec!["10.0.0.0/8".into(), "192.168.1.0/24".into()],
+            ..Default::default()
+        };
+        let flag = |name| format_get(&view, Some(name), false, true).unwrap();
+        let out = flag("accept-dns");
+        assert_eq!(out, "--accept-dns=false\n");
+        assert_eq!(flag("accept-routes"), "--accept-routes\n");
+        assert_eq!(flag("exit-node"), "--exit-node=\n");
+        assert_eq!(flag("advertise-tags"), "--advertise-tags=\n");
+        assert_eq!(
+            flag("advertise-routes"),
+            "--advertise-routes=10.0.0.0/8,192.168.1.0/24\n"
         );
-        // It's a single space-joined line (no newlines), re-pasteable into `tnet set`.
-        assert!(!line.contains('\n'), "must be one line: {line}");
+        assert_eq!(flag("nickname"), "--nickname='Sam'\\''s $work'\n");
+        assert!(format_get(&view, Some("tun"), false, true).is_err());
+        assert_eq!(
+            format_get(&view, Some("tun"), false, false).unwrap(),
+            "false\n"
+        );
+
+        let Command::Set {
+            accept_dns,
+            accept_routes,
+            ..
+        } = Cli::try_parse_from(["tnet", "set", out.trim()])
+            .unwrap()
+            .command
+        else {
+            panic!("expected set")
+        };
+        assert_eq!(accept_dns, Some(false));
+        assert_eq!(accept_routes, None);
+    }
+
+    #[test]
+    fn format_get_unknown_setting() {
+        let view = tailscaled_rs::localapi::PrefsView::default();
+        for (json, flags) in [(false, false), (true, false), (false, true)] {
+            let err = format_get(&view, Some("no-such-setting"), json, flags).unwrap_err();
+            assert!(err.to_string().contains("no-such-setting"));
+        }
+    }
+
+    #[test]
+    fn format_get_round_trip() {
+        let view = tailscaled_rs::localapi::PrefsView {
+            hostname: Some("node-a".into()),
+            accept_routes: true,
+            tun: true,
+            ..Default::default()
+        };
+        let line = format_get(&view, None, false, true).unwrap();
+        assert_eq!(line, format_get(&view, Some("all"), false, true).unwrap());
+        assert_eq!(line.lines().count(), 1);
+        assert_eq!(
+            line.split_whitespace().count(),
+            get_settings(&view).len() - 1
+        );
+        assert!(!line.contains("--tun"));
+        let Command::Set {
+            hostname,
+            accept_routes,
+            accept_dns,
+            auto_update,
+            exit_node,
+            advertise_routes,
+            advertise_tags,
+            ..
+        } = Cli::try_parse_from(["tnet", "set"].into_iter().chain(line.split_whitespace()))
+            .unwrap()
+            .command
+        else {
+            panic!("expected set")
+        };
+        assert_eq!(hostname, view.hostname);
+        assert_eq!(accept_routes, Some(true));
+        assert_eq!(accept_dns, Some(false));
+        assert_eq!(auto_update, Some(false));
+        assert_eq!(resolve_clearable_string(exit_node), Some(None));
+        assert_eq!(resolve_set_list(advertise_routes, false), Some(vec![]));
+        assert_eq!(resolve_set_list(advertise_tags, false), Some(vec![]));
+    }
+
+    #[test]
+    fn set_go_bool_syntax_preserves_negative_switches() {
+        for (args, expected) in [
+            (&["--accept-dns=true"][..], Some(true)),
+            (&["--accept-dns=0"], Some(false)),
+            (&["--no-accept-dns"], Some(false)),
+            (&[], None),
+        ] {
+            let Command::Set {
+                accept_dns,
+                no_accept_dns,
+                ..
+            } = Cli::try_parse_from(["tnet", "set"].into_iter().chain(args.iter().copied()))
+                .unwrap()
+                .command
+            else {
+                panic!("expected set")
+            };
+            assert_eq!(
+                resolve_go_bool_tristate(accept_dns, no_accept_dns),
+                expected
+            );
+        }
+        assert!(Cli::try_parse_from(["tnet", "set", "--accept-dns", "false"]).is_err());
+        assert!(Cli::try_parse_from(["tnet", "set", "--accept-dns=maybe"]).is_err());
+        assert!(
+            Cli::try_parse_from(["tnet", "set", "--accept-dns=false", "--no-accept-dns"]).is_err()
+        );
     }
 
     #[test]
@@ -18021,7 +18188,7 @@ mod tests {
         };
 
         // Default table: a `NAME  VALUE` header line (Go `getOutputTable`) then one line per setting.
-        let table = format_get(&view, None, false).unwrap();
+        let table = format_get(&view, None, false, false).unwrap();
         // First line is the header.
         assert!(
             table.starts_with("NAME") && table.lines().next().unwrap().contains("VALUE"),
@@ -18066,7 +18233,7 @@ mod tests {
         // --json: flattened name→value map keyed by set-flag name, with GO-FAITHFUL TYPED values —
         // booleans are bare JSON `true`/`false` (NOT quoted strings), strings are strings. Parse it
         // and assert on the typed values (more robust than string-matching, and proves the shape).
-        let j = format_get(&view, None, true).unwrap();
+        let j = format_get(&view, None, true, false).unwrap();
         let parsed: serde_json::Value =
             serde_json::from_str(&j).expect("get --json must be valid JSON");
         assert_eq!(
@@ -18115,34 +18282,37 @@ mod tests {
             },
             Some("auto-update"),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(
-            unstated, "null\n",
+            unstated, "{\n  \"auto-update\": null\n}\n",
             "an unstated auto-update must render as null, not false"
         );
 
         // Single named setting → just its value (plain).
         assert_eq!(
-            format_get(&view, Some("accept-routes"), false).unwrap(),
+            format_get(&view, Some("accept-routes"), false, false).unwrap(),
             "true\n"
         );
         assert_eq!(
-            format_get(&view, Some("advertise-routes"), false).unwrap(),
+            format_get(&view, Some("advertise-routes"), false, false).unwrap(),
             "10.0.0.0/8,192.168.1.0/24\n"
         );
-        // Single setting --json → the typed JSON value (bare bool for a boolean setting).
-        assert_eq!(format_get(&view, Some("ssh"), true).unwrap(), "true\n");
+        // A named JSON query retains the key and the value's type.
         assert_eq!(
-            format_get(&view, Some("exit-node"), true).unwrap(),
-            "\"100.64.0.9\"\n"
+            format_get(&view, Some("ssh"), true, false).unwrap(),
+            "{\n  \"ssh\": true\n}\n"
+        );
+        assert_eq!(
+            format_get(&view, Some("exit-node"), true, false).unwrap(),
+            "{\n  \"exit-node\": \"100.64.0.9\"\n}\n"
         );
 
         // "all" behaves like None (all settings).
-        assert_eq!(format_get(&view, Some("all"), false).unwrap(), table);
+        assert_eq!(format_get(&view, Some("all"), false, false).unwrap(), table);
 
-        // Unknown setting → error (Go errors too).
-        assert!(format_get(&view, Some("no-such-setting"), false).is_err());
+        assert_eq!(format_get(&view, Some("all"), true, false).unwrap(), j);
     }
 
     /// A 64-hex tailnet-lock public key for the argument tests. Not a real key — the parse only
@@ -23121,11 +23291,17 @@ mod tests {
                 ..
             } => {
                 assert_eq!(
-                    resolve_tristate(advertise_connector, no_advertise_connector),
+                    resolve_go_bool_tristate(advertise_connector, no_advertise_connector),
                     Some(true)
                 );
-                assert_eq!(resolve_tristate(auto_update, no_auto_update), Some(true));
-                assert_eq!(resolve_tristate(update_check, no_update_check), Some(false));
+                assert_eq!(
+                    resolve_go_bool_tristate(auto_update, no_auto_update),
+                    Some(true)
+                );
+                assert_eq!(
+                    resolve_go_bool_tristate(update_check, no_update_check),
+                    Some(false)
+                );
                 assert_eq!(
                     resolve_clearable_string(operator),
                     Some(Some("alice".to_string()))
@@ -23135,12 +23311,18 @@ mod tests {
                     Some(Some("laptop".to_string()))
                 );
                 assert_eq!(
-                    resolve_tristate(report_posture, no_report_posture),
+                    resolve_go_bool_tristate(report_posture, no_report_posture),
                     Some(true)
                 );
-                assert_eq!(resolve_tristate(webclient, no_webclient), Some(true));
                 assert_eq!(
-                    resolve_tristate(exit_node_allow_lan_access, no_exit_node_allow_lan_access),
+                    resolve_go_bool_tristate(webclient, no_webclient),
+                    Some(true)
+                );
+                assert_eq!(
+                    resolve_go_bool_tristate(
+                        exit_node_allow_lan_access,
+                        no_exit_node_allow_lan_access
+                    ),
                     Some(true)
                 );
             }
@@ -23912,7 +24094,7 @@ mod tests {
                 !get_settings(&view).iter().any(|(n, _)| *n == name),
                 "{name} has no persisted value to report"
             );
-            let err = format_get(&view, Some(name), false)
+            let err = format_get(&view, Some(name), false, false)
                 .expect_err("no such setting")
                 .to_string();
             assert!(err.contains(name), "{err}");
