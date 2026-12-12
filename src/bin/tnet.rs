@@ -247,9 +247,8 @@ enum Command {
         /// then exit (Go `tailscale up --timeout`). On timeout, exits non-zero. Omitted = don't wait
         /// (return as soon as the daemon accepts the up); `0` = wait forever. Handy in scripts as
         /// `tnet up --authkey <KEY> --timeout 30 && start-my-service`. For an interactive (no-authkey)
-        /// up the login URL is printed first, then the wait runs — so a short timeout may elapse
-        /// before a human authorizes. NOTE: this takes integer SECONDS (`--timeout 30`); Go's flag is
-        /// a duration string (`30s`), so a duration suffix is not accepted here.
+        /// up the wait includes time spent obtaining the login URL and waiting for authorization.
+        /// This takes integer seconds (`--timeout 30`). Go's duration suffix (`30s`) isn't accepted.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
@@ -3226,7 +3225,7 @@ async fn main() -> Result<()> {
         // `wait` (Go `tailscale wait`): poll until the node is Running with a tailnet IP, honoring an
         // optional timeout. Handled inline (it loops + has its own exit-code contract), not a
         // one-shot request.
-        Command::Wait { timeout } => wait_for_running(&socket, timeout)
+        Command::Wait { timeout } => wait_for_running(&socket, WaitDeadline::new(timeout)?)
             .await
             .with_context(|| format!("waiting for the node to come up at {}", socket.display())),
         // `whoami` (Go `tailscale whoami`): resolve this node's own identity — Status to learn the
@@ -3945,12 +3944,20 @@ async fn run_up(
             if !json {
                 println!("ok: {message}");
             }
+            // Go v1.106.0 cmd/tailscale/cli/up.go:706-725,784-851 starts the timer after
+            // bring-up and includes the wait for interactive authorization.
+            let deadline = WaitDeadline::new(up_timeout)?;
             // Interactive login: an authkey-less `up` succeeds at the daemon, but the node now needs
             // a human to authorize it. The auth URL isn't known yet at `up`-time — it arrives once
             // the engine reaches `NeedsLogin` — so poll `status` briefly to surface it (or a
             // terminal registration failure).
             if interactive_up {
-                match poll_for_auth_url(socket).await {
+                // If the deadline expires here, let the shared wait below report the timeout.
+                match deadline
+                    .run(poll_for_auth_url(socket))
+                    .await
+                    .unwrap_or(AuthOutcome::None)
+                {
                     AuthOutcome::Url(url) => {
                         if json {
                             // Go's auth-URL JSON path: `{AuthURL, BackendState}`. An auth URL is only
@@ -3981,7 +3988,7 @@ async fn run_up(
                             // engine in a canonical `ipn.State`); if the status round-trip is
                             // unavailable, omit BackendState and still report the Error. The reason is
                             // control-influenced, so sanitize it (same as the human branch).
-                            let state = fetch_backend_state(socket).await;
+                            let state = fetch_backend_state(socket, deadline).await;
                             println!(
                                 "{}",
                                 up_json_string(
@@ -4009,14 +4016,17 @@ async fn run_up(
             // printed FIRST, so an interactive up still surfaces it before waiting (Go waits for
             // Running regardless of interactive vs keyed). A timeout is a non-zero exit — the daemon
             // accepted the up, but the node did not come up in time.
-            if let Some(secs) = up_timeout
-                && let Err(e) = wait_for_running(socket, Some(secs)).await
+            if up_timeout.is_some()
+                && let Err(e) = wait_for_running(socket, deadline).await
             {
                 // A timeout failing the wait is a terminal `up` failure. In JSON mode report it as
                 // `{BackendState, Error}` (Go's `printUpDoneJSON` error path) rather than the human
                 // stderr line; the daemon accepted the up but the node never reached Running.
                 if json {
-                    let state = fetch_backend_state(socket).await;
+                    // The wait's deadline may already be spent. Give the best-effort lookup its
+                    // own short bound so a responsive daemon still reports its state.
+                    let lookup = WaitDeadline::new(Some(STATE_LOOKUP_SECS))?;
+                    let state = fetch_backend_state(socket, lookup).await;
                     println!(
                         "{}",
                         up_json_string(None, state.as_deref(), Some(&format!("{e:#}")))
@@ -4026,14 +4036,14 @@ async fn run_up(
                 }
                 std::process::exit(1);
             }
-            // Successful done path. In JSON mode, mirror Go's `printUpDoneJSON` on success:
-            // `{BackendState}` (the daemon's current state string). Fetch it via a status round-trip
-            // for fidelity rather than assuming "Running" — a non-`--timeout` up returns the instant
-            // the daemon accepts it, so the node may still be `Starting`; reporting the real state is
-            // the faithful choice. If status is momentarily unavailable, the object is empty (`{}`),
-            // never a fabricated state.
             if json {
-                let state = fetch_backend_state(socket).await;
+                // A successful wait already confirmed Running (Go up.go:769-773). Only a
+                // non-waiting up needs another request to learn the current state.
+                let state = if up_timeout.is_some() {
+                    Some("Running".to_owned())
+                } else {
+                    fetch_backend_state(socket, deadline).await
+                };
                 println!("{}", up_json_string(None, state.as_deref(), None));
             }
             Ok(())
@@ -4084,8 +4094,13 @@ async fn run_up(
 /// transport error it returns `None` so the caller simply omits the field rather than fabricating a
 /// state. Kept separate from [`poll_for_auth_url`] (which classifies into an [`AuthOutcome`]) because
 /// the JSON paths want the raw state string, exactly as Go reads `st.BackendState`.
-async fn fetch_backend_state(socket: &std::path::Path) -> Option<String> {
-    match round_trip(socket, &Request::Status).await {
+async fn fetch_backend_state(socket: &std::path::Path, deadline: WaitDeadline) -> Option<String> {
+    // An expired wait has no time left for a best-effort JSON field.
+    match deadline
+        .run(round_trip(socket, &Request::Status))
+        .await
+        .ok()?
+    {
         Ok(Response::Status(s)) => Some(s.state),
         _ => None,
     }
@@ -11859,12 +11874,61 @@ async fn run_debug_watch_ipn(
 /// Interval between `status` polls while [`wait_for_running`] waits for the node to come up.
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Bound on the best-effort `BackendState` lookup that `up --timeout --json` makes after its wait
+/// fails. The wait's own deadline may already be spent, so the lookup gets its own limit.
+const STATE_LOOKUP_SECS: u64 = 1;
+
+/// One deadline for all status requests and retry sleeps, like the shared context in
+/// Go v1.106.0 cmd/tailscale/cli/wait.go:69-128. Zero and omitted timeouts wait indefinitely.
+#[derive(Clone, Copy)]
+struct WaitDeadline {
+    end: Option<tokio::time::Instant>,
+    secs: u64,
+}
+
+impl WaitDeadline {
+    fn new(timeout_secs: Option<u64>) -> Result<Self> {
+        let secs = timeout_secs.unwrap_or_default();
+        let end = if secs == 0 {
+            None
+        } else {
+            Some(
+                tokio::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(secs))
+                    .context("--timeout is too large")?,
+            )
+        };
+        Ok(Self { end, secs })
+    }
+
+    fn has_time_left(self) -> bool {
+        self.end.is_none_or(|end| tokio::time::Instant::now() < end)
+    }
+
+    async fn run<T>(self, operation: impl Future<Output = T>) -> Result<T> {
+        let Some(end) = self.end else {
+            return Ok(operation.await);
+        };
+        // timeout_at may poll an immediately ready future even when the timer is due.
+        // Don't start a new request after expiry or accept a late Running response.
+        if self.has_time_left()
+            && let Ok(value) = tokio::time::timeout_at(end, operation).await
+            && self.has_time_left()
+        {
+            return Ok(value);
+        }
+        anyhow::bail!(
+            "timed out waiting for the node to reach Running (waited {}s)",
+            self.secs
+        )
+    }
+}
+
 /// Block until the node reaches `Running` with a tailnet IP, then return `Ok(())` (exit 0). Mirrors
 /// Go `tailscale wait`'s exit-code contract. Three exit conditions: **Running** → `Ok(())`; a
 /// **terminal registration error** → `Err` with the reason (fail fast — the engine will not retry,
-/// so it does not wait out the timeout; see [`wait_decision`]); **timeout** → `Err`. `timeout_secs`
-/// of `None`/`Some(0)` waits forever; otherwise it bounds the wait. Shared by `tnet wait` and
-/// `tnet up --timeout` (both want the same "wait for Running, bounded, fail-fast-on-error" semantics).
+/// so it does not wait out the timeout; see [`wait_decision`]); **timeout** → `Err`. Shared by
+/// `tnet wait` and `tnet up --timeout`.
 ///
 /// We poll `Request::Status` rather than stream the IPN bus: it reuses the existing one-shot
 /// round-trip, and the daemon's derived `state` is authoritative. Mirroring Go `wait`'s
@@ -11873,14 +11937,7 @@ const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 /// immediately"); on a `--tun` node we additionally confirm the kernel interface actually carries the
 /// tailnet IP before returning (via [`tun_interface_has_ip`]), so a script chaining off `tnet up
 /// --tun --timeout N` doesn't proceed before the address is usable.
-async fn wait_for_running(socket: &std::path::Path, timeout_secs: Option<u64>) -> Result<()> {
-    // `None` or `0` → wait forever (Go's "0 means wait indefinitely").
-    let deadline = match timeout_secs {
-        Some(secs) if secs > 0 => {
-            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(secs))
-        }
-        _ => None,
-    };
+async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> Result<()> {
     loop {
         // A failed round-trip (daemon not up yet / socket missing) is NOT fatal — keep waiting, like
         // Go's backoff loop while tailscaled comes up. The per-poll meaning is decided by the pure
@@ -11889,7 +11946,7 @@ async fn wait_for_running(socket: &std::path::Path, timeout_secs: Option<u64>) -
         // bead tsd-lr6), `Running` succeeds, everything else keeps waiting until the deadline. The
         // failure reason is control-influenced, so sanitize it at the bail site (the decision fn
         // stays a pure classifier returning the raw reason — same split as `classify_auth`).
-        if let Ok(Response::Status(s)) = round_trip(socket, &Request::Status).await {
+        if let Ok(Response::Status(s)) = deadline.run(round_trip(socket, &Request::Status)).await? {
             match wait_decision(&s) {
                 WaitStep::Done => return Ok(()),
                 // TUN mode: the node is Running with a tailnet IP, but Go `wait` also requires the
@@ -11897,7 +11954,8 @@ async fn wait_for_running(socket: &std::path::Path, timeout_secs: Option<u64>) -
                 // otherwise keep polling (the OS may take a moment to apply the address after the
                 // engine reports Running).
                 WaitStep::AwaitInterfaceIp(ip) => {
-                    if tun_interface_has_ip(&ip) {
+                    // Interface enumeration is synchronous and may consume the remaining time.
+                    if tun_interface_has_ip(&ip) && deadline.has_time_left() {
                         return Ok(());
                     }
                 }
@@ -11907,15 +11965,7 @@ async fn wait_for_running(socket: &std::path::Path, timeout_secs: Option<u64>) -
                 WaitStep::Keep => {}
             }
         }
-        if let Some(deadline) = deadline
-            && tokio::time::Instant::now() >= deadline
-        {
-            anyhow::bail!(
-                "timed out waiting for the node to reach Running (waited {}s)",
-                timeout_secs.unwrap_or(0)
-            );
-        }
-        tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        deadline.run(tokio::time::sleep(WAIT_POLL_INTERVAL)).await?;
     }
 }
 
@@ -22757,7 +22807,7 @@ mod tests {
         // round-trip fail (which `wait` tolerates), so only the timeout ends the loop.
         let dead = std::path::Path::new("/tmp/tnet-wait-nope-does-not-exist.sock");
         let start = tokio::time::Instant::now();
-        let r = wait_for_running(dead, Some(1)).await;
+        let r = wait_for_running(dead, WaitDeadline::new(Some(1)).unwrap()).await;
         assert!(
             r.is_err(),
             "wait against a dead socket must time out to Err"
@@ -24270,7 +24320,7 @@ mod tests {
         let dead = std::path::Path::new("/tmp/tnet-wait-forever-nope.sock");
         let res = tokio::time::timeout(
             std::time::Duration::from_millis(300),
-            wait_for_running(dead, Some(0)),
+            wait_for_running(dead, WaitDeadline::new(Some(0)).unwrap()),
         )
         .await;
         assert!(
