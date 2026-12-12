@@ -476,10 +476,58 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
         ),
     }
 
-    let mut parsed: ConfigVAlpha =
-        serde_json::from_slice(&raw).with_context(|| format!("parsing config file {source}"))?;
+    let mut body = serde_json::Deserializer::from_slice(&raw);
+    let mut parsed = serde::Deserializer::deserialize_map(&mut body, ConfigBody)
+        .with_context(|| format!("parsing config file {source}"))?;
     parsed.version.clone_from(&version);
     Ok(Config { version, parsed })
+}
+
+/// The probe already validated every spelling of Version. Hide just those keys
+/// from the body decoder, preserving duplicate checks on other fields and the
+/// public ConfigVAlpha deserializer for callers outside load.
+struct ConfigBody;
+
+impl<'de> serde::de::Visitor<'de> for ConfigBody {
+    type Value = ConfigVAlpha;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a config object")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+        ConfigVAlpha::deserialize(serde::de::value::MapAccessDeserializer::new(
+            WithoutVersion(map),
+        ))
+    }
+}
+
+struct WithoutVersion<M>(M);
+
+impl<'de, M: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for WithoutVersion<M> {
+    type Error = M::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        use serde::de::IntoDeserializer;
+
+        while let Some(key) = self.0.next_key::<String>()? {
+            if !key.eq_ignore_ascii_case("version") {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            self.0.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed(seed)
+    }
 }
 
 impl Config {
@@ -905,12 +953,25 @@ mod tests {
             r#"{"Version":"alpha0","version":"alpha0","Enabled":false}"#,
             r#"{"Version":"beta9","version":"alpha0"}"#,
             r#"{"version":"beta9","Version":"alpha0"}"#,
+            r#"{"Version":"beta9","Version":"alpha0"}"#,
+            r#"{"Version":"alpha0","Version":null}"#,
             r#"{"VeRsIoN":"alpha0"}"#,
         ] {
             let c = cfg(json);
             assert_eq!(c.version, "alpha0");
             assert_eq!(c.parsed.version, c.version);
         }
+    }
+
+    #[test]
+    fn body_filter_only_skips_the_validated_version() {
+        let parsed: ConfigVAlpha = serde_json::from_str(r#"{"Version":"alpha0"}"#).unwrap();
+        assert_eq!(parsed.version, "alpha0");
+
+        let mut body = serde_json::Deserializer::from_str(
+            r#"{"Version":"alpha0","Enabled":true,"Enabled":false}"#,
+        );
+        assert!(serde::Deserializer::deserialize_map(&mut body, ConfigBody).is_err());
     }
 
     #[test]
@@ -1290,6 +1351,7 @@ mod tests {
             r#"{"Version":"beta9","Enabled":42}"#,
             r#"{"version":"alpha0","Version":"beta9"}"#,
             r#"{"Version":"alpha0","version":"beta9"}"#,
+            r#"{"Version":"alpha0","Version":"beta9","Enabled":42}"#,
         ] {
             std::fs::write(&path, json).unwrap();
             let err = err_str(&path);
