@@ -1,14 +1,14 @@
 //! Go's `time.Duration` grammar — the parser and the formatter, in one place.
 //!
-//! Two independent ports of the Go standard library's `src/time/format.go` live here because two
-//! unrelated surfaces need Go's exact duration semantics:
+//! The parser and formatter follow Go 1.27.4's `src/time/format.go:1557-1731` and
+//! `src/time/time.go:947-1069`, respectively.
 //!
 //! - [`parse_go_duration`] is `time.ParseDuration`. `tnet cert --min-validity` takes a Go duration
-//!   (Go reaches it through `fs.DurationVar` in `cmd/tailscale/cli/cert.go`), and the system-policy
-//!   file validates its `DurationValue` settings with it (Go `source.readPolicySettingValue`).
+//!   (Tailscale v1.106.0 `cmd/tailscale/cli/cert.go:45`), and the system-policy file validates
+//!   its `DurationValue` settings with it (`util/syspolicy/source/policy_reader.go:403-411`).
 //! - [`format_go_duration`] is `Duration.String()`. The `syspolicy list` table prints a policy value
-//!   with Go's `%v`, and for a duration setting that is `Duration.String()` — so `"60m"` in the
-//!   policy file must render as `1h0m0s`, exactly as `tailscale syspolicy list` renders it.
+//!   with Go's `%v` (`cmd/tailscale/cli/syspolicy.go:105-108`), so `"60m"` in the policy
+//!   file must render as `1h0m0s`.
 //!
 //! Both are pure functions over `i64` nanoseconds (Go's `time.Duration` representation), so both are
 //! unit-testable without a clock, a file, or a daemon.
@@ -19,17 +19,32 @@
 /// decimal numbers each with a unit suffix; valid units are `ns`, `us` (or `µs`/`μs`), `ms`, `s`,
 /// `m` and `h`.
 ///
-/// The error strings are Go's, so a mistyped flag reads the same as it would from `tailscale`:
+/// The error strings match Go's `time.ParseDuration`:
 /// `time: missing unit in duration "1"`, `time: unknown unit "d" in duration "1d"`, and
 /// `time: invalid duration "abc"` for everything else (including overflow past Go's i64-nanosecond
 /// range). The system-policy file surfaces those same strings when a `DurationValue` setting fails
 /// to validate, because Go's `readPolicySettingValue` hands the raw string to `time.ParseDuration`
 /// and reports whatever it returns. Pure → unit-testable.
 pub fn parse_go_duration(input: &str) -> Result<i64, String> {
-    // Go quotes the offending text with %q; the values here are flag arguments (no exotic escapes to
-    // reproduce), so a plain double-quoting matches what Go prints.
+    // Go 1.27.4 src/time/format.go:865-899,1614-1616. time.quote escapes each UTF-8 byte
+    // outside 0x20..=0x7f as lowercase hex. Even DEL passes through unchanged.
     fn quoted(s: &str) -> String {
-        format!("{s:?}")
+        use std::fmt::Write;
+
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for byte in s.bytes() {
+            match byte {
+                b'"' | b'\\' => {
+                    out.push('\\');
+                    out.push(char::from(byte));
+                }
+                b' '..=0x7f => out.push(char::from(byte)),
+                _ => write!(out, "\\x{byte:02x}").expect("writing to a String cannot fail"),
+            }
+        }
+        out.push('"');
+        out
     }
     let invalid = |s: &str| format!("time: invalid duration {}", quoted(s));
 
@@ -200,7 +215,7 @@ const MICROSECOND: u64 = 1_000;
 const MILLISECOND: u64 = 1_000_000;
 
 /// Render nanoseconds the way Go's `Duration.String()` does — `0s`, `1h0m0s`, `1.5s`, `500ms`,
-/// `1.2µs`, `-2m3.4s` — a port of `func (d Duration) format` in `src/time/format.go`.
+/// `1.2µs`, `-2m3.4s` — a port of `func (d Duration) format` in `src/time/time.go:957-1028`.
 ///
 /// The rules that make it Go's and not a general "humanize duration": a duration of at least one
 /// second is always written `[Xh][Ym]Z.FFFs` with **every** lower unit present (so one hour is
@@ -312,6 +327,27 @@ fn fmt_int(buf: &mut Vec<u8>, mut v: u64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parse_errors_quote_bytes_like_go_time() {
+        // Exact err.Error() strings from Go 1.27.4 time.ParseDuration (src/time/format.go:865-899,
+        // 1614-1616, 1664-1665, 1696-1703). The unknown unit and original input are quoted separately.
+        for (input, expected) in [
+            (
+                "1µ",
+                r#"time: unknown unit "\xc2\xb5" in duration "1\xc2\xb5""#,
+            ),
+            ("2μs3", r#"time: missing unit in duration "2\xce\xbcs3""#),
+            ("\t1s\n", r#"time: invalid duration "\x091s\x0a""#),
+            (
+                "1s\"\\",
+                r#"time: unknown unit "s\"\\" in duration "1s\"\\""#,
+            ),
+            ("\x7f", "time: invalid duration \"\x7f\""),
+        ] {
+            assert_eq!(parse_go_duration(input).unwrap_err(), expected, "{input:?}");
+        }
+    }
+
     /// Cases from the Go standard library's `TestDurationString`-adjacent table in
     /// `src/time/time_test.go`, plus the shapes a policy file actually carries (`24h`, `60m`).
     #[test]
@@ -361,6 +397,9 @@ mod tests {
             ("24h", "24h0m0s"),
             ("1.5h", "1h30m0s"),
             ("300ms", "300ms"),
+            ("1us", "1µs"),
+            ("1µs", "1µs"),
+            ("1μs", "1µs"),
             ("-2m3.4s", "-2m3.4s"),
             ("1478s", "24m38s"),
         ] {
