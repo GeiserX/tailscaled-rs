@@ -1099,12 +1099,16 @@ enum Command {
         /// only — see the report doc) and is not a stable interface, matching Go's own caveat.
         #[arg(long, value_name = "FMT", value_parser = ["json", "json-line"])]
         format: Option<String>,
-        /// If set, repeat the report every N SECONDS (Go `tailscale netcheck --every <dur>`; this fork
-        /// takes whole seconds rather than a Go-duration string, to avoid a duration-parser dep). Each
-        /// report is separated by a blank line (human) or printed one-per-line (`--format json-line`).
-        /// Runs until interrupted (Ctrl-C). Omit for a single report.
-        #[arg(long, value_name = "SECONDS")]
-        every: Option<u64>,
+        /// Repeat after a Go duration (e.g. 500ms, 1m30s) or a whole number of seconds.
+        /// Omit or use zero for one report. Negative durations repeat without a pause.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            default_value = "0",
+            allow_hyphen_values = true,
+            value_parser = parse_netcheck_every
+        )]
+        every: NetcheckEvery,
         /// Log how long each report took, to stderr (Go `tailscale netcheck --verbose`).
         ///
         /// PARTIAL: Go's `--verbose` turns on logging in TWO places — the CLI's own
@@ -7828,12 +7832,40 @@ fn rcode_name(rcode: u8) -> String {
     }
 }
 
+/// Go v1.106.0 cmd/tailscale/cli/netcheck.go:52-58,153-156. Only zero
+/// stops the loop. A negative duration makes time.Sleep return immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetcheckEvery {
+    Once,
+    Repeat(std::time::Duration),
+}
+
+fn parse_netcheck_every(value: &str) -> Result<NetcheckEvery, String> {
+    use std::time::Duration;
+
+    // Keep the full range of bare u64 seconds accepted by earlier tnet versions.
+    let interval = if let Ok(seconds) = value.parse::<u64>() {
+        Duration::from_secs(seconds)
+    } else {
+        let nanos = parse_go_duration(value)?;
+        if nanos < 0 {
+            return Ok(NetcheckEvery::Repeat(Duration::ZERO));
+        }
+        Duration::from_nanos(nanos as u64)
+    };
+    Ok(if interval.is_zero() {
+        NetcheckEvery::Once
+    } else {
+        NetcheckEvery::Repeat(interval)
+    })
+}
+
 /// `netcheck` (Go `tailscale netcheck`): fetch + render the net-report (DERP-region latency).
 async fn run_netcheck(
     socket: &std::path::Path,
     json: bool,
     format: Option<String>,
-    every: Option<u64>,
+    every: NetcheckEvery,
     verbose: bool,
 ) -> Result<()> {
     // Resolve the output mode: an explicit `--format` wins; the legacy `--json` bool maps to pretty
@@ -7851,29 +7883,21 @@ async fn run_netcheck(
         eprintln!("# Warning: this JSON format is not yet considered a stable interface");
     }
 
-    match every {
-        // Single report (the default).
-        None => {
-            let report = fetch_netcheck_timed(socket, verbose).await?;
-            print!("{}", format_netcheck(&report, mode));
-            Ok(())
+    let mut first = true;
+    loop {
+        let report = fetch_netcheck_timed(socket, verbose).await?;
+        if !first && matches!(mode, NetcheckFormat::Human | NetcheckFormat::Json) {
+            println!();
         }
-        // `--every N`: repeat every N seconds until interrupted, separating reports the way the mode
-        // wants (a blank line between human reports; json-line is already one-per-line).
-        Some(secs) => {
-            let interval = std::time::Duration::from_secs(secs.max(1));
-            let mut first = true;
-            loop {
-                let report = fetch_netcheck_timed(socket, verbose).await?;
-                if !first && matches!(mode, NetcheckFormat::Human | NetcheckFormat::Json) {
-                    println!();
-                }
-                first = false;
-                print!("{}", format_netcheck(&report, mode));
-                use std::io::Write as _;
-                let _ = std::io::stdout().flush();
-                tokio::time::sleep(interval).await;
-            }
+        first = false;
+        print!("{}", format_netcheck(&report, mode));
+        let NetcheckEvery::Repeat(interval) = every else {
+            return Ok(());
+        };
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        if !interval.is_zero() {
+            tokio::time::sleep(interval).await;
         }
     }
 }
@@ -27385,6 +27409,33 @@ users:
     }
 
     #[test]
+    fn netcheck_every_parses_go_durations_and_legacy_seconds() {
+        use NetcheckEvery::{Once, Repeat};
+        use std::time::Duration;
+
+        for (value, expected) in [
+            ("0", Once),
+            ("-0s", Once),
+            ("500ms", Repeat(Duration::from_millis(500))),
+            ("1m2.5s", Repeat(Duration::from_millis(62_500))),
+            ("-1s", Repeat(Duration::ZERO)),
+            (
+                "18446744073709551615",
+                Repeat(Duration::from_secs(u64::MAX)),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["tnet", "netcheck", "--every", value]).unwrap();
+            let Command::Netcheck { every, .. } = cli.command else {
+                panic!("expected netcheck");
+            };
+            assert_eq!(every, expected, "{value}");
+        }
+        for bad in ["1d", "1.5", "9223372036854775808ns", "18446744073709551616"] {
+            assert!(Cli::try_parse_from(["tnet", "netcheck", "--every", bad]).is_err());
+        }
+    }
+
+    #[test]
     fn netcheck_verbose_reports_how_long_the_report_took() {
         // Go's netcheck client logs `GetReport took <d>; err=<nil>` after each report; this is the
         // same line, timed around the daemon round-trip that does the measuring here.
@@ -27432,7 +27483,10 @@ users:
                 format,
             } => {
                 assert!(verbose);
-                assert_eq!(every, Some(5));
+                assert_eq!(
+                    every,
+                    NetcheckEvery::Repeat(std::time::Duration::from_secs(5))
+                );
                 assert!(!json && format.is_none());
             }
             _ => panic!("expected Command::Netcheck"),
