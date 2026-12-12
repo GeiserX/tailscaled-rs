@@ -73,8 +73,9 @@ pub(super) fn is_valid_profile_id(id: &str) -> bool {
 ///    coincidental name — Go's ordering.
 /// 2. `target` equals some profile's [`ProfileMeta::name`] → that profile's id. That name is Go's
 ///    `LoginProfile.Name`, what `tnet set --nickname` writes. Like Go's pass this takes the FIRST
-///    match rather than refusing a name two profiles share: `profiles.json` is a sorted map, so
-///    "first" is the lowest id — deterministic, where Go's is its profile-list order.
+///    match in profile-list order (`cmd/tailscale/cli/switch.go:243-260`). Here
+///    [`Backend::list_profiles`](super::Backend::list_profiles) lists the default profile first,
+///    then the remaining profiles in id order.
 /// 3. otherwise `None`.
 ///
 /// Every id this returns is guaranteed to satisfy [`is_valid_profile_id`] — including the ones read
@@ -93,15 +94,18 @@ pub(super) fn resolve_target_to_id(target: &str, meta: &ProfilesFile) -> Option<
     {
         return Some(target.to_string());
     }
-    // 2. Display-name match, first hit wins (Go's pass returns `p.ID` on the first `p.Name == arg`
-    //    and has no ambiguity case).
-    //
-    //    The `is_valid_profile_id` filter on the *key* is load-bearing, not decoration: unlike the
-    //    id arm above (which validates `target` itself), this arm returns an id read straight out of
-    //    `profiles.json`, and every caller then joins that id as a path component
-    //    ([`profile_paths`]). A hand-edited or corrupted map with a key like `"../../etc"` would
-    //    otherwise let a name lookup escape the state dir. Ids the daemon writes always pass, so
-    //    this only ever rejects a map this daemon did not produce.
+    // 2. Check the first row of `switch --list` before walking the sorted map. Generated ids
+    // such as "0001" can sort ahead of "default" even though they appear after it in the list.
+    if meta
+        .profiles
+        .get(DEFAULT_PROFILE_ID)
+        .is_some_and(|m| m.name == target)
+    {
+        return Some(DEFAULT_PROFILE_ID.to_string());
+    }
+
+    // Validate the key from profiles.json before returning it. Callers join it as a path
+    // component, so even a nickname match must reject an invalid id from a corrupted map.
     meta.profiles
         .iter()
         .find(|(id, m)| m.name == target && is_valid_profile_id(id))
@@ -382,8 +386,8 @@ mod tests {
 
         // A name two profiles SHARE resolves to the first match rather than being refused: Go's
         // `matchProfile` pass is `for _, p := range all { if p.Name == arg { return p.ID, true } }`,
-        // which returns the first hit and has no ambiguity case at all. "First" here is the lowest
-        // id, because `profiles.json` is a sorted map — deterministic, where Go's is list order.
+        // which returns the first hit and has no ambiguity case at all. With no default nickname,
+        // the first matching row is the one with the lowest id.
         let mut amb = ProfilesFile::default();
         amb.profiles
             .insert("b".into(), ProfileMeta { name: "dup".into() });
@@ -412,6 +416,46 @@ mod tests {
         );
         // "home" is a known id → resolves to id "home", NOT to "work" (whose name is "home").
         assert_eq!(resolve_target_to_id("home", &prec).as_deref(), Some("home"));
+    }
+
+    #[tokio::test]
+    async fn shared_nickname_follows_list_order_across_switch_restart_and_remove() {
+        use crate::ipn::{Backend, DeleteOutcome, SwitchOutcome};
+
+        let dir = std::env::temp_dir().join(format!("tailnetd-prof-order-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut meta = ProfilesFile::default();
+        // "0001" sorts before "default" on disk, but the default profile is listed first.
+        for id in ["0001", DEFAULT_PROFILE_ID] {
+            meta.profiles.insert(
+                id.into(),
+                ProfileMeta {
+                    name: "shared".into(),
+                },
+            );
+        }
+        save_profiles_file(&dir, &meta).await.unwrap();
+        save_current_profile(&dir, "0001").await.unwrap();
+        let mut backend = Backend::load(&dir).await.unwrap();
+        let listed = backend.list_profiles().await;
+        assert_eq!(listed[0].id, DEFAULT_PROFILE_ID);
+        assert!(listed[1].current);
+        assert!(matches!(
+            backend.switch_profile("shared").await.unwrap(),
+            SwitchOutcome::Switched { id, .. } if id == listed[0].id
+        ));
+        drop(backend);
+
+        let mut backend = Backend::load(&dir).await.unwrap();
+        assert!(backend.list_profiles().await[0].current);
+        assert_eq!(
+            backend.delete_profile("shared").await.unwrap(),
+            DeleteOutcome::AlreadyCurrent {
+                id: listed[0].id.clone()
+            }
+        );
+        assert_eq!(backend.list_profiles().await.len(), 2);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]
