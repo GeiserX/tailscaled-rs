@@ -2183,8 +2183,19 @@ async fn dispatch(
         // `serve tcp|https|http` / `serve reset` (Go SetServeConfig): persist the new config and
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
         // when the node is up; see `Backend::set_serve_config`.
-        Request::SetServeConfig { config } => {
+        Request::SetServeConfig { config, if_match } => {
             let mut be = backend.lock().await;
+            // Go's ETag check (`ipn/ipnlocal/serve.go:372-383`), under the same lock as the write
+            // so nothing can change the config between the comparison and the store.
+            if let Some(tag) = if_match
+                && crate::ipn::serve::serve_config_etag(&be.serve_config().await) != tag
+            {
+                return Response::Error {
+                    message: "etag mismatch: another client changed the serve config; please try \
+                              again"
+                        .to_string(),
+                };
+            }
             match be.set_serve_config(&config).await {
                 Ok(()) => Response::Ok {
                     message: "serve config updated".to_string(),
@@ -3123,7 +3134,12 @@ mod tests {
         config: crate::localapi::ServeConfig,
     ) -> Result<(), String> {
         let mut conn = fg_connect(backend);
-        let reply = conn.send(&Request::SetServeConfig { config }).await;
+        let reply = conn
+            .send(&Request::SetServeConfig {
+                config,
+                if_match: None,
+            })
+            .await;
         conn.hang_up().await;
         match reply {
             Response::Ok { .. } => Ok(()),
@@ -3202,6 +3218,67 @@ mod tests {
             get_cfg(&backend).await,
             crate::localapi::ServeConfig::default()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stale_tagged_write_cannot_drop_another_foreground_serve() {
+        // Two foreground clients read the same config before either writes. Go refuses the second
+        // write with 412 because its If-Match tag is stale (`ipn/ipnlocal/serve.go:372-383`), so it
+        // cannot drop the first client's serve and end its watch.
+        let (dir, backend) = fg_backend("etag").await;
+        let (a, id_a) = fg_session(&backend).await;
+        let (b, id_b) = fg_session(&backend).await;
+        let snapshot = get_cfg(&backend).await;
+        let tag = crate::ipn::serve::serve_config_etag(&snapshot);
+        let tagged_write = |id: &str, fg| {
+            let mut cfg = snapshot.clone();
+            cfg.foreground.insert(id.to_string(), fg);
+            let backend = Arc::clone(&backend);
+            let tag = tag.clone();
+            async move {
+                let mut conn = fg_connect(&backend);
+                let reply = conn
+                    .send(&Request::SetServeConfig {
+                        config: cfg,
+                        if_match: Some(tag),
+                    })
+                    .await;
+                conn.hang_up().await;
+                reply
+            }
+        };
+        assert!(matches!(
+            tagged_write(&id_a, tcp_cfg(9000, "127.0.0.1:6000")).await,
+            Response::Ok { .. }
+        ));
+        match tagged_write(&id_b, tcp_cfg(9001, "127.0.0.1:6001")).await {
+            Response::Error { message } => assert!(message.contains("etag mismatch"), "{message}"),
+            other => panic!("a stale write must be refused, got {other:?}"),
+        }
+        let live = get_cfg(&backend).await;
+        assert_eq!(
+            fg_ids(&live),
+            [id_a.as_str()],
+            "A's serve survives B's stale write"
+        );
+        // A fresh read gives B the current tag, and its retry lands next to A's serve.
+        let mut retry = live.clone();
+        retry
+            .foreground
+            .insert(id_b.clone(), tcp_cfg(9001, "127.0.0.1:6001"));
+        let mut conn = fg_connect(&backend);
+        let reply = conn
+            .send(&Request::SetServeConfig {
+                config: retry,
+                if_match: Some(crate::ipn::serve::serve_config_etag(&live)),
+            })
+            .await;
+        conn.hang_up().await;
+        assert!(matches!(reply, Response::Ok { .. }), "{reply:?}");
+        assert_eq!(get_cfg(&backend).await.foreground.len(), 2);
+        a.hang_up().await;
+        b.hang_up().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 

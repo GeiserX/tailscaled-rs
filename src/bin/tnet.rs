@@ -13860,6 +13860,7 @@ async fn run_serve_reset(socket: &std::path::Path) -> Result<()> {
         socket,
         Request::SetServeConfig {
             config: tailscaled_rs::localapi::ServeConfig::default(),
+            if_match: None,
         },
     )
     .await?;
@@ -14292,6 +14293,44 @@ fn remove_serve_port(cfg: &mut tailscaled_rs::localapi::ServeConfig, port: u16) 
     had_tcp || cfg.web.len() != web_before || cfg.allow_funnel.len() != funnel_before
 }
 
+/// Whether a running foreground `serve`/`funnel` holds a tailnet port: a `Foreground` entry with
+/// its `TCP[port]`, a `Web[host:port]` body or, with `funnel_only`, just a `true`
+/// `AllowFunnel[host:port]` key. `off` edits the background config only (Go builds the foreground
+/// config only when `!turnOff`, `serve_v2.go:491`), so such a serve ends with its own command; the
+/// caller says so instead of reporting the port clear.
+fn foreground_holds_port(
+    cfg: &tailscaled_rs::localapi::ServeConfig,
+    port: u16,
+    funnel_only: bool,
+) -> bool {
+    let suffix = format!(":{port}");
+    cfg.foreground.values().any(|fg| {
+        let funnel = fg
+            .allow_funnel
+            .iter()
+            .any(|(k, on)| *on && k.ends_with(&suffix));
+        funnel
+            || (!funnel_only
+                && (fg.tcp.contains_key(&port.to_string())
+                    || fg.web.keys().any(|k| k.ends_with(&suffix))))
+    })
+}
+
+/// The refusal for an `off` aimed at a port a foreground command holds; see
+/// [`foreground_holds_port`].
+fn foreground_off_error(verb: &str, port: u16) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the {verb} on :{port} belongs to a foreground `tnet {verb}` that is still running; stop \
+         that command (Ctrl-C) to end it"
+    )
+}
+
+/// The tag a read-modify-write sends with its SET (Go `If-Match`, `ipn/serve.go:79-83`), so the
+/// daemon refuses it when another client changed the config after `cfg` was read.
+fn serve_tag(cfg: &tailscaled_rs::localapi::ServeConfig) -> Option<String> {
+    Some(tailscaled_rs::ipn::serve::serve_config_etag(cfg))
+}
+
 /// The IPN-bus watch that owns a FOREGROUND `serve`/`funnel` (Go `serve_v2.go:493-509`): its
 /// session id keys the serve in the daemon's `ServeConfig.Foreground`, and the daemon removes that
 /// serve when this connection ends, however it ends — Ctrl-C, `SIGKILL`, a crash or a lost SSH
@@ -14412,15 +14451,39 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
             );
         }
         let mut cfg = get_serve_config(socket).await?;
+        let if_match = serve_tag(&cfg);
+        let held = foreground_holds_port(&cfg, port, funnel);
         if funnel {
             // Funnel-off leaves the serve alone; it only withdraws the public ingress.
             let host = serve_host(socket).await?;
             tailscaled_rs::ipn::serve::set_funnel(&mut cfg, &host, port, false);
-            send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+            send_ok_or_die(
+                socket,
+                Request::SetServeConfig {
+                    config: cfg,
+                    if_match,
+                },
+            )
+            .await?;
+            if held {
+                return Err(foreground_off_error(verb, port));
+            }
             println!("funnel disabled for {host}:{port} (the serve on :{port} is untouched)");
         } else if remove_serve_port(&mut cfg, port) {
-            send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+            send_ok_or_die(
+                socket,
+                Request::SetServeConfig {
+                    config: cfg,
+                    if_match,
+                },
+            )
+            .await?;
+            if held {
+                return Err(foreground_off_error(verb, port));
+            }
             println!("serve removed for :{port}");
+        } else if held {
+            return Err(foreground_off_error(verb, port));
         } else {
             println!("no serve configured on :{port}; nothing to remove");
         }
@@ -14456,6 +14519,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         Some(open_foreground_session(socket).await?)
     };
     let parent = get_serve_config(socket).await?;
+    let if_match = serve_tag(&parent);
     let (mut cfg, parent) = match &session {
         Some(_) => (
             tailscaled_rs::localapi::ServeConfig::default(),
@@ -14542,7 +14606,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         }
         _ => cfg,
     };
-    send_ok_or_die(socket, Request::SetServeConfig { config }).await?;
+    send_ok_or_die(socket, Request::SetServeConfig { config, if_match }).await?;
     // Older daemons already issued session ids but silently discarded Foreground on SET.
     // Confirm this entry before reporting success or waiting indefinitely on an unowned watch.
     if let Some(session) = &session
@@ -14598,6 +14662,7 @@ async fn run_serve(
         ServeCmd::Status { json } => run_serve_status(socket, json).await,
         ServeCmd::Tcp { port, target } => {
             let mut cfg = get_cfg().await?;
+            let if_match = serve_tag(&cfg);
             let fwd = normalize_serve_target(&target);
             cfg.tcp.insert(
                 port.to_string(),
@@ -14614,7 +14679,14 @@ async fn run_serve(
             // rule `port_is_web_serve`/`web_proxy_backend` use; one node = one MagicDNS name).
             let suffix = format!(":{port}");
             cfg.web.retain(|k, _| !k.ends_with(&suffix));
-            send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+            send_ok_or_die(
+                socket,
+                Request::SetServeConfig {
+                    config: cfg,
+                    if_match,
+                },
+            )
+            .await?;
             println!("serving tailnet :{port} -> {fwd}");
             Ok(())
         }
@@ -14626,8 +14698,16 @@ async fn run_serve(
         } => {
             let host = serve_host(socket).await?;
             let cfg = get_cfg().await?;
+            let if_match = serve_tag(&cfg);
             let cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), true)?;
-            send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+            send_ok_or_die(
+                socket,
+                Request::SetServeConfig {
+                    config: cfg,
+                    if_match,
+                },
+            )
+            .await?;
             println!(
                 "serving https://{host}:{port}{} -> {target}",
                 mount_suffix(&set_path)
@@ -14641,8 +14721,16 @@ async fn run_serve(
         } => {
             let host = serve_host(socket).await?;
             let cfg = get_cfg().await?;
+            let if_match = serve_tag(&cfg);
             let cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), false)?;
-            send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+            send_ok_or_die(
+                socket,
+                Request::SetServeConfig {
+                    config: cfg,
+                    if_match,
+                },
+            )
+            .await?;
             println!(
                 "serving http://{host}:{port}{} -> {target}",
                 mount_suffix(&set_path)
@@ -14667,6 +14755,7 @@ async fn run_serve(
             }
             let host = serve_host(socket).await?;
             let mut cfg = get_cfg().await?;
+            let if_match = serve_tag(&cfg);
             // Write into the Go Web map: TCP[port]={HTTPS:true} flag + a `/` redirect handler in the
             // Go string form `<status>:<to>`, accreting onto any existing handlers on the port.
             let mut handlers = existing_web_handlers(&cfg, &host, port);
@@ -14688,7 +14777,14 @@ async fn run_serve(
                 format!("{host}:{port}"),
                 tailscaled_rs::localapi::WebServerConfig { handlers },
             );
-            send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+            send_ok_or_die(
+                socket,
+                Request::SetServeConfig {
+                    config: cfg,
+                    if_match,
+                },
+            )
+            .await?;
             println!("serving https://{host}:{port} -> redirect {status} -> {to}");
             Ok(())
         }
@@ -14775,6 +14871,8 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
         Ok(other) => anyhow::bail!("unexpected response to get serve config: {other:?}"),
         Err(e) => return Err(e).context("getting serve config"),
     };
+    let if_match = serve_tag(&cfg);
+    let held = !on && foreground_holds_port(&cfg, port, true);
     tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, on);
 
     // Warn when funnel is on for a port the daemon can't actually expose. The funnel lane proxies a
@@ -14786,7 +14884,17 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
     // splice, so it correctly still warns. Stricter than Go's "any serve config" check because our
     // funnel lane only splices a proxy backend.
     let has_proxy_backend = tailscaled_rs::ipn::serve::web_proxy_backend(&cfg, port).is_some();
-    send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+    send_ok_or_die(
+        socket,
+        Request::SetServeConfig {
+            config: cfg,
+            if_match,
+        },
+    )
+    .await?;
+    if held {
+        return Err(foreground_off_error("funnel", port));
+    }
     if on {
         println!("funnel enabled for {host}:{port}");
         if !has_proxy_backend {
@@ -21418,6 +21526,45 @@ mod tests {
         assert_eq!(
             normalize_tcp_serve_target("192.0.2.10:5432"),
             "192.0.2.10:5432"
+        );
+    }
+
+    #[test]
+    fn off_sees_a_port_only_a_foreground_session_holds() {
+        // `tnet funnel --https=443 <target>` (no --bg) keeps its serve and its funnel key under
+        // `Foreground[id]`, so an `off` that reads only the background maps used to report the
+        // port clear (or funnel disabled) while the foreground funnel stayed public.
+        use tailscaled_rs::ipn::serve;
+        use tailscaled_rs::localapi::ServeConfig;
+        let mut fg = ServeConfig::default();
+        serve::set_tcp_forward(&mut fg, 9000, "127.0.0.1:6000".into());
+        serve::set_funnel(&mut fg, "host.example.ts.net", 443, true);
+        let mut cfg = ServeConfig::default();
+        cfg.foreground.insert("session-a".into(), fg);
+        assert!(foreground_holds_port(&cfg, 443, true));
+        assert!(foreground_holds_port(&cfg, 9000, false));
+        assert!(
+            !foreground_holds_port(&cfg, 9000, true),
+            "no funnel on :9000"
+        );
+        assert!(!foreground_holds_port(&cfg, 8443, false));
+        // The background config is what `off` edits, and it holds nothing here.
+        assert!(!remove_serve_port(&mut cfg.clone(), 9000));
+    }
+
+    #[test]
+    fn every_read_modify_write_tags_its_set_with_the_config_it_read() {
+        use tailscaled_rs::localapi::ServeConfig;
+        let empty = ServeConfig::default();
+        let mut other = empty.clone();
+        other
+            .foreground
+            .insert("session-a".into(), ServeConfig::default());
+        assert_eq!(serve_tag(&empty), serve_tag(&empty.clone()));
+        assert_ne!(
+            serve_tag(&empty),
+            serve_tag(&other),
+            "a new foreground entry changes the tag, so a write built before it is refused"
         );
     }
 

@@ -643,6 +643,19 @@ pub fn set_funnel(cfg: &mut ServeConfig, host: &str, port: u16, on: bool) {
     }
 }
 
+/// The tag of a serve config, Go `generateServeConfigETag` (`ipn/ipnlocal/serve.go:333-341`): the
+/// hex SHA-256 of its JSON. A client sends the tag of the config it read with its write (Go
+/// `If-Match`), and the daemon refuses the write when the current config tags differently. The JSON
+/// is deterministic (every map is a `BTreeMap`), so the CLI and the daemon compute the same tag.
+pub fn serve_config_etag(cfg: &ServeConfig) -> String {
+    use sha2::{Digest as _, Sha256};
+    let json = serde_json::to_vec(cfg).expect("a ServeConfig always serializes");
+    Sha256::digest(json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The set of tailnet ports with Funnel enabled, parsed from the `host:port` keys of
 /// [`allow_funnel`](crate::localapi::ServeConfig::allow_funnel) whose value is `true`. The port is the
 /// substring after the LAST `:` (a MagicDNS host has no colon, so this is unambiguous). A
