@@ -1,8 +1,8 @@
 //! Captive-portal detection — is this node sitting behind an airport/hotel Wi-Fi login page?
 //!
 //! A port of Go `net/captivedetection/captivedetection.go` + `net/captivedetection/endpoints.go`
-//! (the prober) and the health half of `ipn/ipnlocal/captiveportal.go` (the trigger + the
-//! `captive-portal-detected` warnable), from upstream `tailscale` **v1.100.0**.
+//! (the prober) and the health half of `feature/captiveportal/captiveportal.go` (the trigger + the
+//! `captive-portal-detected` warnable), from upstream `tailscale` **v1.106.0**.
 //!
 //! ## Why the daemon wants this
 //!
@@ -52,8 +52,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::IpAddr;
 use std::time::Duration;
+
+use super::linkmon::{self, InterfaceAddr};
 
 /// Per-request timeout for a captive-portal probe (Go `captivedetection.Timeout`). Deliberately
 /// short: the portal intercepting the request is on the LAN, so a slow answer is itself evidence
@@ -69,7 +70,7 @@ const MAX_ENDPOINTS_PER_PASS: usize = 5;
 /// the check only ever looks for a short marker string, so 4 KiB is both Go's number and plenty.
 const MAX_BODY_BYTES: u64 = 4096;
 
-/// The `Code` of Go's `captivePortalWarnable` (`ipn/ipnlocal/captiveportal.go`) — the stable,
+/// The `Code` of Go's `captivePortalWarnable` (`feature/captiveportal/captiveportal.go`) — the stable,
 /// machine-readable identifier for this health warning.
 pub(super) const WARNABLE_CODE: &str = "captive-portal-detected";
 
@@ -574,27 +575,23 @@ pub(super) fn goos() -> &'static str {
     }
 }
 
-/// The interfaces a captive-portal probe is worth running on, from `(name, address)` pairs as
-/// `if_addrs` enumerates them — Go's per-interface filter in `detectCaptivePortalWithGOOS`, hoisted
-/// into a pure function so it is testable without touching the host's real interfaces.
-///
-/// Kept: an interface that has at least one address, is not loopback, and whose name is not excluded
-/// by [`interface_name_does_not_need_captive_detection`]. (Enumeration by `if_addrs` implies the
-/// interface is up, which is Go's `i.IsUp()` gate; an interface with no addresses simply contributes
-/// no pairs and so never appears.)
-///
-/// An empty result is Go's `!ifState.AnyInterfaceUp()` case: no path to probe, so [`detect`] reports
-/// "no portal" without making a single request.
-pub(super) fn detection_interfaces<'a>(
-    ifaces: impl IntoIterator<Item = (&'a str, IpAddr)>,
-    goos: &str,
-) -> BTreeSet<String> {
+/// Go v1.106.0 `net/captivedetection/captivedetection.go:80-108` checks
+/// `AnyInterfaceUp` on the whole snapshot before selecting individual probe interfaces.
+/// A link-local address alone cannot open that gate, but is allowed on a candidate
+/// once some interface provides a usable path (`net/netmon/state.go:533-538,596-617`).
+fn detection_interfaces(ifaces: &[InterfaceAddr], goos: &str) -> BTreeSet<String> {
+    if !linkmon::any_interface_up_from(ifaces.iter().cloned()) {
+        return BTreeSet::new();
+    }
+
     ifaces
-        .into_iter()
-        .filter(|(name, addr)| {
-            !addr.is_loopback() && !interface_name_does_not_need_captive_detection(name, goos)
+        .iter()
+        .filter(|i| {
+            i.oper_up
+                && !i.ip.is_loopback()
+                && !interface_name_does_not_need_captive_detection(&i.name, goos)
         })
-        .map(|(name, _)| name.to_string())
+        .map(|i| i.name.clone())
         .collect()
 }
 
@@ -604,9 +601,23 @@ pub(super) fn detection_interfaces<'a>(
 fn host_detection_interfaces() -> BTreeSet<String> {
     match if_addrs::get_if_addrs() {
         Ok(ifaces) => {
-            let pairs: Vec<(String, IpAddr)> =
-                ifaces.into_iter().map(|i| (i.name, i.addr.ip())).collect();
-            detection_interfaces(pairs.iter().map(|(n, a)| (n.as_str(), *a)), goos())
+            // Use the same operational state as linkmon for both gates. Enumerating an
+            // address does not imply its interface is up.
+            let addrs: Vec<_> = ifaces
+                .into_iter()
+                .map(|i| InterfaceAddr {
+                    prefix_len: match &i.addr {
+                        if_addrs::IfAddr::V4(v4) => v4.prefixlen,
+                        if_addrs::IfAddr::V6(v6) => v6.prefixlen,
+                    },
+                    ip: i.ip(),
+                    index: i.index,
+                    oper_up: i.is_oper_up(),
+                    point_to_point: i.is_p2p(),
+                    name: i.name,
+                })
+                .collect();
+            detection_interfaces(&addrs, goos())
         }
         Err(e) => {
             tracing::warn!(error = %e, "captive: failed to enumerate interfaces; skipping detection");
@@ -820,7 +831,7 @@ pub(super) async fn detect(regions: &[DerpRegion], preferred_region_id: Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::IpAddr;
 
     /// A 204 endpoint with the DERP challenge, at the given (documentation-range) IPv4.
     fn derp_endpoint(ip: &str) -> Endpoint {
@@ -1115,38 +1126,67 @@ mod tests {
         );
     }
 
+    fn iface(name: &str, ip: &str, oper_up: bool) -> InterfaceAddr {
+        let ip: IpAddr = ip.parse().unwrap();
+        InterfaceAddr {
+            name: name.into(),
+            ip,
+            prefix_len: if ip.is_ipv4() { 24 } else { 64 },
+            index: None,
+            oper_up,
+            point_to_point: false,
+        }
+    }
+
     #[test]
     fn detection_interfaces_keeps_only_real_uplinks() {
-        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
         let ifaces = [
-            ("wlan0", v4(192, 0, 2, 5)),
-            ("eth0", v4(198, 51, 100, 7)),
-            ("lo", IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            ("lo", IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            ("tailscale0", v4(100, 64, 0, 3)),
-            ("docker0", v4(203, 0, 113, 1)),
+            iface("wlan0", "192.0.2.5", true),
+            iface("eth0", "198.51.100.7", true),
+            iface("eth1", "192.0.2.9", false),
+            iface("lo", "127.0.0.1", true),
+            iface("lo", "::1", true),
+            iface("tailscale0", "100.64.0.3", true),
+            iface("docker0", "203.0.113.1", true),
         ];
-        let kept = detection_interfaces(ifaces.iter().copied(), "linux");
         assert_eq!(
-            kept,
-            ["eth0".to_string(), "wlan0".to_string()]
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            "only the real uplinks survive: loopback, the tailnet tunnel and docker are all excluded"
+            detection_interfaces(&ifaces, "linux"),
+            BTreeSet::from(["eth0".to_string(), "wlan0".to_string()])
+        );
+    }
+
+    #[test]
+    fn detection_interfaces_skips_link_local_only_networks() {
+        for ip in ["169.254.1.2", "fe80::1"] {
+            let ifaces = [
+                iface("wlan0", ip, true),
+                iface("tailscale0", "100.64.0.3", true),
+            ];
+            assert!(detection_interfaces(&ifaces, "linux").is_empty(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn detection_interfaces_checks_connectivity_before_filtering_candidates() {
+        // A usable address on an excluded interface passes the host-wide check.
+        // Only the up, non-excluded interface is then eligible for a probe.
+        let mut ifaces = [
+            iface("docker0", "192.0.2.1", true),
+            iface("wlan0", "fe80::1", false),
+        ];
+        assert!(detection_interfaces(&ifaces, "linux").is_empty());
+        ifaces[1].oper_up = true;
+        assert_eq!(
+            detection_interfaces(&ifaces, "linux"),
+            BTreeSet::from(["wlan0".to_string()])
         );
     }
 
     #[test]
     fn detection_interfaces_is_empty_when_nothing_is_up() {
-        // Go's `!ifState.AnyInterfaceUp()` case — `detect` must not probe at all.
-        let kept = detection_interfaces(std::iter::empty(), "linux");
-        assert!(kept.is_empty());
-        // Loopback alone is still "nothing to probe".
-        let only_lo = detection_interfaces([("lo", IpAddr::V4(Ipv4Addr::LOCALHOST))], "linux");
-        assert!(
-            only_lo.is_empty(),
-            "a host with only loopback has no path a portal could sit on"
-        );
+        assert!(detection_interfaces(&[], "linux").is_empty());
+        assert!(detection_interfaces(&[iface("lo", "127.0.0.1", true)], "linux").is_empty());
+        assert!(detection_interfaces(&[iface("eth0", "192.0.2.1", false)], "linux").is_empty());
     }
 
     /// A canned transport for [`probe_endpoint_with`]: records the request the check built (so the
