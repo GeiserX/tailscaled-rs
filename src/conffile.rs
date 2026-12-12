@@ -439,14 +439,36 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
 
     // Gate the version BEFORE decoding the whole body (Go decodes a {version} probe first), so an
     // unsupported version yields a precise message rather than a confusing field error.
-    #[derive(Deserialize)]
-    struct VersionProbe {
-        #[serde(default)]
-        version: String,
+    // Go v1.106.0 ipn/conffile/conffile.go:88-108 and ipn/conf.go:18-19 use
+    // different casing. Go applies matching keys in document order. A serde alias
+    // would reject a file containing both spellings as a duplicate field.
+    struct VersionProbe;
+    impl<'de> serde::de::Visitor<'de> for VersionProbe {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a config object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
+            let mut version = String::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key.eq_ignore_ascii_case("version") {
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        version = value;
+                    }
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(version)
+        }
     }
-    let probe: VersionProbe = serde_json::from_slice(&raw)
+    let mut decoder = serde_json::Deserializer::from_slice(&raw);
+    let version = serde::Deserializer::deserialize_map(&mut decoder, VersionProbe)
+        .and_then(|version| decoder.end().map(|()| version))
         .with_context(|| format!("parsing config file {source} (must be valid JSON)"))?;
-    match probe.version.as_str() {
+    match version.as_str() {
         "" => bail!("config file {source}: no \"version\" field defined (want \"alpha0\")"),
         "alpha0" => {}
         other => bail!(
@@ -454,12 +476,10 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
         ),
     }
 
-    let parsed: ConfigVAlpha =
+    let mut parsed: ConfigVAlpha =
         serde_json::from_slice(&raw).with_context(|| format!("parsing config file {source}"))?;
-    Ok(Config {
-        version: probe.version,
-        parsed,
-    })
+    parsed.version.clone_from(&version);
+    Ok(Config { version, parsed })
 }
 
 impl Config {
@@ -864,6 +884,7 @@ mod tests {
     fn minimal_config_parses() {
         let c = cfg(r#"{"version":"alpha0"}"#);
         assert_eq!(c.version, "alpha0");
+        assert_eq!(c.parsed.version, "alpha0");
         let mut p = Prefs::default();
         let before = p.clone();
         let key = c.apply_to_prefs(&mut p).unwrap();
@@ -876,6 +897,28 @@ mod tests {
         );
         // Every other unset field is left untouched (here accept_dns keeps its default).
         assert_eq!(p.accept_dns, before.accept_dns);
+    }
+
+    #[test]
+    fn version_spellings_follow_document_order() {
+        for json in [
+            r#"{"Version":"alpha0","version":"alpha0","Enabled":false}"#,
+            r#"{"Version":"beta9","version":"alpha0"}"#,
+            r#"{"version":"beta9","Version":"alpha0"}"#,
+            r#"{"VeRsIoN":"alpha0"}"#,
+        ] {
+            let c = cfg(json);
+            assert_eq!(c.version, "alpha0");
+            assert_eq!(c.parsed.version, c.version);
+        }
+    }
+
+    #[test]
+    fn go_version_field_loads_in_both_passes() {
+        // Go v1.106.0 ipn/conffile/conffile_test.go:48-59 (TestLoadValid).
+        let c = cfg(r#"{"Version":"alpha0"}"#);
+        assert_eq!(c.version, "alpha0");
+        assert_eq!(c.parsed.version, "alpha0");
     }
 
     #[test]
@@ -1241,13 +1284,20 @@ mod tests {
         std::fs::write(&path, r#"{"Hostname":"x"}"#).unwrap();
         let err = err_str(&path);
         assert!(err.contains("no \"version\""), "{err}");
-        // Unknown version.
-        std::fs::write(&path, r#"{"version":"beta9"}"#).unwrap();
-        let err = err_str(&path);
-        assert!(
-            err.contains("unsupported") && err.contains("beta9"),
-            "{err}"
-        );
+        // Both spellings go through the version gate before decoding the body.
+        for json in [
+            r#"{"version":"beta9"}"#,
+            r#"{"Version":"beta9","Enabled":42}"#,
+            r#"{"version":"alpha0","Version":"beta9"}"#,
+            r#"{"Version":"alpha0","version":"beta9"}"#,
+        ] {
+            std::fs::write(&path, json).unwrap();
+            let err = err_str(&path);
+            assert!(
+                err.contains("unsupported") && err.contains("beta9"),
+                "{err}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
