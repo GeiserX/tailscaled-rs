@@ -543,6 +543,7 @@ mod tests {
             tailscale::RegistrationError::KeyExpired,
             tailscale::RegistrationError::NeedsLogin(url),
             tailscale::RegistrationError::NetworkUnreachable,
+            tailscale::RegistrationError::NodeRemoved,
             tailscale::RegistrationError::Timeout,
         ];
         for re in cases {

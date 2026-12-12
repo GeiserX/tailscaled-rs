@@ -1490,17 +1490,15 @@ fn self_report_from_status_node(
 
 /// Whether a `watch` netmap tick should ask the engine for its self node at all.
 ///
-/// The engine's `Device::self_node` does not answer "none yet": it **waits** for the control
-/// runner's sticky self-node cell to be filled by the first netmap. Before that, a query always runs
-/// out the whole [`STATUS_QUERY_TIMEOUT`]. So in `Connecting`, `NeedsLogin` and `NeedsMachineAuth` —
-/// the pre-netmap states — the answer is known to be "no self node" and is not asked for. Without
-/// this, a subscribe with `initial_netmap` on an unregistered node would hold its first frame, the
-/// one carrying the interactive-login URL, for half a second just to learn there is no self.
+/// The engine's `Device::self_node` waits until the first netmap fills its sticky self-node
+/// cell. A query before then consumes the entire [`STATUS_QUERY_TIMEOUT`], delaying delivery
+/// of the first watch frame and any interactive login URL.
 ///
-/// `had_self` is whether this stream already got a self node from the same engine epoch. The cell is
-/// only ever set, never cleared, so once one was seen every later query answers at once. That covers
-/// both a re-auth URL and a removal after the first map. Either can also precede the first map
-/// (Go v1.106.0 `ipn/ipnlocal/local.go:7278-7284`).
+/// `Connecting`, `NeedsLogin`, `NeedsMachineAuth` and `NodeRemoved` can precede that map.
+/// A re-auth URL or removal can also arrive after it (Go v1.106.0
+/// `ipn/ipnlocal/local.go:7278-7284`). In these states, query only if this stream already
+/// saw a self node in the same engine epoch. A newly attached stream lacks that evidence
+/// even when the engine has retained a self node.
 ///
 /// Every other state asks. `Reauthenticating` and `Expired` come from a self node control sent, so
 /// one exists. `Failed` is left to the timeout backstop: it can follow either a first registration
@@ -1515,7 +1513,7 @@ pub(crate) fn should_query_self_node(ds: &tailscale::DeviceState, had_self: bool
 }
 
 /// Fetch this node's [`SelfReport`] for one `watch` netmap frame, or `None` if the engine has no self
-/// node to give. Skipped outright when [`should_query_self_node`] says no self node can exist yet;
+/// node to give. Skipped when [`should_query_self_node`] would risk delaying the first watch frame;
 /// otherwise bounded by [`STATUS_QUERY_TIMEOUT`] like `status`'s netmap query, so a wedged control
 /// actor delays the frame by at most that long instead of stalling the stream. On a miss the frame
 /// still carries its peers, just without a self view (Go likewise leaves `SelfChange` nil when the

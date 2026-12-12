@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `d4449ed5` (engine 0.64.0, tag `v0.64.0`, since 2026-12-11) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `d62eb94a` (engine 0.65.0, tag `v0.65.0`, since 2026-12-12) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -24,6 +24,17 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump d4449ed5 (v0.64.0) → d62eb94a (v0.65.0), 2026-12-12.** Engine #796 installs peers
+> through `NodeBackend` from the control runner's ordered maps. Engine #798 reports a map-poll
+> 404 as `DeviceState::NodeRemoved`. The daemon reports `NeedsLogin` and a health warning even
+> before the first map. A later map with a valid self node can restore service.
+> The engine also stops publishing expired port mappings (#800), rejects truncated
+> relay probes (#801) and ranks measured exit regions first (#802). Slow IPN watches
+> now end on overflow (#817). A caller can distinguish lag with `recv()` and resubscribe.
+> Engine #821 lets `tsnet` persist the accepted node key. Plain `Device` callers can use
+> `watch_key_state()` and `config::save_key_file` (#823). Per-profile writes in this daemon
+> remain separate work in tailscaled-rs #711. Capability version stays at 125.
 
 > **Pin bump eeeac732 (v0.63.0) → d4449ed5 (v0.64.0), 2026-12-11.** No ask. Engine #793 hands a
 > rotated node key to the tunnel, DERP, and disco and relay pings after an automatic re-auth, as Go
