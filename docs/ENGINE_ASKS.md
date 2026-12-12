@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `d62eb94a` (engine 0.65.0, tag `v0.65.0`, since 2026-12-12) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `1eb09309` (engine 0.66.0, tag `v0.66.0`, since 2026-12-12) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -24,6 +24,15 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump d62eb94a (v0.65.0) → 1eb09309 (v0.66.0), 2026-12-12.** No ask and no daemon code
+> change. The link monitor now recovers from link changes when it is on (#833), and direct paths
+> come back sooner after a network change (#853). Closing a Funnel listener withdraws the Funnel
+> advertisement (#850). Control can approve SSH connections held by check rules (#849), and the
+> engine refuses session limits it cannot enforce. WhoIs resolves self and reports inbound grants
+> (#840). Taildrop receivers can wait for files without polling (#838). Linux no longer sends every
+> DNS query to the tailnet (#836). Tailnet Lock keeps syncing past AUM kinds from newer Tailscale
+> versions (#852). Capability version stays at 125.
 
 > **Pin bump d4449ed5 (v0.64.0) → d62eb94a (v0.65.0), 2026-12-12.** Engine #796 installs peers
 > through `NodeBackend` from the control runner's ordered maps. Engine #798 reports a map-poll
