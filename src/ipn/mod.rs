@@ -223,21 +223,40 @@ enum SuggestionTrigger {
     AllowListChanged,
 }
 
+/// Why a [`NotifySource`] stopped delivering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusEnd {
+    /// The watcher fell behind and the engine closed it (its 128-slot queue overflowed). The
+    /// device is still up; a fresh watch picks up where this one lost track. Go closes a lagging
+    /// watcher the same way (`ipn/ipnlocal/local.go:4425-4427`, `closeLaggingWatchSessionLocked`).
+    Lagged,
+    /// The device is going away.
+    Closed,
+}
+
 /// A stream of engine notifications. The engine's
 /// [`IpnBusWatcher`](tailscale::IpnBusWatcher) in production; a plain channel in the tests, since a
 /// watcher cannot be built without a live engine.
 trait NotifySource {
-    async fn next_notify(&mut self) -> Option<tailscale::Notify>;
+    async fn next_notify(&mut self) -> Result<tailscale::Notify, BusEnd>;
 }
 
 impl NotifySource for tailscale::IpnBusWatcher {
-    async fn next_notify(&mut self) -> Option<tailscale::Notify> {
-        self.next().await
+    async fn next_notify(&mut self) -> Result<tailscale::Notify, BusEnd> {
+        // `next()` maps lag and shutdown both to `None`; only `recv()` tells them apart.
+        self.recv().await.map_err(|e| {
+            if e.is_lagged() {
+                BusEnd::Lagged
+            } else {
+                BusEnd::Closed
+            }
+        })
     }
 }
 
-/// Wait for the next reason to recompute the exit-node suggestion. `None` when the bus has closed
-/// (the device is going away), which ends the loop.
+/// Wait for the next reason to recompute the exit-node suggestion. `Err` when the bus stopped
+/// delivering: [`BusEnd::Closed`] when the device is going away, [`BusEnd::Lagged`] when this
+/// watcher fell behind and must be replaced.
 ///
 /// Two triggers, the two of Go's that this build has an input for:
 ///
@@ -256,7 +275,7 @@ async fn next_suggestion_trigger(
     policy_rx: &mut Option<tokio::sync::watch::Receiver<()>>,
     allowed: &mut Option<std::collections::BTreeSet<String>>,
     read_allowed: impl Fn() -> Option<std::collections::BTreeSet<String>>,
-) -> Option<SuggestionTrigger> {
+) -> Result<SuggestionTrigger, BusEnd> {
     loop {
         tokio::select! {
             // Policy first, so a test that queues both sees them in a fixed order.
@@ -274,13 +293,13 @@ async fn next_suggestion_trigger(
                 let now = read_allowed();
                 if now != *allowed {
                     *allowed = now;
-                    return Some(SuggestionTrigger::AllowListChanged);
+                    return Ok(SuggestionTrigger::AllowListChanged);
                 }
             }
             notify = bus.next_notify() => match notify {
-                None => return None,
-                Some(notify) if notify.net_map.is_some() => return Some(SuggestionTrigger::NetMap),
-                Some(_) => {}
+                Err(end) => return Err(end),
+                Ok(notify) if notify.net_map.is_some() => return Ok(SuggestionTrigger::NetMap),
+                Ok(_) => {}
             },
         }
     }
@@ -296,34 +315,90 @@ async fn next_suggestion_trigger(
 ///
 /// The engine call is not bounded. While the node is registering the engine answers nothing until
 /// login completes, and this task is the only thing that waits: it holds no lock, and `stop_device`
-/// aborts it.
+/// aborts it. A long wait can overflow this task's bus queue; [`drive_suggestions`] then re-watches.
 async fn suggested_exit_node_loop(
     device: std::sync::Arc<tailscale::Device>,
     cell: tokio::sync::watch::Sender<String>,
 ) {
-    let mut bus = match device
-        .watch_ipn_bus(tailscale::NotifyWatchOpt::INITIAL_NETMAP)
-        .await
-    {
-        Ok(bus) => bus,
-        Err(e) => {
-            tracing::debug!(error = %e, "exit-node suggestion: could not watch the engine bus");
-            return;
-        }
-    };
-    let mut policy_rx = Some(syspolicy::watch_policy());
-    let mut allowed = syspolicy::allowed_suggested_exit_nodes();
-    while let Some(trigger) = next_suggestion_trigger(
-        &mut bus,
-        &mut policy_rx,
-        &mut allowed,
+    drive_suggestions(
+        &mut EngineSuggestions { device, cell },
+        Some(syspolicy::watch_policy()),
         syspolicy::allowed_suggested_exit_nodes,
     )
-    .await
-    {
-        let response = diag::recompute_exit_node_suggestion(&device).await;
+    .await;
+}
+
+/// What [`drive_suggestions`] needs from a device: a fresh bus watch, and a recompute. The engine in
+/// production; a script in the tests.
+trait SuggestionHost {
+    type Bus: NotifySource;
+    /// A new bus watch, or `None` when the device is gone.
+    async fn watch(&mut self) -> Option<Self::Bus>;
+    async fn recompute(&mut self, trigger: SuggestionTrigger);
+}
+
+struct EngineSuggestions {
+    device: std::sync::Arc<tailscale::Device>,
+    cell: tokio::sync::watch::Sender<String>,
+}
+
+impl SuggestionHost for EngineSuggestions {
+    type Bus = tailscale::IpnBusWatcher;
+
+    async fn watch(&mut self) -> Option<Self::Bus> {
+        match self
+            .device
+            .watch_ipn_bus(tailscale::NotifyWatchOpt::INITIAL_NETMAP)
+            .await
+        {
+            Ok(bus) => Some(bus),
+            Err(e) => {
+                tracing::debug!(error = %e, "exit-node suggestion: could not watch the engine bus");
+                None
+            }
+        }
+    }
+
+    async fn recompute(&mut self, trigger: SuggestionTrigger) {
+        let response = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
-        publish_suggested_exit_node(&cell, &response);
+        publish_suggested_exit_node(&self.cell, &response);
+    }
+}
+
+/// The body of [`suggested_exit_node_loop`], generic over the device so it runs in tests without an
+/// engine.
+///
+/// A lagging watcher is replaced, not mourned. In Go the suggestion is recomputed in the netmap path
+/// itself (`ipn/ipnlocal/local.go:2709`), not by a bus watcher, so a watcher that falls behind and
+/// is closed (`local.go:4425-4427`) never stops it. Here the trigger is a watcher, so on
+/// [`BusEnd::Lagged`] the loop watches again. The fresh watch front-loads the current netmap
+/// (`INITIAL_NETMAP`), which recomputes on whatever the lost notifications carried. The policy
+/// receiver and the last allowed set carry over. Only [`BusEnd::Closed`], or a watch that fails
+/// (the device is gone), ends the loop.
+async fn drive_suggestions(
+    host: &mut impl SuggestionHost,
+    mut policy_rx: Option<tokio::sync::watch::Receiver<()>>,
+    read_allowed: impl Fn() -> Option<std::collections::BTreeSet<String>>,
+) {
+    let mut allowed = read_allowed();
+    let Some(mut bus) = host.watch().await else {
+        return;
+    };
+    loop {
+        match next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, &read_allowed).await {
+            Ok(trigger) => host.recompute(trigger).await,
+            Err(BusEnd::Lagged) => {
+                tracing::debug!(
+                    "exit-node suggestion: engine bus watcher fell behind; re-watching"
+                );
+                match host.watch().await {
+                    Some(fresh) => bus = fresh,
+                    None => return,
+                }
+            }
+            Err(BusEnd::Closed) => return,
+        }
     }
 }
 
@@ -7318,9 +7393,96 @@ mod tests {
     /// The engine bus stand-in for [`next_suggestion_trigger`]: a channel of notifications, closed
     /// by dropping the sender, as the engine closes its bus when the device goes away.
     impl NotifySource for tokio::sync::mpsc::UnboundedReceiver<tailscale::Notify> {
-        async fn next_notify(&mut self) -> Option<tailscale::Notify> {
-            self.recv().await
+        async fn next_notify(&mut self) -> Result<tailscale::Notify, BusEnd> {
+            self.recv().await.ok_or(BusEnd::Closed)
         }
+    }
+
+    /// A bus that plays a fixed script and then reports how it ended, as the engine's watcher
+    /// reports lag once and then closes.
+    struct ScriptedBus {
+        items: std::collections::VecDeque<tailscale::Notify>,
+        end: BusEnd,
+    }
+
+    impl NotifySource for ScriptedBus {
+        async fn next_notify(&mut self) -> Result<tailscale::Notify, BusEnd> {
+            self.items.pop_front().ok_or(self.end)
+        }
+    }
+
+    fn scripted(items: Vec<tailscale::Notify>, end: BusEnd) -> ScriptedBus {
+        ScriptedBus {
+            items: items.into(),
+            end,
+        }
+    }
+
+    /// A device whose watches are a fixed list of scripted buses (`None` once they run out, as a
+    /// gone device fails the watch), recording how often it was watched and what it recomputed for.
+    #[derive(Default)]
+    struct ScriptedHost {
+        watches: std::collections::VecDeque<ScriptedBus>,
+        watched: usize,
+        triggers: Vec<SuggestionTrigger>,
+    }
+
+    impl SuggestionHost for ScriptedHost {
+        type Bus = ScriptedBus;
+
+        async fn watch(&mut self) -> Option<ScriptedBus> {
+            self.watched += 1;
+            self.watches.pop_front()
+        }
+
+        async fn recompute(&mut self, trigger: SuggestionTrigger) {
+            self.triggers.push(trigger);
+        }
+    }
+
+    /// Runs [`drive_suggestions`] over `watches` and returns how many times it watched and what it
+    /// recomputed for.
+    async fn drive_scripted(watches: Vec<ScriptedBus>) -> (usize, Vec<SuggestionTrigger>) {
+        let mut host = ScriptedHost {
+            watches: watches.into(),
+            ..ScriptedHost::default()
+        };
+        drive_suggestions(&mut host, None, || None).await;
+        (host.watched, host.triggers)
+    }
+
+    #[tokio::test]
+    async fn a_lagging_bus_is_rewatched_and_suggestions_keep_updating() {
+        // The engine closes a watcher whose queue overflowed and reports that once as lag; Go closes
+        // a lagging watcher too (ipn/ipnlocal/local.go:4425-4427) but recomputes the suggestion in
+        // the netmap path (local.go:2709), so it never stops. The loop must re-watch, and the fresh
+        // watch's initial netmap keeps the suggestion current.
+        let (watched, triggers) = drive_scripted(vec![
+            scripted(vec![netmap_notify()], BusEnd::Lagged),
+            scripted(vec![netmap_notify(), netmap_notify()], BusEnd::Closed),
+        ])
+        .await;
+        assert_eq!(
+            watched, 2,
+            "lag re-watches once, then the closed bus ends the loop"
+        );
+        assert_eq!(
+            triggers,
+            [SuggestionTrigger::NetMap; 3],
+            "netmaps after the overflow still recompute the suggestion"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_bus_ends_the_suggestion_loop() {
+        // Shutdown is not lag: no re-watch.
+        let (watched, triggers) =
+            drive_scripted(vec![scripted(vec![netmap_notify()], BusEnd::Closed)]).await;
+        assert_eq!((watched, triggers), (1, vec![SuggestionTrigger::NetMap]));
+
+        // A lag whose re-watch fails (the device went away meanwhile) ends it too.
+        let (watched, triggers) = drive_scripted(vec![scripted(vec![], BusEnd::Lagged)]).await;
+        assert_eq!((watched, triggers), (2, vec![]));
     }
 
     fn netmap_notify() -> tailscale::Notify {
@@ -7351,7 +7513,7 @@ mod tests {
         drop(tx);
 
         let mut triggers = Vec::new();
-        while let Some(trigger) =
+        while let Ok(trigger) =
             next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, || None).await
         {
             triggers.push(trigger);
@@ -7381,7 +7543,7 @@ mod tests {
         tx.send(netmap_notify()).unwrap();
         assert_eq!(
             next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, read_allowed).await,
-            Some(SuggestionTrigger::NetMap)
+            Ok(SuggestionTrigger::NetMap)
         );
 
         // The allow-list moved: recompute, and remember the new set.
@@ -7389,7 +7551,7 @@ mod tests {
         policy_tx.send(()).unwrap();
         assert_eq!(
             next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, read_allowed).await,
-            Some(SuggestionTrigger::AllowListChanged)
+            Ok(SuggestionTrigger::AllowListChanged)
         );
         assert_eq!(allowed, Some(allow(&["nodeid-b"])));
 
@@ -7398,7 +7560,7 @@ mod tests {
         policy_tx.send(()).unwrap();
         assert_eq!(
             next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, read_allowed).await,
-            Some(SuggestionTrigger::AllowListChanged)
+            Ok(SuggestionTrigger::AllowListChanged)
         );
 
         // A closed policy bus stops only the policy trigger; netmaps still count.
@@ -7406,13 +7568,13 @@ mod tests {
         tx.send(netmap_notify()).unwrap();
         assert_eq!(
             next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, read_allowed).await,
-            Some(SuggestionTrigger::NetMap)
+            Ok(SuggestionTrigger::NetMap)
         );
         assert!(policy_rx.is_none());
         drop(tx);
         assert_eq!(
             next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, read_allowed).await,
-            None
+            Err(BusEnd::Closed)
         );
     }
 
