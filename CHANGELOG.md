@@ -27,6 +27,39 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.69.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.68.9...v0.69.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **auth:** stop read-only callers listing profiles, the Taildrop inbox and DNS answers ([#721](https://github.com/GeiserX/tailscaled-rs/issues/721))
+* **serve:** `ServeConfig` has a new public field, `foreground`. Rust code that builds it with every field must add `foreground: Default::default()` or `..Default::default()`, and exhaustive patterns need `foreground` or `..`. The JSON field is optional.
+
+### Bug Fixes
+
+* **auth:** stop read-only callers listing profiles, the Taildrop inbox and DNS answers ([#721](https://github.com/GeiserX/tailscaled-rs/issues/721)) ([cadd141](https://github.com/GeiserX/tailscaled-rs/commit/cadd141eb36d9bac3f2a185ec47b5f045ccd3088))
+* **captive:** skip portal probes when no network is usable ([#704](https://github.com/GeiserX/tailscaled-rs/issues/704)) ([33c864d](https://github.com/GeiserX/tailscaled-rs/commit/33c864de885e4c500faf0d6da3bb4a02ccd9b9d1))
+* **cli:** accept Go status flags for hiding self and peers ([#699](https://github.com/GeiserX/tailscaled-rs/issues/699)) ([8c3a6fa](https://github.com/GeiserX/tailscaled-rs/commit/8c3a6faa6ca4dd2ed8a6412d14f4599a46e9307c))
+* **cli:** keep named get output scoped and reusable by set ([#714](https://github.com/GeiserX/tailscaled-rs/issues/714)) ([3363fe1](https://github.com/GeiserX/tailscaled-rs/commit/3363fe1c59fca185d8dfd5af95217127e7baecc5))
+* **cli:** let scripts capture an initial IPN status and exit ([a4db8c5](https://github.com/GeiserX/tailscaled-rs/commit/a4db8c5b44fe3d8af10206186041a9cf7e1154c7))
+* **cli:** match Go duration errors for Unicode and control bytes ([#702](https://github.com/GeiserX/tailscaled-rs/issues/702)) ([53160fb](https://github.com/GeiserX/tailscaled-rs/commit/53160fb8dcb2e7dd512b57056dd18aa27b78f580))
+* **cli:** prevent tnet wait and up from hanging past their timeout ([#716](https://github.com/GeiserX/tailscaled-rs/issues/716)) ([a51e303](https://github.com/GeiserX/tailscaled-rs/commit/a51e303f85017fbbd375873ebcd695b32254bb3e))
+* **cli:** stop netcheck after one report when --every is zero ([#713](https://github.com/GeiserX/tailscaled-rs/issues/713)) ([742f35c](https://github.com/GeiserX/tailscaled-rs/commit/742f35c4f8f38a51e25f1851d8c9d1de3a795d55))
+* **config:** accept the version field written by Go ([#700](https://github.com/GeiserX/tailscaled-rs/issues/700)) ([ee9b4cf](https://github.com/GeiserX/tailscaled-rs/commit/ee9b4cf9556e967d9febbe658fb6f50abd960def))
+* **config:** respect repeated Version keys during the body pass ([73be6af](https://github.com/GeiserX/tailscaled-rs/commit/73be6af8e92544456bab4cfeb3d68a2fbdb764b6))
+* **ipn:** keep exit-node suggestions updating after the engine bus drops a slow watcher ([f2af823](https://github.com/GeiserX/tailscaled-rs/commit/f2af82328859b38ff65b8a0463d4d83e072578d4))
+* **linkmon:** rebind when an address moves between interfaces ([#705](https://github.com/GeiserX/tailscaled-rs/issues/705)) ([87b5906](https://github.com/GeiserX/tailscaled-rs/commit/87b5906abaa4d38767d1be765c46d00edb49764e))
+* **linkmon:** retry a failed rebind while the path still differs ([ef94f40](https://github.com/GeiserX/tailscaled-rs/commit/ef94f407f9522f5075186377c2cea316682bd67e))
+* **localapi:** release idle watch permits when clients disconnect ([0d69980](https://github.com/GeiserX/tailscaled-rs/commit/0d6998096016074a5884e1a247b77869aea2f438))
+* **policy:** accept shared policy files containing GUI preferences ([#706](https://github.com/GeiserX/tailscaled-rs/issues/706)) ([10232d7](https://github.com/GeiserX/tailscaled-rs/commit/10232d730a9f0718ad91fe526c56fce1a3e4920f))
+* **prefs:** preserve saved settings when advertised lists are null ([#701](https://github.com/GeiserX/tailscaled-rs/issues/701)) ([3916661](https://github.com/GeiserX/tailscaled-rs/commit/3916661df015cc1430c4cc8191e52aca4e82b9a7))
+* **profiles:** choose the first listed profile for a shared nickname ([#708](https://github.com/GeiserX/tailscaled-rs/issues/708)) ([ea70298](https://github.com/GeiserX/tailscaled-rs/commit/ea702985102901843509e0ecf0ae162798b14c3f))
+* **serve:** prevent Funnel from choosing the wrong HTTPS backend ([#703](https://github.com/GeiserX/tailscaled-rs/issues/703)) ([a77bf95](https://github.com/GeiserX/tailscaled-rs/commit/a77bf956117765f97b770a819e523951d4ed8118))
+* **serve:** refuse stale serve writes and say when a foreground serve holds the port ([c783f58](https://github.com/GeiserX/tailscaled-rs/commit/c783f582c087bfb22dfe70c9e5636b83fd1f976e))
+* **serve:** remove foreground Serve and Funnel entries when their clients disconnect ([#720](https://github.com/GeiserX/tailscaled-rs/issues/720)) ([1af4e90](https://github.com/GeiserX/tailscaled-rs/commit/1af4e90d00869293f2fc5062a40ffcd3a5361b90))
+* **status:** read health warnings once with the device state ([c090eb8](https://github.com/GeiserX/tailscaled-rs/commit/c090eb8570584c756e38bdf8c25071ac0b41637f))
+* **status:** warn when peers advertise routes that --accept-routes=false ignores ([#718](https://github.com/GeiserX/tailscaled-rs/issues/718)) ([cbbb97f](https://github.com/GeiserX/tailscaled-rs/commit/cbbb97fb15bceec71c42acba4feed7b0963cca8a))
+
 ## [0.68.9](https://github.com/GeiserX/tailscaled-rs/compare/v0.68.8...v0.68.9) (2026-11-24)
 
 
