@@ -666,10 +666,11 @@ async fn headscale_readonly_diagnostics_on_running_node() {
 
 /// A netmap update that changes only this node reaches a bus watcher, as Go's `SelfChange` does.
 ///
-/// Go sends `Notify.SelfChange` on every netmap update (`ipn/ipnlocal/local.go:2063-2078`,
-/// v1.102.4), so a watcher learns when only this node moved: a rename, an address change, a key
-/// expiry extension. The engine ticks the bus on such a change since tailscale-rs #630 (engine ask
-/// #46), and the daemon's `stream_notify` attaches the current self node to every `net_map` frame.
+/// Go sends `Notify.SelfChange` on netmap updates with a valid self node
+/// (`ipn/ipnlocal/local.go:2201-2205`, v1.106.0). A watcher can learn about a rename, an address
+/// change or a key expiry extension even when no peer changed. The engine ticks the bus on such
+/// a change since tailscale-rs #630 (engine ask #46), and the daemon's `stream_notify` attaches
+/// the current self node to every `net_map` frame.
 ///
 /// The test renames the node on the control server through Headscale's REST API. A rename changes
 /// this node's MagicDNS name and nothing about any peer, so the frame that carries the new name can
@@ -680,8 +681,7 @@ async fn headscale_readonly_diagnostics_on_running_node() {
 #[tokio::test]
 #[ignore = "requires a running headscale (test-support/headscale) + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY/TAILNETD_HS_APIKEY; see docs/development.md"]
 async fn headscale_self_only_change_reaches_a_bus_watcher() {
-    use tailscaled_rs::localapi::Response;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let (hs_url, hs_authkey, hs_apikey) = match (
         std::env::var("TAILNETD_HS_URL"),
@@ -731,13 +731,15 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
         .await
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
-    // Wait for Running with a self address, as the join test does.
-    let mut self_ipv4 = None;
+    // Capture the assigned name and address from the same Running status.
+    let mut registration = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         let report = backend.lock().await.status().await;
-        if report.state == "Running" && report.self_ipv4.is_some() {
-            self_ipv4 = report.self_ipv4;
+        if report.state == "Running"
+            && let Some(node) = report.self_ipv4.zip(report.self_name)
+        {
+            registration = Some(node);
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -758,7 +760,8 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
     });
 
     let outcome = async {
-        let self_ipv4 = self_ipv4.ok_or("the node never reached Running with a self address")?;
+        let (self_ipv4, assigned) =
+            registration.ok_or("the node never reached Running with a self address and name")?;
         let mut stream = None;
         for _ in 0..200 {
             if let Ok(s) = tokio::net::UnixStream::connect(&socket).await {
@@ -773,34 +776,16 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
             .write_all(b"{\"cmd\":\"watch\",\"initial_netmap\":true}\n")
             .await
             .map_err(|e| format!("write watch request: {e}"))?;
-        let mut lines = tokio::io::BufReader::new(read_half).lines();
+        let mut watch = SelfWatcher::new(tokio::io::BufReader::new(read_half));
 
-        // The self name on the next frame, or None when nothing arrives within `wait`.
-        async fn next_self_name(
-            lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
-            wait: Duration,
-        ) -> Result<Option<Option<String>>, String> {
-            match tokio::time::timeout(wait, lines.next_line()).await {
-                Err(_) => Ok(None),
-                Ok(Err(e)) => Err(format!("read watch frame: {e}")),
-                Ok(Ok(None)) => Err("the watch stream closed".into()),
-                Ok(Ok(Some(line))) => match serde_json::from_str::<Response>(&line) {
-                    Ok(Response::Notify(view)) => Ok(Some(view.self_change.map(|s| s.name))),
-                    Ok(_) => Ok(Some(None)),
-                    Err(e) => Err(format!("watch frame is not a Response ({e}): {line}")),
-                },
-            }
-        }
-
-        // The initial netmap names the node as it registered. Drain until the stream is quiet.
-        let mut first_name = None;
-        while let Some(name) = next_self_name(&mut lines, Duration::from_secs(3)).await? {
-            first_name = first_name.or(name);
-        }
-        let first_name = first_name.ok_or("the initial netmap frame carried no self node")?;
-        if !first_name.starts_with(&hostname) {
+        // The initial netmap names the node as it registered. Bound the drain even on a busy stream.
+        let first_name = watch
+            .drain_initial_self_name(INITIAL_QUIET, INITIAL_DRAIN_BUDGET)
+            .await?
+            .ok_or("the initial netmap frame carried no self node")?;
+        if !matches_registration(&first_name, &hostname, &assigned) {
             return Err(format!(
-                "initial self name {first_name:?} is not {hostname:?}"
+                "unexpected initial self name {first_name:?} (requested {hostname:?}, assigned {assigned:?})"
             ));
         }
 
@@ -841,19 +826,13 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
         .map_err(|e| format!("rename task: {e}"))??;
 
         // The rename alone must reach the watcher, as a frame whose self node has the new name.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match next_self_name(&mut lines, left).await? {
-                None => {
-                    return Err(format!(
-                        "no frame named the node {new_name:?} within 20s of the rename: a \
-                         self-only netmap change did not reach the bus watcher"
-                    ));
-                }
-                Some(Some(name)) if name.starts_with(&new_name) => return Ok(()),
-                Some(_) => {}
-            }
+        if watch.wait_for_self_name(&new_name, RENAME_WAIT).await? {
+            Ok(())
+        } else {
+            Err(format!(
+                "no frame named the node {new_name:?} within {RENAME_WAIT:?} of the rename: a \
+                 self-only netmap change did not reach the bus watcher"
+            ))
         }
     }
     .await;
@@ -870,5 +849,441 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
 
     if let Err(why) = outcome {
         panic!("{why}");
+    }
+}
+
+// ---- The self-only change watcher, shared by the live test and offline tests ----
+
+const INITIAL_QUIET: Duration = Duration::from_secs(3);
+const INITIAL_DRAIN_BUDGET: Duration = Duration::from_secs(30);
+const RENAME_WAIT: Duration = Duration::from_secs(20);
+
+/// A MagicDNS name (with or without its root dot) or a bare hostname.
+fn first_label(name: &str) -> &str {
+    name.split('.').next().unwrap_or_default()
+}
+
+fn names_node(name: &str, expected: &str) -> bool {
+    !expected.is_empty() && first_label(name).eq_ignore_ascii_case(expected)
+}
+
+/// A taken hostname can acquire a suffix. Require the exact label reported for this node
+/// by the Running status we already fetched. A dash and some text alone prove nothing.
+fn matches_registration(name: &str, requested: &str, assigned: &str) -> bool {
+    let label = first_label(assigned);
+    names_node(name, label)
+        && (label.eq_ignore_ascii_case(requested)
+            || label.rsplit_once('-').is_some_and(|(base, suffix)| {
+                base.eq_ignore_ascii_case(requested)
+                    && !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            }))
+}
+
+struct SelfWatcher<R, Now = fn() -> tokio::time::Instant> {
+    lines: tokio::io::Lines<R>,
+    now: Now,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> SelfWatcher<R> {
+    fn new(reader: R) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        Self {
+            lines: reader.lines(),
+            now: tokio::time::Instant::now,
+        }
+    }
+}
+
+impl<R, Now> SelfWatcher<R, Now>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    Now: Fn() -> tokio::time::Instant,
+{
+    /// No frame by the deadline gives None. A frame without a name gives Some(None).
+    /// Go sets SelfChange only for a valid self node (ipn/ipnlocal/local.go:2201-2205).
+    async fn next_self_name(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Option<String>>, String> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tailscaled_rs::localapi::Response;
+
+        // Tokio polls the read before its timer, including when both wake together.
+        // Check on every poll and discard a line if the read itself crossed the deadline.
+        let read = std::future::poll_fn(|cx| {
+            if (self.now)() >= deadline {
+                return Poll::Ready(None);
+            }
+            Pin::new(&mut self.lines).poll_next_line(cx).map(Some)
+        });
+        let Ok(Some(result)) = tokio::time::timeout_at(deadline, read).await else {
+            return Ok(None);
+        };
+        if (self.now)() >= deadline {
+            return Ok(None);
+        }
+        // A lagging watcher can receive a terminal frame followed by EOF
+        // (Go ipn/ipnlocal/local.go:4409-4460). Closure is an error even during the drain.
+        let line = result
+            .map_err(|e| format!("read watch frame: {e}"))?
+            .ok_or("the watch stream closed")?;
+        match serde_json::from_str::<Response>(&line) {
+            Ok(Response::Notify(view)) => Ok(Some(
+                view.self_change
+                    .map(|s| s.name)
+                    .filter(|name| !name.is_empty()),
+            )),
+            Ok(_) => Ok(Some(None)),
+            Err(e) => Err(format!("watch frame is not a Response ({e}): {line}")),
+        }
+    }
+
+    /// A busy tailnet may never go quiet. Only the quiet deadline resets on each frame.
+    async fn drain_initial_self_name(
+        &mut self,
+        quiet: Duration,
+        budget: Duration,
+    ) -> Result<Option<String>, String> {
+        let deadline = (self.now)() + budget;
+        let mut first_name = None;
+        while let Some(name) = self
+            .next_self_name(deadline.min((self.now)() + quiet))
+            .await?
+        {
+            first_name = first_name.or(name);
+        }
+        Ok(first_name)
+    }
+
+    async fn wait_for_self_name(
+        &mut self,
+        expected: &str,
+        within: Duration,
+    ) -> Result<bool, String> {
+        let deadline = (self.now)() + within;
+        while let Some(name) = self.next_self_name(deadline).await? {
+            if name.is_some_and(|name| names_node(&name, expected)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Offline tests of the same watcher used by the live test.
+mod watcher {
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
+    use tokio::time::Instant;
+
+    use super::{SelfWatcher, matches_registration, names_node};
+
+    fn self_frame(name: &str) -> String {
+        format!(
+            "{{\"kind\":\"notify\",\"net_map\":[],\"self_change\":{{\"stable_id\":\"nSELF\",\
+             \"name\":\"{name}\",\"ipv4\":\"100.64.0.1\",\"ipv6\":\"fd7a:115c:a1e0::1\"}}}}\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_genuine_rename_is_found_among_other_frames() {
+        let stream = [
+            self_frame("tsd-self-7.test.example.com"),
+            "{\"kind\":\"ip\",\"ipv4\":\"100.64.0.1\"}\n".to_string(),
+            "{\"kind\":\"notify\",\"version\":\"1\"}\n".to_string(),
+            self_frame("tsd-renamed-7.test.example.com"),
+        ]
+        .concat();
+        let found = SelfWatcher::new(stream.as_bytes())
+            .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+            .await;
+        assert_eq!(found, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_prefix_colliding_name_is_not_the_rename() {
+        let stream = self_frame("tsd-renamed-77.test.example.com");
+        let found = SelfWatcher::new(stream.as_bytes())
+            .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+            .await;
+        assert_eq!(found, Err("the watch stream closed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_expired_wait_leaves_the_ready_frame_unread() {
+        let stream = self_frame("tsd-renamed-7.test.example.com");
+        let mut watch = SelfWatcher::new(stream.as_bytes());
+        assert_eq!(
+            watch
+                .wait_for_self_name("tsd-renamed-7", Duration::ZERO)
+                .await,
+            Ok(false)
+        );
+        assert_eq!(
+            watch
+                .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+                .await,
+            Ok(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_pending_read_leaves_the_frame_unread() {
+        let (reader, mut writer) = tokio::io::duplex(1024);
+        let now = Cell::new(Instant::now());
+        let mut watch = SelfWatcher {
+            lines: BufReader::new(reader).lines(),
+            now: || now.get(),
+        };
+        {
+            let mut wait =
+                std::pin::pin!(watch.wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT));
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            now.set(now.get() + super::RENAME_WAIT);
+            writer
+                .write_all(self_frame("tsd-renamed-7").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(false))
+            );
+        }
+        drop(writer);
+        assert_eq!(
+            watch
+                .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+                .await,
+            Ok(true)
+        );
+    }
+
+    /// Return one ready frame per read and advance the watcher's clock by one second.
+    /// A finite input turns a missed deadline into an EOF failure instead of a hang.
+    struct ReadyFrames<'a> {
+        now: &'a Cell<Instant>,
+        frame: String,
+        remaining: usize,
+    }
+
+    impl AsyncRead for ReadyFrames<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                self.now.set(self.now.get() + Duration::from_secs(1));
+                buf.put_slice(self.frame.as_bytes());
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn noisy_watch<'a>(
+        now: &'a Cell<Instant>,
+        name: &str,
+    ) -> SelfWatcher<BufReader<ReadyFrames<'a>>, impl Fn() -> Instant + 'a> {
+        let reader = ReadyFrames {
+            now,
+            frame: self_frame(name),
+            remaining: 100,
+        };
+        SelfWatcher {
+            lines: BufReader::new(reader).lines(),
+            now: || now.get(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_continuously_ready_stream_stops_at_the_deadline() {
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let found = noisy_watch(&now, "tsd-self-7")
+            .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+            .await;
+        assert_eq!(found, Ok(false));
+        assert_eq!(now.get(), start + super::RENAME_WAIT);
+    }
+
+    #[tokio::test]
+    async fn a_matching_read_that_crosses_the_deadline_does_not_count() {
+        let now = Cell::new(Instant::now());
+        let found = noisy_watch(&now, "tsd-renamed-7")
+            .wait_for_self_name("tsd-renamed-7", Duration::from_millis(500))
+            .await;
+        assert_eq!(found, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn the_initial_drain_is_bounded_on_a_noisy_stream() {
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let first = noisy_watch(&now, "tsd-self-7")
+            .drain_initial_self_name(super::INITIAL_QUIET, super::INITIAL_DRAIN_BUDGET)
+            .await;
+        assert_eq!(first, Ok(Some("tsd-self-7".to_string())));
+        assert_eq!(now.get(), start + super::INITIAL_DRAIN_BUDGET);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_frame_is_an_error() {
+        let found = SelfWatcher::new("not json\n".as_bytes())
+            .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+            .await;
+        assert!(
+            found
+                .as_ref()
+                .is_err_and(|e| e.starts_with("watch frame is not a Response")),
+            "{found:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_early_closure_is_an_error() {
+        let found = SelfWatcher::new("".as_bytes())
+            .wait_for_self_name("tsd-renamed-7", super::RENAME_WAIT)
+            .await;
+        assert_eq!(found, Err("the watch stream closed".to_string()));
+    }
+
+    async fn drain_open(stream: &str) -> Result<Option<String>, String> {
+        let (reader, mut writer) = tokio::io::duplex(stream.len());
+        writer.write_all(stream.as_bytes()).await.unwrap();
+        let now = Cell::new(Instant::now());
+        let mut watch = SelfWatcher {
+            lines: BufReader::new(reader).lines(),
+            now: || now.get(),
+        };
+        // Drain all buffered frames, then reach the quiet deadline with the writer still open.
+        let mut drain = std::pin::pin!(
+            watch.drain_initial_self_name(super::INITIAL_QUIET, super::INITIAL_DRAIN_BUDGET,)
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        now.set(now.get() + super::INITIAL_QUIET);
+        let Poll::Ready(result) = drain.as_mut().poll(&mut cx) else {
+            panic!("drain did not stop after the quiet interval");
+        };
+        result
+    }
+
+    #[tokio::test]
+    async fn the_initial_drain_keeps_the_first_self_name() {
+        let stream = [
+            "{\"kind\":\"notify\",\"version\":\"1\"}\n".to_string(),
+            self_frame("tsd-self-7.test.example.com"),
+            self_frame("tsd-self-7-other.test.example.com"),
+        ]
+        .concat();
+        assert_eq!(
+            drain_open(&stream).await,
+            Ok(Some("tsd-self-7.test.example.com".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_initial_drain_reports_a_missing_self_node() {
+        let stream = [
+            "{\"kind\":\"notify\",\"version\":\"1\"}\n",
+            "{\"kind\":\"notify\",\"net_map\":[],\"self_change\":{\"stable_id\":\"nSELF\"}}\n",
+        ]
+        .concat();
+        assert_eq!(drain_open(&stream).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn the_initial_drain_reports_a_malformed_frame_and_an_early_closure() {
+        let malformed = SelfWatcher::new("{\"kind\":\n".as_bytes())
+            .drain_initial_self_name(super::INITIAL_QUIET, super::INITIAL_DRAIN_BUDGET)
+            .await;
+        assert!(
+            malformed
+                .as_ref()
+                .is_err_and(|e| e.starts_with("watch frame is not a Response")),
+            "{malformed:?}"
+        );
+        let closed = SelfWatcher::new(self_frame("tsd-self-7").as_bytes())
+            .drain_initial_self_name(super::INITIAL_QUIET, super::INITIAL_DRAIN_BUDGET)
+            .await;
+        assert_eq!(closed, Err("the watch stream closed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_frame_helper_reports_quiet_frames_and_names() {
+        let (reader, mut writer) = tokio::io::duplex(1024);
+        let mut watch = SelfWatcher::new(BufReader::new(reader));
+        assert_eq!(
+            watch
+                .next_self_name(Instant::now() + Duration::from_millis(50))
+                .await,
+            Ok(None)
+        );
+        writer
+            .write_all(self_frame("tsd-self-7").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            watch
+                .next_self_name(Instant::now() + super::INITIAL_QUIET)
+                .await,
+            Ok(Some(Some("tsd-self-7".to_string())))
+        );
+    }
+
+    #[test]
+    fn a_self_name_matches_on_its_whole_first_label() {
+        assert!(names_node("tsd-self-7.test.example.com", "tsd-self-7"));
+        assert!(names_node("TSD-Self-7.test.example.com.", "tsd-self-7"));
+        assert!(names_node("tsd-self-7", "tsd-self-7"));
+        assert!(!names_node("tsd-self-77", "tsd-self-7"));
+        assert!(!names_node("tsd-self-7x.test.example.com", "tsd-self-7"));
+        assert!(!names_node("other.tsd-self-7.example.com", "tsd-self-7"));
+        assert!(!names_node("tsd-renamed-7-other", "tsd-renamed-7"));
+        assert!(!names_node("", "tsd-self-7"));
+    }
+
+    #[test]
+    fn registration_requires_the_assigned_label() {
+        let requested = "tsd-self-7";
+        let assigned = "tsd-self-7-ab12cd34.test.example.com.";
+        assert!(matches_registration(requested, requested, requested));
+        assert!(matches_registration(
+            "TSD-self-7-ab12cd34",
+            requested,
+            assigned
+        ));
+        assert!(!matches_registration(
+            "tsd-self-7-other.test.example.com",
+            requested,
+            requested
+        ));
+        assert!(!matches_registration(
+            "tsd-self-7-other",
+            requested,
+            assigned
+        ));
+        assert!(!matches_registration(requested, requested, assigned));
+        assert!(!matches_registration(
+            "tsd-self-77",
+            requested,
+            "tsd-self-77"
+        ));
+        assert!(!matches_registration(
+            "tsd-self-7-",
+            requested,
+            "tsd-self-7-"
+        ));
     }
 }
