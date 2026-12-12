@@ -77,18 +77,11 @@ pub enum ShutdownRefusal {
 }
 
 impl ShutdownRefusal {
-    /// The message the refused caller receives — **byte-for-byte what Go's `http.Error` writes** as
-    /// the 403 body, and nothing else.
-    ///
-    /// Go's bodies are the bare phrases, so these are the bare phrases. A remediation clause after a
-    /// colon would still leave Go's words as a prefix, but a consumer comparing the whole body
-    /// against upstream's would stop matching, and this fork has no reason to speak a dialect of
-    /// upstream's error text. The "and here is what to do about it" half is not lost: it goes to the
-    /// daemon's log next to the refusal ([`Self::hint`]), where the operator who can act on it is
-    /// looking anyway, rather than down a socket to a caller that was just told no.
+    /// Return Go's 403 text without the HTTP trailing newline. Log the operator remedy
+    /// separately with [`Self::hint`].
     pub fn message(self) -> &'static str {
         match self {
-            Self::AccessDenied => "shutdown access denied",
+            Self::AccessDenied => auth::denied_message(&Request::Shutdown),
             Self::DeniedByPolicy => "shutdown access denied by policy",
         }
     }
@@ -488,11 +481,12 @@ async fn handle_conn(
                         )
                         .is_err()
                         {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission");
+                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission (requires root or the same user that owns the daemon)");
                             write_response(
                                 &mut write_half,
                                 &Response::Error {
-                                    message: "permission denied: nc requires root or the same user that owns the daemon".into(),
+                                    message: auth::denied_message(&Request::Nc { host, port })
+                                        .into(),
                                 },
                             )
                             .await?;
@@ -527,11 +521,11 @@ async fn handle_conn(
                     // here before anything is sent, exactly like `nc`.
                     Ok(req @ Request::DebugPortmap { .. }) => {
                         if auth::authorize(&req, access).is_err() {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug portmap: caller lacks write permission");
+                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug portmap: caller lacks write permission (requires root or the same user that owns the daemon)");
                             write_response(
                                 &mut write_half,
                                 &Response::Error {
-                                    message: "permission denied: debug portmap requires root or the same user that owns the daemon".into(),
+                                    message: auth::denied_message(&req).into(),
                                 },
                             )
                             .await?;
@@ -1797,16 +1791,16 @@ async fn dispatch(
     peer_uid: Option<u32>,
     backend: &Arc<Mutex<Backend>>,
 ) -> Response {
-    // Authorization gate: writes (`up`/`down`) require root or the daemon's owner. Reads (`status`)
-    // are never gated. Checked before taking the backend lock so a denied caller never touches
-    // lifecycle state.
+    // Authorization gate: writes require root or the daemon's owner. Reads (`status`) are never
+    // gated. Checked before taking the backend lock so a denied caller never touches lifecycle
+    // state. The caller gets Go's per-endpoint 403 text; the remedy goes to the log.
     if auth::authorize(&req, access).is_err() {
         tracing::warn!(
             peer_uid = ?peer_uid,
-            "denied LocalAPI write: caller lacks write permission"
+            "denied LocalAPI write: caller lacks write permission (requires root or the same user that owns the daemon)"
         );
         return Response::Error {
-            message: "permission denied: writing (up/down) requires root or the same user that owns the daemon".into(),
+            message: auth::denied_message(&req).into(),
         };
     }
 
@@ -2872,6 +2866,59 @@ mod tests {
         assert_eq!(second.suggested_exit_node.as_deref(), Some("nodeid-second"));
         assert_eq!(second.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(second.session_id, None, "no later frame repeats the id");
+    }
+
+    // Exercise dispatch and all three inline write checks on the same read-only connection.
+    // No stream permits are available, so nc and debug portmap must check access first.
+    #[tokio::test]
+    async fn read_only_peer_receives_endpoint_refusals_over_the_socket() {
+        let (backend, dir) = down_backend("refusals").await;
+        let (client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_conn(
+            server,
+            Access::ReadOnly,
+            None,
+            backend,
+            Arc::new(Semaphore::new(0)),
+            Arc::new(Notify::new()),
+        ));
+        let mut peer = BufReader::new(client);
+        for (request, expected) in [
+            (r#"{"cmd":"profile_list"}"#, "profiles access denied"),
+            (r#"{"cmd":"file_list"}"#, "file access denied"),
+            (
+                r#"{"cmd":"dns_query","name":"example.com.","qtype":1}"#,
+                "dns-query access denied",
+            ),
+            (
+                r#"{"cmd":"nc","host":"peer","port":22}"#,
+                "dial access denied",
+            ),
+            (
+                r#"{"cmd":"debug_portmap","duration_ms":250}"#,
+                "debug access denied",
+            ),
+            (r#"{"cmd":"shutdown"}"#, "shutdown access denied"),
+            (r#"{"cmd":"down"}"#, "prefs write access denied"),
+        ] {
+            peer.get_mut()
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), peer.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                line,
+                format!("{{\"kind\":\"error\",\"message\":\"{expected}\"}}\n"),
+                "{request}"
+            );
+        }
+        drop(peer);
+        task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

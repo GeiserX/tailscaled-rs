@@ -480,33 +480,10 @@ async fn reload_config_speaks_gos_exact_lines_and_exit_codes_over_the_wire() {
     harness.shutdown_and_verify().await;
 }
 
-/// 2b. auth gate is wired into dispatch (write/read split). Two layers:
-///
-/// - **Allow-side, over the REAL socket as the owning peer:** the harness's daemon is started with
-///   `AuthPolicy::from_current_process()` (the only policy `server::serve` builds), and the test
-///   process is therefore the owner → `ReadWrite`. So a WRITE command (`down`) must NOT be
-///   permission-denied, and a READ command (`status`) must succeed — proving dispatch routes both
-///   verb classes through the gate without rejecting the authorized owner. (Existing tests assert
-///   `down`/`status` shapes; here we additionally assert the WRITE is specifically not the
-///   permission-denied error, pinning the allow branch of the gate at the socket boundary.)
-///
-/// - **Deny-side, through the EXACT gate `dispatch` calls:** `dispatch` (src/server.rs) gates every
-///   request with `auth::authorize(&req, access)` BEFORE taking the backend lock, mapping
-///   `Err(Denied)` to a fixed `permission denied …` `Response::Error`. We drive that same public
-///   predicate on the real `Request::Down` (write) and `Request::Status` (read) values for a
-///   `ReadOnly` caller: the write is denied, the read is allowed — and we reconstruct the exact
-///   `Response::Error` the deny arm emits and assert its on-the-wire bytes, so a regression that
-///   deletes/inverts the gate, or changes the denial message, fails here.
-///
-/// LIMITATION (honest scope): a ReadOnly peer cannot be produced over the real socket from this test
-/// alone. `server::serve` hardcodes `AuthPolicy::from_current_process()` (owner = this test process),
-/// and a Unix-socket peer's uid is the connecting process's uid — which we cannot drop to a
-/// non-owner without root. Wiring a non-owner peer through the live socket would require a
-/// test-only policy-injection parameter on `server::serve` (e.g. a `serve_with_policy`), which lives
-/// in src/server.rs — outside this change's allowed file set. So the socket layer proves the
-/// owner/allow path end-to-end, and the deny path is proven against the byte-for-byte gate the
-/// dispatcher invokes (`auth::authorize` + the dispatch error string). Together they pin that the
-/// gate exists, splits read vs write correctly, and is the one `dispatch` runs.
+/// 2b. The owner may read and write over the real listener. Check the same requests
+/// against the read-only policy here. The server test
+/// `read_only_peer_receives_endpoint_refusals_over_the_socket` exercises the actual
+/// read-only responses by passing that access level to `handle_conn` on a socket pair.
 #[tokio::test]
 async fn auth_gate_denies_write_allows_read() {
     use tailscaled_rs::auth::{Access, authorize};
@@ -519,7 +496,7 @@ async fn auth_gate_denies_write_allows_read() {
     let down_resp = harness.round_trip(r#"{"cmd":"down"}"#).await;
     if let Response::Error { ref message } = down_resp {
         assert!(
-            !message.contains("permission denied"),
+            message != tailscaled_rs::auth::denied_message(&Request::Down { reason: None }),
             "owner peer must NOT be denied a write over the socket, got: {message}"
         );
     }
@@ -551,19 +528,6 @@ async fn auth_gate_denies_write_allows_read() {
         authorize(&read_req, Access::ReadOnly),
         Ok(()),
         "a ReadOnly peer MUST still be allowed a read command (`status`)"
-    );
-
-    // The deny arm in `dispatch` maps `Err(Denied)` to this exact `Response::Error`. Reconstruct it
-    // and pin its wire bytes, so a change to the denial contract (the message a denied CLI sees) is
-    // caught at the integration boundary, not just in the unit gate.
-    let denied_wire = serde_json::to_string(&Response::Error {
-        message: "permission denied: writing (up/down) requires root or the same user that owns the daemon".into(),
-    })
-    .expect("serialize denied Response");
-    assert_eq!(
-        denied_wire,
-        r#"{"kind":"error","message":"permission denied: writing (up/down) requires root or the same user that owns the daemon"}"#,
-        "the permission-denied wire contract a denied CLI receives drifted"
     );
 }
 
