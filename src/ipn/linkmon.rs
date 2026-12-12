@@ -6,20 +6,13 @@
 //!
 //! Go subscribes to OS link events (`RTMGRP_LINK` on Linux, `PF_ROUTE` on macOS). We deliberately
 //! use a **periodic interface-address poll** instead: it is portable across Linux/macOS with no
-//! platform-specific socket code, and a network change that matters to magicsock (a different set of
-//! usable local addresses) is exactly what an address snapshot captures. The cost is up to one
-//! [`POLL_INTERVAL`] of latency before a rebind — fine for the "laptop changed networks" case, where
-//! the connection was already disrupted and a few seconds to re-home is acceptable.
+//! platform-specific socket code. This adds up to one [`POLL_INTERVAL`] of latency and cannot
+//! detect changes to the default route or clock jumps on wake with unchanged addresses.
 //!
-//! ## What is (and isn't) the signal
-//!
-//! The signal is the set of the host's **non-loopback, non-link-local** interface IPs (a
-//! [`LinkSnapshot`]). When that set changes between polls — a new Wi-Fi IP appears, the old one goes
-//! away, an interface drops — [`LinkSnapshot::changed`] is true and the daemon calls
-//! [`Device::rebind`](tailscale::Device::rebind). Loopback and IPv6 link-local (`fe80::/10`) are
-//! filtered out: they are present on every interface state and would add noise without signalling a
-//! real path change. The pure [`changed`](LinkSnapshot::changed) decision is unit-tested; the live
-//! rebind it drives is exercised by the gated e2e.
+//! The monitor compares filtered IP prefixes per interface. Moving the same IP from Ethernet to
+//! Wi-Fi or changing its subnet mask changes the path even when the host's IP list stays the same.
+//! When [`LinkSnapshot::changed`] reports a difference, the daemon calls
+//! [`Device::rebind`](tailscale::Device::rebind).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -30,28 +23,30 @@ use std::time::Duration;
 /// the cost of an `if-addrs` enumeration (cheap, but not free to do in a tight loop).
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// A canonical snapshot of the host's usable local interface addresses — the signal the monitor
-/// diffs to decide whether the network path changed. A [`BTreeSet`] so equality/comparison is
-/// order-independent and cheap, and so the snapshot is deterministic regardless of enumeration order.
+/// Go v1.106.0 `net/netmon/netmon.go:281-355,691-708` compares prefixes by interface name,
+/// independent of enumeration order. Keep the host bits, prefix length and duplicate entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct LinkSnapshot {
-    addrs: BTreeSet<IpAddr>,
+    prefixes: Vec<(String, IpAddr, u8)>,
 }
 
 impl LinkSnapshot {
-    /// Build a snapshot from an iterator of interface IPs, applying the same noise filter the live
-    /// [`snapshot`] uses: drop loopback and IPv6 link-local (`fe80::/10`) addresses, which are
-    /// present in every interface state and do not signal a real path change. Pure → unit-testable
-    /// without touching the OS.
-    pub(super) fn from_addrs(addrs: impl IntoIterator<Item = IpAddr>) -> Self {
-        let addrs = addrs.into_iter().filter(is_path_relevant).collect();
-        Self { addrs }
+    fn from_interfaces(addrs: impl IntoIterator<Item = InterfaceAddr>) -> Self {
+        let mut prefixes: Vec<_> = addrs
+            .into_iter()
+            .filter(|a| is_path_relevant(&a.ip))
+            .map(|a| (a.name, a.ip, a.prefix_len))
+            .collect();
+        prefixes.sort_unstable();
+        Self { prefixes }
     }
 
-    /// Whether the network path changed since `self` — i.e. the usable-address set differs. The
-    /// monitor rebinds exactly when this is true. Pure.
+    fn ips(&self) -> impl Iterator<Item = &IpAddr> {
+        self.prefixes.iter().map(|(_, ip, _)| ip)
+    }
+
     pub(super) fn changed(&self, other: &LinkSnapshot) -> bool {
-        self.addrs != other.addrs
+        self != other
     }
 }
 
@@ -92,13 +87,13 @@ fn is_tailnet_v6(v6: &std::net::Ipv6Addr) -> bool {
     v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c && v6.segments()[2] == 0xa1e0
 }
 
-/// Snapshot the host's current interface addresses (the live [`LinkSnapshot::from_addrs`] source).
+/// Snapshot the host's current interface prefixes.
 /// On a failure to enumerate interfaces, returns an empty snapshot + logs — an enumeration error
 /// must not crash the monitor; the next poll retries, and an empty-vs-nonempty transition simply
 /// reads as a change (a conservative rebind, not a missed one).
 pub(super) fn snapshot() -> LinkSnapshot {
-    match if_addrs::get_if_addrs() {
-        Ok(ifaces) => LinkSnapshot::from_addrs(ifaces.into_iter().map(|i| i.ip())),
+    match live_interface_addrs() {
+        Ok(addrs) => LinkSnapshot::from_interfaces(addrs),
         Err(e) => {
             tracing::warn!(error = %e, "linkmon: failed to enumerate interfaces; treating as empty snapshot");
             LinkSnapshot::default()
@@ -271,9 +266,8 @@ pub(super) fn interface_ips() -> std::io::Result<Vec<(String, IpAddr)>> {
 // `net/netmon.State` as indented JSON and — with `--monitor` — re-dumps it on every link change.
 // `netmon.State` is the *whole* interface picture, not the filtered path signal the monitor diffs,
 // so the two are rendered together here: `InterfaceIPs`/`Interface` are every address the host has,
-// while `PathRelevantIPs` is the subset [`is_path_relevant`] keeps — i.e. exactly what a rebind
-// decision is made on. Seeing both at once is the point of the dump: "the address is there but it
-// was filtered out" and "the address is not there at all" are different faults.
+// while `PathRelevantIPs` lists the distinct IPs retained by [`is_path_relevant`]. Match those
+// IPs to `InterfaceIPs` to see the interface names and prefix lengths the monitor compares.
 // ---------------------------------------------------------------------------------------------
 
 /// One interface address as [`NetworkState::from_interfaces`] and [`any_interface_up_from`] consume
@@ -300,9 +294,7 @@ pub(crate) struct InterfaceAddr {
 }
 
 /// Enumerate the host's interface addresses in the shape this module's pure functions take — one
-/// `if_addrs` call, converted once. Both live readers go through it ([`any_interface_up`] and
-/// [`NetworkState::current`]), so the health decision and the `debug --ifconfig` dump can never be
-/// looking at different projections of the same OS facts.
+/// `if_addrs` call, converted once for the monitor, health checks and debug dump.
 fn live_interface_addrs() -> std::io::Result<Vec<InterfaceAddr>> {
     Ok(if_addrs::get_if_addrs()?
         .into_iter()
@@ -348,9 +340,8 @@ pub(crate) struct InterfaceInfo {
 /// `HTTPProxy` and `PAC` (system proxy configuration). This daemon probes none of those, and a
 /// present-but-empty `HTTPProxy` would read as "no proxy is configured" — a claim it cannot make.
 ///
-/// `PathRelevantIPs` is the one key with no Go counterpart: the filtered address set the link
-/// monitor actually diffs ([`LinkSnapshot`]), included because `--monitor`'s whole job is to explain
-/// why a link change did or did not fire.
+/// `PathRelevantIPs` is the one key with no Go counterpart. It lists the filtered IPs in
+/// [`LinkSnapshot`]. Their interface names and prefix lengths appear in `InterfaceIPs`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct NetworkState {
     /// Every address of every interface, `"ip/prefixlen"`, keyed by interface name (Go's
@@ -367,18 +358,17 @@ pub(crate) struct NetworkState {
     /// Whether the host has a usable IPv6 path (filtered set, as `HaveV4`).
     #[serde(rename = "HaveV6")]
     have_v6: bool,
-    /// The path signal the monitor diffs. Not a Go field — see the type docs.
+    /// The path signal, serialized as a flat list of IPs for compatibility.
     #[serde(rename = "PathRelevantIPs", serialize_with = "serialize_snapshot")]
     path: LinkSnapshot,
 }
 
-/// Serialize a [`LinkSnapshot`] as a plain array of its addresses (it is a newtype over a
-/// [`BTreeSet`], so the order is deterministic and a dump diffs cleanly against the previous one).
+/// Keep the debug JSON sorted and deduplicated even when two interfaces share an IP.
 fn serialize_snapshot<S: serde::Serializer>(
     snapshot: &LinkSnapshot,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(&snapshot.addrs)
+    serializer.collect_seq(snapshot.ips().collect::<BTreeSet<_>>())
 }
 
 impl NetworkState {
@@ -401,19 +391,18 @@ impl NetworkState {
 
         let mut interface_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
-        let mut all: Vec<IpAddr> = Vec::new();
+        let addrs: Vec<_> = addrs.into_iter().collect();
 
-        for addr in addrs {
+        for addr in &addrs {
             interface_ips
                 .entry(addr.name.clone())
                 .or_default()
                 .push(format!("{}/{}", addr.ip, addr.prefix_len));
-            let entry = acc.entry(addr.name).or_default();
+            let entry = acc.entry(addr.name.clone()).or_default();
             entry.index = entry.index.or(addr.index);
             entry.up |= addr.oper_up;
             entry.loopback |= addr.ip.is_loopback();
             entry.point_to_point |= addr.point_to_point;
-            all.push(addr.ip);
         }
 
         let interfaces = acc
@@ -441,12 +430,14 @@ impl NetworkState {
             .collect();
 
         // The SAME filter the rebind decision uses — the dump must not disagree with the monitor.
-        let path = LinkSnapshot::from_addrs(all);
+        let path = LinkSnapshot::from_interfaces(addrs);
+        let have_v4 = path.ips().any(IpAddr::is_ipv4);
+        let have_v6 = path.ips().any(IpAddr::is_ipv6);
         Self {
             interface_ips,
             interfaces,
-            have_v4: path.addrs.iter().any(IpAddr::is_ipv4),
-            have_v6: path.addrs.iter().any(IpAddr::is_ipv6),
+            have_v4,
+            have_v6,
             path,
         }
     }
@@ -512,6 +503,12 @@ mod tests {
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    impl LinkSnapshot {
+        fn from_addrs(addrs: impl IntoIterator<Item = IpAddr>) -> Self {
+            Self::from_interfaces(addrs.into_iter().map(|ip| up_on("eth0", ip)))
+        }
     }
 
     #[test]
@@ -875,6 +872,41 @@ mod tests {
             serde_json::json!(["192.0.2.8/32", "198.51.100.8/32"]),
             "both addresses are listed, in the order the OS reported them"
         );
+    }
+
+    #[test]
+    fn moving_the_same_ip_between_interfaces_changes_the_path() {
+        let ip = v4(192, 0, 2, 5);
+        let wired = NetworkState::from_interfaces([iface("eth0", ip, 24)]);
+        let wifi = NetworkState::from_interfaces([iface("wlan0", ip, 24)]);
+        assert!(wired.path_changed(&wifi));
+
+        // During handoff both interfaces can have the address at once.
+        let both = NetworkState::from_interfaces([iface("eth0", ip, 24), iface("wlan0", ip, 24)]);
+        assert!(wired.path_changed(&both));
+        assert!(both.path_changed(&wifi));
+        let dump: serde_json::Value = serde_json::from_str(&both.to_json()).unwrap();
+        assert_eq!(dump["PathRelevantIPs"], serde_json::json!(["192.0.2.5"]));
+    }
+
+    #[test]
+    fn prefix_length_matters_but_enumeration_order_does_not() {
+        let ip = v4(192, 0, 2, 5);
+        let other = iface("eth0", v4(198, 51, 100, 7), 24);
+        let base = NetworkState::from_interfaces([iface("eth0", ip, 24), other.clone()]);
+        let reordered = NetworkState::from_interfaces([other.clone(), iface("eth0", ip, 24)]);
+        let resized = NetworkState::from_interfaces([other, iface("eth0", ip, 25)]);
+        assert!(!base.path_changed(&reordered));
+        assert!(base.path_changed(&resized));
+    }
+
+    #[test]
+    fn duplicate_prefix_counts_as_a_change() {
+        // Go v1.106.0 net/netmon/netmon.go:692-695 checks the lengths before sorting.
+        let ip = v4(192, 0, 2, 5);
+        let single = LinkSnapshot::from_addrs([ip]);
+        let repeated = LinkSnapshot::from_addrs([ip, ip]);
+        assert!(single.changed(&repeated));
     }
 
     #[test]
