@@ -11436,6 +11436,7 @@ struct StatusFilter {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "peers",
         conflicts_with = "hide_peers"
     )]
     peers: Option<bool>,
@@ -11450,6 +11451,7 @@ struct StatusFilter {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "show_self",
         conflicts_with = "hide_self"
     )]
     show_self: Option<bool>,
@@ -21848,6 +21850,18 @@ mod tests {
     }
 
     #[test]
+    fn status_visibility_flags_use_the_last_value() {
+        assert_eq!(
+            status_output(&["--peers", "--peers=false"]),
+            status_output(&["--peers=false"])
+        );
+        assert_eq!(
+            status_output(&["--self=false", "--self"]),
+            status_output(&[])
+        );
+    }
+
+    #[test]
     fn status_visibility_flags_reject_invalid_values_and_conflicts() {
         for args in [
             &["--self=maybe"][..],
@@ -21856,7 +21870,6 @@ mod tests {
             &["--peers", "true"],
             &["--self=true", "--no-self"],
             &["--peers=false", "--no-peers"],
-            &["--peers", "--peers=false"],
         ] {
             assert!(
                 Cli::try_parse_from(["tnet", "status"].into_iter().chain(args.iter().copied()))
