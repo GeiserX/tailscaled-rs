@@ -161,8 +161,9 @@
 //! can be added if a real caller ever needs it.
 //!
 //! Upstream: `cmd/tailscaled/syspolicy.go`, `util/syspolicy/load.go`,
-//! `util/syspolicy/source/json_policy_store.go`, `util/syspolicy/source/policy_reader.go` and
-//! `util/syspolicy/policy_keys.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`; the apply half is
+//! `util/syspolicy/source/json_policy_store.go` and `util/syspolicy/source/policy_reader.go`
+//! @ `53a0d659afa51835dd7a9283873cca44261454f8`. Definitions follow
+//! `util/syspolicy/policy_keys.go:16-66` @ v1.106.0. The apply half is
 //! `ipn/ipnlocal/local.go` (`applySysPolicy`, `applyExitNodeSysPolicyLocked`,
 //! `preferencePolicies`) @ `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`. The reload/change-callback
 //! half — when a re-resolve is allowed to notify watchers — is
@@ -680,6 +681,7 @@ const DEFINITIONS: &[Definition] = &[
     def("AdminConsole", ValueType::Visibility),
     def("ApplyUpdates", ValueType::Visibility),
     def("ExitNodesPicker", ValueType::Visibility),
+    def("HiddenNetworkDevices", ValueType::StringList),
     def("KeyExpirationNotice", ValueType::Duration),
     def("ManagedByCaption", ValueType::String),
     def("ManagedByOrganizationName", ValueType::String),
@@ -692,6 +694,7 @@ const DEFINITIONS: &[Definition] = &[
     def("TestMenu", ValueType::Visibility),
     def("UpdateMenu", ValueType::Visibility),
     def("OnboardingFlow", ValueType::Visibility),
+    def("HideWindowedUI", ValueType::Boolean),
 ];
 
 /// The definition registered for `key`, or `None` if the key is not a known policy setting — Go's
@@ -1043,7 +1046,7 @@ fn type_mismatch(key: &str, value: &Value, ty: ValueType) -> String {
 ///
 /// One entry per *configured* key: a definition the document does not mention is skipped (Go's
 /// `ErrNotConfigured` branch), which is what keeps `syspolicy list` showing the admin's file rather
-/// than 44 rows of defaults. A per-key read error would be carried in the row's Error column rather
+/// than rows of defaults. A per-key read error would be carried in the row's Error column rather
 /// than dropping the row — Go's behaviour — though the load path cannot produce one, because
 /// [`validate`] already refused every value this could fail on.
 fn read_settings(store: &Map<String, Value>, source_name: &str) -> Vec<PolicySetting> {
@@ -1999,6 +2002,34 @@ mod tests {
     }
 
     #[test]
+    fn gui_policies_load_alongside_the_exit_node_allow_list() {
+        let source = resolve_source(
+            r#"{"HiddenNetworkDevices": ["other-users", "tagged-devices"], "HideWindowedUI": false,
+                "AllowedSuggestedExitNodes": ["nodeA"]}"#,
+        )
+        .expect("device policy can include user settings");
+        let sources = [source];
+        let settings = merge(&sources);
+        let rows: Vec<_> = settings
+            .iter()
+            .map(|s| (s.key.as_str(), s.value.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("AllowedSuggestedExitNodes", Some("[nodeA]")),
+                ("HiddenNetworkDevices", Some("[other-users tagged-devices]")),
+                ("HideWindowedUI", Some("false")),
+            ]
+        );
+        assert!(!boolean_setting(&settings, "HideWindowedUI", true));
+        assert_eq!(
+            allowed_suggestions_in(&sources),
+            Some(BTreeSet::from(["nodeA".to_string()]))
+        );
+    }
+
+    #[test]
     fn only_configured_keys_appear() {
         // The definition table has dozens of keys; a one-key file must produce exactly one row, not
         // a row per known policy (Go skips `ErrNotConfigured`).
@@ -2041,6 +2072,14 @@ mod tests {
     #[test]
     fn each_setting_type_refuses_the_wrong_json_type() {
         for (json, want) in [
+            (
+                r#"{"HiddenNetworkDevices": ["other-users", false]}"#,
+                r#""HiddenNetworkDevices": type mismatch: "HiddenNetworkDevices"[1] is bool, want string"#,
+            ),
+            (
+                r#"{"HideWindowedUI": "hide"}"#,
+                r#""HideWindowedUI": type mismatch: "HideWindowedUI" is string, want bool"#,
+            ),
             (
                 r#"{"AlwaysOn.Enabled": "yes"}"#,
                 "\"AlwaysOn.Enabled\": type mismatch: \"AlwaysOn.Enabled\" is string, want bool",
@@ -2525,6 +2564,14 @@ mod tests {
         (
             "FlushDNSOnSessionUnlock",
             "a Windows session-unlock hook; a system daemon has no user session to unlock",
+        ),
+        (
+            "HiddenNetworkDevices",
+            "hides device categories in a GUI. This daemon has no NodeGUIVisibility notifications",
+        ),
+        (
+            "HideWindowedUI",
+            "hides the Windows client window. This daemon has no window",
         ),
         (
             "KeyExpirationNotice",
