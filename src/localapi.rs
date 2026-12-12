@@ -669,6 +669,13 @@ pub enum Request {
     SetServeConfig {
         /// The new serve config (replaces the current one wholesale).
         config: ServeConfig,
+        /// Go's `If-Match` (`ipn/localapi/serve.go:65-70`): the
+        /// [`serve_config_etag`](crate::ipn::serve::serve_config_etag) of the config this write was
+        /// built from. When set, the daemon refuses the write if the current config has a different
+        /// tag, so a client editing a stale copy cannot drop what another client wrote since (another
+        /// foreground session's serve in particular). `None` writes unconditionally, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_match: Option<String>,
     },
     /// Switch the active profile (Go `tailscale switch <id>`). The daemon tears down the current
     /// device, swaps to the target profile's prefs/key, and persists the pointer. A WRITE (it changes

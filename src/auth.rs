@@ -546,7 +546,8 @@ mod tests {
         );
         assert!(
             requires_write(&Request::SetServeConfig {
-                config: Default::default()
+                config: Default::default(),
+                if_match: None,
             }),
             "setting the serve config persists state + re-arms listeners — a write"
         );
@@ -799,6 +800,7 @@ mod tests {
             (
                 Request::SetServeConfig {
                     config: Default::default(),
+                    if_match: None,
                 },
                 Some("serve config denied"),
             ),
