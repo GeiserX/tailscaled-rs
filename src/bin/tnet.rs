@@ -1563,7 +1563,7 @@ enum DebugCmd {
         #[arg(
             long,
             default_value_t = 0,
-            allow_negative_numbers = true,
+            allow_hyphen_values = true,
             value_parser = |s: &str| parse_go_base0_int(s).ok_or("invalid count"),
             overrides_with = "count"
         )]
