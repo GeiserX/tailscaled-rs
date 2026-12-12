@@ -48,6 +48,19 @@ impl LinkSnapshot {
     pub(super) fn changed(&self, other: &LinkSnapshot) -> bool {
         self != other
     }
+
+    /// Compare with the last successfully applied path, so an unchanged poll retries a failure.
+    pub(super) async fn rebind_if_changed<E>(
+        &mut self,
+        now: Self,
+        rebind: impl AsyncFnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.changed(&now) {
+            rebind().await?;
+            *self = now;
+        }
+        Ok(())
+    }
 }
 
 /// Whether an interface address is a real *underlay* network-path signal: not loopback, not IPv6
@@ -509,6 +522,29 @@ mod tests {
         fn from_addrs(addrs: impl IntoIterator<Item = IpAddr>) -> Self {
             Self::from_interfaces(addrs.into_iter().map(|ip| up_on("eth0", ip)))
         }
+    }
+
+    #[tokio::test]
+    async fn failed_rebind_retries_the_same_path_until_success() {
+        let ip = v4(192, 0, 2, 1);
+        let mut last = LinkSnapshot::from_interfaces([iface("eth0", ip, 24)]);
+        let now = LinkSnapshot::from_interfaces([iface("eth0", ip, 25)]);
+        let mut attempts = 0;
+        for expected in [Err("transient"), Ok(()), Ok(())] {
+            let result = last
+                .rebind_if_changed(now.clone(), async || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err("transient")
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            assert_eq!(result, expected);
+        }
+        assert_eq!(attempts, 2);
+        assert_eq!(last, now);
     }
 
     #[test]
