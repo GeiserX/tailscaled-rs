@@ -792,15 +792,13 @@ async fn serve_accept_loop(
 /// LANE 3 of [`spawn_serve`](Backend::spawn_serve) — arm Funnel (Go `tailscale funnel`): expose each
 /// funnel-enabled port's web serve to the PUBLIC internet. Extracted as a free fn (it was the deepest
 /// nest in the supervisor) — it runs off the backend lock (holds only the device `Arc`) and pushes
-/// its accept loops into the supervisor-owned `loops` so abort tears them down, exactly as inline.
+/// its accept loop into the supervisor-owned `loops` so abort tears it down.
 ///
 /// For each funnel port with a web proxy backend it calls the engine's `listen_funnel` (fail-closed:
 /// gates on node-attr + funnel-port cap + cert) and — because funnel hands back RAW TLS-terminated
-/// streams (NOT internally proxied like LANE 2) — spawns a [`funnel_accept_loop`] that splices each
-/// public connection to the local backend. The public ingress data path is live-only/SaaS-only (no
-/// relay against a self-hosted control plane), so a fed loop needs a real Funnel-enabled SaaS tailnet;
-/// arming + gating is what happens here. Non-fatal throughout — a failure logs and the other lanes
-/// (TCP-forward, web) keep running.
+/// streams — dispatches each public connection to its configured backend by target. The public
+/// relay requires a Funnel-enabled SaaS tailnet. If a port fails to arm, the other ports and
+/// lanes keep running.
 async fn arm_funnel_lane(
     device: &std::sync::Arc<tailscale::Device>,
     cfg: &serve::ServeConfig,
@@ -821,6 +819,10 @@ async fn arm_funnel_lane(
             return;
         }
     };
+    // Device::listen_funnel replaces the device's single ingress manager on each success.
+    // Keep checking every port with the engine, then use the surviving receiver for all of them.
+    let mut receiver = None;
+    let mut armed = std::collections::BTreeMap::new();
     for port in funnel_ports {
         // Funnel exposes a serve: the port must have a web proxy backend to splice to. (Mirrors Go's
         // "funnel=on but no serve config" warning.) Resolve via `web_proxy_backend`, which consults
@@ -850,69 +852,11 @@ async fn arm_funnel_lane(
             .listen_funnel(&fcfg, ts_control::FunnelOptions::default())
             .await
         {
-            Ok(mut rx) => {
+            Ok(rx) => {
                 tracing::info!(name = %fqdn, port, "funnel: armed via engine listen_funnel");
-                // Funnel hands back RAW TLS-terminated streams (unlike LANE 2's internal proxy), so
-                // splice each to the local backend ourselves. The accept loop is spawned as a closure
-                // (not a named fn) because the receiver type — `ts_runtime::funnel::FunnelAcceptedReceiver`
-                // — is an engine-internal type not re-exported at the facade root, and `ts_runtime` is
-                // only a transitive dep here; inferring it in the closure avoids a direct dependency.
-                // Holding `rx` keeps the listener alive; the loop ends on receiver close / task abort.
-                let backend = backend.clone();
-                loops.spawn(async move {
-                    // Per-funnel-loop splice cap. Funnel is PUBLIC-internet-facing, so a slow-loris of
-                    // idle public connections must not spawn splice tasks (leaking fds) without bound —
-                    // at cap a new connection is dropped (shed, not queued). See `MAX_SERVE_CONNECTIONS`.
-                    let conn_limit =
-                        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
-                    while let Some(accepted) = rx.recv().await {
-                        // Acquire a splice permit before spawning; drop the connection if the cap is
-                        // exhausted. Moved into the task, released when the splice ends.
-                        let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned()
-                        else {
-                            tracing::warn!(
-                                %backend,
-                                "funnel: connection cap reached; dropping public connection"
-                            );
-                            continue;
-                        };
-                        let backend = backend.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            // `accepted.target`/`src` are the public ingress host:port hit + the public
-                            // client's addr (audit/debug trace of who reached the funnel).
-                            tracing::debug!(
-                                target = %accepted.target,
-                                src = %accepted.src,
-                                %backend,
-                                "funnel: proxying public ingress to local backend"
-                            );
-                            let mut stream = accepted.stream;
-                            match tokio::net::TcpStream::connect(&backend).await {
-                                Ok(mut local) => {
-                                    // Bounded by SPLICE_TIMEOUT so an abandoned public peer can't pin
-                                    // the task/permit/fds forever; on elapse, drop.
-                                    match tokio::time::timeout(
-                                        SPLICE_TIMEOUT,
-                                        tokio::io::copy_bidirectional(&mut stream, &mut local),
-                                    )
-                                    .await
-                                    {
-                                        Ok(_) => {}
-                                        Err(_) => tracing::debug!(
-                                            %backend,
-                                            "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
-                                        ),
-                                    }
-                                }
-                                Err(e) => tracing::warn!(
-                                    error = %e, %backend,
-                                    "funnel: dial to local backend failed"
-                                ),
-                            }
-                        });
-                    }
-                });
+                receiver = Some(rx);
+                let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
+                armed.insert(port, (backend, limit));
             }
             // Fail-closed in the engine: node lacks the https/funnel node-attrs, the port isn't in the
             // funnel-ports cap, or the cert couldn't be issued (acme off / non-SaaS control). Non-fatal
@@ -924,6 +868,63 @@ async fn arm_funnel_lane(
             ),
         }
     }
+    let Some(mut rx) = receiver else {
+        return;
+    };
+    let routes = serve::funnel_routes(cfg, &armed);
+    loops.spawn(async move {
+        while let Some(accepted) = rx.recv().await {
+            // A closed session's target must never fall through to a surviving session's backend.
+            let Some((backend, conn_limit)) = routes.get(&accepted.target) else {
+                continue;
+            };
+            // Acquire a splice permit before spawning; drop the connection if the cap is
+            // exhausted. Moved into the task, released when the splice ends.
+            let Ok(permit) = std::sync::Arc::clone(conn_limit).try_acquire_owned()
+            else {
+                tracing::warn!(
+                    %backend,
+                    "funnel: connection cap reached; dropping public connection"
+                );
+                continue;
+            };
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                // `accepted.target`/`src` are the public ingress host:port hit + the public
+                // client's addr (audit/debug trace of who reached the funnel).
+                tracing::debug!(
+                    target = %accepted.target,
+                    src = %accepted.src,
+                    %backend,
+                    "funnel: proxying public ingress to local backend"
+                );
+                let mut stream = accepted.stream;
+                match tokio::net::TcpStream::connect(&backend).await {
+                    Ok(mut local) => {
+                        // Bounded by SPLICE_TIMEOUT so an abandoned public peer can't pin
+                        // the task/permit/fds forever; on elapse, drop.
+                        match tokio::time::timeout(
+                            SPLICE_TIMEOUT,
+                            tokio::io::copy_bidirectional(&mut stream, &mut local),
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(_) => tracing::debug!(
+                                %backend,
+                                "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
+                            ),
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e, %backend,
+                        "funnel: dial to local backend failed"
+                    ),
+                }
+            });
+        }
+    });
 }
 
 /// Complete and validate `--advertise-tags` values, returning the values as the daemon will store
@@ -2667,6 +2668,14 @@ pub struct Backend {
     /// and cleared on logout and on a profile switch or reset. `None` is Go's nil netmap, and
     /// [`set_serve_config`](Backend::set_serve_config) refuses a write then, as Go does.
     netmap_name: Option<String>,
+    /// The live IPN-bus watches that carry a session id (Go `b.notifyWatchers`, keyed by
+    /// `sessionID`), each with the signal that ends it. Registered by the LocalAPI server before the
+    /// id reaches the client and removed by [`end_watch_session`](Backend::end_watch_session) when
+    /// the watch ends. In memory only: no session outlives the process.
+    watch_sessions: std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>,
+    /// Foreground serves (Go `ServeConfig.Foreground`): session id → (profile it was set on, its
+    /// config). Never persisted; see [`crate::localapi::ServeConfig::foreground`].
+    serve_foreground: std::collections::BTreeMap<String, (String, serve::ServeConfig)>,
 }
 
 /// One arming of the always-on reconnect timer — the state Go's `startReconnectTimerLocked` captures
@@ -2923,6 +2932,8 @@ impl Backend {
             override_exit_node_policy: false,
             exit_node_keys: syspolicy::exit_node_keys(),
             netmap_name: None,
+            watch_sessions: Default::default(),
+            serve_foreground: Default::default(),
         };
         backend.has_node_key = backend.has_persisted_node_key().await;
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
@@ -4976,8 +4987,13 @@ impl Backend {
     fn spawn_serve(&mut self, device: std::sync::Arc<tailscale::Device>) {
         let state_dir = self.state_dir.clone();
         let profile = self.current_profile.clone();
+        let foreground = self.current_serve_foreground();
         let supervisor = tokio::spawn(async move {
-            let cfg = serve::load(&state_dir, &profile).await;
+            // What runs is the persisted background config plus every live foreground serve.
+            let cfg = serve::effective(&serve::ServeConfig {
+                foreground,
+                ..serve::load(&state_dir, &profile).await
+            });
             // Own the per-port loops in a JoinSet so dropping the supervisor (on abort) drops them.
             let mut loops: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             // LANE 1 — plain TCP-forward: the daemon's own raw accept→dial→splice loops (no TLS).
@@ -6316,9 +6332,61 @@ impl Backend {
     }
 
     /// Load the current profile's serve config (the `tnet serve status` / GetServeConfig path).
-    /// Missing/malformed → empty (no serve). Reads only the profile's serve-config file.
+    /// Missing/malformed → empty (no serve). The background part is the profile's serve-config
+    /// file; the [`foreground`](crate::localapi::ServeConfig::foreground) part is the live foreground
+    /// serves set on this profile, which are never on disk.
     pub async fn serve_config(&self) -> serve::ServeConfig {
-        serve::load(&self.state_dir, &self.current_profile).await
+        serve::ServeConfig {
+            foreground: self.current_serve_foreground(),
+            ..serve::load(&self.state_dir, &self.current_profile).await
+        }
+    }
+
+    /// Give a test backend the netmap name a serve write needs (see [`netmap_name`](Backend::netmap_name)).
+    #[cfg(test)]
+    pub(crate) fn set_netmap_name_for_test(&mut self, name: &str) {
+        self.netmap_name = Some(name.to_string());
+    }
+
+    /// The live foreground serves that belong to the current profile, keyed by session id.
+    fn current_serve_foreground(&self) -> std::collections::BTreeMap<String, serve::ServeConfig> {
+        self.serve_foreground
+            .iter()
+            .filter(|(_, (profile, _))| *profile == self.current_profile)
+            .map(|(id, (_, cfg))| (id.clone(), cfg.clone()))
+            .collect()
+    }
+
+    /// Register a live watch session `id` (Go adds the watcher to `b.notifyWatchers` under its
+    /// `sessionID`, `ipn/ipnlocal/local.go`), so a foreground serve may be keyed on it. Returns the
+    /// signal the LocalAPI server waits on to end the watch when a `SetServeConfig` drops the
+    /// session's foreground entry (Go `serve.go:410-425` cancels that watcher). The caller must call
+    /// [`end_watch_session`](Backend::end_watch_session) when the watch ends.
+    pub(crate) fn register_watch_session(
+        &mut self,
+        id: String,
+    ) -> std::sync::Arc<tokio::sync::Notify> {
+        let end = std::sync::Arc::new(tokio::sync::Notify::new());
+        self.watch_sessions.insert(id, end.clone());
+        end
+    }
+
+    /// A watch session ended, for any reason (the client closed or lost its socket, crashed, or
+    /// was killed; or the session was ended by a write). Forget it and remove its foreground serve,
+    /// if it has one, leaving every other session's serve and the background config alone — Go
+    /// `defer b.DeleteForegroundSession(sessionID)` (`ipn/ipnlocal/local.go:4057`,
+    /// `serve.go:445-456`). Re-arms the serve runtime when the removed serve was live.
+    pub(crate) async fn end_watch_session(&mut self, id: &str) {
+        self.watch_sessions.remove(id);
+        let Some((profile, _)) = self.serve_foreground.remove(id) else {
+            return;
+        };
+        if profile == self.current_profile
+            && let Some(dev) = self.device.clone()
+        {
+            self.stop_serve_tasks().await;
+            self.spawn_serve(dev);
+        }
     }
 
     /// Persist a new serve config for the current profile (the SetServeConfig path), then re-arm the
@@ -6355,12 +6423,9 @@ impl Backend {
         // being funnel-enabled, whatever else is also wrong with it. The message is Go's verbatim —
         // it reaches the operator as the `SetServeConfig` error body.
         //
-        // `serve::funnel_ports` is the analogue of Go's `ServeConfig.IsFunnelOn` (the ports with a
-        // `true` AllowFunnel entry), so this fires for EVERY road into the daemon's single setter:
-        // the `set-serve-config` LocalAPI verb, `tnet funnel <port> on`, the `funnel --https=…` flag
-        // grammar, and the foreground serve path restoring a previous config on exit — a restore
-        // that would re-arm Funnel under shields-up fails exactly like a fresh `funnel` would.
-        if !serve::funnel_ports(cfg).is_empty() && self.prefs.shields_up {
+        // Go checks every AllowFunnel map independently (ipn/serve.go:623-638), including
+        // foreground entries, before filtering out stale sessions or validating port names.
+        if self.prefs.shields_up && serve::is_funnel_on(cfg) {
             anyhow::bail!("Unable to turn on Funnel while shields-up is enabled");
         }
         // Go refuses a write when it has no netmap, next, before the ETag and the serve-type check
@@ -6376,21 +6441,29 @@ impl Backend {
         // (Go `validateServeConfigUpdate`). Every CLI write is a read-modify-write of the current
         // config and SetServeConfig replaces it wholesale, so `serve --tcp 443` aimed at a port
         // already terminating HTTPS used to be a plain map insert: success reported, previous serve
-        // gone, operator told nothing. The existing config is the one on disk for this profile —
-        // exactly what the CLI fetched and mutated. See `serve::validate_serve_config_update` for
-        // the rule and for which of Go's neighbouring rules have no state here yet.
+        // gone, operator told nothing. Go validates the submitted document against the current
+        // config before dropping inactive sessions on reload (ipn/ipnlocal/serve.go:385,1843-1846).
         let existing = self.serve_config().await;
         if let Err(conflict) = serve::validate_serve_config_update(&existing, cfg) {
             anyhow::bail!(conflict);
         }
+        let mut cfg = cfg.clone();
+        cfg.foreground
+            .retain(|id, _| self.watch_sessions.contains_key(id));
+        for fg in cfg.foreground.values_mut() {
+            // A nested config holds no `Foreground` block of its own (Go's field doc).
+            fg.foreground.clear();
+        }
+        let cfg = &cfg;
+        let live = serve::effective(cfg);
         // Refuse a port the engine will not serve, before it is stored. The check is judged with
         // the netmap name (the host of each `Web` key and the certificate name), the one the
         // daemon arms with, so it runs while the node is down too. Only a refusal this write
         // introduces is refused: one the stored config already carries (written before the engine
-        // refused it) must not block removing another port, or a foreground serve restoring that
-        // config. Arming still logs any refusal, for a name that changed since the write.
-        let already = serve::build_web_serve_state(&existing, &fqdn).refused;
-        let mut incoming = serve::build_web_serve_state(cfg, &fqdn);
+        // refused it) must not block removing another port. Arming still logs any refusal for a
+        // name that changed since the write.
+        let already = serve::build_web_serve_state(&serve::effective(&existing), &fqdn).refused;
+        let mut incoming = serve::build_web_serve_state(&live, &fqdn);
         incoming.refused.retain(|r| !already.contains(r));
         if let Some(refusal) = incoming.refusal_message() {
             anyhow::bail!(refusal);
@@ -6401,7 +6474,7 @@ impl Backend {
         // IP). This is allowed (the operator asked for it; the security boundary is SetServeConfig's
         // write authorization), so it is a WARN, not a refusal — exposing an internal service to the
         // internet should not be silent. (tsd-6nk)
-        for (port, backend) in serve::funnel_nonloopback_backends(cfg) {
+        for (port, backend) in serve::funnel_nonloopback_backends(&live) {
             tracing::warn!(
                 port,
                 backend = %backend,
@@ -6412,6 +6485,28 @@ impl Backend {
         serve::save(cfg, &self.state_dir, &self.current_profile)
             .await
             .with_context(|| "persisting serve-config")?;
+        // The foreground part replaces this profile's live foreground serves. A session whose serve
+        // this write dropped has its watch ended, so its foreground client learns the serve is gone
+        // (Go `ipn/ipnlocal/serve.go:410-425`).
+        let profile = self.current_profile.clone();
+        let dropped: Vec<String> = self
+            .serve_foreground
+            .iter()
+            .filter(|(id, (p, _))| *p == profile && !cfg.foreground.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &dropped {
+            self.serve_foreground.remove(id);
+            // Invalidate under the same lock. A queued writer may otherwise re-arm this
+            // session from an old snapshot before the watch gets a chance to exit.
+            if let Some(end) = self.watch_sessions.remove(id) {
+                end.notify_one();
+            }
+        }
+        for (id, fg) in &cfg.foreground {
+            self.serve_foreground
+                .insert(id.clone(), (profile.clone(), fg.clone()));
+        }
         // Re-arm live if a device is up; otherwise the config applies on the next `up`.
         if let Some(dev) = self.device.clone() {
             self.stop_serve_tasks().await;
@@ -7188,6 +7283,8 @@ mod tests {
             override_exit_node_policy: false,
             exit_node_keys: syspolicy::ExitNodeKeys::default(),
             netmap_name: None,
+            watch_sessions: Default::default(),
+            serve_foreground: Default::default(),
         }
     }
 
@@ -9260,13 +9357,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreground_funnel_cannot_mask_another_enabled_target() {
+        // Go checks each map independently (ipn/serve.go:623-638, 953-965). A false entry must
+        // not hide another session's true entry in either the runtime or the shields-up check.
+        let dir = std::env::temp_dir().join(format!("tailnetd-fg-funnel-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.netmap_name = Some("host.example.ts.net".into());
+        be.prefs.shields_up = true;
+        let mut cfg = serve::ServeConfig::default();
+        for (id, enabled) in [("a", true), ("b", false)] {
+            let _end = be.register_watch_session(id.into());
+            let fg = cfg.foreground.entry(id.into()).or_default();
+            fg.allow_funnel
+                .insert("host.example.ts.net:443".into(), enabled);
+        }
+        assert_eq!(
+            be.set_serve_config(&cfg).await.unwrap_err().to_string(),
+            "Unable to turn on Funnel while shields-up is enabled"
+        );
+        assert_eq!(
+            serve::funnel_ports(&serve::effective(&cfg)),
+            std::collections::BTreeSet::from([443])
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn funnel_under_shields_up_is_refused_on_every_road() {
         // Shields-up blocks every inbound connection; Funnel publishes a port to the public
         // internet. A node with both advertises an endpoint that accepts nothing, and no status
         // output says so — so the setter refuses the pair at the moment it would be created, with
         // Go's message (`setServeConfigLocked`'s first statement). Every road into the daemon (the
-        // LocalAPI verb, `tnet funnel`, the flag grammar, the foreground restore) lands on this one
-        // function, so one guard covers them all — including the restore, exercised below.
+        // LocalAPI verb, `tnet funnel`, the flag grammar) lands on this one function.
         let dir =
             std::env::temp_dir().join(format!("tailnetd-funnel-shields-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -9337,9 +9459,7 @@ mod tests {
             "funnel must actually be off"
         );
 
-        // The restore road: a foreground serve re-sends the config it captured on entry when it
-        // exits. If shields-up arrived in between, that restore would re-arm Funnel — and it is
-        // refused exactly like a fresh `funnel` is, leaving the persisted config alone.
+        // A client re-sending an old config must not re-arm Funnel under shields-up.
         let err = be
             .set_serve_config(&funnel)
             .await

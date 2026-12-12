@@ -439,37 +439,95 @@ async fn handle_conn(
                             .await?;
                             break;
                         };
+                        // A masked watch gets its identity here, before anything is streamed: the
+                        // session id is registered with the backend before the client can read it,
+                        // so a foreground serve keyed on it is accepted, and this connection owns
+                        // removing that serve however the watch ends (Go
+                        // `ipn/ipnlocal/local.go:4057`, `defer b.DeleteForegroundSession`).
+                        let masked = initial_state
+                            || initial_netmap
+                            || prefs
+                            || policy
+                            || suggested_exit_node
+                            || initial_status;
+                        let session = if masked {
+                            match NotifySession::new(initial_state) {
+                                Ok(session) => Some(session),
+                                Err(e) => {
+                                    let _ = write_response(
+                                        &mut write_half,
+                                        &Response::Error {
+                                            message: e.to_string(),
+                                        },
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let registration =
+                            match session.as_ref().and_then(NotifySession::pending_id) {
+                                Some(id) => {
+                                    let ended =
+                                        backend.lock().await.register_watch_session(id.clone());
+                                    // Dropping the sender also starts cleanup on handler cancellation
+                                    // (including JoinSet::abort_all). Run it independently so cancellation
+                                    // cannot interrupt it while it waits for the backend lock or re-arms.
+                                    let (done, closed) = tokio::sync::oneshot::channel::<()>();
+                                    let backend = Arc::clone(&backend);
+                                    let cleanup = tokio::spawn(async move {
+                                        let _ = closed.await;
+                                        backend.lock().await.end_watch_session(&id).await;
+                                    });
+                                    Some((ended, done, cleanup))
+                                }
+                                None => None,
+                            };
                         // Watch takes over this connection. A quiet backend may never write
                         // again after the snapshot, so wait for client EOF alongside either
                         // stream. Dropping the losing future also drops its subscriptions.
                         let watch = async {
-                            if !initial_state
-                                && !initial_netmap
-                                && !prefs
-                                && !policy
-                                && !suggested_exit_node
-                                && !initial_status
-                            {
-                                stream_watch(&mut write_half, &backend).await
-                            } else {
-                                stream_notify(
-                                    &mut write_half,
-                                    &backend,
-                                    initial_state,
-                                    initial_netmap,
-                                    prefs,
-                                    policy,
-                                    suggested_exit_node,
-                                    initial_status,
-                                )
-                                .await
+                            match session {
+                                None => stream_watch(&mut write_half, &backend).await,
+                                Some(session) => {
+                                    stream_notify(
+                                        &mut write_half,
+                                        &backend,
+                                        session,
+                                        initial_state,
+                                        initial_netmap,
+                                        prefs,
+                                        policy,
+                                        suggested_exit_node,
+                                        initial_status,
+                                    )
+                                    .await
+                                }
+                            }
+                        };
+                        // A write that drops this session's foreground serve ends the watch, so
+                        // the foreground client sees its serve is gone (Go `serve.go:410-425`).
+                        let ended_by_write = async {
+                            match &registration {
+                                Some((end, _, _)) => end.notified().await,
+                                None => std::future::pending().await,
                             }
                         };
                         let mut sink = tokio::io::sink();
-                        tokio::select! {
-                            result = watch => result?,
-                            _ = tokio::io::copy(&mut reader, &mut sink) => {}
+                        let outcome = tokio::select! {
+                            result = watch => result,
+                            _ = tokio::io::copy(&mut reader, &mut sink) => Ok(()),
+                            () = ended_by_write => Ok(()),
+                        };
+                        // Every way out of the select above, the client hanging up included,
+                        // comes through here: the session's foreground serve goes with it.
+                        if let Some((_, done, cleanup)) = registration {
+                            drop(done);
+                            cleanup.await.context("cleaning up foreground watch")?;
                         }
+                        outcome?;
                         break;
                     }
                     // `nc` is terminal for this connection like `Watch`, but it is a WRITE (it opens
@@ -804,6 +862,7 @@ async fn stream_watch(
 async fn stream_notify(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     backend: &Arc<Mutex<Backend>>,
+    mut session: NotifySession,
     initial_state: bool,
     initial_netmap: bool,
     prefs: bool,
@@ -846,21 +905,8 @@ async fn stream_notify(
     // reason: a reload landing between here and the first select must not be lost.
     let mut policy_rx = Backend::watch_policy();
 
-    // One identity per connection, minted before the first frame and kept across device epochs: the
-    // session id goes out once, on whichever frame is written first.
-    let mut session = match NotifySession::new(initial_state) {
-        Ok(session) => session,
-        Err(e) => {
-            let _ = write_response(
-                write_half,
-                &Response::Error {
-                    message: e.to_string(),
-                },
-            )
-            .await;
-            return Ok(());
-        }
-    };
+    // `session` is one identity per connection, minted by the caller before the first frame and kept
+    // across device epochs: the session id goes out once, on whichever frame is written first.
 
     // `initial_status` front-load (Go `NotifyInitialStatus`): owed until the first epoch sends it,
     // then never again (Go carries it in the first `Notify` only). While it is owed, the prefs and
@@ -1200,7 +1246,8 @@ const NOTIFY_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `NotifyInitialState`). Every frame of a masked watch goes through [`stamp`](Self::stamp), so no
 /// feed can forget either field.
 ///
-/// The id is not yet load-bearing — see [`Request::Watch::initial_state`](crate::localapi::Request::Watch).
+/// The id keys the connection's foreground serve — see
+/// [`Request::Watch::initial_state`](crate::localapi::Request::Watch).
 struct NotifySession {
     /// The session id still waiting for its first frame; `None` once sent, or if never asked for.
     pending_id: Option<String>,
@@ -1215,6 +1262,11 @@ impl NotifySession {
             None
         };
         Ok(Self { pending_id })
+    }
+
+    /// The session id, while it has yet to go out; `None` once sent or if never asked for.
+    fn pending_id(&self) -> Option<String> {
+        self.pending_id.clone()
     }
 
     /// Whether the session id has yet to go out.
@@ -2927,6 +2979,466 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // --- foreground serve: owned by the watch session (Go `ipn/ipnlocal/local.go:4057`,
+    // `serve.go:445-456`, `cmd/tailscale/cli/serve_v2.go:493-509`) ---------------------------------
+
+    /// A device-less backend in a fresh state dir, with the netmap name a serve write needs (Go
+    /// refuses any write without a netmap).
+    async fn fg_backend(tag: &str) -> (std::path::PathBuf, Arc<Mutex<Backend>>) {
+        let dir = std::env::temp_dir().join(format!("tailnetd-fg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.set_netmap_name_for_test("host.tail1.ts.net");
+        (dir, Arc::new(Mutex::new(be)))
+    }
+
+    /// One LocalAPI connection over a real Unix socket pair, served by `handle_conn` with write
+    /// access, as a `tnet` client would see it.
+    struct FgConn {
+        reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    fn fg_connect(backend: &Arc<Mutex<Backend>>) -> FgConn {
+        let (client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_conn(
+            server,
+            Access::ReadWrite,
+            None,
+            backend.clone(),
+            Arc::new(Semaphore::new(8)),
+            Arc::new(Notify::new()),
+        ));
+        let (read, writer) = client.into_split();
+        FgConn {
+            reader: BufReader::new(read),
+            writer,
+            task,
+        }
+    }
+
+    impl FgConn {
+        async fn send(&mut self, request: &Request) -> Response {
+            let mut line = serde_json::to_vec(request).unwrap();
+            line.push(b'\n');
+            self.writer.write_all(&line).await.unwrap();
+            let mut buf = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.reader.read_line(&mut buf),
+            )
+            .await
+            .expect("a reply within 5s")
+            .unwrap();
+            serde_json::from_str(&buf).expect("a Response line")
+        }
+
+        /// Hang up, as a killed client does, and wait until the server has finished with the
+        /// connection (its cleanup included).
+        async fn hang_up(self) {
+            drop(self.reader);
+            drop(self.writer);
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.task)
+                .await
+                .expect("the connection ends when the client hangs up")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// Open the watch a foreground `tnet serve` opens and return its connection and session id.
+    async fn fg_session(backend: &Arc<Mutex<Backend>>) -> (FgConn, String) {
+        let mut conn = fg_connect(backend);
+        conn.writer
+            .write_all(b"{\"cmd\":\"watch\",\"initial_state\":true}\n")
+            .await
+            .unwrap();
+        let first = next_notify_frame(&mut conn.reader).await;
+        let id = first
+            .session_id
+            .expect("the first frame carries the session id");
+        (conn, id)
+    }
+
+    async fn get_cfg(backend: &Arc<Mutex<Backend>>) -> crate::localapi::ServeConfig {
+        let mut conn = fg_connect(backend);
+        let Response::ServeConfig(cfg) = conn.send(&Request::GetServeConfig).await else {
+            panic!("GetServeConfig answers ServeConfig");
+        };
+        conn.hang_up().await;
+        cfg
+    }
+
+    async fn set_cfg(
+        backend: &Arc<Mutex<Backend>>,
+        config: crate::localapi::ServeConfig,
+    ) -> Result<(), String> {
+        let mut conn = fg_connect(backend);
+        let reply = conn.send(&Request::SetServeConfig { config }).await;
+        conn.hang_up().await;
+        match reply {
+            Response::Ok { .. } => Ok(()),
+            Response::Error { message } => Err(message),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    fn tcp_cfg(port: u16, target: &str) -> crate::localapi::ServeConfig {
+        let mut cfg = crate::localapi::ServeConfig::default();
+        crate::ipn::serve::set_tcp_forward(&mut cfg, port, target.to_string());
+        cfg
+    }
+
+    /// Put a foreground serve under `id`, the way `tnet serve` does: read the config, hang the
+    /// session's own config off `Foreground`, write the whole document back.
+    async fn add_fg(
+        backend: &Arc<Mutex<Backend>>,
+        id: &str,
+        fg: crate::localapi::ServeConfig,
+    ) -> Result<(), String> {
+        let mut cfg = get_cfg(backend).await;
+        cfg.foreground.insert(id.to_string(), fg);
+        set_cfg(backend, cfg).await
+    }
+
+    fn fg_ids(cfg: &crate::localapi::ServeConfig) -> Vec<&str> {
+        cfg.foreground.keys().map(String::as_str).collect()
+    }
+
+    #[tokio::test]
+    async fn a_dropped_client_takes_its_foreground_serve_with_it() {
+        let (dir, backend) = fg_backend("drop").await;
+        set_cfg(&backend, tcp_cfg(8443, "127.0.0.1:5000"))
+            .await
+            .unwrap();
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        let live = get_cfg(&backend).await;
+        assert_eq!(fg_ids(&live), [id.as_str()]);
+        assert_eq!(live.foreground[&id], tcp_cfg(9000, "127.0.0.1:6000"));
+
+        // No signal handler runs: the socket just closes, as with SIGKILL or a lost SSH session.
+        conn.hang_up().await;
+        assert_eq!(
+            get_cfg(&backend).await,
+            tcp_cfg(8443, "127.0.0.1:5000"),
+            "the foreground serve is gone and the background one is untouched"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn each_foreground_session_removes_only_its_own_serve() {
+        let (dir, backend) = fg_backend("two").await;
+        let (a, id_a) = fg_session(&backend).await;
+        let (b, id_b) = fg_session(&backend).await;
+        assert_ne!(id_a, id_b);
+        add_fg(&backend, &id_a, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        add_fg(&backend, &id_b, tcp_cfg(9001, "127.0.0.1:6001"))
+            .await
+            .unwrap();
+        assert_eq!(get_cfg(&backend).await.foreground.len(), 2);
+
+        a.hang_up().await;
+        let left = get_cfg(&backend).await;
+        assert_eq!(fg_ids(&left), [id_b.as_str()]);
+        assert_eq!(left.foreground[&id_b], tcp_cfg(9001, "127.0.0.1:6001"));
+
+        b.hang_up().await;
+        assert_eq!(
+            get_cfg(&backend).await,
+            crate::localapi::ServeConfig::default()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_background_edit_made_during_a_foreground_serve_survives_its_end() {
+        let (dir, backend) = fg_backend("bgedit").await;
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        // Another client edits the background config while the foreground serve runs: a
+        // read-modify-write, so it carries the live `Foreground` map back unchanged.
+        let mut edit = get_cfg(&backend).await;
+        crate::ipn::serve::set_tcp_forward(&mut edit, 8080, "127.0.0.1:7000".into());
+        set_cfg(&backend, edit).await.unwrap();
+        assert_eq!(fg_ids(&get_cfg(&backend).await), [id.as_str()]);
+
+        conn.hang_up().await;
+        assert_eq!(
+            get_cfg(&backend).await,
+            tcp_cfg(8080, "127.0.0.1:7000"),
+            "ending the session must not roll the background config back"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn foreground_cleanup_survives_connection_task_abort() {
+        let (dir, backend) = fg_backend("abort").await;
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        // Force cancellation while a writer owns the mutex. Cleanup must still run once it is
+        // released, as with Go's deferred DeleteForegroundSession (local.go:4057).
+        let writer = backend.lock().await;
+        let stale = writer.serve_config().await;
+        assert_eq!(fg_ids(&stale), [id.as_str()]);
+        conn.task.abort();
+        assert!(conn.task.await.unwrap_err().is_cancelled());
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !get_cfg(&backend).await.foreground.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborting the watch must release the serve");
+        set_cfg(&backend, stale).await.unwrap();
+        assert!(get_cfg(&backend).await.foreground.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn foreground_reset_invalidates_id_before_watch_can_resume() {
+        let (dir, backend) = fg_backend("stale").await;
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        let mut writer = backend.lock().await;
+        let mut stale = writer.serve_config().await;
+        assert_eq!(fg_ids(&stale), [id.as_str()]);
+        // Two writes before the canceled watcher can reacquire the lock. A stale read-modify-write
+        // may change the background but must not re-arm the canceled session (serve.go:410-425).
+        writer.set_serve_config(&Default::default()).await.unwrap();
+        crate::ipn::serve::set_tcp_forward(&mut stale, 8080, "127.0.0.1:7000".into());
+        writer.set_serve_config(&stale).await.unwrap();
+        assert_eq!(writer.serve_config().await, tcp_cfg(8080, "127.0.0.1:7000"));
+        drop(writer);
+        conn.hang_up().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_restart_does_not_bring_a_foreground_serve_back() {
+        let (dir, backend) = fg_backend("restart").await;
+        set_cfg(&backend, tcp_cfg(8443, "127.0.0.1:5000"))
+            .await
+            .unwrap();
+        let (_conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+
+        assert_eq!(fg_ids(&get_cfg(&backend).await), [id.as_str()]);
+        let on_disk =
+            std::fs::read_to_string(crate::ipn::serve::config_path(&dir, "default")).unwrap();
+        assert!(
+            !on_disk.contains("Foreground"),
+            "never persisted: {on_disk}"
+        );
+        // A new daemon process over the same state dir (the old one died with the session open).
+        let restarted = Backend::load(&dir).await.unwrap();
+        assert_eq!(
+            restarted.serve_config().await,
+            tcp_cfg(8443, "127.0.0.1:5000")
+        );
+
+        // A file holding a `Foreground` block (written by another build) loads without it: no
+        // session of this process owns it (Go `serve.go:1843-1846`).
+        let mut stale = tcp_cfg(8443, "127.0.0.1:5000");
+        stale
+            .foreground
+            .insert("0123456789abcdef".into(), tcp_cfg(9000, "127.0.0.1:6000"));
+        std::fs::write(
+            crate::ipn::serve::config_path(&dir, "default"),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        // Check the loader itself too. Backend::serve_config replaces the field with live sessions.
+        assert_eq!(
+            crate::ipn::serve::load(&dir, "default").await,
+            tcp_cfg(8443, "127.0.0.1:5000")
+        );
+        let restarted = Backend::load(&dir).await.unwrap();
+        assert_eq!(
+            restarted.serve_config().await,
+            tcp_cfg(8443, "127.0.0.1:5000")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_drops_a_session_ends_that_sessions_watch() {
+        // Go `serve.go:410-425`: `serve reset` (an empty config) cancels the watch of every
+        // foreground session it removed, so the foreground CLI stops instead of claiming a serve
+        // that is gone.
+        let (dir, backend) = fg_backend("reset").await;
+        let (mut conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        set_cfg(&backend, crate::localapi::ServeConfig::default())
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.reader.read_line(&mut buf),
+        )
+        .await
+        .expect("the watch ends")
+        .unwrap();
+        assert_eq!(n, 0, "EOF, not another frame: {buf:?}");
+        conn.hang_up().await;
+        assert_eq!(
+            get_cfg(&backend).await,
+            crate::localapi::ServeConfig::default()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn foreground_serves_follow_gos_port_and_session_rules() {
+        let (dir, backend) = fg_backend("rules").await;
+        set_cfg(&backend, tcp_cfg(8443, "127.0.0.1:5000"))
+            .await
+            .unwrap();
+        let (a, id_a) = fg_session(&backend).await;
+        // Go `validateServeConfigUpdate`: a new foreground session may not take a busy port …
+        assert_eq!(
+            add_fg(&backend, &id_a, tcp_cfg(8443, "127.0.0.1:6000")).await,
+            Err("listener already exists for port 8443".to_string())
+        );
+        add_fg(&backend, &id_a, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        // … and a background write may not land on a foreground port.
+        let mut onto_fg = get_cfg(&backend).await;
+        crate::ipn::serve::set_tcp_forward(&mut onto_fg, 9000, "127.0.0.1:7000".into());
+        assert_eq!(
+            set_cfg(&backend, onto_fg).await,
+            Err("foreground listener already exists for port 9000".to_string())
+        );
+        // Go checks the submitted config before pruning stale ids (serve.go:385,1843-1846).
+        assert_eq!(
+            add_fg(&backend, "stale", tcp_cfg(9000, "127.0.0.1:6100")).await,
+            Err("listener already exists for port 9000".to_string())
+        );
+        // A foreground entry under an id no live watch owns is dropped, never stored, since
+        // nothing would ever remove it (Go `serve.go:1843-1846`).
+        add_fg(
+            &backend,
+            "ffffffffffffffff",
+            tcp_cfg(9100, "127.0.0.1:6100"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fg_ids(&get_cfg(&backend).await), [id_a.as_str()]);
+        a.hang_up().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The whole contract at the wire, with no type from this change: a foreground serve keyed on
+    /// a watch's session id is installed, and is gone once that client's socket closes without any
+    /// signal handler running (Go `ipn/ipnlocal/local.go:4057`, `serve.go:445-456`).
+    #[tokio::test]
+    async fn wire_a_killed_foreground_client_leaves_no_serve_behind() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-fg-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.set_netmap_name_for_test("host.tail1.ts.net");
+        let backend = Arc::new(Mutex::new(be));
+        let conn = |backend: &Arc<Mutex<Backend>>| {
+            let (client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_conn(
+                server,
+                Access::ReadWrite,
+                None,
+                backend.clone(),
+                Arc::new(Semaphore::new(8)),
+                Arc::new(Notify::new()),
+            ));
+            let (read, write) = client.into_split();
+            (BufReader::new(read), write, task)
+        };
+        async fn line(
+            reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ) -> serde_json::Value {
+            let mut buf = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut buf),
+            )
+            .await
+            .expect("a line within 5s")
+            .unwrap();
+            serde_json::from_str(&buf).unwrap()
+        }
+        let one_shot = |request: serde_json::Value| {
+            let (mut reader, mut write, _task) = conn(&backend);
+            async move {
+                write
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                line(&mut reader).await
+            }
+        };
+
+        let (mut watch_reader, mut watch_write, watch_task) = conn(&backend);
+        watch_write
+            .write_all(b"{\"cmd\":\"watch\",\"initial_state\":true}\n")
+            .await
+            .unwrap();
+        let first = line(&mut watch_reader).await;
+        let id = first["session_id"]
+            .as_str()
+            .expect("a session id")
+            .to_string();
+
+        let set = one_shot(serde_json::json!({
+            "cmd": "set_serve_config",
+            "config": {"Foreground": {id.clone(): {"TCP": {"9000": {"TCPForward": "127.0.0.1:6000"}}}}},
+        }))
+        .await;
+        assert_eq!(set["kind"], "ok", "{set}");
+        let live = one_shot(serde_json::json!({"cmd": "get_serve_config"})).await;
+        assert_eq!(
+            live["Foreground"][&id]["TCP"]["9000"]["TCPForward"], "127.0.0.1:6000",
+            "the daemon holds the foreground serve under the session id: {live}"
+        );
+
+        drop(watch_reader);
+        drop(watch_write);
+        tokio::time::timeout(std::time::Duration::from_secs(5), watch_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let after = one_shot(serde_json::json!({"cmd": "get_serve_config"})).await;
+        assert!(
+            after.get("Foreground").is_none(),
+            "removed with the session: {after}"
+        );
+        assert!(
+            after.get("TCP").is_none(),
+            "and nothing else installed: {after}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Read one notify frame off `reader`, failing the test rather than hanging if none arrives.
     async fn next_notify_frame(
         reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -2976,6 +3488,7 @@ mod tests {
             stream_notify(
                 &mut write_half,
                 &stream_backend,
+                NotifySession::new(false).unwrap(),
                 false,
                 false,
                 true,
@@ -3066,6 +3579,7 @@ mod tests {
             stream_notify(
                 &mut write_half,
                 &stream_backend,
+                NotifySession::new(false).unwrap(),
                 false,
                 false,
                 true,
