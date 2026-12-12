@@ -97,7 +97,6 @@ pub struct ConfigVAlpha {
     // (`AdvertiseExitNode`, `RemoteConfig`, `RelayServerPort`, `RelayServerStaticEndpoints`) were
     // found in the first place.
     /// Schema version; `"alpha0"` today. Gated in [`load`] before this struct is decoded.
-    #[serde(alias = "version")]
     pub version: String,
     /// WARNED. Go `Locked`: whether the config is locked from out-of-band `tnet set` mutations. NOT
     /// enforced by this fork (`tnet set` remains free to mutate prefs), so it is surfaced by
@@ -440,16 +439,36 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
 
     // Gate the version BEFORE decoding the whole body (Go decodes a {version} probe first), so an
     // unsupported version yields a precise message rather than a confusing field error.
-    // Go v1.106.0 uses "version" in the probe (ipn/conffile/conffile.go:88-108) and "Version"
-    // in ConfigVAlpha (ipn/conf.go:18-19). Both passes must accept either spelling.
-    #[derive(Deserialize)]
-    struct VersionProbe {
-        #[serde(default, alias = "Version")]
-        version: String,
+    // Go v1.106.0 ipn/conffile/conffile.go:88-108 and ipn/conf.go:18-19 use
+    // different casing. Go applies matching keys in document order. A serde alias
+    // would reject a file containing both spellings as a duplicate field.
+    struct VersionProbe;
+    impl<'de> serde::de::Visitor<'de> for VersionProbe {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a config object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
+            let mut version = String::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key.eq_ignore_ascii_case("version") {
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        version = value;
+                    }
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(version)
+        }
     }
-    let probe: VersionProbe = serde_json::from_slice(&raw)
+    let mut decoder = serde_json::Deserializer::from_slice(&raw);
+    let version = serde::Deserializer::deserialize_map(&mut decoder, VersionProbe)
+        .and_then(|version| decoder.end().map(|()| version))
         .with_context(|| format!("parsing config file {source} (must be valid JSON)"))?;
-    match probe.version.as_str() {
+    match version.as_str() {
         "" => bail!("config file {source}: no \"version\" field defined (want \"alpha0\")"),
         "alpha0" => {}
         other => bail!(
@@ -457,12 +476,10 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
         ),
     }
 
-    let parsed: ConfigVAlpha =
+    let mut parsed: ConfigVAlpha =
         serde_json::from_slice(&raw).with_context(|| format!("parsing config file {source}"))?;
-    Ok(Config {
-        version: probe.version,
-        parsed,
-    })
+    parsed.version.clone_from(&version);
+    Ok(Config { version, parsed })
 }
 
 impl Config {
@@ -883,6 +900,20 @@ mod tests {
     }
 
     #[test]
+    fn version_spellings_follow_document_order() {
+        for json in [
+            r#"{"Version":"alpha0","version":"alpha0","Enabled":false}"#,
+            r#"{"Version":"beta9","version":"alpha0"}"#,
+            r#"{"version":"beta9","Version":"alpha0"}"#,
+            r#"{"VeRsIoN":"alpha0"}"#,
+        ] {
+            let c = cfg(json);
+            assert_eq!(c.version, "alpha0");
+            assert_eq!(c.parsed.version, c.version);
+        }
+    }
+
+    #[test]
     fn go_version_field_loads_in_both_passes() {
         // Go v1.106.0 ipn/conffile/conffile_test.go:48-59 (TestLoadValid).
         let c = cfg(r#"{"Version":"alpha0"}"#);
@@ -1257,6 +1288,8 @@ mod tests {
         for json in [
             r#"{"version":"beta9"}"#,
             r#"{"Version":"beta9","Enabled":42}"#,
+            r#"{"version":"alpha0","Version":"beta9"}"#,
+            r#"{"Version":"alpha0","version":"beta9"}"#,
         ] {
             std::fs::write(&path, json).unwrap();
             let err = err_str(&path);
