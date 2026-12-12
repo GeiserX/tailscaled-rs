@@ -458,21 +458,22 @@ pub fn serve_type(h: &TcpPortHandler) -> ServeType {
 /// first serve on a node with no existing config passes, matching Go's `if !existing.Valid()`.
 /// Removing or re-targeting a port within its own serve type is untouched.
 ///
+/// Two foreground rules run first, in Go's order (`ipn/ipnlocal/serve.go:1997-2015`):
+///
+/// - **`listener already exists for port %d`** — a NEW foreground session (a key of
+///   [`foreground`](crate::localapi::ServeConfig::foreground) the existing config lacks) may not
+///   serve a port the existing config already serves, in the background or in another session.
+/// - **`foreground listener already exists for port %d`** — a background port may not land on a
+///   port a foreground session holds.
+///
+/// The serve-type rule then compares each incoming BACKGROUND port with whatever serves it now,
+/// foreground first (Go `FindTCP`, `ipn/serve.go:908-914`).
+///
 /// # What of Go's function is NOT ported, and why
 ///
-/// Go validates four more things; none of them has state to run against in this daemon, so porting
-/// them would be dead code, not parity. They are named here so that whoever adds the missing state
-/// knows where the check belongs — each is a loop over an `existing`/`incoming` field this signature
-/// already hands them:
+/// Go validates two more things; neither has state to run against in this daemon, so porting
+/// them would be dead code, not parity:
 ///
-/// - **`listener already exists for port %d`** — a NEW foreground session landing on a port some
-///   other session already serves.
-/// - **`foreground listener already exists for port %d`** — a background config overwriting a port a
-///   foreground session holds.
-///   Both need `ServeConfig.Foreground`, which this fork does not model: a foreground serve here is
-///   torn down by `tnet` itself from its own signal handler (see `hold_foreground_serve` in the CLI),
-///   not by a daemon-held session, so the daemon has no second session's ports to collide with. When
-///   the daemon owns sessions, these two go in front of the serve-type loop below, in Go's order.
 /// - **The per-service serve-type rule** (`… is already serving %q for %s`) and the **Service TUN
 ///   exclusivity** rules (`cannot configure TUN mode in combination with TCP or web handlers for %s`
 ///   and its two update-time variants) — both need `ServeConfig.Services`, and this fork's Tailscale
@@ -491,6 +492,26 @@ pub fn validate_serve_config_update(
     // not match character-for-character, which is exactly the hole this function exists to close.
     // Go has no such alias: its `ServeConfig.TCP` is keyed `uint16`, so `encoding/json` parses the
     // key at decode time and both spellings are already the same map entry before its check runs.
+    // New foreground listeners must be on open ports (Go `serve.go:1998-2008`).
+    for (session_id, incoming_fg) in &incoming.foreground {
+        if existing.foreground.contains_key(session_id) {
+            continue;
+        }
+        for port in incoming_fg.tcp.keys().filter_map(|k| k.parse::<u16>().ok()) {
+            if handlers_on_port(existing, port).next().is_some() {
+                return Err(format!("listener already exists for port {port}"));
+            }
+        }
+    }
+    // New background listeners cannot overwrite existing foreground listeners (Go
+    // `serve.go:2011-2015`).
+    for port in incoming.tcp.keys().filter_map(|k| k.parse::<u16>().ok()) {
+        if foreground_handlers_on_port(existing, port).next().is_some() {
+            return Err(format!(
+                "foreground listener already exists for port {port}"
+            ));
+        }
+    }
     for (port_str, incoming_handler) in &incoming.tcp {
         let Ok(port) = port_str.parse::<u16>() else {
             // Not a tailnet port at all; the rest of the serve code skips such a key rather than
@@ -501,12 +522,7 @@ pub fn validate_serve_config_update(
         // Every existing key that names this port, not just the identically spelled one (a port
         // nothing serves yet matches none of them and is free). An existing config holding two
         // aliases of one port arms both handlers, so a conflict with EITHER is a conflict.
-        for existing_handler in existing
-            .tcp
-            .iter()
-            .filter(|(k, _)| k.parse::<u16>().is_ok_and(|p| p == port))
-            .map(|(_, h)| h)
-        {
+        for existing_handler in handlers_on_port(existing, port) {
             let existing_type = serve_type(existing_handler);
             if incoming_type != existing_type {
                 return Err(format!(
@@ -517,6 +533,67 @@ pub fn validate_serve_config_update(
         }
     }
     Ok(())
+}
+
+/// Every handler in `cfg.tcp` whose key parses to `port` (aliases like `"0443"` included).
+fn tcp_handlers_on_port(cfg: &ServeConfig, port: u16) -> impl Iterator<Item = &TcpPortHandler> {
+    cfg.tcp
+        .iter()
+        .filter(move |(k, _)| k.parse::<u16>().is_ok_and(|p| p == port))
+        .map(|(_, h)| h)
+}
+
+/// Every foreground handler on `port`, across all sessions (Go `FindForegroundTCP`,
+/// `ipn/serve.go:930-937`).
+fn foreground_handlers_on_port(
+    cfg: &ServeConfig,
+    port: u16,
+) -> impl Iterator<Item = &TcpPortHandler> {
+    cfg.foreground
+        .values()
+        .flat_map(move |fg| tcp_handlers_on_port(fg, port))
+}
+
+/// Every handler on `port`: foreground first, then the background one — Go `FindTCP`
+/// (`ipn/serve.go:908-914`), which prefers a foreground match.
+fn handlers_on_port(cfg: &ServeConfig, port: u16) -> impl Iterator<Item = &TcpPortHandler> {
+    foreground_handlers_on_port(cfg, port).chain(tcp_handlers_on_port(cfg, port))
+}
+
+/// `cfg` without its [`foreground`](crate::localapi::ServeConfig::foreground) map: the part the
+/// daemon persists. Foreground entries belong to live watch sessions, so a stored one would outlive
+/// its owner (Go drops them on load, `ipn/ipnlocal/serve.go:1843-1846`).
+fn background(cfg: &ServeConfig) -> ServeConfig {
+    ServeConfig {
+        tcp: cfg.tcp.clone(),
+        web: cfg.web.clone(),
+        allow_funnel: cfg.allow_funnel.clone(),
+        foreground: Default::default(),
+    }
+}
+
+/// Go IsFunnelOn (ipn/serve.go:623-638) checks every map before validation.
+pub(super) fn is_funnel_on(cfg: &ServeConfig) -> bool {
+    cfg.allow_funnel.values().any(|enabled| *enabled) || cfg.foreground.values().any(is_funnel_on)
+}
+
+/// The config the node actually serves: the background config with every foreground session's
+/// `TCP`, `Web` and `AllowFunnel` entries laid over it, and no `foreground` map left. Go's
+/// `FindTCP`/`FindWeb` prefer foreground (`ipn/serve.go:908-926`), while any true entry enables
+/// Funnel. Sessions are applied in key order so the result does not depend on map iteration.
+pub fn effective(cfg: &ServeConfig) -> ServeConfig {
+    let mut out = background(cfg);
+    for fg in cfg.foreground.values() {
+        out.tcp
+            .extend(fg.tcp.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out.web
+            .extend(fg.web.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // Go HasFunnelForTarget (ipn/serve.go:953-965) accepts any true entry.
+        for (hp, enabled) in &fg.allow_funnel {
+            *out.allow_funnel.entry(hp.clone()).or_default() |= enabled;
+        }
+    }
+    out
 }
 
 /// Set (or replace) the TCP forward for `port` → `forward_to` (Go `SetTCPForwarding`). `forward_to`
@@ -598,6 +675,22 @@ pub fn funnel_host_ports(cfg: &ServeConfig) -> Vec<(String, u16)> {
         .collect()
 }
 
+/// Go ipn/ipnlocal/serve.go:481-515 checks the exact target, then dispatches by port. Only
+/// targets with a successful engine listener may reach a backend. Each port shares its splice cap.
+pub(super) fn funnel_routes<T: Clone>(
+    cfg: &ServeConfig,
+    armed: &std::collections::BTreeMap<u16, T>,
+) -> std::collections::BTreeMap<String, T> {
+    cfg.allow_funnel
+        .iter()
+        .filter(|(_, enabled)| **enabled)
+        .filter_map(|(target, _)| {
+            let port = target.rsplit_once(':')?.1.parse::<u16>().ok()?;
+            Some((target.clone(), armed.get(&port)?.clone()))
+        })
+        .collect()
+}
+
 /// The funnel-enabled ports whose web-proxy backend resolves to a **non-loopback** target, paired
 /// with that backend `host:port`. Funnel publishes a port to the PUBLIC internet, so a non-loopback
 /// backend means inbound internet traffic is spliced to something other than this host's loopback
@@ -663,10 +756,14 @@ pub fn config_path(state_dir: &Path, profile_id: &str) -> PathBuf {
 
 /// Load the serve config for the given profile. Missing → empty (no serve); malformed → empty with a
 /// warning (a bad serve config must not stop the daemon, just like prefs).
+///
+/// Never returns a `foreground` entry: no watch session survives the process that loads the file, so
+/// a stored one has no owner (Go `ipn/ipnlocal/serve.go:1843-1846` drops every entry whose session is
+/// not watching). This daemon never writes one ([`save`]), but a file from elsewhere may hold one.
 pub async fn load(state_dir: &Path, profile_id: &str) -> ServeConfig {
     let path = config_path(state_dir, profile_id);
     match tokio::fs::read(&path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(|cfg| background(&cfg)).unwrap_or_else(|e| {
             tracing::warn!(error = %e, path = %path.display(), "serve-config is malformed; treating as empty (no serve)");
             ServeConfig::default()
         }),
@@ -678,13 +775,14 @@ pub async fn load(state_dir: &Path, profile_id: &str) -> ServeConfig {
     }
 }
 
-/// Persist the serve config for the given profile.
+/// Persist the serve config for the given profile. Only the background part is written: a
+/// foreground serve lives as long as its watch session, never across a restart.
 pub async fn save(cfg: &ServeConfig, state_dir: &Path, profile_id: &str) -> std::io::Result<()> {
     let path = config_path(state_dir, profile_id);
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    let bytes = serde_json::to_vec_pretty(cfg).expect("serve config serialize");
+    let bytes = serde_json::to_vec_pretty(&background(cfg)).expect("serve config serialize");
     // Atomic write (temp+rename), the same crash-safety prefs uses: a crash mid-write must leave the
     // OLD complete config or the NEW one, never a truncated file that `load` would discard back to an
     // empty serve config (silently un-serving a node after a crash).
@@ -1537,6 +1635,34 @@ mod tests {
         // An entirely empty config likewise.
         let built = build_web_serve_state(&ServeConfig::default(), "host.example.ts.net");
         assert_eq!(built, EngineServe::default());
+    }
+
+    #[test]
+    fn foreground_funnel_routes_follow_the_target_across_session_teardown() {
+        // Go ipn/ipnlocal/serve.go:481-515 checks the exact target, then dispatches by port.
+        // Model the successful per-port engine calls without a live relay or certificate.
+        let host = "host.ts.net";
+        let mut cfg = ServeConfig::default();
+        for (id, port, target) in [("a", 443, "127.0.0.1:3000"), ("b", 8443, "127.0.0.1:4000")] {
+            let fg = cfg.foreground.entry(id.into()).or_default();
+            go_web(fg, host, port, true, target);
+            set_funnel(fg, host, port, true);
+        }
+        let live = effective(&cfg);
+        let mut armed = std::collections::BTreeMap::new();
+        for port in funnel_ports(&live) {
+            armed.insert(port, web_proxy_backend(&live, port).unwrap());
+        }
+        let routes = funnel_routes(&live, &armed);
+        assert_eq!(routes["host.ts.net:443"], "127.0.0.1:3000");
+        assert_eq!(routes["host.ts.net:8443"], "127.0.0.1:4000");
+        assert!(!routes.contains_key("other.ts.net:443"));
+        cfg.foreground.remove("b");
+        let left = funnel_routes(&effective(&cfg), &armed);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left["host.ts.net:443"], "127.0.0.1:3000");
+        armed.remove(&443);
+        assert!(funnel_routes(&effective(&cfg), &armed).is_empty());
     }
 
     #[test]

@@ -151,10 +151,12 @@ pub enum Request {
         /// status/prefs/policy snapshot is going out first either, the daemon sends a frame
         /// carrying only the identity fields, so the id still arrives immediately.
         ///
-        /// **The id is not yet load-bearing.** Go keys a foreground `serve`'s config on it
-        /// (`ServeConfig.Foreground[sessionID]`) and deletes that config when the watch ends. This
-        /// daemon does not model `ServeConfig.Foreground` yet, so nothing server-side is tied to the
-        /// id today: a foreground `tnet serve` still restores its config from its own signal handler.
+        /// **The id owns foreground serves.** As in Go, a foreground `serve` keys its config on it
+        /// ([`ServeConfig::foreground`]) and the daemon deletes that config when this watch ends, for
+        /// any reason: the client exits, crashes, is killed or loses its socket (Go
+        /// `ipn/ipnlocal/local.go:4057` `defer b.DeleteForegroundSession(sessionID)`). A
+        /// `SetServeConfig` that drops the id's entry ends this watch in turn (Go
+        /// `ipn/ipnlocal/serve.go:410-425`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         initial_state: bool,
         /// Front-load the current peer set as the first [`Response::Notify`] frame's
@@ -2082,7 +2084,8 @@ pub struct PrefsView {
 /// The legacy per-handler [`text`](TcpPortHandler::text)/[`redirect`](TcpPortHandler::redirect)/
 /// [`mounts`](TcpPortHandler::mounts) fields are RETAINED for read-compat with serve-config files this
 /// fork already wrote (Stage A is additive — the translation reads both; Stage B moves the CLI to
-/// write only the `Web` map). Go's `Services`/`Foreground` remain unmodeled (out of scope).
+/// write only the `Web` map). Go's [`foreground`](ServeConfig::foreground) map is modelled too, but
+/// it is never persisted: see that field. Go's `Services` remains unmodeled (out of scope).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServeConfig {
     /// Per-tailnet-port handler, keyed by the tailnet listen port AS A STRING. The key is a string
@@ -2120,6 +2123,21 @@ pub struct ServeConfig {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub web: std::collections::BTreeMap<String, WebServerConfig>,
+    /// Foreground serves, keyed by the IPN-bus session id of the watch that owns each one (Go
+    /// `ipn.ServeConfig.Foreground`, `map[string]*ServeConfig`, `ipn/serve.go:71-77`). A foreground
+    /// `tnet serve`/`funnel` (no `--bg`) opens a watch, reads its
+    /// [`session_id`](NotifyView::session_id), and puts its serve here under that id. The daemon
+    /// keeps these entries in memory only: they are dropped when the owning watch ends, an entry
+    /// whose session is not live is dropped on write (Go `serve.go:1843-1846`), and none survive a
+    /// daemon restart. A nested config is not expected to carry its own `Foreground` block (Go's
+    /// field doc); the daemon ignores one if it does. Empty = no foreground serve (omitted from the
+    /// wire).
+    #[serde(
+        default,
+        rename = "Foreground",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub foreground: std::collections::BTreeMap<String, ServeConfig>,
 }
 
 /// One served tailnet port (Go `ipn.TCPPortHandler`); only `tcp_forward` is served by this build.
@@ -2523,8 +2541,8 @@ pub struct NotifyView {
     pub version: Option<String>,
     /// The watch's session id (Go `Notify.SessionID`): set on the FIRST frame of a watch that asked
     /// for [`initial_state`](Request::Watch::initial_state), and on no other frame. Opaque to the
-    /// client, fresh per connection, stable for its lifetime. Not yet tied to any daemon-side state —
-    /// see [`Request::Watch::initial_state`].
+    /// client, fresh per connection, stable for its lifetime. Its [`ServeConfig::foreground`]
+    /// entry is removed when this connection ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// The new connection state, if it changed this frame: one of the seven `ipn.State` names
