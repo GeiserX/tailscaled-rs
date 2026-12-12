@@ -119,17 +119,33 @@ pub(crate) fn current_euid() -> u32 {
 
 /// Whether a given LocalAPI command requires write permission.
 ///
-/// Centralized so the server has one authority on which verbs mutate. Read commands
-/// (`status`/`watch`, plus the read-only diagnostics `ip`/`whois`/`ping`) return false;
-/// lifecycle/prefs commands (`up`, `set`, `down`) return true. The match is exhaustive over
-/// [`crate::localapi::Request`], so a new command forces an explicit authorization decision at
-/// compile time.
+/// Some reads expose private data and also require write access. The answer comes from
+/// [`write_gate`], so a verb's class and its refusal text cannot drift apart.
 pub(crate) fn requires_write(request: &crate::localapi::Request) -> bool {
+    write_gate(request).is_some()
+}
+
+/// The text a caller without write access receives when `request` is refused.
+///
+/// Use the Go v1.106.0 handler's 403 text without the HTTP trailing newline. Name the
+/// endpoint for `start` and `reload-config` (Go says only `"access denied"`) and for `dial`
+/// (only this daemon gates it). Read commands fall back to `"access denied"`.
+pub fn denied_message(request: &crate::localapi::Request) -> &'static str {
+    write_gate(request).unwrap_or("access denied")
+}
+
+/// The one classification table: `None` for a read, `Some(message)` for a write.
+///
+/// Each arm follows the access check of the Go v1.106.0 handler the verb maps to. A read is a verb
+/// whose Go handler checks `PermitRead` or nothing (on Unix every caller that reaches the socket
+/// has `PermitRead`, `ipn/ipnserver/server.go:218,351-353`). A write is one whose handler checks
+/// `PermitWrite`. The match is exhaustive over [`crate::localapi::Request`], so a new command forces
+/// an explicit authorization decision, and its refusal text, at compile time.
+fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
     use crate::localapi::Request;
     match request {
         // Reads: never gated. `ip`/`whois`/`ping` are diagnostics that mutate no state, so they are
         // classified exactly like `status`/`watch` (ping sends overlay traffic but changes nothing).
-        // `FileList` only enumerates the receive directory — a read, like `status`.
         Request::Status
         // Both watch paths (bare status-stream and masked notify-stream) are reads — the mask fields
         // only select which feed streams, never whether it mutates — so match the struct variant
@@ -140,13 +156,11 @@ pub(crate) fn requires_write(request: &crate::localapi::Request) -> bool {
         | Request::Ping { .. }
         | Request::Version
         | Request::GetPrefs
-        | Request::ProfileList
         | Request::LockStatus
         // `lock log` reads the node's already-synced AUM chain locally (no control round-trip, no
         // mutation) — a read, classified exactly like `lock status`.
         | Request::LockLog { .. }
         | Request::DnsStatus
-        | Request::DnsQuery { .. }
         | Request::Netcheck
         // `SuggestExitNode` computes a best-exit-node suggestion from the netmap + latency and mutates
         // NOTHING (engaging the node is a separate `set --exit-node`), so it is a read like
@@ -167,84 +181,89 @@ pub(crate) fn requires_write(request: &crate::localapi::Request) -> bool {
         | Request::CheckIpForwarding
         | Request::BugReport { .. }
         | Request::GetServeConfig
-        | Request::FileList
-        // `file cp --targets` only enumerates peers we could send to — a read, like `status`/`list`.
-        | Request::FileTargets => false,
-        // Writes: lifecycle/prefs mutations plus the Taildrop transfers. `FileCp` initiates a send
-        // and `FileGet` consumes/deletes an inbound file, so both mutate and gate like `up`/`down`.
-        Request::Up { .. }
-        | Request::Set { .. }
-        | Request::Down { .. }
-        | Request::Logout { .. }
+        // `file cp --targets` only enumerates peers we could send to. Go gates `serveFileTargets` on
+        // `PermitRead` (`feature/taildrop/localapi.go:472-475`).
+        | Request::FileTargets => None,
+        // Writes: lifecycle/prefs mutations. `tailscale up` drives Go's `start`
+        // (`ipn/localapi/localapi.go:966-968`, a bare "access denied"); `set` and `down` PATCH
+        // `prefs` (`ipn/localapi/localapi.go:1018-1020`).
+        Request::Up { .. } => Some("start access denied"),
+        Request::Set { .. } | Request::Down { .. } => Some("prefs write access denied"),
+        Request::Logout { .. } => Some("logout access denied"),
+        // Go gates the WHOLE `profiles/` tree on `PermitWrite` before it looks at the method, so the
+        // GET list is a write too: it names every login on the machine
+        // (`ipn/localapi/localapi.go:1547-1551`).
+        Request::ProfileList
         | Request::SwitchProfile { .. }
         | Request::CreateProfile { .. }
         | Request::SwitchToEmptyProfile
-        | Request::DeleteProfile { .. }
-        | Request::Nc { .. }
-        | Request::SetServeConfig { .. }
-        | Request::FileCp { .. }
+        | Request::DeleteProfile { .. } => Some("profiles access denied"),
+        // Go's `dial` (`ipn/localapi/localapi.go:1323`) has no access check, so Go lets any caller
+        // that reaches the socket dial the tailnet. This daemon keeps `nc` a write: it opens an
+        // outbound connection as the node, and loosening it belongs with the socket-reach and
+        // operator model, not here. The refusal names Go's endpoint.
+        Request::Nc { .. } => Some("dial access denied"),
+        // Go: `serve config denied` on the POST (`ipn/localapi/serve.go:45-48`).
+        Request::SetServeConfig { .. } => Some("serve config denied"),
+        // Taildrop. Go gates `file-put` (`feature/taildrop/localapi.go:67-70`) and the whole `files/`
+        // tree (`feature/taildrop/localapi.go:397-401`) on `PermitWrite`. That includes the GET list
+        // (`FileList`), which reveals the names of files waiting in the inbox. `FileCp` initiates a
+        // send; `FileGet`/`FileGetDir` write files as the daemon's uid and delete them from the
+        // receive store.
+        Request::FileCp { .. }
+        | Request::FileList
         | Request::FileGet { .. }
-        // `file get <dir>` drains the inbox: writes files as the daemon's uid AND deletes the
-        // received files from the receive store — a write, gated like `up`/`down`/`file get`.
-        | Request::FileGetDir { .. }
+        | Request::FileGetDir { .. } => Some("file access denied"),
         // `IdToken` MINTS a bearer credential: control signs an OIDC JWT whose subject is this node's
         // identity, which a relying party (e.g. cloud workload-identity federation) accepts as proof
-        // this machine is who it claims. That is materially more sensitive than a status read — Go's
-        // LocalAPI gates `serveIDToken` on `PermitWrite` (not `PermitRead`, unlike `whois`), so a
-        // local user who is not root / not the daemon's uid must not be able to mint a node credential.
-        | Request::IdToken { .. }
-        // `Metrics` scrapes this node's Prometheus counters, which can carry sensitive operational
-        // data. Go gates `serveMetrics` on `PermitWrite` — explicitly "out of paranoia that the
-        // metrics might contain something sensitive" — NOT `PermitRead`, so a socket-reachable local
-        // user who is not root / not the daemon's uid must not be able to scrape them.
-        | Request::Metrics
-        // `DebugCapture` installs a dataplane capture hook and writes a pcap as the daemon's uid —
-        // it taps all plaintext traffic, so it gates like `up`/`down`, never a read.
-        | Request::DebugCapture { .. }
-        // `DebugRebind` re-creates the engine's UDP sockets — a live-datapath MUTATION (Go gates the
-        // magicsock debug pokes on write). A socket-reachable non-owner must not be able to disrupt
-        // connectivity, so it gates like `down`.
+        // this machine is who it claims. Go's LocalAPI gates `serveIDToken` on `PermitWrite` (not
+        // `PermitRead`, unlike `whois`), so a local user who is not root / not the daemon's uid must
+        // not be able to mint a node credential (`ipn/localapi/localapi.go:353-356`).
+        Request::IdToken { .. } => Some("id-token access denied"),
+        // `Metrics` scrapes this node's Prometheus counters. Go gates `serveMetrics` on `PermitWrite`
+        // — explicitly "out of paranoia that the metrics might contain something sensitive"
+        // (`ipn/localapi/localapi.go:683-690`).
+        Request::Metrics => Some("metric access denied"),
+        // `DebugCapture` installs a dataplane capture hook and writes a pcap as the daemon's uid — it
+        // taps all plaintext traffic (`feature/capture/capture.go:30-33`). `DebugRebind` re-creates
+        // the engine's UDP sockets and `DebugReStun` forces a STUN re-probe: live-datapath mutations.
+        // `DebugStateDir` only reads one path, but Go gates the ENTIRE `debug` route on `PermitWrite`
+        // (`ipn/localapi/debug.go:168-171`), and it discloses the daemon's on-disk layout.
+        // `DebugPortmap` asks the LAN gateway to forward traffic inward
+        // (`feature/debugportmapper/debugportmapper.go:34-37`).
+        Request::DebugCapture { .. }
         | Request::DebugRebind
-        // `DebugReStun` forces a STUN re-probe — also a live-datapath mutation (the magicsock endpoint
-        // re-derivation), gated on write exactly like `DebugRebind`. Even though it is lighter (no
-        // socket swap), a non-owner must not be able to poke the datapath, so it is never a read.
         | Request::DebugReStun
-        // `DebugStateDir` only reads one path, but Go gates the ENTIRE LocalAPI `debug` route on
-        // `PermitWrite` ("debug access denied") rather than per-action, so the faithful classification
-        // is a write like `DebugRebind`/`DebugReStun`. It also discloses the daemon's on-disk layout,
-        // which a socket-reachable non-owner has no business enumerating.
         | Request::DebugStateDir
-        // `DebugPortmap` asks the LAN gateway to open a hole to this host, over NAT-PMP/PCP/UPnP.
-        // Go gates `serveDebugPortmap` on `PermitWrite` ("debug access denied" otherwise), and a
-        // socket-reachable non-owner must not be able to make the router forward traffic inward, so
-        // it gates like `up`/`down` — never a read, despite reading like a diagnostic.
-        | Request::DebugPortmap { .. }
-        // `ReloadConfig` re-reads the `--config` file and RECONFIGURES the running node (it merges +
-        // persists the prefs and, on a live node, rebuilds the engine — a brief reconnect). Go gates
-        // `serveReloadConfig` on `PermitWrite`; a socket-reachable non-owner must not be able to
-        // re-configure the node, so it gates like `up`/`down`.
-        | Request::ReloadConfig
-        // `Cert` provisions a TLS cert and returns its PRIVATE KEY — a sensitive credential, and an
-        // ACME control round-trip (not a passive read). Go gates `serveCert` on write; a
-        // socket-reachable non-owner must not be able to mint a cert/key. Gates like `up`/`IdToken`.
-        | Request::Cert { .. }
-        // `LockSign`/`LockDisable` MUTATE tailnet-wide trust (co-sign a node into the lock / turn the
-        // lock off for the whole tailnet). Go gates the NetworkLock mutation LocalAPI on write; these
-        // are among the most sensitive writes there are, so a socket-reachable non-owner must never
-        // reach them. Gate like `up`/`down`.
-        | Request::LockInit { .. }
-        | Request::LockSign { .. }
-        | Request::LockDisable { .. }
+        | Request::DebugPortmap { .. } => Some("debug access denied"),
+        // `ReloadConfig` re-reads the `--config` file and RECONFIGURES the running node. Go gates
+        // `reloadConfig` on `PermitWrite` with a bare "access denied"
+        // (`ipn/localapi/localapi.go:736-739`).
+        Request::ReloadConfig => Some("reload-config access denied"),
+        // `Cert` provisions a TLS cert and returns its PRIVATE KEY. Go gates `serveCert` on
+        // `PermitWrite || PermitCert` (`ipn/localapi/cert.go:48-51`); this daemon has no
+        // `PermitCert` tier yet, so it is a write.
+        Request::Cert { .. } => Some("cert access denied"),
+        // Tailnet lock mutations change tailnet-wide trust (`ipn/localapi/tailnetlock.go:55-58,
+        // 83-86, 213-216`).
+        Request::LockInit { .. } => Some("lock init access denied"),
+        Request::LockSign { .. } => Some("lock sign access denied"),
+        Request::LockDisable { .. } => Some("tailnet-lock modify access denied"),
+        // `DnsQuery` resolves a name through the node's resolver. Go requires write "for privacy
+        // reasons": the answers reveal what the tailnet's DNS knows
+        // (`ipn/localapi/localapi.go:1754-1767`).
+        Request::DnsQuery { .. } => Some("dns-query access denied"),
         // `shutdown` STOPS THE DAEMON. Go's `serveShutdown` refuses a caller without write access
-        // with `shutdown access denied` before it looks at any policy, so it is a write here too —
-        // and it is the write-access rung of that refusal ladder, checked before the
-        // `AllowTailscaledRestart` policy rung so an unauthorized caller cannot read the policy state
-        // off which refusal it gets (see `crate::server::shutdown_verdict`).
-        | Request::Shutdown
+        // with `shutdown access denied` before it looks at any policy
+        // (`ipn/localapi/localapi.go:1914-1917`). This is the write-access rung of that refusal
+        // ladder, checked before the `AllowTailscaledRestart` policy rung so an unauthorized caller
+        // cannot read the policy state off which refusal it gets (see
+        // `crate::server::shutdown_verdict`).
+        Request::Shutdown => Some("shutdown access denied"),
         // `check-prefs` validates a prospective prefs change without applying it. Go gates
-        // `serveCheckPrefs` on `PermitWrite` (it is the pre-flight for a write), so a socket-reachable
-        // non-owner must not be able to probe it; gate like `set`. It mutates nothing.
-        | Request::CheckPrefs { .. } => true,
+        // `serveCheckPrefs` on `PermitWrite` (it is the pre-flight for a write)
+        // (`ipn/localapi/localapi.go:1060-1063`).
+        Request::CheckPrefs { .. } => Some("checkprefs access denied"),
     }
 }
 
@@ -258,8 +277,8 @@ pub struct Denied;
 /// Authorize a request under a caller's [`Access`]: `Ok(())` if permitted, `Err(Denied)` otherwise.
 ///
 /// Pure and side-effect-free so the security-critical deny decision is directly unit-testable
-/// without a socket or a second uid. The server maps `Err(Denied)` to a `permission denied`
-/// [`crate::localapi::Response::Error`].
+/// without a socket or a second uid. The server maps `Err(Denied)` to a
+/// [`crate::localapi::Response::Error`] carrying [`denied_message`] for the request.
 pub fn authorize(request: &crate::localapi::Request, access: Access) -> Result<(), Denied> {
     if requires_write(request) && !access.can_write() {
         Err(Denied)
@@ -437,12 +456,13 @@ mod tests {
     #[test]
     fn taildrop_transfers_require_write() {
         // `file cp` initiates a send and `file get` consumes/deletes an inbound file — both mutate,
-        // so they classify as writes like `up`/`down`. `file get` with no args (`FileList`) only
-        // enumerates the receive dir, so it stays a read like `status`.
+        // so they classify as writes like `up`/`down`. `file list` (`FileList`) lists the
+        // inbox, which Go gates on write with the rest of `files/`
+        // (feature/taildrop/localapi.go:397-401), so it is a write too.
         assert!(requires_write(&file_cp()));
         assert!(requires_write(&file_get()));
-        assert!(!requires_write(&Request::FileList));
-        // `file cp --targets` only enumerates eligible peers — a read, like `list`/`status`.
+        assert!(requires_write(&Request::FileList));
+        // `file cp --targets` only enumerates eligible peers — a read, like `status`.
         assert!(!requires_write(&Request::FileTargets));
         assert_eq!(authorize(&Request::FileTargets, Access::ReadOnly), Ok(()));
     }
@@ -494,8 +514,9 @@ mod tests {
             "get only reads the persisted prefs — a read, gated like status"
         );
         assert!(
-            !requires_write(&Request::ProfileList),
-            "switch --list only reads the profile set — a read"
+            requires_write(&Request::ProfileList),
+            "switch --list rides Go's `profiles/` tree, which gates on PermitWrite as a whole \
+             ('profiles access denied') — a write"
         );
         assert!(
             !requires_write(&Request::LockStatus),
@@ -605,8 +626,8 @@ mod tests {
     #[test]
     fn read_only_caller_may_still_read() {
         assert_eq!(authorize(&Request::Status, Access::ReadOnly), Ok(()));
-        // Listing waiting Taildrop files is a read — allowed without write.
-        assert_eq!(authorize(&Request::FileList, Access::ReadOnly), Ok(()));
+        // Listing Taildrop send targets is a read — allowed without write.
+        assert_eq!(authorize(&Request::FileTargets, Access::ReadOnly), Ok(()));
     }
 
     #[test]
@@ -621,5 +642,282 @@ mod tests {
         assert_eq!(authorize(&file_cp(), Access::ReadWrite), Ok(()));
         assert_eq!(authorize(&Request::FileList, Access::ReadWrite), Ok(()));
         assert_eq!(authorize(&file_get(), Access::ReadWrite), Ok(()));
+    }
+
+    // Go v1.106.0 gates these three on `PermitWrite`, GET included, so a read-only caller must be
+    // refused each one.
+    #[test]
+    fn profile_list_requires_write_like_go() {
+        // `serveProfiles` checks `PermitWrite` before it looks at the method or the suffix, so the
+        // GET list is a write too (ipn/localapi/localapi.go:1547-1551).
+        assert!(authorize(&Request::ProfileList, Access::ReadOnly).is_err());
+    }
+
+    #[test]
+    fn file_list_requires_write_like_go() {
+        // `serveFiles` checks `PermitWrite` for the whole `files/` tree, the GET list included
+        // (feature/taildrop/localapi.go:397-401).
+        assert!(authorize(&Request::FileList, Access::ReadOnly).is_err());
+    }
+
+    #[test]
+    fn dns_query_requires_write_like_go() {
+        // `serveDNSQuery`: "Require write access for privacy reasons"
+        // (ipn/localapi/localapi.go:1754-1767).
+        assert!(authorize(&dns_query(), Access::ReadOnly).is_err());
+    }
+
+    fn dns_query() -> Request {
+        Request::DnsQuery {
+            name: "example.com.".into(),
+            qtype: 1,
+        }
+    }
+
+    /// Every verb with the access class Go v1.106.0 gives the handler it maps to, and Go's 403
+    /// body. `None` is a read: Go checks `PermitRead`, or nothing, and on Unix every caller that
+    /// reaches the socket has `PermitRead` (ipn/ipnserver/server.go:218,351-353). `Some(body)` is a write.
+    fn go_gates() -> Vec<(Request, Option<&'static str>)> {
+        vec![
+            // localapi.go:845-848 `serveStatus`.
+            (Request::Status, None),
+            // localapi.go:888-891 `serveWatchIPNBus`.
+            (
+                Request::Watch {
+                    initial_state: true,
+                    initial_netmap: false,
+                    prefs: true,
+                    policy: true,
+                    suggested_exit_node: true,
+                    initial_status: true,
+                },
+                None,
+            ),
+            // `tailscale up` drives `start`: localapi.go:966-968 (Go writes a bare "access denied").
+            (up(), Some("start access denied")),
+            // `tailscale set` and `down` PATCH `prefs`: localapi.go:1018-1020.
+            (set(), Some("prefs write access denied")),
+            (
+                Request::Down { reason: None },
+                Some("prefs write access denied"),
+            ),
+            // `version` and `ip` read `status`: localapi.go:845-848.
+            (Request::Version, None),
+            (Request::Ip, None),
+            // GET `prefs`: localapi.go:1011-1014.
+            (Request::GetPrefs, None),
+            // The whole `profiles/` tree: localapi.go:1547-1551.
+            (Request::ProfileList, Some("profiles access denied")),
+            (
+                Request::SwitchProfile {
+                    target: "work".into(),
+                },
+                Some("profiles access denied"),
+            ),
+            (
+                Request::CreateProfile { id: "work".into() },
+                Some("profiles access denied"),
+            ),
+            (
+                Request::SwitchToEmptyProfile,
+                Some("profiles access denied"),
+            ),
+            (
+                Request::DeleteProfile {
+                    target: "work".into(),
+                },
+                Some("profiles access denied"),
+            ),
+            // localapi.go:683-690 `serveMetrics`.
+            (Request::Metrics, Some("metric access denied")),
+            // tailnetlock.go:36-39 `serveTKAStatus`; `serveTKALog` (tailnetlock.go:261) has no
+            // check of its own.
+            (Request::LockStatus, None),
+            (Request::LockLog { limit: 50 }, None),
+            // tailnetlock.go:83-86, 55-58, 213-216.
+            (
+                Request::LockInit {
+                    secret_hex: String::new(),
+                },
+                Some("lock init access denied"),
+            ),
+            (
+                Request::LockSign {
+                    node_key: String::new(),
+                },
+                Some("lock sign access denied"),
+            ),
+            (
+                Request::LockDisable {
+                    secret_hex: String::new(),
+                },
+                Some("tailnet-lock modify access denied"),
+            ),
+            // `dns-config`: localapi.go:1147-1150.
+            (Request::DnsStatus, None),
+            // `dns-query`: localapi.go:1763-1767.
+            (dns_query(), Some("dns-query access denied")),
+            // `netcheck` reads `derpmap` (localapi.go:1117, no check); `suggest-exit-node`
+            // (localapi.go:1845) and `services` (localapi.go:1937) have no check either.
+            (Request::Netcheck, None),
+            (Request::SuggestExitNode, None),
+            (Request::Services, None),
+            // `policy/`: syspolicy_api.go:23-26, reload included.
+            (Request::SyspolicyList, None),
+            (Request::SyspolicyReload, None),
+            // localapi.go:773-776.
+            (Request::CheckIpForwarding, None),
+            // localapi.go:1060-1063.
+            (
+                Request::CheckPrefs {
+                    exit_node: None,
+                    advertise_exit_node: None,
+                    advertise_routes: None,
+                    ssh: None,
+                    auto_update: None,
+                },
+                Some("checkprefs access denied"),
+            ),
+            // cert.go:48-51. Go also admits `PermitCert`, which this daemon does not model yet.
+            (
+                Request::Cert {
+                    domain: "node.example.ts.net".into(),
+                    min_validity_secs: None,
+                },
+                Some("cert access denied"),
+            ),
+            // localapi.go:396-399, `--diagnose` included.
+            (
+                Request::BugReport {
+                    note: None,
+                    diagnose: true,
+                },
+                None,
+            ),
+            // serve.go:26-29 (GET) and serve.go:45-48 (POST).
+            (Request::GetServeConfig, None),
+            (
+                Request::SetServeConfig {
+                    config: Default::default(),
+                },
+                Some("serve config denied"),
+            ),
+            // Go's `dial` (localapi.go:1323) has no check; this daemon keeps `nc` a write, see
+            // `write_gate`.
+            (
+                Request::Nc {
+                    host: "peer".into(),
+                    port: 22,
+                },
+                Some("dial access denied"),
+            ),
+            // localapi.go:994-997.
+            (
+                Request::Logout { reason: None },
+                Some("logout access denied"),
+            ),
+            // localapi.go:557-560.
+            (
+                Request::Whois {
+                    ip: "100.64.0.1".into(),
+                    port: None,
+                    proto: None,
+                },
+                None,
+            ),
+            // localapi.go:353-356.
+            (
+                Request::IdToken {
+                    audience: "https://example.com".into(),
+                },
+                Some("id-token access denied"),
+            ),
+            // `servePing` (localapi.go:1276) has no check.
+            (
+                Request::Ping {
+                    ip: "100.64.0.1".into(),
+                    timeout_ms: None,
+                },
+                None,
+            ),
+            // taildrop/localapi.go:67-70 (`file-put`) and 397-401 (`files/`).
+            (file_cp(), Some("file access denied")),
+            (Request::FileList, Some("file access denied")),
+            (file_get(), Some("file access denied")),
+            (
+                Request::FileGetDir {
+                    dir: "/tmp/inbox".into(),
+                    conflict: Default::default(),
+                },
+                Some("file access denied"),
+            ),
+            // taildrop/localapi.go:472-475.
+            (Request::FileTargets, None),
+            // capture.go:30-33, debug.go:168-171 (`debug` route: rebind, restun, statedir) and
+            // debugportmapper.go:34-37.
+            (
+                Request::DebugCapture {
+                    path: "/tmp/x.pcap".into(),
+                    seconds: Some(5),
+                },
+                Some("debug access denied"),
+            ),
+            (Request::DebugRebind, Some("debug access denied")),
+            (Request::DebugReStun, Some("debug access denied")),
+            (Request::DebugStateDir, Some("debug access denied")),
+            (
+                Request::DebugPortmap {
+                    duration_ms: 5_000,
+                    ty: String::new(),
+                    gateway_and_self: None,
+                    log_http: false,
+                },
+                Some("debug access denied"),
+            ),
+            // `reload-config`: localapi.go:736-739 (Go writes a bare "access denied").
+            (Request::ReloadConfig, Some("reload-config access denied")),
+            // localapi.go:1914-1917.
+            (Request::Shutdown, Some("shutdown access denied")),
+        ]
+    }
+
+    #[test]
+    fn every_verb_is_classed_like_go() {
+        let mut wrong = Vec::new();
+        for (req, go) in go_gates() {
+            if requires_write(&req) != go.is_some() {
+                wrong.push(format!("{req:?}: Go write = {}", go.is_some()));
+            }
+            if let Some(body) = go {
+                if denied_message(&req) != body {
+                    wrong.push(format!(
+                        "{req:?}: refusal {:?}, want {body:?}",
+                        denied_message(&req)
+                    ));
+                }
+                assert_eq!(authorize(&req, Access::ReadOnly), Err(Denied), "{req:?}");
+            } else {
+                assert_eq!(authorize(&req, Access::ReadOnly), Ok(()), "{req:?}");
+            }
+            assert_eq!(authorize(&req, Access::ReadWrite), Ok(()), "{req:?}");
+        }
+        assert!(
+            wrong.is_empty(),
+            "differences from Go:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn refusals_name_the_endpoint_not_up_down() {
+        // Every refusal used to read "writing (up/down) requires ...", whatever the verb.
+        for (req, go) in go_gates() {
+            if go.is_some() {
+                let msg = denied_message(&req);
+                assert!(msg.ends_with("denied"), "{req:?}: {msg}");
+                assert!(!msg.contains("up/down"), "{req:?}: {msg}");
+            }
+        }
+        assert_eq!(denied_message(&Request::Status), "access denied");
     }
 }
