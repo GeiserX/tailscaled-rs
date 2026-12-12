@@ -86,8 +86,15 @@ async fn count_two_exits_on_an_open_stream_without_an_initial_status() {
 #[tokio::test]
 async fn negative_count_subscribes_but_never_reads_a_notification() {
     // Go uses a signed int and tests the bound before calling watcher.Next().
-    let (request, out) = watch(&["--count=-1"], "").await;
-    assert_eq!(request["cmd"], "watch");
-    assert!(out.status.success(), "{out:?}");
-    assert!(out.stdout.is_empty());
+    for args in [
+        &["--count=-1"][..],
+        &["--count", "-0x1"],
+        &["--count", "-0o1"],
+        &["--count", "-0b1"],
+    ] {
+        let (request, out) = watch(args, "").await;
+        assert_eq!(request["cmd"], "watch");
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty());
+    }
 }

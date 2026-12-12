@@ -439,28 +439,36 @@ async fn handle_conn(
                             .await?;
                             break;
                         };
-                        if !initial_state
-                            && !initial_netmap
-                            && !prefs
-                            && !policy
-                            && !suggested_exit_node
-                            && !initial_status
-                        {
-                            // Bare watch → the legacy status-stream path, untouched.
-                            stream_watch(&mut write_half, &backend).await?;
-                        } else {
-                            // Masked watch → the IPN-bus notify-stream path.
-                            stream_notify(
-                                &mut write_half,
-                                &backend,
-                                initial_state,
-                                initial_netmap,
-                                prefs,
-                                policy,
-                                suggested_exit_node,
-                                initial_status,
-                            )
-                            .await?;
+                        // Watch takes over this connection. A quiet backend may never write
+                        // again after the snapshot, so wait for client EOF alongside either
+                        // stream. Dropping the losing future also drops its subscriptions.
+                        let watch = async {
+                            if !initial_state
+                                && !initial_netmap
+                                && !prefs
+                                && !policy
+                                && !suggested_exit_node
+                                && !initial_status
+                            {
+                                stream_watch(&mut write_half, &backend).await
+                            } else {
+                                stream_notify(
+                                    &mut write_half,
+                                    &backend,
+                                    initial_state,
+                                    initial_netmap,
+                                    prefs,
+                                    policy,
+                                    suggested_exit_node,
+                                    initial_status,
+                                )
+                                .await
+                            }
+                        };
+                        let mut sink = tokio::io::sink();
+                        tokio::select! {
+                            result = watch => result?,
+                            _ = tokio::io::copy(&mut reader, &mut sink) => {}
                         }
                         break;
                     }
@@ -2864,6 +2872,59 @@ mod tests {
         assert_eq!(second.suggested_exit_node.as_deref(), Some("nodeid-second"));
         assert_eq!(second.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(second.session_id, None, "no later frame repeats the id");
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_a_parked_watch_permit_without_another_event() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("tailnetd-watch-eof-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let permits = Arc::new(Semaphore::new(1));
+        for (request, frames) in [
+            (
+                r#"{"cmd":"watch","initial_status":true,"prefs":true,"policy":true}"#,
+                3,
+            ),
+            (r#"{"cmd":"watch"}"#, 1),
+        ] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_conn(
+                server,
+                Access::ReadOnly,
+                None,
+                backend.clone(),
+                permits.clone(),
+                Arc::new(Notify::new()),
+            ));
+            client
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(client);
+            for _ in 0..frames {
+                let mut line = String::new();
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let response = serde_json::from_str::<Response>(&line).unwrap();
+                assert!(matches!(
+                    response,
+                    Response::Notify(_) | Response::Status(_)
+                ));
+            }
+            assert_eq!(permits.available_permits(), 0);
+            drop(reader);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("disconnect should end an idle watch")
+                .unwrap()
+                .unwrap();
+            assert_eq!(permits.available_permits(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Read one notify frame off `reader`, failing the test rather than hanging if none arrives.
