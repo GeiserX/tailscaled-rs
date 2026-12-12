@@ -5415,7 +5415,8 @@ impl Backend {
         // URL. `DeviceState::Running` already means "registered, netmap live", so it maps straight to
         // `Running`; the address fill-in below is best-effort on top of that.
         let device_state = self.device.as_ref().map(|dev| dev.device_state());
-        let health = self.health_warnings(device_state.as_ref());
+        // The daemon's own warnings; the netmap arm below adds Go's netmap-derived lines after them.
+        let mut health = self.health_warnings(device_state.as_ref());
         let (state, auth_url, error) = match device_state {
             Some(ds) => state_from_device(ds),
             None => (self.derive_state(false), None, None),
@@ -5436,9 +5437,6 @@ impl Backend {
             magic_dns_suffix: Option<String>,
             peers: Vec<PeerReport>,
         }
-
-        // The daemon's own warnings; the netmap arm below adds Go's netmap-derived lines after them.
-        let mut health = self.health_warnings();
 
         // Query the (blocking) netmap only when Running — the only state with a self-node/peers.
         // Bounded by a timeout so the backend lock is never held indefinitely (see method doc).
