@@ -168,6 +168,8 @@ pub(super) fn derive_state_from(
 ///   up — we do not second-guess it with a separate self-node check.
 /// - `NeedsLogin(url)` → [`State::NeedsLogin`] **carrying the auth URL** — an `up` without a usable
 ///   auth key needs a human to authorize the node at that URL (the interactive-login flow).
+/// - `NodeRemoved` → [`State::NeedsLogin`] even before the first map (Go v1.106.0
+///   `ipn/ipnlocal/local.go:7278-7284`). Control keeps polling, so there is no terminal error.
 /// - `Expired` → [`State::NeedsLogin`] with **no url and no error**: an expired node key is a
 ///   re-auth *prompt*, not a hard failure (the operator simply re-runs `tnet up`); the engine
 ///   carries no URL here, and we deliberately do not populate `error` so an expiry never looks like
@@ -209,9 +211,8 @@ pub(super) fn state_from_device(
         // `Running`. Reporting an `error`/url here would wrongly prompt the operator to act on a
         // recovery the engine is already handling itself.
         DeviceState::Reauthenticating => (State::Starting, None, None),
-        // Key expiry is a re-auth prompt, not a hard failure: NeedsLogin with no url and no error
-        // (an expiry must not be reported as a terminal registration failure).
-        DeviceState::Expired => (State::NeedsLogin, None, None),
+        // Both expiry and removal can recover. Neither supplies a login URL or terminal error.
+        DeviceState::Expired | DeviceState::NodeRemoved => (State::NeedsLogin, None, None),
         // A `Failed` outcome splits on permanence — the engine reuses this one variant for BOTH a
         // terminal failure AND a transient one (it publishes `Failed(NetworkUnreachable)` when the
         // control session can't connect, with the explicit intent that "a retry / fresh Device::new
@@ -446,6 +447,14 @@ mod tests {
     }
 
     #[test]
+    fn removed_node_needs_login_without_a_url_or_a_terminal_error() {
+        assert_eq!(
+            state_from_device(tailscale::DeviceState::NodeRemoved),
+            (State::NeedsLogin, None, None)
+        );
+    }
+
+    #[test]
     fn device_needs_machine_auth_is_needs_machine_auth_no_url_no_error() {
         // Awaiting admin approval on an approval-gated tailnet: control offered NO interactive URL
         // (an admin must approve out of band). Go local.go nextStateLocked → ipn.NeedsMachineAuth,
@@ -534,6 +543,7 @@ mod tests {
             tailscale::RegistrationError::KeyExpired,
             tailscale::RegistrationError::NeedsLogin(url),
             tailscale::RegistrationError::NetworkUnreachable,
+            tailscale::RegistrationError::NodeRemoved,
             tailscale::RegistrationError::Timeout,
         ];
         for re in cases {
