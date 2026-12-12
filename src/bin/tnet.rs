@@ -1289,14 +1289,14 @@ enum Command {
     /// v1.100.0, though the engine serves one.
     ///
     /// `serve status`/`serve reset` work under both. Like Go, a flag-grammar serve runs in the
-    /// FOREGROUND by default and undoes itself on Ctrl-C; pass `--bg` to persist it and exit.
+    /// FOREGROUND by default and is removed when this command ends; pass `--bg` to persist it and
+    /// exit.
     ///
     /// DEVIATIONS from Go, each of which fails loudly rather than silently doing nothing:
     /// `--service`, `--tun`, `--accept-app-caps` and `--proxy-protocol` are parsed (so the error
     /// names the gap instead of clap rejecting an "unexpected argument") but refused — see the
-    /// per-flag help. Go's foreground serve is torn down by the DAEMON when the CLI's IPN-bus
-    /// session drops; this build restores the previous config from the CLI's own signal handler, so
-    /// a `SIGKILL`ed foreground `tnet serve` leaves its config behind (use `serve reset`).
+    /// per-flag help. As in Go, a foreground serve belongs to this command's IPN-bus session: the
+    /// daemon removes it when the session ends, even if `tnet` is killed.
     #[command(args_conflicts_with_subcommands = true)]
     Serve {
         /// `status`/`reset`, or one of the fork's positional sub-verbs.
@@ -1783,7 +1783,7 @@ enum FunnelCmd {
 struct ServeFlags {
     /// Persist the serve and exit, instead of holding it for the lifetime of this command. Go's
     /// `--bg`; like Go, the default is the FOREGROUND — the serve is installed, this process blocks,
-    /// and the previous serve config is restored when you interrupt it (Ctrl-C / `SIGTERM`).
+    /// and the daemon removes the serve when this process ends, however it ends.
     ///
     /// Go's `bgBoolFlag` takes an optional value, so `--bg=false` is how a Go command line asks for
     /// the foreground explicitly; `require_equals` reproduces that, and leaves a following bare
@@ -13706,7 +13706,9 @@ async fn run_serve_status(socket: &std::path::Path, json: bool) -> Result<()> {
             Ok(Response::Status(s)) => s.self_name.filter(|h| !h.is_empty()),
             _ => None,
         };
-        print!("{}", format_serve_status(&cfg, name.as_deref()));
+        // Foreground serves are live too, so the human view lists them with the background ones.
+        let live = tailscaled_rs::ipn::serve::effective(&cfg);
+        print!("{}", format_serve_status(&live, name.as_deref()));
     }
     Ok(())
 }
@@ -14149,31 +14151,92 @@ fn remove_serve_port(cfg: &mut tailscaled_rs::localapi::ServeConfig, port: u16) 
     had_tcp || cfg.web.len() != web_before || cfg.allow_funnel.len() != funnel_before
 }
 
-/// Hold a FOREGROUND `serve`/`funnel` open until the operator interrupts it, then put `previous`
-/// back — the CLI half of Go's default (non-`--bg`) serve.
-///
-/// DEVIATION from Go, and the reason this build's foreground mode is the weaker of the two: Go ties
-/// a foreground serve to the CLI's IPN-bus watch session, so the *daemon* drops the config the
-/// instant the CLI's connection goes away — even on `SIGKILL` or a lost SSH session. This build has
-/// no such session, so the restore runs from the CLI's own signal handler: `SIGINT`/`SIGTERM` are
-/// honored, but a `SIGKILL`ed (or crashed) `tnet` leaves the serve installed. `tnet serve reset`
-/// clears it.
-async fn hold_foreground_serve(
-    socket: &std::path::Path,
-    previous: tailscaled_rs::localapi::ServeConfig,
-) -> Result<()> {
+/// The IPN-bus watch that owns a FOREGROUND `serve`/`funnel` (Go `serve_v2.go:493-509`): its
+/// session id keys the serve in the daemon's `ServeConfig.Foreground`, and the daemon removes that
+/// serve when this connection ends, however it ends — Ctrl-C, `SIGKILL`, a crash or a lost SSH
+/// session alike.
+struct ForegroundSession {
+    id: String,
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    /// Kept open: closing it is what tells the daemon the session is over.
+    _writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+/// Open the watch a foreground serve hangs on and read its session id from the first frame (Go
+/// `WatchIPNBus(ctx, ipn.NotifyInitialState)` then `watcher.Next()`, refusing an empty
+/// `SessionID` with `missing SessionID`).
+async fn open_foreground_session(socket: &std::path::Path) -> Result<ForegroundSession> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .context("connect (is tailnetd running?)")?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut line = serde_json::to_vec(&Request::Watch {
+        initial_state: true,
+        initial_netmap: false,
+        prefs: false,
+        policy: false,
+        suggested_exit_node: false,
+        initial_status: false,
+    })?;
+    line.push(b'\n');
+    write_half.write_all(&line).await?;
+    write_half.flush().await?;
+    let mut reader = BufReader::new(read_half);
+    let mut buf = String::new();
+    if reader.read_line(&mut buf).await? == 0 {
+        anyhow::bail!("the daemon closed the watch before sending the first notification");
+    }
+    match serde_json::from_str::<Response>(buf.trim())
+        .with_context(|| format!("parsing the daemon's first watch frame: {:?}", buf.trim()))?
+    {
+        Response::Notify(view) => match view.session_id {
+            Some(id) if !id.is_empty() => Ok(ForegroundSession {
+                id,
+                reader,
+                _writer: write_half,
+            }),
+            _ => anyhow::bail!("missing SessionID"),
+        },
+        Response::Error { message } => anyhow::bail!("{message}"),
+        other => anyhow::bail!("unexpected reply on the foreground watch: {other:?}"),
+    }
+}
+
+/// Hold a FOREGROUND `serve`/`funnel` open until the operator interrupts it or the daemon ends the
+/// session. Nothing is restored from here: the daemon removes this session's serve when the watch
+/// connection closes, and leaves the background config and other sessions' serves as they are.
+async fn hold_foreground_serve(mut session: ForegroundSession) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigint = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
     let mut sigterm = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
-    println!("Press Ctrl-C to stop serving and restore the previous serve config.");
-    tokio::select! {
-        _ = sigint.recv() => {}
-        _ = sigterm.recv() => {}
+    println!("Press Ctrl-C to stop serving.");
+    let mut buf = String::new();
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => break,
+            _ = sigterm.recv() => break,
+            read = session.reader.read_line(&mut buf) => {
+                if read.context("reading the foreground watch")? == 0 {
+                    // The daemon ended the session: the serve config was replaced without this
+                    // session's entry (`serve reset`, for one), or the daemon stopped.
+                    println!("serve stopped: the daemon ended this foreground session");
+                    return Ok(());
+                }
+                // As with watcher.Next() in Go serve_v2.go:554-564, only EOF and cancellation
+                // are clean stops. Propagate a broken stream or a daemon error.
+                match serde_json::from_str::<Response>(buf.trim()).context("reading the foreground notification")? {
+                    Response::Notify(_) => {}
+                    Response::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected reply on the foreground watch: {other:?}"),
+                }
+                buf.clear();
+            }
+        }
     }
     // The shell echoes `^C` without a newline; start the teardown report on its own line.
     eprintln!();
-    send_ok_or_die(socket, Request::SetServeConfig { config: previous }).await?;
-    println!("serve stopped; previous serve config restored");
+    drop(session);
+    println!("serve stopped");
     Ok(())
 }
 
@@ -14243,8 +14306,22 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
     } else {
         None
     };
-    let previous = get_serve_config(socket).await?;
-    let mut cfg = previous.clone();
+    // A foreground serve (no `--bg`) is written into its own config under a fresh watch session's
+    // id and hung off the parent config's `Foreground` map, as Go does (`serve_v2.go:491-509`); a
+    // background one edits the parent config itself.
+    let session = if serve_background(&flags) {
+        None
+    } else {
+        Some(open_foreground_session(socket).await?)
+    };
+    let parent = get_serve_config(socket).await?;
+    let (mut cfg, parent) = match &session {
+        Some(_) => (
+            tailscaled_rs::localapi::ServeConfig::default(),
+            Some(parent),
+        ),
+        None => (parent, None),
+    };
     // What the confirmation line says we did — built per kind, printed only once the SET succeeds.
     let what = match kind {
         ServeKind::Https | ServeKind::Http => {
@@ -14317,7 +14394,26 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
     let funnel_has_backend =
         funnel && tailscaled_rs::ipn::serve::web_proxy_backend(&cfg, port).is_some();
 
-    send_ok_or_die(socket, Request::SetServeConfig { config: cfg }).await?;
+    let config = match (&session, parent) {
+        (Some(session), Some(mut parent)) => {
+            parent.foreground.insert(session.id.clone(), cfg);
+            parent
+        }
+        _ => cfg,
+    };
+    send_ok_or_die(socket, Request::SetServeConfig { config }).await?;
+    // Older daemons already issued session ids but silently discarded Foreground on SET.
+    // Confirm this entry before reporting success or waiting indefinitely on an unowned watch.
+    if let Some(session) = &session
+        && !get_serve_config(socket)
+            .await?
+            .foreground
+            .contains_key(&session.id)
+    {
+        anyhow::bail!(
+            "the daemon did not retain the foreground serve (was it reset, or does the daemon need an upgrade?)"
+        );
+    }
     println!("serving {what}");
     if funnel {
         let host = host.as_deref().expect("funnel resolved a host above");
@@ -14334,10 +14430,9 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         }
     }
 
-    if serve_background(&flags) {
-        Ok(())
-    } else {
-        hold_foreground_serve(socket, previous).await
+    match session {
+        Some(session) => hold_foreground_serve(session).await,
+        None => Ok(()),
     }
 }
 
@@ -20426,6 +20521,79 @@ mod tests {
             } => (cmd, flags),
             _ => panic!("expected a funnel command for {argv:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn foreground_cli_requires_an_id_and_a_daemon_that_keeps_the_serve() {
+        // Go serve_v2.go:491-510, 536, 554-564. The previous Rust daemon issued session ids
+        // but silently ignored Foreground, so a successful SET alone cannot prove ownership.
+        use serde_json::json;
+        use tokio::net::UnixListener;
+        async fn reply(
+            listener: &UnixListener,
+            response: serde_json::Value,
+        ) -> (serde_json::Value, UnixStream) {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            (serde_json::from_str(&line).unwrap(), stream)
+        }
+        let dir = std::env::temp_dir().join(format!("tnet-fg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        for (id, supported) in [
+            (None, false),
+            (Some(""), false),
+            (Some("abc"), false),
+            (Some("abc"), true),
+        ] {
+            let daemon = async {
+                let (watch, stream) =
+                    reply(&listener, json!({"kind":"notify","session_id":id})).await;
+                assert_eq!(watch, json!({"cmd":"watch","initial_state":true}));
+                if id.unwrap_or_default().is_empty() {
+                    return;
+                }
+                let mut cfg =
+                    json!({"kind":"serve_config","TCP":{"80":{"TCPForward":"127.0.0.1:80"}}});
+                let (get, _) = reply(&listener, cfg.clone()).await;
+                assert_eq!(get["cmd"], "get_serve_config");
+                let (set, _) = reply(&listener, json!({"kind":"ok","message":"saved"})).await;
+                assert_eq!(set["cmd"], "set_serve_config");
+                assert_eq!(set["config"]["TCP"], cfg["TCP"]);
+                let fg = &set["config"]["Foreground"];
+                assert_eq!(fg["abc"]["TCP"]["9000"]["TCPForward"], "127.0.0.1:6000");
+                if supported {
+                    cfg["Foreground"] = fg.clone();
+                }
+                let (get, _) = reply(&listener, cfg).await;
+                assert_eq!(get["cmd"], "get_serve_config");
+                drop(stream); // reset ends the watch without a restore request
+            };
+            let (_, flags) = parse_serve(&["--tcp=9000", "127.0.0.1:6000"]);
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(run_serve_v2(&socket, flags, false), daemon)
+            })
+            .await
+            .expect("the CLI must finish when the watch closes");
+            if supported {
+                result.unwrap();
+            } else if id.unwrap_or_default().is_empty() {
+                assert_eq!(result.unwrap_err().to_string(), "missing SessionID");
+            } else {
+                assert!(result.unwrap_err().to_string().contains("foreground serve"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
