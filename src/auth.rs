@@ -111,7 +111,7 @@ impl AuthPolicy {
         if self.is_root_or_owner(peer_uid) {
             return Access::ReadWrite;
         }
-        let operator_uid = operator_user.and_then(user_id_from_string);
+        let operator_uid = operator_user.and_then(operator_uid_from_name);
         if operator_uid == Some(peer_uid) {
             return Access::ReadWrite;
         }
@@ -169,6 +169,17 @@ pub fn user_id_from_string(v: &str) -> Option<u32> {
         return v.parse::<u32>().ok();
     }
     lookup_uid_by_name(v)
+}
+
+/// Resolve the `--operator` pref to a uid. Go looks the operator up by **username only**
+/// (`LocalBackend.OperatorUserID` calls `osuser.LookupByUsername`, `ipn/ipnlocal/local.go:8080-8093`),
+/// so a numeric pref such as `"1000"` names the user called `1000`, never uid 1000. Unlike
+/// `TS_PERMIT_CERT_UID` ([`user_id_from_string`]), digits are not read as a uid here.
+pub(crate) fn operator_uid_from_name(name: &str) -> Option<u32> {
+    if name.is_empty() {
+        return None;
+    }
+    lookup_uid_by_name(name)
 }
 
 /// Read `TS_PERMIT_CERT_UID` from the process environment and resolve it to a uid.
@@ -1236,6 +1247,22 @@ mod tests {
         assert_eq!(user_id_from_string("definitely_no_such_user_998877"), None);
         #[cfg(unix)]
         assert_eq!(user_id_from_string("root"), Some(0));
+    }
+
+    #[test]
+    fn numeric_operator_is_a_username_not_a_uid() {
+        // Go resolves `--operator` with `osuser.LookupByUsername` only
+        // (`ipn/ipnlocal/local.go:8080-8093`): `--operator=424242` names a user called "424242",
+        // so it must not hand write access to uid 424242.
+        let p = AuthPolicy::with_owner_euid(0);
+        assert_eq!(operator_uid_from_name("424242"), None);
+        assert_eq!(operator_uid_from_name(""), None);
+        assert_eq!(
+            p.access_for_uid_live(424_242, Some("424242")),
+            Access::ReadOnly
+        );
+        #[cfg(unix)]
+        assert_eq!(operator_uid_from_name("root"), Some(0));
     }
 
     #[test]

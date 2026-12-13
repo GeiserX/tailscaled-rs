@@ -4117,8 +4117,15 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
 
-        // Pick a synthetic uid that is neither root (0) nor an existing macOS admin user.
-        let synthetic_uid: u32 = 424_242;
+        // The operator pref is a USERNAME (Go `OperatorUserID` looks it up with
+        // `LookupByUsername`), so the test needs a real non-root, non-admin account: `nobody`
+        // exists on Linux and macOS.
+        let Some(synthetic_uid) = auth::operator_uid_from_name("nobody") else {
+            eprintln!("skipping: no `nobody` user on this host");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_ne!(synthetic_uid, 0);
         let policy = AuthPolicy::with_owner_euid(0);
         let (client, server) = UnixStream::pair().expect("socket pair");
         let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
@@ -4151,7 +4158,7 @@ mod tests {
             "non-operator must be denied before --operator is set"
         );
 
-        // 2. Root sets `--operator=424242`: the very next request on the SAME connection succeeds.
+        // 2. Root sets `--operator=nobody`: the very next request on the SAME connection succeeds.
         let set_op = Request::Set {
             hostname: None,
             accept_routes: None,
@@ -4165,7 +4172,7 @@ mod tests {
             advertise_connector: None,
             auto_update: None,
             update_check: None,
-            operator: Some(Some(synthetic_uid.to_string())),
+            operator: Some(Some("nobody".to_string())),
             nickname: None,
             report_posture: None,
             webclient: None,
