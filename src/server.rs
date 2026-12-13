@@ -206,15 +206,7 @@ pub async fn serve(
     {
         // Set the socket inode mode as Go `safesocket/unixsocket.go:69,85-91` does: `0666` when
         // peer credentials authenticate callers (`SO_PEERCRED`/`LOCAL_PEERCRED`), `0600` otherwise.
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(socket_perm))
-            .await
-            .with_context(|| {
-                format!(
-                    "chmod {socket_perm:04o} LocalAPI socket {}",
-                    socket_path.display()
-                )
-            })?;
+        chmod_socket_inode(socket_path, socket_perm).await?;
     }
     tracing::info!(socket = %socket_path.display(), "LocalAPI listening");
 
@@ -368,12 +360,56 @@ async fn prepare_socket_dir(
             return Err(e).with_context(|| format!("stat socket dir {}", dir.display()));
         }
     }
+    // Go creates the directory with `os.MkdirAll(sockDir, 0755)` (`safesocket/unixsocket.go:49`).
+    // `create_dir_all` would use `0777 & !umask`, which under a permissive umask (`0` or `002`)
+    // leaves a group/world-writable directory in which another user could replace the socket.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)
+            .with_context(|| format!("creating socket dir {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
     tokio::fs::create_dir_all(dir)
         .await
         .with_context(|| format!("creating socket dir {}", dir.display()))?;
     #[cfg(unix)]
     open_new_socket_dir_if_restricted(dir, socket_perm).await;
     Ok(())
+}
+
+/// Set the bound socket's mode, as Go's `os.Chmod(path, perm)` does (`safesocket/unixsocket.go:69`),
+/// but only after checking that `path` is still the socket this process just bound.
+///
+/// `chmod` follows symlinks. If whoever can write to the socket directory swapped the socket for a
+/// symlink between `bind` and `chmod`, a root daemon would make the link's target `0666`. So the
+/// path is checked with `lstat` first: it must be a socket owned by our effective uid. A swap that
+/// races between this check and the `chmod` is still possible, but only for someone who can already
+/// write the socket directory, which the directory's own mode keeps to root (`0755` for a directory
+/// `serve` creates, and the operator's choice for one that already exists).
+#[cfg(unix)]
+async fn chmod_socket_inode(socket_path: &Path, socket_perm: u32) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let meta = tokio::fs::symlink_metadata(socket_path)
+        .await
+        .with_context(|| format!("lstat LocalAPI socket {}", socket_path.display()))?;
+    if !meta.file_type().is_socket() || meta.uid() != auth::current_euid() {
+        anyhow::bail!(
+            "LocalAPI socket {} is no longer the socket this daemon bound; refusing to chmod it",
+            socket_path.display()
+        );
+    }
+    tokio::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(socket_perm))
+        .await
+        .with_context(|| {
+            format!(
+                "chmod {socket_perm:04o} LocalAPI socket {}",
+                socket_path.display()
+            )
+        })
 }
 
 /// Mirrors Go `safesocket/unixsocket.go:57-63`: if a freshly-created socket directory for a `0666`
@@ -4145,6 +4181,113 @@ mod tests {
         assert_eq!(
             mode_600, 0o700,
             "new 0700 dir for 0600 socket must stay 0700"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_refuses_a_symlink_swapped_in_after_bind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Someone who can write the socket directory replaces the socket with a symlink to a file
+        // they want opened up. `chmod` follows symlinks, so the daemon must check with `lstat` first
+        // and leave the target alone.
+        // Short path: macOS caps a Unix socket path at 104 bytes, and the temp dir is long.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-cs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("secret");
+        std::fs::write(&target, b"x").expect("write target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let sock = dir.join("tailnetd.sock");
+        std::os::unix::fs::symlink(&target, &sock).expect("symlink");
+
+        let err = chmod_socket_inode(&sock, 0o666).await.unwrap_err();
+        let target_mode = std::fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        // A real socket at the same path is chmodded.
+        std::fs::remove_file(&sock).expect("remove symlink");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        chmod_socket_inode(&sock, 0o666)
+            .await
+            .expect("chmod own socket");
+        let sock_mode = std::fs::metadata(&sock)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            err.to_string().contains("refusing to chmod"),
+            "a swapped-in symlink must be refused, got: {err:#}"
+        );
+        assert_eq!(target_mode, 0o600, "the symlink target must keep its mode");
+        assert_eq!(sock_mode, 0o666, "the daemon's own socket must be chmodded");
+    }
+
+    /// Runs only as the child of `new_socket_dir_is_0755_under_a_permissive_umask`, which sets the
+    /// environment variable: it clears the umask (process-wide, hence the separate process) and
+    /// creates a nested socket directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_socket_dir_umask_child() {
+        let Some(dir) = std::env::var_os("TAILNETD_TEST_UMASK0_DIR") else {
+            return;
+        };
+        // SAFETY: umask has no preconditions; this process exists only for this test.
+        unsafe { libc::umask(0) };
+        prepare_socket_dir(std::path::Path::new(&dir), 0o666)
+            .await
+            .expect("prepare_socket_dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_socket_dir_is_0755_under_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Go creates a missing socket directory with `os.MkdirAll(sockDir, 0755)`
+        // (`safesocket/unixsocket.go:49`). With umask 0, `create_dir_all` would make it 0777, and
+        // any local user could then replace the 0666 socket inside it.
+        let base = unique_socket_test_dir("umask0");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("run").join("tailnetd");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::tests::new_socket_dir_umask_child",
+                "--test-threads=1",
+            ])
+            .env("TAILNETD_TEST_UMASK0_DIR", &dir)
+            .status()
+            .expect("run child test");
+        let modes: Vec<u32> = [base.join("run"), dir.clone()]
+            .iter()
+            .map(|d| {
+                std::fs::metadata(d)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(status.success(), "child test failed");
+        assert_eq!(
+            modes,
+            vec![0o755, 0o755],
+            "every created directory must be 0755"
         );
     }
 
