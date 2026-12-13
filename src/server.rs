@@ -5877,10 +5877,34 @@ mod tests {
         );
     }
 
+    /// Runs [`serve_sets_socket_inode_permissions_like_go_child`] in a child process under umask
+    /// `0022`. The new run dir's mode depends on the umask (a `0027` umask leaves it `0750`, which
+    /// the production rule rightly keeps), so the inherited one must not decide the result.
+    #[cfg(unix)]
+    #[test]
+    fn serve_sets_socket_inode_permissions_like_go() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::tests::serve_sets_socket_inode_permissions_like_go_child",
+                "--test-threads=1",
+            ])
+            .env("TAILNETD_TEST_SOCKMODE_CHILD", "1")
+            .status()
+            .expect("run child test");
+        assert!(status.success(), "child test failed");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn serve_sets_socket_inode_permissions_like_go() {
+    async fn serve_sets_socket_inode_permissions_like_go_child() {
         use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("TAILNETD_TEST_SOCKMODE_CHILD").is_none() {
+            return;
+        }
+        // SAFETY: umask has no preconditions; this process exists only for this test.
+        unsafe { libc::umask(0o022) };
 
         // Keep the socket path short: macOS limits Unix domain socket paths to 104 bytes, and
         // `std::env::temp_dir()` (`/var/folders/...`) plus a nanosecond suffix can exceed it.
