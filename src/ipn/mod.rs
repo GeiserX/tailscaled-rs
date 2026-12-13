@@ -3809,6 +3809,13 @@ impl Backend {
         self.prefs.ssh_enabled
     }
 
+    /// The configured local operator user (`--operator`), or `None` if unset. Read per LocalAPI
+    /// write request by the server's authorization gate, matching Go's `LocalBackend.OperatorUserID`
+    /// (`ipn/ipnlocal/local.go:8068-8093`, `ipn/ipnserver/server.go:218`).
+    pub fn operator_user(&self) -> Option<&str> {
+        self.prefs.operator_user.as_deref()
+    }
+
     /// Whether a usable persisted node key exists on disk — the signal the daemon uses to decide
     /// whether it can *resume* a prior registration without an auth key (see `tailnetd`'s auto-start).
     ///
