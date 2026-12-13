@@ -1387,8 +1387,6 @@ async fn a_suggestion_masked_watch_is_quiet_until_a_pick_moves() {
                 id: id.to_string(),
                 name: name.to_string(),
             }),
-            // A reply that carries a node is never a policy refusal.
-            withheld_by_policy: false,
         }
     }
 
@@ -1487,10 +1485,7 @@ async fn a_suggestion_masked_watch_is_quiet_until_a_pick_moves() {
             .backend
             .lock()
             .await
-            .publish_suggested_exit_node(&Response::ExitNodeSuggestion {
-                suggestion: None,
-                withheld_by_policy: false,
-            }),
+            .publish_suggested_exit_node(&Response::ExitNodeSuggestion { suggestion: None }),
         "a pick going away is a change and must publish"
     );
     let cleared = read_notify(
