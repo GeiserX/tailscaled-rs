@@ -4003,7 +4003,8 @@ impl Backend {
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
         let outcome = if !self.prefs.has_logged_in {
-            self.reset_to_empty_profile(keep_tun).await?
+            self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
+                .await?
         } else {
             let mut meta = profile::load_profiles_file(&self.state_dir).await;
             // The current profile is taken even when it is not listed, so its files are never cleared.
@@ -4014,11 +4015,23 @@ impl Backend {
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
             self.remove_profile_files(&id).await?;
-            self.activate_profile(&id, false).await?
+            let outcome = self.activate_profile(&id, false).await?;
+            if matches!(outcome, SwitchOutcome::Switched { .. })
+                && self.prefs.operator_user.is_none()
+                && let Some(op) = prev_operator
+            {
+                self.prefs.operator_user = Some(op);
+                // Persist directly to `prefs_path` (never `persist_prefs` / `profiles.json`) so
+                // the carried operator grant survives a daemon restart while the unfinished profile
+                // stays unlisted until login completes.
+                self.prefs
+                    .save(&self.prefs_path)
+                    .await
+                    .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+                let _ = self.prefs_tx.send(());
+            }
+            outcome
         };
-        if matches!(outcome, SwitchOutcome::Switched { .. }) && self.prefs.operator_user.is_none() {
-            self.prefs.operator_user = prev_operator;
-        }
         Ok(outcome)
     }
 
@@ -4034,7 +4047,11 @@ impl Backend {
     /// exactly as a new one does, and its name is cleared.
     ///
     /// The node key is kept: `login` sends `force_reauth`, which discards it before it registers.
-    async fn reset_to_empty_profile(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+    async fn reset_to_empty_profile(
+        &mut self,
+        keep_tun: bool,
+        keep_operator: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         let mut meta = profile::load_profiles_file(&self.state_dir).await;
         let named = meta
             .profiles
@@ -4064,11 +4081,16 @@ impl Backend {
             next_prefs.tun_name = self.prefs.tun_name.clone();
             next_prefs.tun_mtu = self.prefs.tun_mtu;
         }
-        let has_kept_tun =
-            next_prefs.tun_enabled || next_prefs.tun_name.is_some() || next_prefs.tun_mtu.is_some();
-        if has_kept_tun {
-            // Persist the kept host TUN settings atomically so an operator's in-place reset cannot
-            // wipe them on disk if the daemon restarts before a later `up` writes prefs.
+        if let Some(op) = keep_operator {
+            next_prefs.operator_user = Some(op.to_string());
+        }
+        let has_kept_prefs = next_prefs.tun_enabled
+            || next_prefs.tun_name.is_some()
+            || next_prefs.tun_mtu.is_some()
+            || next_prefs.operator_user.is_some();
+        if has_kept_prefs {
+            // Persist the kept host TUN settings and/or carried operator grant atomically so an
+            // in-place reset cannot wipe them on disk if the daemon restarts before a later `up`.
             next_prefs
                 .save(&self.prefs_path)
                 .await
@@ -17093,6 +17115,13 @@ mod tests {
             Some("alice"),
             "unfinished-profile reset must preserve operator grant for login"
         );
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(
+            reloaded.operator_user(),
+            Some("alice"),
+            "unfinished-profile reset must persist operator grant across restart"
+        );
+        assert_eq!(reloaded.prefs.hostname, None);
 
         // Case 2: logged-in profile with operator set switches to a new empty profile.
         be.prefs.has_logged_in = true;
@@ -17100,12 +17129,26 @@ mod tests {
         be.ever_configured = true;
         be.persist_prefs().await.unwrap();
 
-        let outcome = be.switch_to_empty_profile().await.unwrap();
-        assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+        let SwitchOutcome::Switched { id: new_id, .. } = be.switch_to_empty_profile().await.unwrap()
+        else {
+            panic!("expected switch to a new empty profile");
+        };
         assert_eq!(
             be.operator_user(),
             Some("alice"),
             "new empty profile must preserve operator grant for login"
+        );
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(reloaded.current_profile_id(), new_id);
+        assert_eq!(
+            reloaded.operator_user(),
+            Some("alice"),
+            "new empty profile must persist operator grant across restart"
+        );
+        let listed = reloaded.list_profiles().await;
+        assert!(
+            !listed.iter().any(|p| p.id == new_id),
+            "unfinished new empty profile must remain unlisted: {listed:?}"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
