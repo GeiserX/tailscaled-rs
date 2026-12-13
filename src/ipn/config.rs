@@ -7,11 +7,148 @@
 //! thin shim over it so the internal callers (`begin_up` / `begin_set` / `drive_set` preflight) are
 //! unchanged.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 
 use crate::prefs::Prefs;
+
+/// Lower bound of the PeerAPI TCP port range (`32768..=65535`), matching Go's `(32 << 10) | ...`
+/// in `ipn/ipnlocal/peerapi.go:143`.
+const PEERAPI_PORT_MIN: u16 = 32 << 10;
+
+/// Number of deterministic CRC32-IEEE hash attempts before falling back to an ephemeral port
+/// (`ipn/ipnlocal/peerapi.go:139`).
+const PEERAPI_HASH_TRIES: u8 = 5;
+
+/// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial), matching Go's
+/// `hash/crc32.ChecksumIEEE` used in `ipn/ipnlocal/peerapi.go:143`.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Extract a trailing `:port` from a `HostPort` key (`host:port`) as used in `ServeConfig.web`
+/// and `ServeConfig.allow_funnel`.
+fn parse_host_port(host_port: &str) -> Option<u16> {
+    host_port
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+}
+
+/// Collect every overlay TCP port owned by a [`ServeConfig`](super::serve::ServeConfig) (TCP
+/// forwards, Web/HTTPS handlers, Funnel entries, and live foreground serves).
+fn collect_serve_ports(cfg: &super::serve::ServeConfig, out: &mut BTreeSet<u16>) {
+    for key in cfg.tcp.keys() {
+        if let Ok(port) = key.parse::<u16>() {
+            out.insert(port);
+        }
+    }
+    for key in cfg.web.keys() {
+        if let Some(port) = parse_host_port(key) {
+            out.insert(port);
+        }
+    }
+    for (key, &enabled) in &cfg.allow_funnel {
+        if enabled && let Some(port) = parse_host_port(key) {
+            out.insert(port);
+        }
+    }
+    for fg in cfg.foreground.values() {
+        collect_serve_ports(fg, out);
+    }
+}
+
+/// Overlay TCP ports the daemon itself listens on (serve, funnel, and SSH) that the PeerAPI
+/// listener must not collide with.
+fn excluded_overlay_ports(prefs: &Prefs, serve: &super::serve::ServeConfig) -> BTreeSet<u16> {
+    let mut ports = BTreeSet::new();
+    collect_serve_ports(serve, &mut ports);
+    if prefs.ssh_enabled {
+        ports.insert(22);
+    }
+    ports
+}
+
+/// Pick a PeerAPI TCP port in `32768..=65535` following Go's `ipn/ipnlocal/peerapi.go:131-150`:
+/// 5 deterministic tries via `(32 << 10) | uint16(crc32.ChecksumIEEE(hash_data))` incrementing
+/// `hash_data[0]` on each try, followed by a random ephemeral fallback in `32768..=65535`.
+fn pick_peerapi_port(seed: [u8; 3], excluded: &BTreeSet<u16>) -> Result<u16> {
+    for try_idx in 0..PEERAPI_HASH_TRIES {
+        let mut hash_data = seed;
+        hash_data[0] = hash_data[0].wrapping_add(try_idx);
+        let try_port = PEERAPI_PORT_MIN | (crc32_ieee(&hash_data) as u16);
+        if !excluded.contains(&try_port) {
+            return Ok(try_port);
+        }
+    }
+
+    // Ephemeral fallback (Go `peerapi.go:149-150`): draw random ports in 32768..=65535, then
+    // fall back to a linear scan from a random offset so a dense exclusion set cannot hang.
+    let mut start_offset = 0u16;
+    for _ in 0..64 {
+        let mut buf = [0u8; 2];
+        getrandom::fill(&mut buf)
+            .map_err(|e| anyhow!("failed to draw random bytes for PeerAPI port: {e}"))?;
+        let raw = u16::from_be_bytes(buf);
+        start_offset = raw & 0x7FFF;
+        let candidate = PEERAPI_PORT_MIN | raw;
+        if !excluded.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    let range_len = u32::from(u16::MAX - PEERAPI_PORT_MIN) + 1;
+    for step in 0..range_len {
+        let offset = ((u32::from(start_offset) + step) % range_len) as u16;
+        let candidate = PEERAPI_PORT_MIN + offset;
+        if !excluded.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(anyhow!(
+        "no free PeerAPI port available in {PEERAPI_PORT_MIN}..={}",
+        u16::MAX
+    ))
+}
+
+/// Resolve the profile's PeerAPI port for netstack mode: reuse `prefs.peerapi_port` when it is
+/// already in `32768..=65535` and does not collide with serve/funnel/SSH ports, otherwise pick a
+/// fresh port with [`pick_peerapi_port`] seeded from the last 3 bytes of the profile's node public
+/// key and store it back into `prefs.peerapi_port`.
+///
+/// Intentional difference from Go (`ipn/ipnlocal/peerapi.go:139-143`, `local.go:6026-6046,6827-6888`):
+/// Go hashes the last 3 bytes of the assigned tailnet IP after registration and populates
+/// `Hostinfo.Services` from bound listeners. The Rust engine puts `peerapi_port` into the initial
+/// `Hostinfo` before registration and fails startup if the port is taken, so we hash the profile's
+/// node public key instead, persist the chosen port per profile, and avoid the daemon's own
+/// serve/funnel/SSH ports.
+fn resolve_peerapi_port(
+    prefs: &mut Prefs,
+    node_pub_key: [u8; 32],
+    serve: &super::serve::ServeConfig,
+) -> Result<u16> {
+    let excluded = excluded_overlay_ports(prefs, serve);
+    if let Some(port) = prefs.peerapi_port
+        && port >= PEERAPI_PORT_MIN
+        && !excluded.contains(&port)
+    {
+        return Ok(port);
+    }
+    let seed = [node_pub_key[29], node_pub_key[30], node_pub_key[31]];
+    let port = pick_peerapi_port(seed, &excluded)?;
+    prefs.peerapi_port = Some(port);
+    Ok(port)
+}
 
 /// Translate [`Prefs`] + the on-disk key file into a [`tailscale::Config`] for the engine. This is
 /// the single seam where the daemon's reconfigurable intent becomes the engine's immutable
@@ -26,9 +163,10 @@ use crate::prefs::Prefs;
 /// `prefs.control_url` overrides the control server last so an explicit pref always wins over the
 /// environment.
 pub(super) async fn build_config(
-    prefs: &Prefs,
+    prefs: &mut Prefs,
     key_path: &Path,
     listen_port: Option<u16>,
+    serve_config: &super::serve::ServeConfig,
 ) -> Result<tailscale::Config> {
     // Start from the env-aware default so `TS_CONTROL_URL` (and the other `TS_*` vars) are
     // honored, then fold in the persisted node key — `default_with_key_file` does the same
@@ -256,6 +394,22 @@ pub(super) async fn build_config(
     // firewall needs). The engine falls back to an ephemeral port if `p` is already taken at startup
     // (a collision must not fail bring-up), so this is a *preference*, not a hard requirement.
     config.wireguard_listen_port = listen_port;
+    // PeerAPI server (Go `ipn/ipnlocal/local.go:6026-6046,6827-6888`, `:8359-8372,8400-8416`,
+    // `ipn/ipnlocal/peerapi.go:93-155`). Without PeerAPI, a Go client that selects this node as its
+    // exit node sends DNS to a nonexistent PeerAPI DoH URL (`/dns-query`) and peers cannot send
+    // Taildrop files (`PUT /v0/put`). Enable PeerAPI in netstack mode only (do not tie it to
+    // `taildrop_dir`): the engine's PeerAPI server runs on the userspace netstack (`MagicDnsActor`)
+    // and rejects `peerapi_port` in TUN mode so no unbound port is advertised. Keep any previously
+    // persisted `prefs.peerapi_port` intact when TUN is active so switching back to netstack reuses
+    // it.
+    if !prefs.tun_enabled {
+        let port = resolve_peerapi_port(
+            prefs,
+            config.key_state.node_key.public_key().to_bytes(),
+            serve_config,
+        )?;
+        config.peerapi_port = Some(port);
+    }
     Ok(config)
 }
 
@@ -274,13 +428,18 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let prefs = Prefs {
+        let mut prefs = Prefs {
             control_url: control_url.map(String::from),
             ..Default::default()
         };
-        let cfg = build_config(&prefs, &key_path, None)
-            .await
-            .expect("build_config should succeed for a valid control_url");
+        let cfg = build_config(
+            &mut prefs,
+            &key_path,
+            None,
+            &super::super::serve::ServeConfig::default(),
+        )
+        .await
+        .expect("build_config should succeed for a valid control_url");
         let _ = std::fs::remove_file(&key_path);
         cfg
     }
@@ -295,9 +454,15 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let cfg = build_config(&Prefs::default(), &key_path, listen_port)
-            .await
-            .expect("build_config should succeed");
+        let mut prefs = Prefs::default();
+        let cfg = build_config(
+            &mut prefs,
+            &key_path,
+            listen_port,
+            &super::super::serve::ServeConfig::default(),
+        )
+        .await
+        .expect("build_config should succeed");
         let _ = std::fs::remove_file(&key_path);
         cfg
     }
@@ -312,9 +477,15 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let cfg = build_config(prefs, &key_path, None)
-            .await
-            .expect("build_config should succeed");
+        let mut prefs = prefs.clone();
+        let cfg = build_config(
+            &mut prefs,
+            &key_path,
+            None,
+            &super::super::serve::ServeConfig::default(),
+        )
+        .await
+        .expect("build_config should succeed");
         let _ = std::fs::remove_file(&key_path);
         cfg
     }
@@ -549,11 +720,17 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let prefs = Prefs {
+        let mut prefs = Prefs {
             tun_enabled: true,
             ..Default::default()
         };
-        let result = build_config(&prefs, &key_path, None).await;
+        let result = build_config(
+            &mut prefs,
+            &key_path,
+            None,
+            &super::super::serve::ServeConfig::default(),
+        )
+        .await;
         let _ = std::fs::remove_file(&key_path);
         if super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0 {
             let Err(err) = result else {
@@ -568,6 +745,10 @@ mod tests {
             assert!(
                 matches!(cfg.transport_mode, tailscale::TransportMode::Tun(_)),
                 "a TUN pref must select the kernel-TUN transport"
+            );
+            assert_eq!(
+                cfg.peerapi_port, None,
+                "TUN mode must not advertise or enable PeerAPI"
             );
         }
     }
@@ -596,5 +777,207 @@ mod tests {
             "an https:// control_url must NOT relax the /key bootstrap"
         );
         assert_eq!(cfg.control_server_url.scheme(), "https");
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_vector() {
+        // Go `hash/crc32.ChecksumIEEE([]byte("123456789")) == 0xcbf43926`.
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn pick_peerapi_port_follows_go_five_tries_and_ephemeral_fallback() {
+        // Go `ipn/ipnlocal/peerapi.go:139-150`: 5 hash tries incrementing byte 0, then ephemeral
+        // fallback, all within 32768..=65535.
+        let seed = [0x64u8, 0x40, 0x01];
+        let tries: Vec<u16> = (0..PEERAPI_HASH_TRIES)
+            .map(|i| {
+                let mut data = seed;
+                data[0] = data[0].wrapping_add(i);
+                PEERAPI_PORT_MIN | (crc32_ieee(&data) as u16)
+            })
+            .collect();
+
+        let empty = BTreeSet::new();
+        let first = pick_peerapi_port(seed, &empty).unwrap();
+        assert_eq!(first, tries[0]);
+        assert!(first >= PEERAPI_PORT_MIN);
+
+        // Exclude try 0 -> must select try 1.
+        let excl_first: BTreeSet<u16> = [tries[0]].into_iter().collect();
+        let second = pick_peerapi_port(seed, &excl_first).unwrap();
+        assert_eq!(second, tries[1]);
+
+        // Exclude all 5 deterministic tries -> must fall back to an ephemeral port in range.
+        let excl_all_five: BTreeSet<u16> = tries.iter().copied().collect();
+        let fallback = pick_peerapi_port(seed, &excl_all_five).unwrap();
+        assert!(fallback >= PEERAPI_PORT_MIN);
+        assert!(!excl_all_five.contains(&fallback));
+    }
+
+    #[test]
+    fn excluded_overlay_ports_collects_serve_funnel_foreground_and_ssh() {
+        use super::super::serve::{ServeConfig, TcpPortHandler, WebServerConfig};
+
+        let mut fg = ServeConfig::default();
+        fg.tcp
+            .insert("40100".to_string(), TcpPortHandler::default());
+        fg.web
+            .insert("node.ts.net:40101".to_string(), WebServerConfig::default());
+
+        let mut serve = ServeConfig::default();
+        serve
+            .tcp
+            .insert("40001".to_string(), TcpPortHandler::default());
+        serve
+            .web
+            .insert("node.ts.net:40002".to_string(), WebServerConfig::default());
+        serve
+            .allow_funnel
+            .insert("node.ts.net:40003".to_string(), true);
+        serve
+            .allow_funnel
+            .insert("node.ts.net:40004".to_string(), false);
+        serve.foreground.insert("session-1".to_string(), fg);
+
+        let prefs = Prefs {
+            ssh_enabled: true,
+            ..Default::default()
+        };
+        let excluded = excluded_overlay_ports(&prefs, &serve);
+        for expected in [22, 40001, 40002, 40003, 40100, 40101] {
+            assert!(
+                excluded.contains(&expected),
+                "expected port {expected} in excluded set {excluded:?}"
+            );
+        }
+        assert!(
+            !excluded.contains(&40004),
+            "disabled allow_funnel entry must not exclude its port"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_config_netstack_sets_stable_peerapi_port_and_advertises_services() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let key_path = std::env::temp_dir().join(format!(
+            "tailnetd-peerapi-netstack-{}-{}.key",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let serve = super::super::serve::ServeConfig::default();
+        let mut prefs = Prefs::default();
+
+        // First call picks a nonzero port in 32768..=65535 even without taildrop_dir.
+        let cfg1 = build_config(&mut prefs, &key_path, None, &serve)
+            .await
+            .expect("first build_config");
+        let port = cfg1
+            .peerapi_port
+            .expect("netstack mode must enable PeerAPI");
+        assert!(port >= PEERAPI_PORT_MIN, "port {port} must be >= 32768");
+        assert_eq!(
+            prefs.peerapi_port,
+            Some(port),
+            "chosen port must be recorded on Prefs for persistence"
+        );
+
+        // Second call on the same profile reuses the exact same port; taildrop_dir still maps.
+        prefs.taildrop_dir = Some("/tmp/taildrop-inbox".to_string());
+        let cfg2 = build_config(&mut prefs, &key_path, None, &serve)
+            .await
+            .expect("second build_config");
+        assert_eq!(
+            cfg2.peerapi_port,
+            Some(port),
+            "PeerAPI port must be stable across calls on the same profile"
+        );
+        assert_eq!(
+            cfg2.taildrop_dir,
+            Some(PathBuf::from("/tmp/taildrop-inbox")),
+            "taildrop_dir must still map through in netstack mode"
+        );
+
+        // Engine-pin check: ts_control::Config::advertised_services() must carry peerapi4:<port>
+        // and peerapi-dns-proxy:1 for the built config.
+        let control_cfg = ts_control::Config {
+            peerapi_port: cfg1.peerapi_port,
+            ..Default::default()
+        };
+        let services = serde_json::to_value(control_cfg.advertised_services())
+            .expect("serialize advertised_services");
+        let arr = services.as_array().expect("services array");
+        assert!(
+            arr.iter()
+                .any(|s| s["Proto"] == "peerapi4" && s["Port"] == port),
+            "advertised_services must include peerapi4:{port}, got {services}"
+        );
+        assert!(
+            arr.iter()
+                .any(|s| s["Proto"] == "peerapi-dns-proxy" && s["Port"] == 1),
+            "advertised_services must include peerapi-dns-proxy:1, got {services}"
+        );
+
+        // If a serve listener later claims the persisted port, build_config moves PeerAPI off it.
+        let mut conflicting_serve = super::super::serve::ServeConfig::default();
+        conflicting_serve.tcp.insert(
+            port.to_string(),
+            super::super::serve::TcpPortHandler::default(),
+        );
+        let cfg3 = build_config(&mut prefs, &key_path, None, &conflicting_serve)
+            .await
+            .expect("build_config with serve conflict");
+        let moved = cfg3
+            .peerapi_port
+            .expect("netstack mode must still enable PeerAPI after moving off a serve port");
+        assert_ne!(
+            moved, port,
+            "PeerAPI port must move off a colliding serve port"
+        );
+        assert!(moved >= PEERAPI_PORT_MIN);
+        assert_eq!(prefs.peerapi_port, Some(moved));
+
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn build_config_tun_omits_peerapi_port_and_keeps_taildrop_dir() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let key_path = std::env::temp_dir().join(format!(
+            "tailnetd-peerapi-tun-{}-{}.key",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let serve = super::super::serve::ServeConfig::default();
+        let mut prefs = Prefs {
+            tun_enabled: true,
+            taildrop_dir: Some("/tmp/taildrop-tun-inbox".to_string()),
+            peerapi_port: Some(41641),
+            ..Default::default()
+        };
+        let result = build_config(&mut prefs, &key_path, None, &serve).await;
+        let _ = std::fs::remove_file(&key_path);
+        if super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0 {
+            assert!(result.is_err());
+        } else {
+            let cfg = result.expect("TUN build_config should succeed off macOS");
+            assert_eq!(
+                cfg.peerapi_port, None,
+                "TUN mode must not set peerapi_port (engine rejects it)"
+            );
+            assert_eq!(
+                cfg.taildrop_dir,
+                Some(PathBuf::from("/tmp/taildrop-tun-inbox")),
+                "taildrop_dir must still map through in TUN mode"
+            );
+            assert_eq!(
+                prefs.peerapi_port,
+                Some(41641),
+                "TUN mode must preserve any previously persisted peerapi_port on Prefs"
+            );
+        }
     }
 }
