@@ -73,6 +73,12 @@ impl ConnPool {
         }
         None
     }
+
+    /// Free permits across both halves of the pool.
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.general.available_permits() + self.privileged.available_permits()
+    }
 }
 
 /// Reports whether `peer_uid` is a trusted management caller (root or the daemon's own effective
@@ -89,6 +95,17 @@ fn is_privileged_peer(peer_uid: Option<u32>) -> bool {
 /// This sub-cap is drawn from a DISTINCT semaphore, so long-lived streams can never exhaust the pool
 /// the one-shot control commands use. 32 is far above any real `--watch`/`nc` fan-out.
 const MAX_STREAM_CONNECTIONS: usize = 32;
+
+/// Stream permits within [`MAX_STREAM_CONNECTIONS`] that only root and the daemon owner may take,
+/// so a peer that fills the general stream budget cannot lock them out of `watch`, `nc` or a
+/// waiting `file list`. The same split as [`RESERVED_PRIVILEGED_CONNECTIONS`] in [`ConnPool`].
+const RESERVED_PRIVILEGED_STREAMS: usize = 4;
+
+/// The long-lived stream budget: [`MAX_STREAM_CONNECTIONS`] in total, with
+/// [`RESERVED_PRIVILEGED_STREAMS`] of them kept for root and the daemon owner.
+fn new_stream_pool() -> ConnPool {
+    ConnPool::new(MAX_STREAM_CONNECTIONS, RESERVED_PRIVILEGED_STREAMS)
+}
 
 /// Deadline for a single `write_response` to a client. A `Watch` client that stops reading fills the
 /// socket send buffer and would otherwise park the writing task forever, pinning a stream permit (the
@@ -275,7 +292,7 @@ pub async fn serve(
     // A SEPARATE, smaller budget for long-lived streams (`Watch`/`Nc`) so they cannot exhaust the
     // general pool above and starve short-lived control commands. Acquired inside `handle_conn` only
     // when a connection turns into a stream.
-    let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+    let stream_limit = Arc::new(new_stream_pool());
     // Track in-flight handlers so shutdown can drain them instead of dropping them mid-flight.
     let mut conns: JoinSet<()> = JoinSet::new();
 
@@ -1026,7 +1043,7 @@ async fn grant_stream<T>(
     peer_uid: Option<u32>,
     backend: &Arc<Mutex<Backend>>,
     req: &Request,
-    stream_limit: &Arc<Semaphore>,
+    stream_limit: &Arc<ConnPool>,
     take: impl AsyncFnOnce(&Arc<Mutex<Backend>>) -> T,
 ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, T), StreamRefusal> {
     let (access, hold) = resolve_under_profile_hold(conn_auth, peer_uid, backend, req).await;
@@ -1034,9 +1051,9 @@ async fn grant_stream<T>(
         return Err(StreamRefusal::Denied);
     }
     // After the auth check, so a denied request never consumes a permit.
-    let permit = Arc::clone(stream_limit)
-        .try_acquire_owned()
-        .map_err(|_| StreamRefusal::AtCap)?;
+    let permit = stream_limit
+        .try_acquire(is_privileged_peer(peer_uid))
+        .ok_or(StreamRefusal::AtCap)?;
     let taken = take(backend).await;
     drop(hold);
     Ok((permit, taken))
@@ -1048,7 +1065,7 @@ async fn handle_conn(
     access: Access,
     peer_uid: Option<u32>,
     backend: Arc<Mutex<Backend>>,
-    stream_limit: Arc<Semaphore>,
+    stream_limit: Arc<ConnPool>,
     stop_requested: Arc<Notify>,
 ) -> Result<()> {
     handle_conn_with_timeout(
@@ -1069,7 +1086,7 @@ async fn handle_conn_with_timeout(
     access: Access,
     peer_uid: Option<u32>,
     backend: Arc<Mutex<Backend>>,
-    stream_limit: Arc<Semaphore>,
+    stream_limit: Arc<ConnPool>,
     stop_requested: Arc<Notify>,
     read_timeout: std::time::Duration,
 ) -> Result<()> {
@@ -1090,7 +1107,7 @@ async fn handle_conn_with_auth(
     conn_auth: ConnAuth,
     peer_uid: Option<u32>,
     backend: Arc<Mutex<Backend>>,
-    stream_limit: Arc<Semaphore>,
+    stream_limit: Arc<ConnPool>,
     stop_requested: Arc<Notify>,
 ) -> Result<()> {
     handle_conn_with_auth_and_timeout(
@@ -1110,7 +1127,7 @@ async fn handle_conn_with_auth_and_timeout(
     conn_auth: ConnAuth,
     peer_uid: Option<u32>,
     backend: Arc<Mutex<Backend>>,
-    stream_limit: Arc<Semaphore>,
+    stream_limit: Arc<ConnPool>,
     stop_requested: Arc<Notify>,
     read_timeout: std::time::Duration,
 ) -> Result<()> {
@@ -1203,7 +1220,8 @@ async fn handle_conn_with_auth_and_timeout(
                         // flood of `Watch` connections can't starve the short-lived control pool. If
                         // the stream budget is exhausted, refuse cleanly (the client can retry) rather
                         // than holding the connection — a `Watch` is best-effort observability.
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
+                        let Some(_stream_permit) =
+                            stream_limit.try_acquire(is_privileged_peer(peer_uid))
                         else {
                             tracing::warn!("LocalAPI: stream cap reached; refusing watch");
                             write_response(
@@ -1384,7 +1402,8 @@ async fn handle_conn_with_auth_and_timeout(
                         // A long-lived stream (up to the requested duration): take a permit from the
                         // SEPARATE stream budget, after the auth check so a denied run never consumes
                         // one. If exhausted, refuse cleanly and keep serving this peer.
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
+                        let Some(_stream_permit) =
+                            stream_limit.try_acquire(is_privileged_peer(peer_uid))
                         else {
                             tracing::warn!("LocalAPI: stream cap reached; refusing debug portmap");
                             write_response(
@@ -4392,7 +4411,7 @@ mod tests {
             Access::ReadOnly,
             None,
             backend,
-            Arc::new(Semaphore::new(0)),
+            Arc::new(ConnPool::new(0, 0)),
             Arc::new(Notify::new()),
         ));
         let mut peer = BufReader::new(client);
@@ -4442,7 +4461,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tailnetd-watch-eof-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Arc::new(ConnPool::new(1, 0));
         for (request, frames) in [
             (
                 r#"{"cmd":"watch","initial_status":true,"prefs":true,"policy":true}"#,
@@ -4517,7 +4536,7 @@ mod tests {
             Access::ReadWrite,
             None,
             backend.clone(),
-            Arc::new(Semaphore::new(8)),
+            Arc::new(ConnPool::new(8, 0)),
             Arc::new(Notify::new()),
         ));
         let (read, writer) = client.into_split();
@@ -5132,7 +5151,7 @@ mod tests {
                 Access::ReadWrite,
                 None,
                 backend.clone(),
-                Arc::new(Semaphore::new(8)),
+                Arc::new(ConnPool::new(8, 0)),
                 Arc::new(Notify::new()),
             ));
             let (read, write) = client.into_split();
@@ -6181,6 +6200,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_full_stream_budget_still_admits_root_and_the_daemon_owner() {
+        let (backend, dir) = down_backend("stream-reserve").await;
+        let pool = Arc::new(new_stream_pool());
+        let general: Vec<_> = std::iter::from_fn(|| pool.try_acquire(false)).collect();
+        assert_eq!(
+            general.len(),
+            MAX_STREAM_CONNECTIONS - RESERVED_PRIVILEGED_STREAMS,
+            "an unprivileged peer fills only the general stream budget"
+        );
+        let req = Request::Nc {
+            host: "peer".into(),
+            port: 22,
+        };
+        let euid = auth::current_euid();
+        let other = if euid == 0 { 1 } else { euid + 1 };
+        let refused = grant_stream(
+            ConnAuth::Fixed(Access::ReadWrite),
+            Some(other),
+            &backend,
+            &req,
+            &pool,
+            async |_| (),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(StreamRefusal::AtCap)),
+            "an unprivileged operator must not take a reserved stream permit"
+        );
+        let mut reserved = Vec::new();
+        for uid in [0, euid] {
+            let granted = grant_stream(
+                ConnAuth::Fixed(Access::ReadWrite),
+                Some(uid),
+                &backend,
+                &req,
+                &pool,
+                async |_| (),
+            )
+            .await;
+            let Ok((permit, ())) = granted else {
+                panic!("uid {uid} must get a reserved stream permit");
+            };
+            reserved.push(permit);
+        }
+        drop((general, reserved));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn conn_pool_reserves_capacity_for_privileged_callers() {
         let pool = ConnPool::new(10, 3);
@@ -6211,7 +6279,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create state dir");
         let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
-        let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+        let stream_limit = Arc::new(new_stream_pool());
         let stop_requested = Arc::new(Notify::new());
 
         let (server_stream, _client_stream) = UnixStream::pair().expect("unix stream pair");
@@ -6375,7 +6443,7 @@ mod tests {
 
         let (backend, dir) = down_backend("stream-grant-hold").await;
         let operator = ConnAuth::Fixed(Access::ReadWrite);
-        let stream_limit = Arc::new(Semaphore::new(1));
+        let stream_limit = Arc::new(ConnPool::new(1, 0));
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let granting = {
@@ -6478,7 +6546,7 @@ mod tests {
                 Access::ReadWrite,
                 Some(1000),
                 Arc::clone(&backend),
-                Arc::new(Semaphore::new(4)),
+                Arc::new(ConnPool::new(4, 0)),
                 Arc::new(Notify::new()),
             ));
             let mut peer = BufReader::new(client);
@@ -6556,7 +6624,7 @@ mod tests {
         assert_ne!(synthetic_uid, 0);
         let policy = AuthPolicy::with_owner_euid(0);
         let (client, server) = UnixStream::pair().expect("socket pair");
-        let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+        let stream_limit = Arc::new(new_stream_pool());
         let stop_requested = Arc::new(Notify::new());
         let task = tokio::spawn(handle_conn_with_auth(
             server,
@@ -7247,7 +7315,7 @@ mod tests {
             Access::ReadWrite,
             None,
             backend,
-            Arc::new(Semaphore::new(0)),
+            Arc::new(ConnPool::new(0, 0)),
             Arc::new(Notify::new()),
         ));
         let mut peer = BufReader::new(client);
@@ -7285,7 +7353,7 @@ mod tests {
             Access::ReadWrite,
             None,
             backend,
-            Arc::new(Semaphore::new(0)),
+            Arc::new(ConnPool::new(0, 0)),
             Arc::new(Notify::new()),
         ));
         let mut peer = BufReader::new(client);
