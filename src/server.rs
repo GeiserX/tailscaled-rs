@@ -3432,6 +3432,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Read the watch until it ends: EOF, not another frame.
+    async fn assert_watch_ends(mut conn: FgConn) {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.reader.read_line(&mut buf),
+        )
+        .await
+        .expect("the watch ends")
+        .unwrap();
+        assert_eq!(n, 0, "EOF, not another frame: {buf:?}");
+        conn.hang_up().await;
+    }
+
+    #[tokio::test]
+    async fn a_profile_switch_ends_foreground_serves_for_good() {
+        // Go clears the serve config on every profile change (`ipn/ipnlocal/local.go:8883`), so a
+        // foreground serve set on one profile neither stays live nor comes back on a later switch.
+        let (dir, backend) = fg_backend("switch").await;
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        backend.lock().await.create_profile("work").await.unwrap();
+        assert_watch_ends(conn).await;
+
+        let mut be = backend.lock().await;
+        be.switch_profile("default").await.unwrap();
+        be.set_netmap_name_for_test("host.tail1.ts.net");
+        assert!(be.serve_config().await.foreground.is_empty());
+        drop(be);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_logout_ends_foreground_serves_for_good() {
+        // Go's `Logout` ends in `resetForProfileChangeLocked`, which clears the serve config, so the
+        // next login on this profile does not re-arm the old login's foreground serve.
+        let (dir, backend) = fg_backend("logout").await;
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        backend
+            .lock()
+            .await
+            .logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .unwrap();
+        assert_watch_ends(conn).await;
+
+        let mut be = backend.lock().await;
+        be.set_netmap_name_for_test("host.tail2.ts.net");
+        assert!(be.serve_config().await.foreground.is_empty());
+        drop(be);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_profile_reset_ends_foreground_serves_for_good() {
+        // `tnet login` on a profile that never logged in resets it in place (Go
+        // `SwitchToProfile` with `defaultPrefs`), a profile change like any other.
+        let (dir, backend) = fg_backend("reset-profile").await;
+        std::fs::write(dir.join("prefs.json"), b"{}").unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.set_netmap_name_for_test("host.tail1.ts.net");
+        *backend.lock().await = be;
+        let (conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            backend
+                .lock()
+                .await
+                .switch_to_empty_profile()
+                .await
+                .unwrap(),
+            crate::ipn::SwitchOutcome::Switched { .. }
+        ));
+        assert_watch_ends(conn).await;
+
+        let mut be = backend.lock().await;
+        be.set_netmap_name_for_test("host.tail1.ts.net");
+        assert!(be.serve_config().await.foreground.is_empty());
+        drop(be);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn foreground_serves_follow_gos_port_and_session_rules() {
         let (dir, backend) = fg_backend("rules").await;
