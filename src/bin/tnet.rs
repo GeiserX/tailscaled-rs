@@ -9481,12 +9481,40 @@ where
 /// directory. Go's CLI writes the files itself, so a relative target means the caller's directory
 /// (`cmd/tailscale/cli/file.go:773-775,694`). Here the daemon writes them, and it would resolve a
 /// relative path against its own working directory, so the CLI sends the path it validated. If the
-/// working directory cannot be read or is not UTF-8, the target goes as given.
-fn absolute_target_dir(target: &str) -> String {
-    std::path::absolute(target)
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or_else(|| target.to_string())
+/// working directory cannot be read or the absolute path is not UTF-8, it refuses: sending the
+/// relative target would let the daemon write into its own working directory.
+fn absolute_target_dir(target: &str) -> Result<String, String> {
+    absolute_target_dir_in(target, std::env::current_dir)
+}
+
+/// [`absolute_target_dir`] against the working directory `cwd` returns, asked only for a relative
+/// target.
+fn absolute_target_dir_in(
+    target: &str,
+    cwd: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> Result<String, String> {
+    let path = std::path::Path::new(target);
+    if path.is_absolute() {
+        return Ok(target.to_string());
+    }
+    let cwd = cwd().map_err(|e| {
+        format!("file get: cannot read the working directory to resolve {target:?}: {e}")
+    })?;
+    cwd.join(path).into_os_string().into_string().map_err(|p| {
+        format!(
+            "file get: the target directory {:?} is not valid UTF-8; give it as an absolute \
+             UTF-8 path",
+            std::path::PathBuf::from(p)
+        )
+    })
+}
+
+/// Exit like a refused `file get` when its target directory cannot be sent to the daemon.
+fn absolute_target_dir_or_exit(target: &str) -> String {
+    absolute_target_dir(target).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    })
 }
 
 /// Run `tnet file get --loop <dir>` until `cancel` resolves (Go `runFileGet` loop,
@@ -9614,7 +9642,7 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                         std::process::exit(1);
                     }
                 }
-                let target = absolute_target_dir(&target);
+                let target = absolute_target_dir_or_exit(&target);
                 let conflict: tailscaled_rs::localapi::ConflictPolicy = conflict.into();
                 let mut send = |req: Request| async move {
                     round_trip(socket, &req)
@@ -9665,7 +9693,7 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
             }
             // One positional (`get <dir>`) → the Go-faithful inbox drain into a directory.
             None => Request::FileGetDir {
-                dir: absolute_target_dir(&target),
+                dir: absolute_target_dir_or_exit(&target),
                 conflict: conflict.into(),
             },
         },
@@ -18182,14 +18210,44 @@ mod tests {
     fn file_get_sends_the_daemon_an_absolute_target_dir() {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(
-            absolute_target_dir("downloads"),
+            absolute_target_dir("downloads").unwrap(),
             cwd.join("downloads").to_str().unwrap()
         );
         assert_eq!(
-            std::fs::canonicalize(absolute_target_dir(".")).unwrap(),
+            std::fs::canonicalize(absolute_target_dir(".").unwrap()).unwrap(),
             std::fs::canonicalize(&cwd).unwrap()
         );
-        assert_eq!(absolute_target_dir("/srv/inbox"), "/srv/inbox");
+        assert_eq!(absolute_target_dir("/srv/inbox").unwrap(), "/srv/inbox");
+    }
+
+    /// A relative target must never reach the daemon, which would resolve it against its own
+    /// working directory. When the CLI's working directory is unreadable or not UTF-8, `file get`
+    /// refuses instead of sending the target as given.
+    #[cfg(unix)]
+    #[test]
+    fn file_get_refuses_a_target_dir_it_cannot_make_absolute() {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = || -> std::io::Result<std::path::PathBuf> {
+            Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/home/u/caf\xe9",
+            )))
+        };
+        let err = absolute_target_dir_in("downloads", non_utf8).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let gone = || -> std::io::Result<std::path::PathBuf> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let err = absolute_target_dir_in("downloads", gone).unwrap_err();
+        assert!(err.contains("cannot read the working directory"), "{err}");
+        // An absolute target needs no working directory.
+        assert_eq!(
+            absolute_target_dir_in("/srv/inbox", non_utf8).unwrap(),
+            "/srv/inbox"
+        );
+        assert_eq!(
+            absolute_target_dir_in("/srv/inbox", gone).unwrap(),
+            "/srv/inbox"
+        );
     }
 
     #[tokio::test]
