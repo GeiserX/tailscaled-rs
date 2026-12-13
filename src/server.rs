@@ -2433,6 +2433,16 @@ async fn dispatch(
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
         // when the node is up; see `Backend::set_serve_config`.
         Request::SetServeConfig { config, if_match } => {
+            // Go refuses a path or `unix:` handler from anyone but root before it looks at the
+            // ETag (`ipn/localapi/serve.go:55-63`), with 401 rather than the 403 of a missing write
+            // permission, so the CLI adds no `--operator` hint to it.
+            if let Some(message) = ipn::serve::serve_config_root_refusal(&config, peer_uid) {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI set serve config: path or unix: handler from a non-root caller"
+                );
+                return Response::Error { message };
+            }
             let mut be = backend.lock().await;
             // The ETag is checked inside, in Go's order (`ipn/ipnlocal/serve.go:355-383`).
             match be
@@ -2694,6 +2704,20 @@ async fn dispatch(
             id_token,
             audience,
         } => {
+            // The data path is a launch setting in Go; see `check_host_setting_caller`.
+            if (tun.is_some() || tun_name.is_some() || tun_mtu.is_some())
+                && let Err(message) = crate::ipn::check_host_setting_caller(
+                    peer_uid,
+                    auth::current_euid(),
+                    "up --tun",
+                )
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI up: TUN settings from a caller that is not root or the daemon owner"
+                );
+                return Response::Error { message };
+            }
             // Confine the plaintext authkey to the smallest scope: wrap it into a `SecretString`
             // right at the boundary and hand the engine path the secret. (The wire type stays
             // `String` because `SecretString` does not serialize.)
@@ -5086,7 +5110,7 @@ mod tests {
             match resp {
                 Response::Error { message } => {
                     assert!(
-                        message.contains("access denied"),
+                        message.contains("refused"),
                         "cross-uid {req:?} must be denied, got: {message}"
                     );
                 }
@@ -5097,7 +5121,7 @@ mod tests {
             match resp_none {
                 Response::Error { message } => {
                     assert!(
-                        message.contains("access denied"),
+                        message.contains("refused"),
                         "missing peer cred {req:?} must be denied, got: {message}"
                     );
                 }
@@ -5116,6 +5140,82 @@ mod tests {
                     }
                     other => panic!("unexpected response for uid {allowed_uid}: {other:?}"),
                 }
+            }
+        }
+
+        // A serve config with a path handler needs uid 0, as in Go; write access is not enough.
+        let mut web = crate::localapi::WebServerConfig::default();
+        web.handlers.insert(
+            "/".into(),
+            crate::localapi::HttpHandler {
+                path: "/etc".into(),
+                ..Default::default()
+            },
+        );
+        let mut path_cfg = crate::localapi::ServeConfig::default();
+        path_cfg.web.insert("host.example.ts.net:443".into(), web);
+        let set_path = Request::SetServeConfig {
+            config: path_cfg,
+            if_match: None,
+        };
+        match dispatch(
+            set_path.clone(),
+            Access::ReadWrite,
+            Some(other_uid),
+            &backend,
+        )
+        .await
+        {
+            Response::Error { message } if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                assert_eq!(message, "must be root to serve a path or Unix socket");
+            }
+            other if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                panic!("a non-root path serve must be refused, got: {other:?}")
+            }
+            _ => {}
+        }
+        if let Response::Error { message } =
+            dispatch(set_path, Access::ReadWrite, Some(0), &backend).await
+        {
+            assert_ne!(message, "must be root to serve a path or Unix socket");
+        }
+
+        // `up --tun*` picks the kernel data path, a launch setting in Go: root or the daemon's own
+        // user only.
+        let up_tun = |tun_name: &str| Request::Up {
+            authkey: None,
+            control_url: None,
+            hostname: None,
+            tun: Some(true),
+            tun_name: Some(tun_name.into()),
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: false,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        for uid in [Some(other_uid), None] {
+            match dispatch(up_tun("eth0"), Access::ReadWrite, uid, &backend).await {
+                Response::Error { message } => assert!(
+                    message.starts_with("up --tun: refused"),
+                    "uid {uid:?} must not pick the data path, got: {message}"
+                ),
+                other => panic!("uid {uid:?} must not pick the data path, got: {other:?}"),
             }
         }
 
