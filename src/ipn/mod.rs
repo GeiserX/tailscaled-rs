@@ -5124,6 +5124,7 @@ impl Backend {
         tun_exit::check_up(
             &self.prefs,
             opts.reset,
+            opts.preserve_tun_on_reset,
             opts.tun,
             opts.exit_node.as_ref().map(Option::as_deref),
             syspolicy::exit_node_policy().pinned.is_some(),
@@ -16819,6 +16820,42 @@ mod tests {
         assert!(!be.prefs.tun_enabled);
         assert_eq!(be.prefs.tun_name.as_deref(), Some("root0"));
         assert_eq!(be.prefs.tun_mtu, Some(1280));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A non-owner `up --reset --exit-node` on a TUN node keeps TUN, so the exit node could not be
+    /// used: it is refused before anything is torn down or saved.
+    #[tokio::test]
+    async fn non_owner_reset_with_exit_node_on_a_tun_node_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-keep-tun-exit-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.hostname = Some("before".into());
+
+        let err = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: true,
+                    exit_node: Some(Some("100.64.0.9".into())),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("an exit node in kept TUN mode must be refused");
+        assert!(
+            format!("{err:#}").contains(tun_exit::REFUSAL),
+            "expected the TUN exit-node refusal, got: {err:#}"
+        );
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.exit_node, None);
+        assert_eq!(be.prefs.hostname.as_deref(), Some("before"));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
