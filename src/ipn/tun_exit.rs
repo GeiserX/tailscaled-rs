@@ -30,15 +30,19 @@ pub(crate) const TUN_EXIT_NODE_BLOCKED: bool = true;
 pub(crate) const REFUSAL: &str = "an exit node cannot be used in TUN mode yet: this daemon's \
      engine does not yet keep its own connections out of the tunnel or route IPv6 through the exit \
      node, so the node could go offline or leak traffic. This is temporary. Use an exit node in \
-     netstack mode (`tnet up --no-tun`), or keep TUN mode without an exit node \
-     (`tnet set --exit-node=`)";
+     netstack mode (`tnet up --no-tun --exit-node=<tailnet-IP>`, restating any other non-default \
+     `up` settings), or keep TUN mode without an exit node (`tnet set --exit-node=` for an \
+     unmanaged node, or ask an administrator to change the policy or switch to netstack mode if \
+     managed by policy)";
 
 /// The health warning shown while saved prefs (or an administrator's policy) combine the two. The
 /// node stays up; the exit node is not used.
 pub(crate) const HEALTH_WARNING: &str = "An exit node is configured, but it is not in use because \
      this node runs in TUN mode, where exit nodes are temporarily unsupported. Traffic leaves \
-     directly from this device. Clear the exit node (`tnet set --exit-node=`) or switch to netstack \
-     mode (`tnet up --no-tun`).";
+     directly from this device. Clear the exit node (`tnet set --exit-node=` for an unmanaged \
+     node, or ask an administrator to change the policy if managed by policy) or switch to \
+     netstack mode (`tnet up --no-tun --exit-node=<tailnet-IP>`, restating any other non-default \
+     `up` settings).";
 
 /// Refuse a request whose RESULT would use an exit node in TUN mode.
 ///
@@ -54,6 +58,33 @@ pub(crate) fn check(tun: bool, exit_node: Option<&str>, request_names_it: bool) 
         return Err(anyhow!(REFUSAL));
     }
     Ok(())
+}
+
+/// Evaluate [`check`] for an `up` request against the current `prefs` and whether system policy
+/// currently pins `ExitNodeIP`.
+///
+/// When `ExitNodeIP` is pinned by policy and the request does not explicitly select an exit node,
+/// the inherited selector came from policy rather than an unmanaged user preference: allow TUN to
+/// start (both with and without `--reset`), letting policy keep the selector in prefs while
+/// [`engine_exit_node`] omits it from the engine config. Explicit exit-node selections and
+/// unmanaged saved selectors are still refused when TUN is enabled.
+pub(crate) fn check_up(
+    prefs: &Prefs,
+    reset: bool,
+    opt_tun: Option<bool>,
+    opt_exit_node: Option<Option<&str>>,
+    policy_pinned: bool,
+) -> Result<()> {
+    let base_tun = !reset && prefs.tun_enabled;
+    let base_exit = if reset || policy_pinned {
+        None
+    } else {
+        prefs.exit_node.as_deref()
+    };
+    let tun = opt_tun.unwrap_or(base_tun);
+    let exit = opt_exit_node.unwrap_or(base_exit);
+    let names_it = matches!(opt_exit_node, Some(Some(_))) || opt_tun == Some(true);
+    check(tun, exit, names_it)
 }
 
 /// Whether these prefs ask for a combination the daemon will not run.
@@ -96,9 +127,37 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.contains("--no-tun"),
-            "the refusal names the mode that works: {msg}"
+            msg.contains("--no-tun --exit-node=<tailnet-IP>"),
+            "the refusal names the netstack recovery command with the exit node: {msg}"
         );
+        assert!(
+            msg.contains("non-default"),
+            "the refusal notes other non-default up settings: {msg}"
+        );
+        assert!(
+            msg.contains("policy"),
+            "the refusal distinguishes policy-managed exit nodes: {msg}"
+        );
+        assert!(
+            HEALTH_WARNING.contains("--no-tun --exit-node=<tailnet-IP>")
+                && HEALTH_WARNING.contains("non-default")
+                && HEALTH_WARNING.contains("policy"),
+            "health warning covers recovery and policy guidance: {HEALTH_WARNING}"
+        );
+    }
+
+    #[test]
+    fn check_up_allows_inherited_policy_exit_node_with_tun() {
+        let saved = prefs(false, Some("100.64.0.9"));
+        // Inherited policy-pinned exit node: `up --tun` and `up --reset --tun` both pass.
+        check_up(&saved, false, Some(true), None, true).unwrap();
+        check_up(&saved, true, Some(true), None, true).unwrap();
+        // Explicit `--exit-node` is still refused even when policy pins one.
+        check_up(&saved, false, Some(true), Some(Some("100.64.0.9")), true).unwrap_err();
+        // Unmanaged saved exit node is still refused on `up --tun` without `--reset`.
+        check_up(&saved, false, Some(true), None, false).unwrap_err();
+        // `--reset` clears an unmanaged saved exit node, so `up --reset --tun` passes.
+        check_up(&saved, true, Some(true), None, false).unwrap();
     }
 
     #[test]
