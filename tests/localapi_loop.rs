@@ -518,7 +518,7 @@ async fn auth_gate_denies_write_allows_read() {
     // A ReadOnly caller: the write verb is denied, the read verb is allowed. These are the real
     // `Request` values the daemon dispatches on (not stand-ins).
     let write_req = Request::Down { reason: None };
-    let read_req = Request::Status;
+    let read_req = Request::status();
     assert_eq!(
         authorize(&write_req, Access::ReadOnly),
         Err(tailscaled_rs::auth::Denied),
@@ -647,7 +647,7 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
 async fn wire_format_discriminants_are_stable() {
     // Requests the CLI emits.
     assert_eq!(
-        serde_json::to_string(&Request::Status).expect("serialize Status"),
+        serde_json::to_string(&Request::status()).expect("serialize Status"),
         r#"{"cmd":"status"}"#,
         "status request wire format drifted"
     );
@@ -670,7 +670,7 @@ async fn wire_format_discriminants_are_stable() {
     // And the bytes round-trip back into the same variant the daemon would dispatch on.
     let parsed: Request =
         serde_json::from_str(r#"{"cmd":"status"}"#).expect("parse status request");
-    assert!(matches!(parsed, Request::Status));
+    assert!(matches!(parsed, Request::Status { peers: true }));
     let parsed: Request = serde_json::from_str(r#"{"cmd":"down"}"#).expect("parse down request");
     assert!(matches!(parsed, Request::Down { .. }));
 

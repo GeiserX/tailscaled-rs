@@ -7,7 +7,17 @@
 //! `LocalAPI` policy: reads are allowed for anyone, writes only for root or the same UID as the
 //! daemon.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
 
 /// What [`Request::FileGetDir`] does when a same-named file already exists in the target directory —
 /// the faithful analogue of Go's `--conflict=(skip|overwrite|rename)` (`onConflict` in
@@ -33,8 +43,16 @@ pub enum ConflictPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    /// Report current state and netmap.
-    Status,
+    /// Report current state and netmap (Go `status`, `ipn/localapi/localapi.go:845-860`).
+    ///
+    /// `peers` defaults to `true` and is omitted on the wire when `true`, so `{"cmd":"status"}`
+    /// keeps its exact legacy wire format. Pass `peers: false` for Go's `status?peers=false`
+    /// (`StatusWithoutPeers`), which omits the peer list while keeping self/health/prefs/state.
+    Status {
+        /// Whether to include the peer list in the reply (Go `def.Bool(r.FormValue("peers"), true)`).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        peers: bool,
+    },
     /// Stream node updates over a long-lived connection (the analogue of `tailscale status --watch`
     /// and `tailscale debug watch-ipn-bus`), not a one-shot. Read-only — gated identically to
     /// [`Status`](Request::Status).
@@ -616,6 +634,13 @@ pub enum Request {
         /// in, `Some(false)` declines, absent leaves the current preference.
         #[serde(default)]
         auto_update: Option<bool>,
+        /// Optional full [`Prefs`](crate::prefs::Prefs) to validate directly (Go `serveCheckPrefs`,
+        /// `ipn/localapi/localapi.go:1060-1081`). When `Some`, validation runs against this full
+        /// `Prefs` as the base posture instead of the daemon's current persisted prefs (any
+        /// individual override fields above still apply on top if also provided). When `None`, the
+        /// individual override fields are composed over the daemon's current prefs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefs: Option<Box<crate::prefs::Prefs>>,
     },
     /// Provision (or fetch) a TLS certificate + key for `domain` via the tailnet's ACME flow (Go
     /// `tailscale cert <domain>`). Replies with [`Response::Cert`] carrying the leaf+chain and the
@@ -1061,6 +1086,30 @@ pub enum Request {
     /// not `AllowShutdown` — and the units this fork ships restart on failure too, so the exit status
     /// is what carries the intent across. See [`crate::server::StoppedByLocalApi`].
     Shutdown,
+    /// Publish a `TXT` DNS record for this node into the tailnet's `ts.net` zone via control's
+    /// `/machine/set-dns` RPC (Go `set-dns`, `ipn/localapi/localapi.go:1098-1115`). Write-gated
+    /// (`"access denied"`). Requires the node to be up.
+    SetDns {
+        /// Full record name (e.g. `_acme-challenge.host.tailnet.ts.net`).
+        name: String,
+        /// Record value (e.g. the ACME DNS-01 challenge digest).
+        value: String,
+    },
+    /// Return the sorted list of TLS certificate domains (`DNS.CertDomains`) from the current
+    /// netmap, or an empty list if no netmap has been received yet (Go `cert-domains`,
+    /// `ipn/localapi/localapi.go:1128-1143`). Read-only.
+    CertDomains,
+    /// Report which optional features are compiled into this build and which were disabled at
+    /// runtime via `TS_DISABLE_FEATURE` (Go `debug-optional-features`,
+    /// `ipn/localapi/debug.go:565-572`). Read-only (Go has no access check); node-up independent.
+    DebugOptionalFeatures,
+}
+
+impl Request {
+    /// Construct a full status request (`peers: true`), serializing to `{"cmd":"status"}`.
+    pub const fn status() -> Self {
+        Self::Status { peers: true }
+    }
 }
 
 /// Go's `ipn.NotifyRateLimitIncompatibleBits` (`ipn/backend.go` @
@@ -1485,11 +1534,34 @@ pub enum Response {
         /// pref projection — e.g. `"10.0.0.0/8,192.168.1.0/24"`, `"true"`, an exit-node selector).
         reverts: Vec<RevertedPref>,
     },
+    /// The sorted list of certificate domains (`DNS.CertDomains`) from the current netmap, or empty
+    /// when no netmap has been received yet (reply to [`Request::CertDomains`], Go
+    /// `ipn/localapi/localapi.go:1128-1143`).
+    CertDomains {
+        /// Sorted certificate domain names.
+        domains: Vec<String>,
+    },
+    /// Optional features compiled into this build and runtime-disabled features (reply to
+    /// [`Request::DebugOptionalFeatures`], Go `ipn/localapi/debug.go:565-572` /
+    /// `apitype.OptionalFeatures`).
+    OptionalFeatures(OptionalFeaturesReport),
     /// A command failed.
     Error {
         /// Human-readable detail.
         message: String,
     },
+}
+
+/// Optional features compiled into this build and runtime-disabled features — Go
+/// `apitype.OptionalFeatures` (`client/tailscale/apitype/apitype.go:99-112`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalFeaturesReport {
+    /// Map of optional feature names to whether they are enabled in this build.
+    pub features: BTreeMap<String, bool>,
+    /// Sorted, normalized feature names listed in `TS_DISABLE_FEATURE`, whether or not this build
+    /// contains them (Go `feature.EnvDisabled()`, `feature/disable.go:74-78`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
 }
 
 /// One pref that an unguarded `up` would have silently reverted to its default, returned inside
@@ -2817,7 +2889,7 @@ mod tests {
 
     #[test]
     fn request_status_wire_format() {
-        let json = serde_json::to_string(&Request::Status).unwrap();
+        let json = serde_json::to_string(&Request::status()).unwrap();
         assert_eq!(json, r#"{"cmd":"status"}"#);
     }
 
@@ -3380,7 +3452,7 @@ mod tests {
             Some(0)
         );
         // A one-shot verb has no mask at all — a different answer from "a mask with no bits set".
-        assert_eq!(watch_upstream_mask(&Request::Status), None);
+        assert_eq!(watch_upstream_mask(&Request::status()), None);
     }
 
     #[test]
@@ -3429,7 +3501,7 @@ mod tests {
         }
         // It judges subscriptions only: a one-shot verb is not its business (Go's check lives in the
         // watch handler, not in the LocalAPI mux).
-        assert_eq!(watch_usage_refusal(&Request::Status), None);
+        assert_eq!(watch_usage_refusal(&Request::status()), None);
     }
 
     #[test]
@@ -5631,5 +5703,92 @@ mod tests {
 
         // Negative `wait_sec` is rejected at deserialization.
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"file_list","wait_sec":-1}"#).is_err());
+    }
+
+    #[test]
+    fn status_peers_wire_format_is_backwards_compatible() {
+        // Default (`peers: true`) serializes as `{"cmd":"status"}` (identical to the legacy unit
+        // variant) and decodes back to `peers: true`.
+        let full = serde_json::to_string(&Request::status()).unwrap();
+        assert_eq!(full, r#"{"cmd":"status"}"#);
+        let parsed: Request = serde_json::from_str(&full).unwrap();
+        assert!(matches!(parsed, Request::Status { peers: true }));
+
+        // Explicit `peers: false` round-trips cleanly.
+        let no_peers = serde_json::to_string(&Request::Status { peers: false }).unwrap();
+        assert_eq!(no_peers, r#"{"cmd":"status","peers":false}"#);
+        let parsed: Request = serde_json::from_str(&no_peers).unwrap();
+        assert!(matches!(parsed, Request::Status { peers: false }));
+    }
+
+    #[test]
+    fn set_dns_cert_domains_optional_features_and_full_check_prefs_round_trip() {
+        let req = Request::SetDns {
+            name: "_acme-challenge.node.example.ts.net".into(),
+            value: "digest-value".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""cmd":"set_dns""#));
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            Request::SetDns { name, value }
+                if name == "_acme-challenge.node.example.ts.net" && value == "digest-value"
+        ));
+
+        let cd_json = serde_json::to_string(&Request::CertDomains).unwrap();
+        assert_eq!(cd_json, r#"{"cmd":"cert_domains"}"#);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&cd_json).unwrap(),
+            Request::CertDomains
+        ));
+
+        let cd_resp = Response::CertDomains {
+            domains: vec!["a.ts.net".into(), "b.ts.net".into()],
+        };
+        let cd_resp_json = serde_json::to_string(&cd_resp).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Response>(&cd_resp_json).unwrap(),
+            Response::CertDomains { domains } if domains == vec!["a.ts.net", "b.ts.net"]
+        ));
+
+        let opt_json = serde_json::to_string(&Request::DebugOptionalFeatures).unwrap();
+        assert_eq!(opt_json, r#"{"cmd":"debug_optional_features"}"#);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&opt_json).unwrap(),
+            Request::DebugOptionalFeatures
+        ));
+
+        let empty_disabled = OptionalFeaturesReport {
+            features: BTreeMap::from([("ssh".into(), true)]),
+            disabled: Vec::new(),
+        };
+        let empty_disabled_json =
+            serde_json::to_string(&Response::OptionalFeatures(empty_disabled.clone())).unwrap();
+        assert!(!empty_disabled_json.contains("disabled"));
+        assert!(matches!(
+            serde_json::from_str::<Response>(&empty_disabled_json).unwrap(),
+            Response::OptionalFeatures(r) if r == empty_disabled
+        ));
+
+        let prefs = crate::prefs::Prefs {
+            hostname: Some("badhostname.tailscale.".into()),
+            ..Default::default()
+        };
+        let cp = Request::CheckPrefs {
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            ssh: None,
+            auto_update: None,
+            prefs: Some(Box::new(prefs)),
+        };
+        let cp_json = serde_json::to_string(&cp).unwrap();
+        let cp_back: Request = serde_json::from_str(&cp_json).unwrap();
+        assert!(matches!(
+            cp_back,
+            Request::CheckPrefs { prefs: Some(p), .. }
+                if p.hostname.as_deref() == Some("badhostname.tailscale.")
+        ));
     }
 }

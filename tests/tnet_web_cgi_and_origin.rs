@@ -108,7 +108,7 @@ impl StubDaemon {
                     continue;
                 };
                 let reply = match req {
-                    Request::Status => Response::Status(StatusReport {
+                    Request::Status { .. } => Response::Status(StatusReport {
                         state: "Running".to_string(),
                         self_ipv4: Some("100.64.0.1".to_string()),
                         ..Default::default()

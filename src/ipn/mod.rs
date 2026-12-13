@@ -78,6 +78,7 @@ mod captive;
 mod config;
 mod control_url;
 mod diag;
+pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;
@@ -5466,6 +5467,12 @@ impl Backend {
     /// head-of-line block `up`/`down`). On timeout we report `Running` with no addresses yet (the
     /// next poll fills them) — the same shape as the error arm.
     pub async fn status(&self) -> StatusReport {
+        self.status_with_peers(true).await
+    }
+
+    /// Build a [`StatusReport`] with or without the peer list (Go `Status` vs `StatusWithoutPeers`,
+    /// `ipn/ipnlocal/local.go:1540-1544`, `ipn/localapi/localapi.go:852-856`).
+    pub async fn status_with_peers(&self, include_peers: bool) -> StatusReport {
         // Cheap, non-blocking watch borrow → authoritative connection state + any interactive-login
         // URL. `DeviceState::Running` already means "registered, netmap live", so it maps straight to
         // `Running`; the address fill-in below is best-effort on top of that.
@@ -5530,11 +5537,14 @@ impl Backend {
                                 .unwrap_or_else(|| id.0.clone())
                         });
                         let magic_dns_suffix = s.magic_dns_suffix.clone();
-                        let peers = s
-                            .peers
-                            .into_iter()
-                            .map(peer_report_from_status_node)
-                            .collect();
+                        let peers = if include_peers {
+                            s.peers
+                                .into_iter()
+                                .map(peer_report_from_status_node)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         NetmapProjection {
                             self_ipv4,
                             self_name,
@@ -6168,15 +6178,41 @@ impl Backend {
         ssh: Option<bool>,
         auto_update: Option<bool>,
     ) -> Result<()> {
-        // Only pay for the netmap snapshot when the request actually NAMES a selector — that is the
-        // only input rule (1b) reads, and `status` on a Running node is an engine round-trip taken
-        // under the backend lock.
-        let facts = match exit_node.as_ref() {
-            Some(Some(_)) => self.exit_node_facts().await,
-            _ => ExitNodeFacts::default(),
+        self.check_prefs_with_base(
+            None,
+            exit_node,
+            advertise_exit_node,
+            advertise_routes,
+            ssh,
+            auto_update,
+        )
+        .await
+    }
+
+    /// Validate a prospective prefs posture, either against an explicit full [`Prefs`] (`Some`, Go
+    /// `serveCheckPrefs`, `ipn/localapi/localapi.go:1060-1081`) or composed as a patch over the
+    /// daemon's current persisted prefs (`None`).
+    pub async fn check_prefs_with_base(
+        &self,
+        full_prefs: Option<&Prefs>,
+        exit_node: Option<Option<String>>,
+        advertise_exit_node: Option<bool>,
+        advertise_routes: Option<Vec<String>>,
+        ssh: Option<bool>,
+        auto_update: Option<bool>,
+    ) -> Result<()> {
+        // Only pay for the netmap snapshot when the request actually NAMES a selector in
+        // `exit_node`. A full `Prefs` carries an already-chosen exit node, which Go's
+        // `checkExitNodePrefsLocked` never resolves against the netmap (`local.go:5417-5434`).
+        let needs_exit_facts = matches!(exit_node.as_ref(), Some(Some(_)));
+        let facts = if needs_exit_facts {
+            self.exit_node_facts().await
+        } else {
+            ExitNodeFacts::default()
         };
         let auto_update_refusal = selfupdate::auto_update_refusal();
-        self.check_prefs_gated(
+        self.check_prefs_with_base_gated(
+            full_prefs,
             exit_node,
             advertise_exit_node,
             advertise_routes,
@@ -6252,6 +6288,7 @@ impl Backend {
 
     /// [`check_prefs`](Self::check_prefs) with the host-derived inputs passed IN rather than read
     /// from the process environment or the engine — see [`CheckPrefsEnv`] for why they are injected.
+    #[cfg(test)]
     fn check_prefs_gated(
         &self,
         exit_node: Option<Option<String>>,
@@ -6261,22 +6298,48 @@ impl Backend {
         auto_update: Option<bool>,
         env: CheckPrefsEnv<'_>,
     ) -> Result<()> {
-        // Compose the prospective posture: the named override wins, else the current pref.
+        self.check_prefs_with_base_gated(
+            None,
+            exit_node,
+            advertise_exit_node,
+            advertise_routes,
+            ssh,
+            auto_update,
+            env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_prefs_with_base_gated(
+        &self,
+        full_prefs: Option<&Prefs>,
+        exit_node: Option<Option<String>>,
+        advertise_exit_node: Option<bool>,
+        advertise_routes: Option<Vec<String>>,
+        ssh: Option<bool>,
+        auto_update: Option<bool>,
+        env: CheckPrefsEnv<'_>,
+    ) -> Result<()> {
+        let base = full_prefs.unwrap_or(&self.prefs);
+        // Compose the prospective posture: the named override wins, else the base pref (either the
+        // caller-supplied full `Prefs` or the daemon's current persisted prefs).
         let prospective_exit_node = match &exit_node {
             Some(v) => v.clone(),
-            None => self.prefs.exit_node.clone(),
+            None => base.exit_node.clone(),
         };
-        let prospective_advertise_exit =
-            advertise_exit_node.unwrap_or(self.prefs.advertise_exit_node);
+        let prospective_advertise_exit = advertise_exit_node.unwrap_or(base.advertise_exit_node);
         let prospective_routes = advertise_routes
             .clone()
-            .unwrap_or_else(|| self.prefs.advertise_routes.clone());
-        // `check_prefs` is always asked about a PATCH (it has no `--reset`), so the prospective
-        // posture is composed against the live prefs.
-        let prospective_ssh = prospective_ssh(ssh, &self.prefs, false);
-        let prospective_auto_update = self.prospective_auto_update(auto_update);
+            .unwrap_or_else(|| base.advertise_routes.clone());
+        let prospective_ssh = prospective_ssh(ssh, base, false);
+        let prospective_auto_update = auto_update.or(base.auto_update_apply);
 
         let mut errors: Vec<String> = Vec::new();
+
+        // (0) Go's test sentinel hostname check (`ipn/ipnlocal/local.go:5329-5332`).
+        if base.hostname.as_deref() == Some("badhostname.tailscale.") {
+            errors.push("bad hostname [test]".into());
+        }
 
         // (1) exit-node selector must be concrete (reuse the bring-up validator's rule), and
         // (1b) a selector the request NAMES must additionally RESOLVE against the netmap, exactly as
@@ -6286,10 +6349,17 @@ impl Backend {
         // about some unrelated pref, and `check_prefs` is a question about the change being
         // proposed. (1b) runs only when (1) passed, so an `auto:` value reports once, as itself,
         // rather than also as an unresolvable name.
+        // Only a selector the request NAMES is resolved. A full `Prefs` (Go `serveCheckPrefs`) is
+        // checked the way Go checks it: the exit node only for the advertise conflict, never
+        // against the netmap (`ipn/ipnlocal/local.go:5417-5434`).
+        let named_exit_node = match exit_node.as_ref() {
+            Some(Some(sel)) => Some(sel.as_str()),
+            _ => None,
+        };
         match validate_exit_node_selector(prospective_exit_node.as_deref()) {
             Err(e) => errors.push(e.to_string()),
             Ok(()) => {
-                if let Some(Some(sel)) = exit_node.as_ref()
+                if let Some(sel) = named_exit_node
                     && let Err(e) = resolve_exit_node_arg(sel, env.exit_node_facts)
                 {
                     errors.push(e.to_string());
@@ -6369,6 +6439,23 @@ impl Backend {
     /// live datapath endpoint state) — strictly lighter than `rebind` (no socket churn).
     pub async fn re_stun(dev: &tailscale::Device) -> crate::localapi::Response {
         diag::re_stun(dev).await
+    }
+
+    /// Publish a `TXT` DNS record via control's `/machine/set-dns` RPC (Go `serveSetDNS`,
+    /// `ipn/localapi/localapi.go:1098-1115`). Thin `pub` shim over [`diag::set_dns`].
+    pub async fn set_dns(
+        dev: &tailscale::Device,
+        name: &str,
+        value: &str,
+    ) -> crate::localapi::Response {
+        diag::set_dns(dev, name, value).await
+    }
+
+    /// Return the sorted list of TLS certificate domains from the current netmap (Go
+    /// `serveCertDomains`, `ipn/localapi/localapi.go:1128-1143`). Thin `pub` shim over
+    /// [`diag::cert_domains`].
+    pub async fn cert_domains(dev: &tailscale::Device) -> crate::localapi::Response {
+        diag::cert_domains(dev).await
     }
 
     /// Provision a TLS cert+key for `domain` via the tailnet ACME flow (the `tnet cert` path). Thin
