@@ -1128,6 +1128,36 @@ async fn stream_notify(
         return Ok(());
     }
 
+    // Go `ResumeWatchNotifications` (`ipn/ipnlocal/local.go:4199-4208`): the client starts over
+    // from the initial notification, session id included, and new notifications follow. The owed
+    // front-loads are re-armed; the engine's own (state) comes with the next epoch's watcher, which
+    // is subscribed with the same mask.
+    macro_rules! replay_initial {
+        () => {
+            session.replay();
+            life.borrow_and_update();
+            prefs_rx.borrow_and_update();
+            policy_rx.borrow_and_update();
+            suggested_rx.borrow_and_update();
+            status_pending = initial_status;
+            suggestion_pending = suggested_exit_node;
+            if prefs
+                && !status_pending
+                && emit_prefs_frame(write_half, &mut session, backend)
+                    .await
+                    .is_err()
+            {
+                return Ok(());
+            }
+            if policy
+                && !status_pending
+                && emit_policy_frame(write_half, &mut session).await.is_err()
+            {
+                return Ok(());
+            }
+        };
+    }
+
     // Outer loop: one "device epoch" per iteration. Re-entered whenever the device is replaced
     // (down+up) or torn down (down) — re-deriving the current device + a fresh bus watcher each time.
     loop {
@@ -1320,26 +1350,7 @@ async fn stream_notify(
                             return Ok(());
                         };
                         resume.notified().await;
-                        life.borrow_and_update();
-                        prefs_rx.borrow_and_update();
-                        policy_rx.borrow_and_update();
-                        suggested_rx.borrow_and_update();
-                        status_pending = initial_status;
-                        suggestion_pending = suggested_exit_node;
-                        if prefs
-                            && !status_pending
-                            && emit_prefs_frame(write_half, &mut session, backend)
-                                .await
-                                .is_err()
-                        {
-                            return Ok(());
-                        }
-                        if policy
-                            && !status_pending
-                            && emit_policy_frame(write_half, &mut session).await.is_err()
-                        {
-                            return Ok(());
-                        }
+                        replay_initial!();
                         continue;
                     }
                     FirstFrameOutcome::Done => return Ok(()),
@@ -1412,6 +1423,7 @@ async fn stream_notify(
                 prefs,
                 policy,
                 suspend_when_behind,
+                resume: resume_notify.as_ref(),
             },
         )
         .await;
@@ -1424,26 +1436,14 @@ async fn stream_notify(
                     return Ok(());
                 };
                 resume.notified().await;
-                life.borrow_and_update();
-                prefs_rx.borrow_and_update();
-                policy_rx.borrow_and_update();
-                suggested_rx.borrow_and_update();
-                status_pending = initial_status;
-                suggestion_pending = suggested_exit_node;
-                if prefs
-                    && !status_pending
-                    && emit_prefs_frame(write_half, &mut session, backend)
-                        .await
-                        .is_err()
-                {
-                    return Ok(());
-                }
-                if policy
-                    && !status_pending
-                    && emit_policy_frame(write_half, &mut session).await.is_err()
-                {
-                    return Ok(());
-                }
+                replay_initial!();
+            }
+            // `resume_ipn_bus` on a session that is not suspended: Go drops what is queued and
+            // replays the initial notification all the same (`ipn/ipnlocal/local.go:4176-4210`).
+            // Consuming the wake-up here also keeps it from resuming a later suspension that the
+            // client never asked to end.
+            EpochEnd::Resumed => {
+                replay_initial!();
             }
             EpochEnd::Done => return Ok(()),
         }
@@ -1458,6 +1458,9 @@ enum EpochEnd {
     /// The watcher fell behind with `suspend_when_behind` set and emitted a `suspended: true`
     /// frame; wait for `resume_ipn_bus` before replaying initial snapshots and reattaching.
     Suspended,
+    /// `resume_ipn_bus` arrived while the watcher was live: drop it, replay the initial snapshots
+    /// and reattach.
+    Resumed,
     /// The watch is over: the client hung up, the daemon is shutting down, or the watcher lagged
     /// and its terminal frame went out.
     Done,
@@ -1479,6 +1482,8 @@ struct EpochFeeds<'a> {
     prefs: bool,
     policy: bool,
     suspend_when_behind: bool,
+    /// This session's `resume_ipn_bus` signal, when it has a session id.
+    resume: Option<&'a Arc<tokio::sync::Notify>>,
 }
 
 /// Receive a device epoch's first engine frame while the `initial_status` snapshot is owed.
@@ -1538,23 +1543,37 @@ async fn stream_epoch<W: BusWatcher>(
         prefs,
         policy,
         suspend_when_behind,
+        resume,
     } = feeds;
     loop {
-        match next_notify_loop_event(
-            &mut watcher,
-            life,
-            prefs_rx,
-            policy_rx,
-            suggested_rx,
-            prefs,
-            policy,
-        )
-        .await
-        {
+        let resumed = async {
+            match resume {
+                Some(resume) => resume.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let event = tokio::select! {
+            event = next_notify_loop_event(
+                &mut watcher,
+                life,
+                prefs_rx,
+                policy_rx,
+                suggested_rx,
+                prefs,
+                policy,
+            ) => event,
+            () = resumed => NotifyLoopEvent::Resumed,
+        };
+        match event {
             // The device's bus closed normally, or a lifecycle tick superseded this epoch without
             // lag. Re-derive at the top: either a new device exists, or we fall into the None arm
             // and wait.
             NotifyLoopEvent::Reattach => return EpochEnd::Reattach,
+            // `resume_ipn_bus` while live: drop the watcher and what it queued, then replay.
+            NotifyLoopEvent::Resumed => {
+                drop(watcher);
+                return EpochEnd::Resumed;
+            }
             // A daemon watch sender dropped (daemon shutting down).
             NotifyLoopEvent::Shutdown => return EpochEnd::Done,
             // Queue overflow: drop the watcher before awaiting the socket write. When
@@ -1646,6 +1665,8 @@ const NOTIFY_VERSION: &str = env!("CARGO_PKG_VERSION");
 struct NotifySession {
     /// The session id still waiting for its first frame; `None` once sent, or if never asked for.
     pending_id: Option<String>,
+    /// The session id, kept so a resumed session can send it again.
+    id: Option<String>,
 }
 
 impl NotifySession {
@@ -1656,7 +1677,17 @@ impl NotifySession {
         } else {
             None
         };
-        Ok(Self { pending_id })
+        Ok(Self {
+            id: pending_id.clone(),
+            pending_id,
+        })
+    }
+
+    /// Owe the session id again: a resumed session's replayed initial frame carries it, as Go's
+    /// `buildInitialNotifyLocked` sets `SessionID` on every initial notify
+    /// (`ipn/ipnlocal/local.go:4109-4110,4205`).
+    fn replay(&mut self) {
+        self.pending_id = self.id.clone();
     }
 
     /// The session id, while it has yet to go out; `None` once sent or if never asked for.
@@ -1734,6 +1765,8 @@ enum NotifyLoopEvent {
     Suggested(String),
     /// A daemon watch sender dropped (daemon shutting down).
     Shutdown,
+    /// The client asked to resume this session while it was live (`resume_ipn_bus`).
+    Resumed,
 }
 
 /// Non-blocking single probe of a retiring watcher during lifecycle turnover.
@@ -5062,6 +5095,7 @@ mod tests {
                 prefs: false,
                 policy: false,
                 suspend_when_behind: false,
+                resume: None,
             }
         }
     }
@@ -5859,6 +5893,89 @@ mod tests {
         assert_eq!(parsed["suspended"], true);
         assert!(parsed.get("error").is_none(), "got: {parsed}");
         assert!(parsed.get("session_id").is_some(), "got: {parsed}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resumed session starts over from the initial notification, session id included (Go
+    /// `buildInitialNotifyLocked` sets `SessionID` on the replayed notify,
+    /// `ipn/ipnlocal/local.go:4109-4110,4205`). Without the replay the client cannot match the
+    /// replayed frame to its session.
+    #[test]
+    fn a_resumed_session_sends_its_id_again_on_the_replayed_frame() {
+        let mut session = NotifySession::new(true).unwrap();
+        let id = session
+            .stamp(crate::localapi::NotifyView::default())
+            .session_id
+            .expect("first frame carries the id");
+        assert_eq!(session.stamp(Default::default()).session_id, None);
+        session.replay();
+        assert_eq!(
+            session.stamp(Default::default()).session_id,
+            Some(id),
+            "the replayed initial frame repeats the same id"
+        );
+        assert_eq!(session.stamp(Default::default()).session_id, None);
+
+        // A session that never asked for an id has none to replay.
+        let mut bare = NotifySession::new(false).unwrap();
+        bare.replay();
+        assert_eq!(bare.stamp(Default::default()).session_id, None);
+    }
+
+    /// `resume_ipn_bus` on a live (not suspended) session drops the watcher and replays, as Go does
+    /// (`ipn/ipnlocal/local.go:4176-4210`). It also consumes the wake-up: before this, the stored
+    /// `Notify` permit outlived the call and silently ended the next suspension the client had not
+    /// asked to end.
+    #[tokio::test]
+    async fn resume_on_a_live_session_replays_and_consumes_the_wakeup() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsd-resume-live-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (mut write_half, _reader, peer) = probed_socket_pair();
+        let (watcher_probe, watcher_unread) = DropProbe::new(&peer);
+        let (_tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+
+        // The resume lands before the epoch starts waiting: the permit must still be seen.
+        let resume = Arc::new(tokio::sync::Notify::new());
+        resume.notify_one();
+
+        let mut feeds = QuietFeeds::new();
+        let mut session = NotifySession::new(true).expect("session");
+        let mut epoch_feeds = feeds.feeds();
+        epoch_feeds.suspend_when_behind = true;
+        epoch_feeds.resume = Some(&resume);
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream_epoch(
+                watcher.with_probe(watcher_probe),
+                &std::sync::Weak::new(),
+                false,
+                &mut write_half,
+                &mut session,
+                &backend,
+                epoch_feeds,
+            ),
+        )
+        .await
+        .expect("a resume on a live session ends the epoch");
+        assert!(matches!(end, EpochEnd::Resumed));
+        assert_eq!(
+            *watcher_unread.lock().unwrap(),
+            Some(0),
+            "the live watcher and its queue are dropped before the replay"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), resume.notified())
+                .await
+                .is_err(),
+            "no stale permit is left to end a later suspension"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
