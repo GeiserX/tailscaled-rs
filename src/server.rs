@@ -1067,9 +1067,37 @@ where
     if conn_auth.grant_is_profile_independent(peer_uid) {
         let access = conn_auth.resolve(peer_uid, backend).await;
         if !switches {
+            // Root and the daemon owner hold no profile gate here, so the operator match that
+            // `up --reset` needs (Go `applyImplicitPrefs`, `cmd/tailscale/cli/up.go:1162-1163`)
+            // can be looked up without blocking a profile switch.
+            let matched_operator = match peer_uid {
+                Some(uid)
+                    if matches!(
+                        req,
+                        Request::Up {
+                            reset: true,
+                            operator: None,
+                            ..
+                        }
+                    ) =>
+                {
+                    let op = backend.lock().await.operator_user().map(str::to_string);
+                    match op {
+                        Some(op) => {
+                            run_detached_account_lookup(None, move || {
+                                auth::operator_uid_from_name(&op)
+                            })
+                            .await
+                                == Some(uid)
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
             return ResolvedWrite {
                 access,
-                matched_operator: false,
+                matched_operator,
                 hold: None,
             };
         }
@@ -6806,6 +6834,74 @@ mod tests {
         );
         drop(be);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon owner (or root) who is also the active profile's `--operator` keeps that grant
+    /// on `up --reset` without `--operator`, as Go's `applyImplicitPrefs` does for any invoking
+    /// user named by the grant (`cmd/tailscale/cli/up.go:1162-1163`).
+    #[tokio::test]
+    async fn owner_who_is_the_operator_keeps_it_on_reset() {
+        let Some(uid) = auth::operator_uid_from_name("nobody") else {
+            eprintln!("skipping: no `nobody` user on this host");
+            return;
+        };
+        let (backend, dir) = down_backend("owner-operator-reset").await;
+        backend
+            .lock()
+            .await
+            .begin_set(crate::ipn::SetOptions {
+                operator: Some(Some("nobody".into())),
+                ..Default::default()
+            })
+            .await
+            .expect("seed operator");
+        let req = Request::Up {
+            authkey: None,
+            hostname: None,
+            control_url: Some("http://127.0.0.1:1".into()),
+            tun: None,
+            tun_name: None,
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: true,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(uid));
+        let resolved = resolve_under_profile_hold(policy, Some(uid), &backend, &req).await;
+        assert!(
+            resolved.hold.is_none(),
+            "an owner write takes no profile gate"
+        );
+        let _ = dispatch_with_operator_match(
+            req,
+            resolved.access,
+            Some(uid),
+            resolved.matched_operator,
+            &backend,
+        )
+        .await;
+        assert_eq!(
+            backend.lock().await.operator_user(),
+            Some("nobody"),
+            "an owner who is the operator keeps the grant on up --reset"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
