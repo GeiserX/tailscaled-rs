@@ -2551,7 +2551,9 @@ pub struct NotifyView {
     /// The watch's session id (Go `Notify.SessionID`): set on the FIRST frame of a watch that asked
     /// for [`initial_state`](Request::Watch::initial_state), and on no other frame. Opaque to the
     /// client, fresh per connection, stable for its lifetime. Its [`ServeConfig::foreground`]
-    /// entry is removed when this connection ends.
+    /// entry is removed when this connection ends. A watch whose first frame is the terminal
+    /// overflow notice (see [`error`](NotifyView::error)) never had a session, so that frame carries
+    /// no id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// The new connection state, if it changed this frame: one of the seven `ipn.State` names

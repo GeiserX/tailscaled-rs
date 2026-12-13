@@ -14369,16 +14369,34 @@ async fn open_foreground_session(socket: &std::path::Path) -> Result<ForegroundS
     match serde_json::from_str::<Response>(buf.trim())
         .with_context(|| format!("parsing the daemon's first watch frame: {:?}", buf.trim()))?
     {
-        Response::Notify(view) => match view.session_id {
-            Some(id) if !id.is_empty() => Ok(ForegroundSession {
-                id,
-                reader,
-                _writer: write_half,
-            }),
-            _ => anyhow::bail!("missing SessionID"),
-        },
+        Response::Notify(view) => {
+            // The watch ended at its first frame (it fell behind): no session exists to key a serve
+            // on, so report why rather than submitting one. A registration failure carries a state
+            // and keeps the watch open, so it still yields the session.
+            if let Some(reason) = watch_end_reason(&view) {
+                anyhow::bail!("{reason}");
+            }
+            match view.session_id {
+                Some(id) if !id.is_empty() => Ok(ForegroundSession {
+                    id,
+                    reader,
+                    _writer: write_half,
+                }),
+                _ => anyhow::bail!("missing SessionID"),
+            }
+        }
         Response::Error { message } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected reply on the foreground watch: {other:?}"),
+    }
+}
+
+/// The reason the daemon gave for ending a watch, if `view` is its terminal frame: an error with no
+/// state (the watch fell behind, Go `ipn/ipnlocal/local.go:4451-4459`). An error that comes with a
+/// state is a registration failure, and the watch stays open after it.
+fn watch_end_reason(view: &tailscaled_rs::localapi::NotifyView) -> Option<&str> {
+    match (&view.state, &view.error) {
+        (None, Some(reason)) => Some(reason),
+        _ => None,
     }
 }
 
@@ -14403,9 +14421,16 @@ async fn hold_foreground_serve(mut session: ForegroundSession) -> Result<()> {
                     return Ok(());
                 }
                 // As with watcher.Next() in Go serve_v2.go:554-564, only EOF and cancellation
-                // are clean stops. Propagate a broken stream or a daemon error.
+                // are clean stops. Propagate a broken stream or a daemon error, and say why the
+                // daemon ended the watch when it said so (Go's CLI ignores `ErrMessage` and exits
+                // on the EOF that follows, so the operator never learns the serve stopped because
+                // the watch fell behind).
                 match serde_json::from_str::<Response>(buf.trim()).context("reading the foreground notification")? {
-                    Response::Notify(_) => {}
+                    Response::Notify(view) => {
+                        if let Some(reason) = watch_end_reason(&view) {
+                            anyhow::bail!("serve stopped: {reason}");
+                        }
+                    }
                     Response::Error { message } => anyhow::bail!("{message}"),
                     other => anyhow::bail!("unexpected reply on the foreground watch: {other:?}"),
                 }
@@ -28477,6 +28502,116 @@ users:
                 "§21's superseded rationale should stay, labelled as the record of what was asked \
                  for rather than as a description of the engine today"
             );
+        }
+    }
+
+    /// The foreground `serve` watch and the daemon's terminal frame: a state-less error ends the
+    /// watch (it fell behind), a registration failure carries a state and does not.
+    mod foreground_watch_end {
+        use super::*;
+
+        const LAG: &str = "IPN bus consumer fell behind; closing watch";
+
+        /// A stub daemon on a fresh socket that answers one watch with `frames`, then closes.
+        fn stub_watch(tag: &str, frames: &'static [&'static str]) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("tnet-fg-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let socket = dir.join("daemon.sock");
+            let _ = std::fs::remove_file(&socket);
+            let listener =
+                tokio::net::UnixListener::bind(&socket).expect("bind the stub daemon socket");
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("one connection");
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read)
+                    .read_line(&mut line)
+                    .await
+                    .expect("the watch request");
+                assert!(line.contains(r#""initial_state":true"#), "{line}");
+                for frame in frames {
+                    write.write_all(frame.as_bytes()).await.expect("a frame");
+                    write.write_all(b"\n").await.expect("a newline");
+                }
+            });
+            socket
+        }
+
+        async fn open(socket: &std::path::Path) -> Result<ForegroundSession> {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                open_foreground_session(socket),
+            )
+            .await
+            .expect("the first frame within 5s")
+        }
+
+        async fn hold(session: ForegroundSession) -> Result<()> {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                hold_foreground_serve(session),
+            )
+            .await
+            .expect("the watch ends within 5s")
+        }
+
+        #[tokio::test]
+        async fn a_watch_that_fell_behind_at_its_first_frame_reports_the_lag_and_opens_no_session()
+        {
+            let socket = stub_watch(
+                "lag-first",
+                &[
+                    r#"{"kind":"notify","version":"1","error":"IPN bus consumer fell behind; closing watch"}"#,
+                ],
+            );
+            match open(&socket).await {
+                Ok(session) => panic!("no session may open on a lagged watch: {}", session.id),
+                Err(e) => assert_eq!(e.to_string(), LAG),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_registration_failure_on_the_first_frame_still_opens_the_session() {
+            let socket = stub_watch(
+                "reg-first",
+                &[
+                    r#"{"kind":"notify","version":"1","session_id":"0123456789abcdef","state":"NeedsLogin","error":"node key expired"}"#,
+                ],
+            );
+            let session = open(&socket).await.expect("the session opens");
+            assert_eq!(session.id, "0123456789abcdef");
+        }
+
+        #[tokio::test]
+        async fn a_held_serve_reports_the_lag_that_ended_it() {
+            let socket = stub_watch(
+                "lag-hold",
+                &[
+                    r#"{"kind":"notify","version":"1","session_id":"0123456789abcdef","state":"Running"}"#,
+                    r#"{"kind":"notify","version":"1","state":"NeedsLogin","error":"node key expired"}"#,
+                    r#"{"kind":"notify","version":"1","error":"IPN bus consumer fell behind; closing watch"}"#,
+                ],
+            );
+            let session = open(&socket).await.expect("the session opens");
+            let err = hold(session)
+                .await
+                .expect_err("a lagged watch is not a clean stop");
+            assert_eq!(err.to_string(), format!("serve stopped: {LAG}"));
+        }
+
+        #[tokio::test]
+        async fn a_held_serve_stops_cleanly_when_the_daemon_ends_the_session() {
+            let socket = stub_watch(
+                "eof-hold",
+                &[
+                    r#"{"kind":"notify","version":"1","session_id":"0123456789abcdef","state":"Running"}"#,
+                    r#"{"kind":"notify","version":"1","state":"NeedsLogin","error":"node key expired"}"#,
+                ],
+            );
+            let session = open(&socket).await.expect("the session opens");
+            hold(session)
+                .await
+                .expect("EOF after a registration failure is an ordinary stop");
         }
     }
 }

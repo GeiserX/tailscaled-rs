@@ -1043,7 +1043,7 @@ async fn stream_notify(
         } else {
             mask
         };
-        let mut watcher = match dev.watch_ipn_bus(bus_mask).await {
+        let watcher = match dev.watch_ipn_bus(bus_mask).await {
             Ok(w) => w,
             Err(e) => {
                 tracing::debug!(error = %e, "watch_ipn_bus failed; awaiting lifecycle change");
@@ -1096,19 +1096,15 @@ async fn stream_notify(
         let epoch_dev = Arc::downgrade(&dev);
         let mut had_self = false;
 
-        if std::mem::take(&mut status_pending) {
+        let (watcher, dev) = if std::mem::take(&mut status_pending) {
             // Prompt by construction: the bus task pushes its initial frame into a fresh channel as
             // soon as it runs, or ends (closing the channel) if the runtime is already shutting down.
-            // If the watcher already lagged before the baseline could be read, drop both the watcher
-            // and the strong device handle before awaiting the socket write, send one terminal error
-            // frame, and end the watch rather than fabricating a success-looking snapshot.
-            let first = match watcher.recv_bus().await {
-                Ok(first) => first,
-                Err(message) => {
-                    drop(watcher);
-                    drop(dev);
-                    return finish_lagged(write_half, &mut session, message).await;
-                }
+            // If the watcher already lagged before the baseline could be read, the watch ends there
+            // with one terminal error frame rather than a success-looking snapshot.
+            let Some((watcher, dev, first)) =
+                recv_first_frame(watcher, dev, write_half, &mut session).await
+            else {
+                return Ok(());
             };
             let bus_closed = first.is_none();
             // Forward only the parts of the engine's front-load this client asked for.
@@ -1152,91 +1148,184 @@ async fn stream_notify(
                 return Ok(()); // client hung up
             }
             if bus_closed {
-                continue; // re-derive at the top, exactly as the inner loop does on a closed bus
+                continue; // re-derive at the top, exactly as the epoch loop does on a closed bus
             }
-        }
+            (watcher, dev)
+        } else {
+            (watcher, dev)
+        };
         drop(dev);
 
-        // Inner loop: stream this epoch's notifications, but also break out on a lifecycle change so a
-        // replacement device is re-derived by the outer loop.
-        loop {
-            match next_notify_loop_event(
-                &mut watcher,
-                &mut life,
-                &mut prefs_rx,
-                &mut policy_rx,
-                &mut suggested_rx,
+        // Stream this epoch's notifications until the bus closes or a lifecycle change supersedes
+        // it (re-derive at the top), or the watch is over.
+        let end = stream_epoch(
+            watcher,
+            &epoch_dev,
+            had_self,
+            write_half,
+            &mut session,
+            backend,
+            EpochFeeds {
+                life: &mut life,
+                prefs_rx: &mut prefs_rx,
+                policy_rx: &mut policy_rx,
+                suggested_rx: &mut suggested_rx,
                 prefs,
                 policy,
-            )
-            .await
-            {
-                // The device's bus closed normally, or a lifecycle tick superseded this epoch
-                // without lag. Re-derive at the top: either a new device exists, or we fall into
-                // the None arm and wait.
-                NotifyLoopEvent::Reattach => break,
-                // A daemon watch sender dropped (daemon shutting down).
-                NotifyLoopEvent::Shutdown => return Ok(()),
-                // Queue overflow (Go ipn/ipnlocal/local.go:4451-4459): drop the watcher before
-                // awaiting the socket write, send one terminal error frame, and close the stream.
-                NotifyLoopEvent::Lagged(message) => {
-                    drop(watcher);
-                    return finish_lagged(write_half, &mut session, message).await;
+            },
+        )
+        .await;
+        if let EpochEnd::Done = end {
+            return Ok(());
+        }
+    }
+}
+
+/// How one device epoch of [`stream_notify`] ended.
+enum EpochEnd {
+    /// The device's bus closed normally, or a lifecycle tick superseded this epoch without lag:
+    /// re-derive the device and attach a fresh watcher.
+    Reattach,
+    /// The watch is over: the client hung up, the daemon is shutting down, or the watcher lagged
+    /// and its terminal frame went out.
+    Done,
+}
+
+/// The daemon-side feeds a device epoch selects on next to the engine's bus.
+struct EpochFeeds<'a> {
+    life: &'a mut tokio::sync::watch::Receiver<u64>,
+    prefs_rx: &'a mut tokio::sync::watch::Receiver<()>,
+    policy_rx: &'a mut tokio::sync::watch::Receiver<()>,
+    suggested_rx: &'a mut tokio::sync::watch::Receiver<String>,
+    prefs: bool,
+    policy: bool,
+}
+
+/// Receive a device epoch's first engine frame while the `initial_status` snapshot is owed.
+///
+/// Returns the watcher and the device handle back with the frame (`None` when the bus closed). If
+/// the watcher lagged instead, the watch ends: both are dropped before the socket write, so the
+/// queued notifications and the engine are released, one terminal error frame goes out, and the
+/// result is `None` (Go `ipn/ipnlocal/local.go:4451-4459`). No snapshot is written first, so the
+/// client never sees a success-looking baseline from a watch that already failed.
+async fn recv_first_frame<W: BusWatcher, D>(
+    mut watcher: W,
+    dev: D,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    session: &mut NotifySession,
+) -> Option<(W, D, Option<tailscale::Notify>)> {
+    match watcher.recv_bus().await {
+        Ok(first) => Some((watcher, dev, first)),
+        Err(message) => {
+            drop(watcher);
+            drop(dev);
+            let _ = finish_lagged(write_half, session, message).await;
+            None
+        }
+    }
+}
+
+/// Stream one device epoch's notifications from `watcher`, and the daemon-built prefs, policy and
+/// suggestion ticks next to them, until the epoch or the watch ends.
+///
+/// The watcher is owned here so a lag can drop it before the terminal frame is written (Go
+/// `ipn/ipnlocal/local.go:4451-4459`): the queued notifications are released before the socket
+/// write is awaited. `epoch_dev` is this epoch's device, held weakly so it is not kept alive across
+/// a `down`; a netmap tick upgrades it to fetch the self node.
+async fn stream_epoch<W: BusWatcher>(
+    mut watcher: W,
+    epoch_dev: &std::sync::Weak<tailscale::Device>,
+    mut had_self: bool,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    session: &mut NotifySession,
+    backend: &Arc<Mutex<Backend>>,
+    feeds: EpochFeeds<'_>,
+) -> EpochEnd {
+    let EpochFeeds {
+        life,
+        prefs_rx,
+        policy_rx,
+        suggested_rx,
+        prefs,
+        policy,
+    } = feeds;
+    loop {
+        match next_notify_loop_event(
+            &mut watcher,
+            life,
+            prefs_rx,
+            policy_rx,
+            suggested_rx,
+            prefs,
+            policy,
+        )
+        .await
+        {
+            // The device's bus closed normally, or a lifecycle tick superseded this epoch without
+            // lag. Re-derive at the top: either a new device exists, or we fall into the None arm
+            // and wait.
+            NotifyLoopEvent::Reattach => return EpochEnd::Reattach,
+            // A daemon watch sender dropped (daemon shutting down).
+            NotifyLoopEvent::Shutdown => return EpochEnd::Done,
+            // Queue overflow (Go ipn/ipnlocal/local.go:4451-4459): drop the watcher before
+            // awaiting the socket write, send one terminal error frame, and close the stream.
+            NotifyLoopEvent::Lagged(message) => {
+                drop(watcher);
+                let _ = finish_lagged(write_half, session, message).await;
+                return EpochEnd::Done;
+            }
+            NotifyLoopEvent::Notify(notify) => {
+                // Go re-sends the self node with every netmap update (`SelfChange`) and the
+                // engine's bus carries only peers, so a netmap tick fetches it here. The upgraded
+                // `Arc` lives only for the bounded query; a `down` racing it sees the benign extra
+                // clone `device_handle` documents. A netmap that changes only this node ticks too
+                // (engine #630, ask #46), so this arm covers it with no timer.
+                let self_change = if notify.net_map.is_none() {
+                    None
+                } else if let Some(dev) = epoch_dev.upgrade() {
+                    ipn::fetch_self_report(&dev, had_self).await
+                } else {
+                    None
+                };
+                had_self |= self_change.is_some();
+                let Some(view) = project_notify(notify, self_change) else {
+                    // An all-empty Notify never occurs (the engine's bus skips empties), but if
+                    // one ever arrived there is nothing to send — skip it rather than emit a
+                    // meaningless frame.
+                    continue;
+                };
+                if write_notify(write_half, session, view).await.is_err() {
+                    return EpochEnd::Done; // client hung up
                 }
-                NotifyLoopEvent::Notify(notify) => {
-                    // Go re-sends the self node with every netmap update (`SelfChange`) and
-                    // the engine's bus carries only peers, so a netmap tick fetches it here.
-                    // The upgraded `Arc` lives only for the bounded query; a `down` racing it
-                    // sees the benign extra clone `device_handle` documents. A netmap that
-                    // changes only this node ticks too (engine #630, ask #46), so this arm
-                    // covers it with no timer.
-                    let self_change = if notify.net_map.is_none() {
-                        None
-                    } else if let Some(dev) = epoch_dev.upgrade() {
-                        ipn::fetch_self_report(&dev, had_self).await
-                    } else {
-                        None
-                    };
-                    had_self |= self_change.is_some();
-                    let Some(view) = project_notify(notify, self_change) else {
-                        // An all-empty Notify never occurs (the engine's bus skips empties),
-                        // but if one ever arrived there is nothing to send — skip it rather
-                        // than emit a meaningless frame.
-                        continue;
-                    };
-                    if write_notify(write_half, &mut session, view).await.is_err() {
-                        return Ok(()); // client hung up
-                    }
+            }
+            // Prefs ticks (only armed when the `prefs` bit is set): emit a fresh prefs frame in
+            // place, without disturbing this device epoch's bus stream.
+            NotifyLoopEvent::Prefs => {
+                if emit_prefs_frame(write_half, session, backend)
+                    .await
+                    .is_err()
+                {
+                    return EpochEnd::Done; // client hung up
                 }
-                // Prefs ticks (only armed when the `prefs` bit is set): emit a fresh prefs frame in
-                // place, without disturbing this device epoch's bus stream.
-                NotifyLoopEvent::Prefs => {
-                    if emit_prefs_frame(write_half, &mut session, backend)
-                        .await
-                        .is_err()
-                    {
-                        return Ok(()); // client hung up
-                    }
+            }
+            // Policy ticks (only armed when the `policy` bit is set): emit a fresh snapshot in
+            // place, without disturbing this device epoch's bus stream.
+            NotifyLoopEvent::Policy => {
+                if emit_policy_frame(write_half, session).await.is_err() {
+                    return EpochEnd::Done; // client hung up
                 }
-                // Policy ticks (only armed when the `policy` bit is set): emit a fresh snapshot in
-                // place, without disturbing this device epoch's bus stream.
-                NotifyLoopEvent::Policy => {
-                    if emit_policy_frame(write_half, &mut session).await.is_err() {
-                        return Ok(()); // client hung up
-                    }
-                }
-                // Exit-node-suggestion pushes, armed for every masked watcher (Go sends them to
-                // `allClients`; the `suggested_exit_node` bit only asks for the front-load). The
-                // channel fires only when a computed suggestion DIFFERS from the last published one,
-                // so a stable answer never reaches here however often it is recomputed. An empty id
-                // is a change too: it tells the watcher the suggestion went away.
-                NotifyLoopEvent::Suggested(id) => {
-                    if emit_suggested_exit_node_frame(write_half, &mut session, &id)
-                        .await
-                        .is_err()
-                    {
-                        return Ok(()); // client hung up
-                    }
+            }
+            // Exit-node-suggestion pushes, armed for every masked watcher (Go sends them to
+            // `allClients`; the `suggested_exit_node` bit only asks for the front-load). The
+            // channel fires only when a computed suggestion DIFFERS from the last published one,
+            // so a stable answer never reaches here however often it is recomputed. An empty id
+            // is a change too: it tells the watcher the suggestion went away.
+            NotifyLoopEvent::Suggested(id) => {
+                if emit_suggested_exit_node_frame(write_half, session, &id)
+                    .await
+                    .is_err()
+                {
+                    return EpochEnd::Done; // client hung up
                 }
             }
         }
@@ -1423,12 +1512,20 @@ async fn next_notify_loop_event<W: BusWatcher>(
 /// notifications are released before awaiting the socket write. A write error means the client is
 /// already gone; either way we return `Ok(())` so the connection closes and releases its stream
 /// permit.
+///
+/// The terminal frame never hands out a session id that has not gone out yet. A watch that lags
+/// before its first frame is over before it began, so its id keys nothing: a foreground `serve`
+/// that took the id from this frame would submit a serve the daemon drops as soon as the connection
+/// closes. Without an id, the client sees only the lag error and reports it. (In Go the initial
+/// notify always goes out before the watch loop can see the lag, `ipn/ipnlocal/local.go:4034-4038`,
+/// so a Go client never receives an id on the terminal frame either.)
 // Go ipn/ipnlocal/local.go:4451-4459; ipn/localapi/localapi.go:915-928.
 async fn finish_lagged(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
     message: String,
 ) -> Result<()> {
+    session.pending_id = None;
     let _ = write_notify(
         write_half,
         session,
@@ -3678,6 +3775,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_profile_switch_keeps_the_foreground_serve() {
+        // Go resets the serve config only after `SwitchToProfileByID` succeeded
+        // (`ipn/ipnlocal/local.go:8810-8819`). A switch whose target prefs cannot be read leaves the
+        // node on its profile, so the foreground serve and its watch must survive it.
+        let (dir, backend) = fg_backend("switch-fails").await;
+        let (mut conn, id) = fg_session(&backend).await;
+        add_fg(&backend, &id, tcp_cfg(9000, "127.0.0.1:6000"))
+            .await
+            .unwrap();
+        // A directory where the target's prefs file belongs: reading it fails.
+        std::fs::create_dir_all(dir.join("profiles").join("work").join("prefs.json")).unwrap();
+        assert!(
+            backend.lock().await.create_profile("work").await.is_err(),
+            "the target's prefs cannot be loaded"
+        );
+
+        let mut buf = String::new();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                conn.reader.read_line(&mut buf),
+            )
+            .await
+            .is_err(),
+            "the foreground watch must stay open: {buf:?}"
+        );
+        let mut be = backend.lock().await;
+        be.set_netmap_name_for_test("host.tail1.ts.net");
+        assert_eq!(fg_ids(&be.serve_config().await), [id.as_str()]);
+        drop(be);
+        conn.hang_up().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_logout_ends_foreground_serves_for_good() {
         // Go's `Logout` ends in `resetForProfileChangeLocked`, which clears the serve config, so the
         // next login on this profile does not re-arm the old login's foreground serve.
@@ -4410,10 +4542,12 @@ mod tests {
     const LAG_MESSAGE: &str = "IPN bus consumer fell behind; closing watch";
 
     /// Scripted [`BusWatcher`] for deterministic offline tests of `stream_notify`'s lag handling.
-    /// Records when it is dropped so tests can assert drop-before-write ordering.
+    /// Records when it is dropped, and with a [`DropProbe`] what the client could read by then, so
+    /// tests can assert drop-before-write ordering.
     struct ScriptedBusWatcher {
         rx: tokio::sync::mpsc::UnboundedReceiver<BusRecvResult>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
+        probe: Option<DropProbe>,
     }
 
     impl ScriptedBusWatcher {
@@ -4427,8 +4561,14 @@ mod tests {
             let watcher = Self {
                 rx,
                 dropped: Arc::clone(&dropped),
+                probe: None,
             };
             (tx, watcher, dropped)
+        }
+
+        fn with_probe(mut self, probe: DropProbe) -> Self {
+            self.probe = Some(probe);
+            self
         }
     }
 
@@ -4437,6 +4577,139 @@ mod tests {
             self.dropped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    /// Records, when dropped, how many bytes the client end of a watch socket could read at that
+    /// moment. Production must drop the watcher (and the device) BEFORE it writes the terminal lag
+    /// frame, so a test that has read every earlier frame expects 0. Had the frame gone out first,
+    /// the peek would see its bytes: the check fails deterministically, not by timing.
+    struct DropProbe {
+        peer: std::os::unix::net::UnixStream,
+        unread_at_drop: Arc<std::sync::Mutex<Option<usize>>>,
+    }
+
+    impl DropProbe {
+        fn new(
+            peer: &std::os::unix::net::UnixStream,
+        ) -> (Self, Arc<std::sync::Mutex<Option<usize>>>) {
+            let unread_at_drop = Arc::new(std::sync::Mutex::new(None));
+            let probe = Self {
+                peer: peer.try_clone().expect("clone the client socket"),
+                unread_at_drop: Arc::clone(&unread_at_drop),
+            };
+            (probe, unread_at_drop)
+        }
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let mut buf = [0u8; 4096];
+            // `UnixStream::peek` is unstable, so peek through `recv(2)`, without blocking.
+            // SAFETY: the fd is open (owned by `self.peer`) and `buf` is a live, writable buffer of
+            // `buf.len()` bytes.
+            let n = unsafe {
+                use std::os::fd::AsRawFd;
+                libc::recv(
+                    self.peer.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            let unread = if n >= 0 {
+                n as usize
+            } else {
+                let e = std::io::Error::last_os_error();
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "peeking the client socket: {e}"
+                );
+                0
+            };
+            *self.unread_at_drop.lock().unwrap() = Some(unread);
+        }
+    }
+
+    /// A watch socket pair: the server's write half, the client's reader, and a std handle on the
+    /// client end for a [`DropProbe`].
+    fn probed_socket_pair() -> (
+        tokio::net::unix::OwnedWriteHalf,
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("pair");
+        client.set_nonblocking(true).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let peer = client.try_clone().expect("clone the client socket");
+        let (_server_read, write_half) = UnixStream::from_std(server).unwrap().into_split();
+        let (client_read, _client_write) = UnixStream::from_std(client).unwrap().into_split();
+        (write_half, BufReader::new(client_read), peer)
+    }
+
+    /// The daemon-side feeds of one test epoch, none ticking. Keep the senders alive for the test.
+    struct QuietFeeds {
+        _life_tx: tokio::sync::watch::Sender<u64>,
+        life: tokio::sync::watch::Receiver<u64>,
+        _prefs_tx: tokio::sync::watch::Sender<()>,
+        prefs_rx: tokio::sync::watch::Receiver<()>,
+        _policy_tx: tokio::sync::watch::Sender<()>,
+        policy_rx: tokio::sync::watch::Receiver<()>,
+        _sugg_tx: tokio::sync::watch::Sender<String>,
+        suggested_rx: tokio::sync::watch::Receiver<String>,
+    }
+
+    impl QuietFeeds {
+        fn new() -> Self {
+            let (_life_tx, life) = tokio::sync::watch::channel(0u64);
+            let (_prefs_tx, prefs_rx) = tokio::sync::watch::channel(());
+            let (_policy_tx, policy_rx) = tokio::sync::watch::channel(());
+            let (_sugg_tx, suggested_rx) = tokio::sync::watch::channel(String::new());
+            Self {
+                _life_tx,
+                life,
+                _prefs_tx,
+                prefs_rx,
+                _policy_tx,
+                policy_rx,
+                _sugg_tx,
+                suggested_rx,
+            }
+        }
+
+        fn feeds(&mut self) -> EpochFeeds<'_> {
+            EpochFeeds {
+                life: &mut self.life,
+                prefs_rx: &mut self.prefs_rx,
+                policy_rx: &mut self.policy_rx,
+                suggested_rx: &mut self.suggested_rx,
+                prefs: false,
+                policy: false,
+            }
+        }
+    }
+
+    /// Run the production epoch loop on `watcher` in its own task, as `stream_notify` does.
+    fn spawn_epoch(
+        watcher: ScriptedBusWatcher,
+        mut write_half: tokio::net::unix::OwnedWriteHalf,
+        backend: Arc<Mutex<Backend>>,
+    ) -> tokio::task::JoinHandle<bool> {
+        tokio::spawn(async move {
+            let mut feeds = QuietFeeds::new();
+            let mut session = NotifySession::new(true).expect("session");
+            let end = stream_epoch(
+                watcher,
+                &std::sync::Weak::new(),
+                false,
+                &mut write_half,
+                &mut session,
+                &backend,
+                feeds.feeds(),
+            )
+            .await;
+            matches!(end, EpochEnd::Done)
+        })
     }
 
     impl BusWatcher for ScriptedBusWatcher {
@@ -4463,102 +4736,23 @@ mod tests {
     /// Go `ipn/ipnlocal/local.go:3960,4409-4460`: when a slow masked watch lags on the live
     /// stream, the daemon must drop its watcher before writing, emit exactly one terminal
     /// `Notify` frame carrying the lag error (with no data fields), and close the stream (EOF)
-    /// while a healthy sibling watcher keeps receiving frames.
+    /// while a healthy sibling watcher keeps receiving frames. Both run the production epoch loop.
     #[tokio::test]
     async fn lag_on_live_stream_drops_watcher_writes_terminal_frame_and_closes_while_sibling_lives()
     {
-        let (slow_tx, mut slow_watcher, slow_dropped) = ScriptedBusWatcher::pair();
-        let (fast_tx, mut fast_watcher, fast_dropped) = ScriptedBusWatcher::pair();
+        let (dir, backend) = fg_backend("lag-live").await;
+        let (slow_write, mut slow_reader, slow_peer) = probed_socket_pair();
+        let (slow_probe, slow_unread_at_drop) = DropProbe::new(&slow_peer);
+        let (slow_tx, slow_watcher, slow_dropped) = ScriptedBusWatcher::pair();
+        let slow_task = spawn_epoch(
+            slow_watcher.with_probe(slow_probe),
+            slow_write,
+            backend.clone(),
+        );
 
-        let (slow_client, slow_server) = UnixStream::pair().expect("slow pair");
-        let (_sr, mut slow_write) = slow_server.into_split();
-        let (slow_read, _sw) = slow_client.into_split();
-        let mut slow_reader = BufReader::new(slow_read);
-
-        let (fast_client, fast_server) = UnixStream::pair().expect("fast pair");
-        let (_fr, mut fast_write) = fast_server.into_split();
-        let (fast_read, _fw) = fast_client.into_split();
-        let mut fast_reader = BufReader::new(fast_read);
-
-        let (_life_tx, mut slow_life) = tokio::sync::watch::channel(0u64);
-        let (_prefs_tx, mut slow_prefs) = tokio::sync::watch::channel(());
-        let (_policy_tx, mut slow_policy) = tokio::sync::watch::channel(());
-        let (_sugg_tx, mut slow_sugg) = tokio::sync::watch::channel(String::new());
-
-        let (_flife_tx, mut fast_life) = tokio::sync::watch::channel(0u64);
-        let (_fprefs_tx, mut fast_prefs) = tokio::sync::watch::channel(());
-        let (_fpolicy_tx, mut fast_policy) = tokio::sync::watch::channel(());
-        let (_fsugg_tx, mut fast_sugg) = tokio::sync::watch::channel(String::new());
-
-        let slow_dropped_check = Arc::clone(&slow_dropped);
-        let slow_task = tokio::spawn(async move {
-            let mut session = NotifySession::new(true).expect("session");
-            loop {
-                match next_notify_loop_event(
-                    &mut slow_watcher,
-                    &mut slow_life,
-                    &mut slow_prefs,
-                    &mut slow_policy,
-                    &mut slow_sugg,
-                    false,
-                    false,
-                )
-                .await
-                {
-                    NotifyLoopEvent::Notify(n) => {
-                        let view = project_notify(n, None).expect("non-empty notify");
-                        write_notify(&mut slow_write, &mut session, view)
-                            .await
-                            .expect("write live frame");
-                    }
-                    NotifyLoopEvent::Lagged(message) => {
-                        drop(slow_watcher);
-                        assert!(
-                            slow_dropped_check.load(std::sync::atomic::Ordering::SeqCst),
-                            "watcher must be dropped before writing the terminal frame"
-                        );
-                        return finish_lagged(&mut slow_write, &mut session, message).await;
-                    }
-                    NotifyLoopEvent::Reattach | NotifyLoopEvent::Shutdown => {
-                        panic!("lagged watcher must not silently reattach or shut down");
-                    }
-                    NotifyLoopEvent::Prefs
-                    | NotifyLoopEvent::Policy
-                    | NotifyLoopEvent::Suggested(_) => unreachable!(),
-                }
-            }
-        });
-
-        let fast_task = tokio::spawn(async move {
-            let mut session = NotifySession::new(true).expect("session");
-            loop {
-                match next_notify_loop_event(
-                    &mut fast_watcher,
-                    &mut fast_life,
-                    &mut fast_prefs,
-                    &mut fast_policy,
-                    &mut fast_sugg,
-                    false,
-                    false,
-                )
-                .await
-                {
-                    NotifyLoopEvent::Notify(n) => {
-                        let view = project_notify(n, None).expect("non-empty notify");
-                        write_notify(&mut fast_write, &mut session, view)
-                            .await
-                            .expect("write fast frame");
-                    }
-                    NotifyLoopEvent::Reattach | NotifyLoopEvent::Shutdown => {
-                        return Ok::<(), anyhow::Error>(());
-                    }
-                    NotifyLoopEvent::Lagged(msg) => panic!("healthy watcher must not lag: {msg}"),
-                    NotifyLoopEvent::Prefs
-                    | NotifyLoopEvent::Policy
-                    | NotifyLoopEvent::Suggested(_) => unreachable!(),
-                }
-            }
-        });
+        let (fast_write, mut fast_reader, _fast_peer) = probed_socket_pair();
+        let (fast_tx, fast_watcher, fast_dropped) = ScriptedBusWatcher::pair();
+        let fast_task = spawn_epoch(fast_watcher, fast_write, backend.clone());
 
         // Deliver a healthy first frame to both watchers (consumes both session IDs).
         let mut running = tailscale::Notify::default();
@@ -4594,13 +4788,18 @@ mod tests {
             None,
             "watch must close with EOF right after the terminal lag frame"
         );
-        slow_task
-            .await
-            .expect("slow task join")
-            .expect("slow task Ok");
+        assert!(
+            slow_task.await.expect("slow task join"),
+            "a lag ends the watch"
+        );
         assert!(
             slow_dropped.load(std::sync::atomic::Ordering::SeqCst),
             "lagged watcher must be dropped"
+        );
+        assert_eq!(
+            *slow_unread_at_drop.lock().unwrap(),
+            Some(0),
+            "the watcher must be dropped before the terminal frame is written"
         );
 
         // Healthy sibling is completely unaffected and still receives frames.
@@ -4611,11 +4810,10 @@ mod tests {
         let fast_second = next_notify_frame(&mut fast_reader).await;
         assert_eq!(fast_second.state.as_deref(), Some("Starting"));
 
+        // A closed bus is a reattach, not the end of the watch.
         drop(fast_tx);
-        fast_task
-            .await
-            .expect("fast task join")
-            .expect("fast task Ok");
+        assert!(!fast_task.await.expect("fast task join"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Go `ipn/ipnlocal/local.go:4451-4459`: when a watcher lags while a lifecycle tick is also
@@ -4707,55 +4905,84 @@ mod tests {
         assert!(matches!(ev, NotifyLoopEvent::Shutdown));
     }
 
-    /// When lag arrives as the very first frame (including when `initial_status` is owed), the
-    /// terminal error frame carries `session_id` only if `initial_state` was requested, carries
-    /// `version` and `error`, and carries no fabricated status or data fields.
+    /// When lag arrives as the very first frame, the watch is over before it began: the terminal
+    /// frame is the only frame, carries `version` and `error` and no session id (it keys nothing),
+    /// and no status snapshot or other data goes out before it. Covers both production first-frame
+    /// paths: the owed `initial_status` snapshot (`recv_first_frame`) and the epoch loop a
+    /// foreground `serve` watch (`initial_state` only) reads its id from (`stream_epoch`).
     #[tokio::test]
-    async fn lag_terminal_frame_gates_session_id_and_handles_closed_peer_promptly() {
-        // First frame with `initial_state = true` -> carries session_id + version + error only.
-        let (client, server) = UnixStream::pair().expect("pair");
-        let (_sr, mut write_half) = server.into_split();
-        let (client_read, _cw) = client.into_split();
-        let mut reader = BufReader::new(client_read);
+    async fn lag_at_the_first_frame_ends_the_watch_without_a_session_id_or_snapshot() {
+        let only_lag = serde_json::json!({
+            "kind": "notify",
+            "version": NOTIFY_VERSION,
+            "error": LAG_MESSAGE,
+        });
+
+        // The `initial_status` path: watcher and device both dropped before the write.
+        let (mut write_half, mut reader, peer) = probed_socket_pair();
+        let (watcher_probe, watcher_unread) = DropProbe::new(&peer);
+        let (dev_probe, dev_unread) = DropProbe::new(&peer);
+        let (tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+        tx.send(Err(LAG_MESSAGE.to_string())).unwrap();
         let mut session = NotifySession::new(true).expect("session");
-        let expected_id = session.pending_id().expect("pending session id");
-
-        finish_lagged(&mut write_half, &mut session, LAG_MESSAGE.to_string())
-            .await
-            .expect("finish_lagged Ok");
+        let first = recv_first_frame(
+            watcher.with_probe(watcher_probe),
+            dev_probe,
+            &mut write_half,
+            &mut session,
+        )
+        .await;
+        assert!(first.is_none(), "a lagged first frame ends the watch");
+        assert!(
+            !session.is_pending(),
+            "the unsent id is never handed out later"
+        );
         drop(write_half);
+        let line = read_notify_line_or_eof(&mut reader)
+            .await
+            .expect("terminal frame");
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed, only_lag);
+        assert_eq!(read_notify_line_or_eof(&mut reader).await, None);
+        assert_eq!(
+            *watcher_unread.lock().unwrap(),
+            Some(0),
+            "watcher dropped first"
+        );
+        assert_eq!(*dev_unread.lock().unwrap(), Some(0), "device dropped first");
 
+        // The foreground `serve` path: the first frame of the epoch loop.
+        let (dir, backend) = fg_backend("lag-first").await;
+        let (write_half, mut reader, peer) = probed_socket_pair();
+        let (probe, unread) = DropProbe::new(&peer);
+        let (tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+        tx.send(Err(LAG_MESSAGE.to_string())).unwrap();
+        let task = spawn_epoch(watcher.with_probe(probe), write_half, backend.clone());
         let line = read_notify_line_or_eof(&mut reader)
             .await
             .expect("terminal frame");
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(
-            parsed,
-            serde_json::json!({
-                "kind": "notify",
-                "version": NOTIFY_VERSION,
-                "session_id": expected_id,
-                "error": LAG_MESSAGE,
-            })
+            parsed, only_lag,
+            "no session id on a watch that never began"
         );
         assert_eq!(read_notify_line_or_eof(&mut reader).await, None);
-        assert!(
-            !session.is_pending(),
-            "session_id must be consumed by the first frame"
-        );
+        assert!(task.await.expect("join"), "a lag ends the watch");
+        assert_eq!(*unread.lock().unwrap(), Some(0), "watcher dropped first");
 
-        // Peer already closed before terminal write -> prompt Ok(()) without retry.
-        let (client, server) = UnixStream::pair().expect("pair");
-        let (_sr, mut write_half) = server.into_split();
-        drop(client);
-        let mut session = NotifySession::new(false).expect("session");
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            finish_lagged(&mut write_half, &mut session, LAG_MESSAGE.to_string()),
-        )
-        .await
-        .expect("finish_lagged on closed peer must not hang")
-        .expect("finish_lagged treats client-gone write error as Ok(())");
+        // Peer already closed before the terminal write -> the watch still ends promptly.
+        let (write_half, reader, peer) = probed_socket_pair();
+        drop(reader);
+        drop(peer);
+        let (tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+        tx.send(Err(LAG_MESSAGE.to_string())).unwrap();
+        let task = spawn_epoch(watcher, write_half, backend);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("a lag on a closed peer must not hang")
+            .expect("join");
+        assert!(done);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A permanent registration error (`DeviceState::NeedsLogin` / `RegistrationError`) rides
