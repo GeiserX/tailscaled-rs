@@ -5811,12 +5811,6 @@ impl Backend {
         // 2. Tear down the datapath.
         let writer_done = self.stop_device_checked().await;
         self.bump_generation();
-        // Go's `Logout` ends in `resetForProfileChangeLocked`, which drops the netmap and the serve
-        // config.
-        self.netmap_name = None;
-        self.end_profile_foreground_serves(&self.current_profile.clone());
-        // The registration is ending, so the last suggestion (a node on this tailnet) goes with it.
-        self.forget_suggested_exit_node();
 
         // 3. Discard the persisted node key BEFORE flipping intent to logged-out — ordering is
         // load-bearing for crash-safety. Both this `remove_file` and the `persist_prefs` below are
@@ -5842,6 +5836,14 @@ impl Backend {
             "logout: aborted before recording it — remove the key file or re-run `tnet logout`. \
              Until the key is gone, a later `up` could resume the old registration.",
         )?;
+        // Go's `Logout` ends in `resetForProfileChangeLocked`, which drops the netmap and the serve
+        // config, and only once `DeleteProfile` succeeded (`ipn/ipnlocal/local.go:7536-7541`). A
+        // logout that failed above leaves the node as a `down` would, so its foreground serves (and
+        // the sessions that hold them) survive for the next `up`.
+        self.netmap_name = None;
+        self.end_profile_foreground_serves(&self.current_profile.clone());
+        // The registration is ending, so the last suggestion (a node on this tailnet) goes with it.
+        self.forget_suggested_exit_node();
 
         // 4. Now that the key is gone, flip intent to logged-out and persist. `logged_out` suppresses
         // auto-start (see `wants_running`); `ever_configured` keeps a post-logout restart reporting
@@ -15978,6 +15980,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stuck_key_save_fails_logout_closed_and_a_retry_succeeds() {
         let (mut be, mut held, dir, _) = backend_with_held_save("stuck").await;
+        // A foreground `serve` session on this profile.
+        let _ = be.register_watch_session("fg".to_string());
+        let profile = be.current_profile.clone();
+        be.serve_foreground
+            .insert("fg".to_string(), (profile, serve::ServeConfig::default()));
         let key_path = be.key_path.clone();
         let prefs_path = be.prefs_path.clone();
         let key_before = std::fs::read(&key_path).unwrap();
@@ -16006,6 +16013,14 @@ mod tests {
             matches!(be.key_writer, KeyWriter::Running { .. }),
             "the writer stays in its slot for the retry"
         );
+        assert!(
+            be.serve_foreground.contains_key("fg"),
+            "a failed logout must keep the foreground serve, as a `down` would"
+        );
+        assert!(
+            be.watch_sessions.contains_key("fg"),
+            "a failed logout must not end the foreground session's watch"
+        );
 
         held.release();
         assert!(held.finished().await);
@@ -16013,6 +16028,10 @@ mod tests {
         assert_ok(drive(retry).await);
         assert!(matches!(be.key_writer, KeyWriter::Idle));
         assert!(!tokio::fs::try_exists(&key_path).await.unwrap());
+        assert!(
+            !be.serve_foreground.contains_key("fg") && !be.watch_sessions.contains_key("fg"),
+            "a logout that succeeded ends the foreground serve and its session"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
