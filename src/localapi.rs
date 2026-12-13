@@ -251,7 +251,9 @@ pub enum Request {
         ///
         /// It is the same report [`Request::Status`] answers with, peers included (Go builds it with
         /// `WantPeers: true`). Sent once per session, not once per device epoch — Go's
-        /// `InitialStatus` is carried by the first `Notify` only. Daemon-built like `prefs`/`policy`.
+        /// `InitialStatus` is carried by the first `Notify` only (unless the engine bus overflows
+        /// before its widened baseline can be read, in which case the first and only frame is the
+        /// terminal lag error). Daemon-built like `prefs`/`policy`.
         /// See [`NotifyView::initial_status`] for the ordering guarantee this build can and cannot
         /// give. Same `#[serde(default)]` + `skip_serializing_if` back-compat discipline.
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
@@ -2559,12 +2561,19 @@ pub struct NotifyView {
     /// `None` when this frame did not carry a state change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// A terminal registration-failure reason accompanying [`state`](NotifyView::state), if any —
-    /// the analogue of Go's `ipnstate.Status.ErrMessage`. Populated (alongside a `NeedsLogin` state)
-    /// only for a **permanent** failure (bad/expired/unknown key); `None` otherwise. Comes from the
-    /// same `state_from_device` mapping `StatusReport` uses, so a hard failure (`error` set, no
-    /// `browse_to_url`) reads distinctly from an interactive-login prompt (`browse_to_url` set, no
-    /// `error`).
+    /// Either a permanent registration-failure reason accompanying [`state`](NotifyView::state), or
+    /// a terminal watch-overflow notice with `state == None` — matching Go's `ipn.Notify.ErrMessage`
+    /// (`ipn/ipnlocal/local.go:3960,4451-4459`).
+    ///
+    /// - **Registration failure** (`state == Some("NeedsLogin")`, `error == Some(..)`): populated
+    ///   only for a **permanent** failure (bad/expired/unknown key), from the same
+    ///   `state_from_device` mapping [`StatusReport`] uses, so a hard failure (`error` set, no
+    ///   `browse_to_url`) reads distinctly from an interactive-login prompt (`browse_to_url` set,
+    ///   no `error`). The watch stays open.
+    /// - **Slow-consumer overflow** (`state == None`, `error == Some("IPN bus consumer fell behind;
+    ///   closing watch")`): the engine's 128-deep per-watcher queue filled and discarded its stale
+    ///   backlog. This is the watch's final frame; the daemon closes the stream right after it so
+    ///   the client can discard its stale view and re-subscribe with a fresh snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// An interactive-login / consent URL the operator should open (Go `Notify.BrowseToURL`), if this
@@ -2676,9 +2685,12 @@ pub struct NotifyView {
     /// device that a later `up` installs gets a fresh bus subscription with the client's own mask,
     /// as every masked watch does. A client that did not set `initial_state` / `initial_netmap`
     /// is not sent that device's state or peers as of that subscription, only the changes after
-    /// it. Setting those bits closes that window too. Apart from that, "streamed" assumes the
-    /// client keeps up: the engine drops frames for a reader that falls behind and does not say
-    /// so. That gap is engine-side (`docs/ENGINE_ASKS.md` #45, see `stream_notify`).
+    /// it. Setting those bits closes that window too. If the bus overflows before the widened
+    /// baseline can be read, the daemon does not fabricate a snapshot: it sends one terminal
+    /// [`error`](NotifyView::error) frame (carrying `session_id` if `initial_state` was requested)
+    /// and closes the stream so the client can open a fresh watch. A slow reader that falls behind
+    /// later on the stream receives that same terminal error frame and EOF (Go
+    /// `ipn/ipnlocal/local.go:4451-4459`).
     ///
     /// DAEMON-built (not an engine `Notify` field). `None` on every frame but the first, and on
     /// every frame when the bit was unset.
