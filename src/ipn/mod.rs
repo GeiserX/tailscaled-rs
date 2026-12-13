@@ -3436,24 +3436,18 @@ impl Backend {
                 "{id:?} is not a usable profile id (letters, digits, '-' or '_'; 1-64 characters)"
             ));
         }
-        // Refuse an id that collides ignoring ASCII case with the current profile (even if
-        // unlisted) or any listed profile/nickname, so two ids never share a directory on
-        // case-insensitive volumes or shadow an existing nickname.
-        if id.eq_ignore_ascii_case(&self.current_profile) {
-            return Err(anyhow!(
-                "profile {:?} already exists; switch to it without --new",
-                self.current_profile
-            ));
-        }
+        // The resolver also matches ids ignoring ASCII case: `Work` and `work` would share a
+        // directory on a case-insensitive file system. An unlisted current profile is caught by
+        // `activate_profile`, which answers `AlreadyCurrent` for it, case ignored too.
         let meta = profile::load_profiles_file(&self.state_dir).await;
-        if let Some(existing) = profile::resolve_target_to_id(id, &meta).or_else(|| {
-            meta.profiles
-                .iter()
-                .find(|(_, m)| m.name.eq_ignore_ascii_case(id))
-                .map(|(k, _)| k.clone())
-        }) {
+        if let Some(existing) = profile::resolve_target_to_id(id, &meta) {
+            let case_note = if existing != id && existing.eq_ignore_ascii_case(id) {
+                " (profile ids that differ only in case are the same profile)"
+            } else {
+                ""
+            };
             return Err(anyhow!(
-                "profile {existing:?} already exists; switch to it without --new"
+                "profile {existing:?} already exists{case_note}; switch to it without --new"
             ));
         }
         self.activate_profile(id, true).await
@@ -3745,7 +3739,7 @@ impl Backend {
                 id: self.current_profile.clone(),
             });
         }
-        if target.eq_ignore_ascii_case(profile::DEFAULT_PROFILE_ID) {
+        if target == profile::DEFAULT_PROFILE_ID {
             return Err(anyhow!("the default profile cannot be removed"));
         }
         // Remove the profile's files (tolerate already-absent — idempotent).
@@ -10513,7 +10507,8 @@ mod tests {
             .await
             .expect_err("case variant of current profile must be refused");
         assert!(
-            format!("{err:#}").contains("already exists"),
+            format!("{err:#}")
+                .contains(r#"profile "work" already exists (profile ids that differ only in case"#),
             "unexpected error: {err:#}"
         );
 

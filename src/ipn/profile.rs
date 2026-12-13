@@ -76,7 +76,11 @@ pub(super) fn is_valid_profile_id(id: &str) -> bool {
 ///    match in profile-list order (`cmd/tailscale/cli/switch.go:243-260`). Here
 ///    [`Backend::list_profiles`](super::Backend::list_profiles) lists the default profile first,
 ///    then the remaining profiles in id order.
-/// 3. otherwise `None`.
+/// 3. `target` equals a known id when ASCII case is ignored → that id. A fork extension: Go's ids
+///    are always generated lowercase hex (`ipn/ipnlocal/profiles.go:494-498`), but here a user may
+///    choose one, and each id is a directory that a case-insensitive file system shares between
+///    `Work` and `work`. Last, so every target that pass 1 or 2 matches keeps resolving as before.
+/// 4. otherwise `None`.
 ///
 /// Every id this returns is guaranteed to satisfy [`is_valid_profile_id`] — including the ones read
 /// out of `profiles.json` by the name arm — so a caller may join it as a single path component.
@@ -88,27 +92,11 @@ pub(super) fn is_valid_profile_id(id: &str) -> bool {
 /// [`Backend::create_profile`](super::Backend::create_profile) (`tnet switch --new`), which uses a
 /// `Some` here as its "already exists" refusal rather than as a target.
 pub(super) fn resolve_target_to_id(target: &str, meta: &ProfilesFile) -> Option<String> {
-    // 1. Id match against a KNOWN profile (default is always known), ignoring ASCII case so two
-    // ids that share a directory on a case-insensitive volume resolve together. Prefer an exact
-    // match when a legacy map carries both cases, then fall back to the first ASCII
-    // case-insensitive match.
-    if is_valid_profile_id(target) {
-        if target == DEFAULT_PROFILE_ID {
-            return Some(DEFAULT_PROFILE_ID.to_string());
-        }
-        if meta.profiles.contains_key(target) {
-            return Some(target.to_string());
-        }
-        if target.eq_ignore_ascii_case(DEFAULT_PROFILE_ID) {
-            return Some(DEFAULT_PROFILE_ID.to_string());
-        }
-        if let Some(id) = meta
-            .profiles
-            .keys()
-            .find(|id| id.eq_ignore_ascii_case(target))
-        {
-            return Some(id.clone());
-        }
+    // 1. Exact id match against a KNOWN profile (default is always known).
+    if is_valid_profile_id(target)
+        && (target == DEFAULT_PROFILE_ID || meta.profiles.contains_key(target))
+    {
+        return Some(target.to_string());
     }
     // 2. Check the first row of `switch --list` before walking the sorted map. Generated ids
     // such as "0001" can sort ahead of "default" even though they appear after it in the list.
@@ -122,10 +110,27 @@ pub(super) fn resolve_target_to_id(target: &str, meta: &ProfilesFile) -> Option<
 
     // Validate the key from profiles.json before returning it. Callers join it as a path
     // component, so even a nickname match must reject an invalid id from a corrupted map.
-    meta.profiles
+    if let Some(id) = meta
+        .profiles
         .iter()
         .find(|(id, m)| m.name == target && is_valid_profile_id(id))
         .map(|(id, _)| id.clone())
+    {
+        return Some(id);
+    }
+
+    // 3. Id match ignoring ASCII case. A key that equals a valid target up to case is itself a
+    // valid id, so it is safe as a path component.
+    if !is_valid_profile_id(target) {
+        return None;
+    }
+    if target.eq_ignore_ascii_case(DEFAULT_PROFILE_ID) {
+        return Some(DEFAULT_PROFILE_ID.to_string());
+    }
+    meta.profiles
+        .keys()
+        .find(|id| id.eq_ignore_ascii_case(target))
+        .cloned()
 }
 
 /// The refusal for a target [`resolve_target_to_id`] matches to no profile. Go's `switchProfile` and
@@ -140,10 +145,10 @@ pub(super) fn no_profile_named(target: &str) -> String {
 /// (`ipn/ipnlocal/profiles.go:494-498`), which formats two random bytes as four lowercase hex
 /// digits and draws again while the id is already known.
 ///
-/// "Known" is wider here than in Go: an id that collides ignoring ASCII case with a listed id or
-/// another profile's nickname is skipped too, because profile ids are directory names (which fold
-/// case on case-insensitive volumes) and [`resolve_target_to_id`] matches ids case-insensitively
-/// first. Go loops without bound; this gives up after a fixed number of draws and returns `None`,
+/// "Known" is wider here than in Go: an id that equals another profile's nickname is skipped too,
+/// because [`resolve_target_to_id`] matches ids first and a new id would shadow that profile for
+/// every later `switch`, and so is an id that equals a listed one ignoring ASCII case, because the
+/// two would share a directory on a case-insensitive file system. Go loops without bound; this gives up after a fixed number of draws and returns `None`,
 /// so a hand-edited map cannot hang the daemon. `draw` supplies the random bytes, so the loop is
 /// testable without an entropy source.
 pub(super) fn unused_profile_id<E>(
@@ -153,12 +158,7 @@ pub(super) fn unused_profile_id<E>(
     for _ in 0..256 {
         let [hi, lo] = draw()?;
         let id = format!("{hi:02x}{lo:02x}");
-        if resolve_target_to_id(&id, meta).is_none()
-            && !meta
-                .profiles
-                .values()
-                .any(|m| m.name.eq_ignore_ascii_case(&id))
-        {
+        if resolve_target_to_id(&id, meta).is_none() {
             return Ok(Some(id));
         }
     }
@@ -563,22 +563,42 @@ mod tests {
             Some("work")
         );
         assert!(resolve_target_to_id("WORK", &legacy).is_some());
+
+        // Matching ids ignoring case comes after the nickname passes, so a target that already
+        // named a profile by nickname keeps resolving to it.
+        let mut nick = ProfilesFile::default();
+        nick.profiles.insert("work".into(), ProfileMeta::default());
+        nick.profiles.insert(
+            "laptop".into(),
+            ProfileMeta {
+                name: "Work".into(),
+            },
+        );
+        nick.profiles.insert(
+            "phone".into(),
+            ProfileMeta {
+                name: "DEFAULT".into(),
+            },
+        );
+        assert_eq!(
+            resolve_target_to_id("Work", &nick).as_deref(),
+            Some("laptop")
+        );
+        assert_eq!(
+            resolve_target_to_id("DEFAULT", &nick).as_deref(),
+            Some("phone")
+        );
+        assert_eq!(resolve_target_to_id("WORK", &nick).as_deref(), Some("work"));
     }
 
     #[test]
-    fn unused_profile_id_skips_case_colliding_ids_and_nicknames() {
+    fn unused_profile_id_skips_case_colliding_ids() {
         // Go draws lowercase hex (`ipn/ipnlocal/profiles.go:494-498`). An existing uppercase id
         // such as `ABCD` shares a directory with `abcd` on case-insensitive volumes, so the draw
         // must skip it.
         let mut meta = ProfilesFile::default();
         meta.profiles.insert("ABCD".into(), ProfileMeta::default());
-        meta.profiles.insert(
-            "cafe".into(),
-            ProfileMeta {
-                name: "BEEF".into(),
-            },
-        );
-        let mut draws = [[0xab, 0xcd], [0xbe, 0xef], [0x12, 0x34]].into_iter();
+        let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
         let id = unused_profile_id(&meta, || Ok::<_, ()>(draws.next().expect("drew too often")));
         assert_eq!(id, Ok(Some("1234".to_string())));
 
