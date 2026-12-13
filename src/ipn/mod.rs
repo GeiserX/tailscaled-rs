@@ -3436,10 +3436,18 @@ impl Backend {
                 "{id:?} is not a usable profile id (letters, digits, '-' or '_'; 1-64 characters)"
             ));
         }
+        // The resolver also matches ids ignoring ASCII case: `Work` and `work` would share a
+        // directory on a case-insensitive file system. An unlisted current profile is caught by
+        // `activate_profile`, which answers `AlreadyCurrent` for it, case ignored too.
         let meta = profile::load_profiles_file(&self.state_dir).await;
         if let Some(existing) = profile::resolve_target_to_id(id, &meta) {
+            let case_note = if existing != id && existing.eq_ignore_ascii_case(id) {
+                " (profile ids that differ only in case are the same profile)"
+            } else {
+                ""
+            };
             return Err(anyhow!(
-                "profile {existing:?} already exists; switch to it without --new"
+                "profile {existing:?} already exists{case_note}; switch to it without --new"
             ));
         }
         self.activate_profile(id, true).await
@@ -3611,11 +3619,11 @@ impl Backend {
     /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile), which is listed once it has
     /// logged in rather than now.
     async fn activate_profile(&mut self, target: &str, register: bool) -> Result<SwitchOutcome> {
-        if target == self.current_profile {
+        if profile::same_profile(target, &self.current_profile) {
             // Already on it: nothing is torn down and nothing is written. Say so — reporting this as
             // a switch would claim a teardown that never happened (Go: `Already on account %q`).
             return Ok(SwitchOutcome::AlreadyCurrent {
-                id: target.to_string(),
+                id: self.current_profile.clone(),
             });
         }
         // Tear down the live device + supersede any in-flight up before swapping the active files.
@@ -3723,10 +3731,12 @@ impl Backend {
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
         let target: &str = &resolved;
-        if target == self.current_profile {
-            // Go's `if profID == cp.ID`: nothing is removed and the command succeeds.
+        if profile::same_profile(target, &self.current_profile) {
+            // Go's `if profID == cp.ID`: nothing is removed and the command succeeds. Named ids
+            // compare ignoring ASCII case, so a legacy entry differing only in case from the active
+            // profile can never delete the running profile's directory on a case-insensitive volume.
             return Ok(DeleteOutcome::AlreadyCurrent {
-                id: target.to_string(),
+                id: self.current_profile.clone(),
             });
         }
         if target == profile::DEFAULT_PROFILE_ID {
@@ -10476,6 +10486,258 @@ mod tests {
                 .await
                 .unwrap()
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn create_profile_refuses_id_differing_only_by_case() {
+        // Regression test for issue #726 (case 1): `work` and `Work` name the same directory on
+        // case-insensitive volumes, so `create_profile("Work")` must be refused whether `work` is
+        // current or merely listed.
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-prof-new-case-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+
+        be.create_profile("work").await.unwrap();
+        let err = be
+            .create_profile("Work")
+            .await
+            .expect_err("case variant of current profile must be refused");
+        assert!(
+            format!("{err:#}")
+                .contains(r#"profile "work" already exists (profile ids that differ only in case"#),
+            "unexpected error: {err:#}"
+        );
+
+        // Switch away so `work` is listed but not current, and try again.
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        let err = be
+            .create_profile("Work")
+            .await
+            .expect_err("case variant of listed profile must be refused");
+        assert!(
+            format!("{err:#}").contains("already exists"),
+            "unexpected error: {err:#}"
+        );
+
+        // Case variants of the reserved `default` profile must be refused too.
+        let err = be
+            .create_profile("DEFAULT")
+            .await
+            .expect_err("case variant of default profile must be refused");
+        assert!(
+            format!("{err:#}").contains("already exists"),
+            "unexpected error: {err:#}"
+        );
+
+        assert_eq!(be.current_profile, profile::DEFAULT_PROFILE_ID);
+        assert!(
+            !profile::load_profiles_file(&dir)
+                .await
+                .profiles
+                .contains_key("Work")
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn delete_profile_refuses_case_variant_of_current_profile() {
+        // Regression test for issue #726 (case 2): with both `Work` and `work` in `profiles.json`
+        // and `work` current, `delete_profile("Work")` must treat it as the current profile and
+        // never delete the running profile's prefs or key file.
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-prof-del-case-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut meta = profile::ProfilesFile::default();
+        meta.profiles
+            .insert("work".into(), profile::ProfileMeta::default());
+        meta.profiles
+            .insert("Work".into(), profile::ProfileMeta::default());
+        profile::save_profiles_file(&dir, &meta).await.unwrap();
+        profile::save_current_profile(&dir, "work").await.unwrap();
+
+        let (work_prefs, work_key) = profile::profile_paths(&dir, "work");
+        tokio::fs::create_dir_all(work_prefs.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&work_prefs, br#"{"hostname":"work-host"}"#)
+            .await
+            .unwrap();
+        tokio::fs::write(&work_key, br#"{"node_key":"keep-me"}"#)
+            .await
+            .unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert_eq!(be.current_profile, "work");
+        let outcome = be.delete_profile("Work").await.unwrap();
+        assert!(
+            matches!(outcome, DeleteOutcome::AlreadyCurrent { .. }),
+            "expected AlreadyCurrent, got {outcome:?}"
+        );
+        assert!(
+            tokio::fs::try_exists(&work_prefs).await.unwrap(),
+            "current profile prefs must survive"
+        );
+        assert!(
+            tokio::fs::try_exists(&work_key).await.unwrap(),
+            "current profile key must survive"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_skips_case_colliding_drawn_id() {
+        // Regression test for issue #726 (case 3): an existing `ABCD` must stop `abcd` from being
+        // drawn (Go `ipn/ipnlocal/profiles.go:494-498` only ever generates lowercase hex), so
+        // `remove_profile_files` before activation cannot delete `ABCD`'s files on a
+        // case-insensitive volume.
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-prof-draw-case-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut meta = profile::ProfilesFile::default();
+        meta.profiles
+            .insert("ABCD".into(), profile::ProfileMeta::default());
+        profile::save_profiles_file(&dir, &meta).await.unwrap();
+
+        let (abcd_prefs, abcd_key) = profile::profile_paths(&dir, "ABCD");
+        tokio::fs::create_dir_all(abcd_prefs.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&abcd_prefs, br#"{"hostname":"abcd-host"}"#)
+            .await
+            .unwrap();
+        tokio::fs::write(&abcd_key, br#"{"node_key":"abcd-key"}"#)
+            .await
+            .unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.has_logged_in = true;
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
+        let outcome = be
+            .switch_to_empty_profile_drawing(|| {
+                Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SwitchOutcome::Switched { ref id, .. } if id == "1234"),
+            "expected draw to skip abcd and pick 1234, got {outcome:?}"
+        );
+        assert_eq!(
+            tokio::fs::read(&abcd_prefs).await.unwrap(),
+            br#"{"hostname":"abcd-host"}"#
+        );
+        assert_eq!(
+            tokio::fs::read(&abcd_key).await.unwrap(),
+            br#"{"node_key":"abcd-key"}"#
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn existing_mixed_case_profile_loads_and_switches() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-prof-mixed-case-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut meta = profile::ProfilesFile::default();
+        meta.profiles
+            .insert("Work".into(), profile::ProfileMeta::default());
+        profile::save_profiles_file(&dir, &meta).await.unwrap();
+        profile::save_current_profile(&dir, "Work").await.unwrap();
+
+        let (work_prefs, _) = profile::profile_paths(&dir, "Work");
+        tokio::fs::create_dir_all(work_prefs.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&work_prefs, br#"{"hostname":"work-host"}"#)
+            .await
+            .unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert_eq!(be.current_profile, "Work");
+        assert_eq!(be.prefs.hostname.as_deref(), Some("work-host"));
+
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        assert_eq!(be.current_profile, profile::DEFAULT_PROFILE_ID);
+
+        // Switching by exact mixed-case id still works.
+        assert!(matches!(
+            be.switch_profile("Work").await.unwrap(),
+            SwitchOutcome::Switched { ref id, .. } if id == "Work"
+        ));
+        assert_eq!(be.prefs.hostname.as_deref(), Some("work-host"));
+
+        // Switching by a different case resolves to the stored mixed-case id.
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        assert!(matches!(
+            be.switch_profile("work").await.unwrap(),
+            SwitchOutcome::Switched { ref id, .. } if id == "Work"
+        ));
+        assert_eq!(be.prefs.hostname.as_deref(), Some("work-host"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_named_default_profile_is_not_the_reserved_default() {
+        // A named profile `DEFAULT` lives under `profiles/DEFAULT/`, not at the top-level paths of
+        // the reserved `default`, so the case-insensitive checks must not merge the two.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-prof-legacy-default-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut meta = profile::ProfilesFile::default();
+        meta.profiles
+            .insert("DEFAULT".into(), profile::ProfileMeta::default());
+        profile::save_profiles_file(&dir, &meta).await.unwrap();
+        profile::save_current_profile(&dir, "DEFAULT")
+            .await
+            .unwrap();
+        let (legacy_prefs, _) = profile::profile_paths(&dir, "DEFAULT");
+        tokio::fs::create_dir_all(legacy_prefs.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&legacy_prefs, br#"{"hostname":"legacy-host"}"#)
+            .await
+            .unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert_eq!(be.current_profile, "DEFAULT");
+        assert!(matches!(
+            be.switch_profile(profile::DEFAULT_PROFILE_ID).await.unwrap(),
+            SwitchOutcome::Switched { ref id, .. } if id == profile::DEFAULT_PROFILE_ID
+        ));
+        assert_eq!(be.current_profile, profile::DEFAULT_PROFILE_ID);
+
+        assert!(matches!(
+            be.delete_profile("DEFAULT").await.unwrap(),
+            DeleteOutcome::Removed { ref id } if id == "DEFAULT"
+        ));
+        assert!(!tokio::fs::try_exists(&legacy_prefs).await.unwrap());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
