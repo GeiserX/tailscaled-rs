@@ -3617,7 +3617,12 @@ async fn dispatch(
         // so the login and its `--nickname` do not land on the profile the node was already on.
         Request::SwitchToEmptyProfile => {
             let mut be = backend.lock().await;
-            switch_outcome_response(be.switch_to_empty_profile().await)
+            // Resetting an unfinished profile in place must not let a caller that may not change
+            // the data path (an operator) clear the host TUN settings with it.
+            let keep_tun =
+                crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "login")
+                    .is_err();
+            switch_outcome_response(be.switch_to_empty_profile_as(keep_tun).await)
         }
         // `switch remove <id>` (Go `tailscale switch remove`). Refuses an unknown profile, and the
         // reserved `default` one; the CURRENT profile is left alone and reported as a success, which
