@@ -1751,7 +1751,14 @@ enum DebugCmd {
     /// the run says so rather than reporting UPnP as absent.
     Portmap {
         /// How long the whole run may take, as a Go duration (`5s`, `1500ms`, `1m`).
-        #[arg(long, value_name = "DURATION", default_value = "5s")]
+        // `allow_hyphen_values` lets a negative duration be typed as its own argument
+        // (`--duration -5s`), as Go's `flag` package allows; `portmap_duration_ms` clamps it.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            default_value = "5s",
+            allow_hyphen_values = true
+        )]
         duration: String,
         /// Exercise only one protocol: `pmp`, `pcp` or `upnp`. Omit for all three. Deliberately a
         /// free-form string rather than a clap value-enum: Go passes this straight to the daemon, so
@@ -6537,21 +6544,6 @@ async fn run_ip(
     }
 }
 
-/// `ping` (Go `tailscale ping [-c N] [--until-direct]`): the engine pings one-at-a-time, so the
-/// count + the `--until-direct` early-stop are a CLI-side loop over `Request::Ping`. Inline (the
-/// loop + summary + exit-code contract); each attempt prints a result line reporting the path the
-/// pong took (`via <endpoint>` direct vs `via DERP` relayed), a failure is counted but does not
-/// abort the rest, and the exit verdict follows Go's [`ping_verdict`].
-///
-/// `count == 0` means infinity (Go `-c 0`): loop until a direct path is established (when
-/// `until_direct`) or forever. `until_direct` (Go's default-true) returns as soon as the overlay
-/// upgrades to a direct path — the ICMP echo each attempt sends is itself what nudges magicsock to
-/// attempt that upgrade.
-///
-/// `target` is Go's `<hostname-or-IP>`, resolved by [`resolve_ping_target`] before the first
-/// attempt. `probe` carries Go's four probe-shape knobs: `--icmp` names the probe the daemon
-/// already sends and only ends the run at the first pong, while the other three are refused up
-/// front by [`ping_probe_refusal`] because nothing below this layer can send them.
 /// Convert a parsed Go duration (`i64` nanoseconds from `ping --timeout`) into the millisecond
 /// wire field `Request::Ping::timeout_ms`.
 ///
@@ -6569,6 +6561,21 @@ fn ping_timeout_ms(timeout_nanos: Option<i64>) -> Option<u64> {
     })
 }
 
+/// `ping` (Go `tailscale ping [-c N] [--until-direct]`): the engine pings one-at-a-time, so the
+/// count + the `--until-direct` early-stop are a CLI-side loop over `Request::Ping`. Inline (the
+/// loop + summary + exit-code contract); each attempt prints a result line reporting the path the
+/// pong took (`via <endpoint>` direct vs `via DERP` relayed), a failure is counted but does not
+/// abort the rest, and the exit verdict follows Go's [`ping_verdict`].
+///
+/// `count == 0` means infinity (Go `-c 0`): loop until a direct path is established (when
+/// `until_direct`) or forever. `until_direct` (Go's default-true) returns as soon as the overlay
+/// upgrades to a direct path — the ICMP echo each attempt sends is itself what nudges magicsock to
+/// attempt that upgrade.
+///
+/// `target` is Go's `<hostname-or-IP>`, resolved by [`resolve_ping_target`] before the first
+/// attempt. `probe` carries Go's four probe-shape knobs: `--icmp` names the probe the daemon
+/// already sends and only ends the run at the first pong, while the other three are refused up
+/// front by [`ping_probe_refusal`] because nothing below this layer can send them.
 async fn run_ping(
     socket: &std::path::Path,
     target: String,
@@ -27710,6 +27717,36 @@ users:
                 .to_string(),
             r#"time: unknown unit "d" in duration "1d""#
         );
+    }
+
+    #[test]
+    fn negative_go_durations_parse_as_their_own_argument() {
+        // Go's `flag` package takes the next argument as the value without inspecting it, so
+        // `--timeout -1s` reaches `time.ParseDuration` (cmd/tailscale/cli/wait.go:56,
+        // up.go:137, ping.go:57; debug.go `portmap --duration`). clap needs
+        // `allow_hyphen_values` on each flag, or it reads `-1s` as an unknown short flag.
+        let wait = Cli::try_parse_from(["tnet", "wait", "--timeout", "-1s"]).expect("parses");
+        assert!(matches!(
+            wait.command,
+            Command::Wait {
+                timeout: Some(-1_000_000_000)
+            }
+        ));
+        for argv in [
+            &["tnet", "up", "--timeout", "-1s"][..],
+            &["tnet", "ping", "--timeout", "-1s", "100.64.0.2"][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} must parse");
+        }
+        match Cli::try_parse_from(["tnet", "debug", "portmap", "--duration", "-5s"])
+            .expect("parses")
+            .command
+        {
+            Command::Debug {
+                cmd: DebugCmd::Portmap { duration, .. },
+            } => assert_eq!(duration, "-5s"),
+            _ => panic!("expected a `debug portmap` command"),
+        }
     }
 
     #[test]
