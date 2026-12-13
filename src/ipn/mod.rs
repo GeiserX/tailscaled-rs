@@ -5058,8 +5058,13 @@ impl Backend {
             // Arm LANE 2 for every port that is not a plain TCP forward: web entries (Go `Web`-map,
             // legacy body, or a bare HTTPS/HTTP flag) AND TLS-terminated forwards. Each maps onto the
             // engine's Go-shaped `ServeState` via `build_web_serve_state`, or is reported refused.
+            // A `unix:` TCP forward also goes through it, so a stored one is logged as refused.
             let has_web = cfg.tcp.values().any(|h| {
-                h.https || h.http || !h.terminate_tls.is_empty() || serve::is_web_serve(h)
+                h.https
+                    || h.http
+                    || !h.terminate_tls.is_empty()
+                    || serve::is_web_serve(h)
+                    || h.tcp_forward.starts_with("unix:")
             });
             // Arm the web serve (resolve the node MagicDNS name — the shared TLS cert name — and
             // full-replace the engine serve config). `Ok(())` = armed; `Err` = could not arm (device

@@ -14298,13 +14298,12 @@ fn normalize_serve_target(target: &str) -> String {
 /// `ipn/ipnlocal/serve_unix_linux.go:22-41`), but neither this daemon's TCP-forward lane nor the
 /// engine dials Unix sockets yet (`ts_control/src/serve/ipn.rs:481-483,550-554`). Failing here
 /// avoids opening a foreground session and gives a clear error even before a LocalAPI round trip.
+///
+/// Only a bare `unix:` prefix is a socket, as in Go's `ExpandProxyTargetValue`
+/// (`ipn/serve.go:777-790`): `http://unix:3000` is a host named `unix`. `tcp://unix:...` is refused
+/// too, because `serve --tcp` drops a `tcp://` prefix before it stores the target.
 fn reject_unix_serve_target(target: &str) -> Result<()> {
-    let stripped = target
-        .strip_prefix("tcp://")
-        .or_else(|| target.strip_prefix("http://"))
-        .or_else(|| target.strip_prefix("https://"))
-        .or_else(|| target.strip_prefix("https+insecure://"))
-        .unwrap_or(target);
+    let stripped = target.strip_prefix("tcp://").unwrap_or(target);
     if stripped.starts_with("unix:") {
         anyhow::bail!(
             "unix: socket target {:?} is not supported by this build: neither the daemon's \
@@ -21802,9 +21801,6 @@ mod tests {
             "unix:relative.sock",
             "unix:",
             "tcp://unix:/run/pg.sock",
-            "http://unix:/run/app.sock",
-            "https://unix:/run/app.sock",
-            "https+insecure://unix:/run/app.sock",
         ] {
             let Err(err) = reject_unix_serve_target(bad) else {
                 panic!("expected refusal for {bad:?}");
@@ -21821,6 +21817,9 @@ mod tests {
             "tcp://127.0.0.1:5432",
             "http://127.0.0.1:3000",
             "text:unix:/not-a-socket",
+            // A host named `unix`, not a socket (Go `ipn/serve.go:777-790` checks the bare prefix).
+            "http://unix:3000",
+            "https+insecure://unix:8443",
         ] {
             if let Err(e) = reject_unix_serve_target(good) {
                 panic!("expected {good:?} to pass, got {e:#}");
