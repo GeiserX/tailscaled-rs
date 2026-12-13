@@ -136,16 +136,9 @@ async fn link_monitor_loop(device: std::sync::Arc<tailscale::Device>) {
 /// &en.ID }`).
 ///
 /// Go's split is by `err`, not by whether a node was found. A computation that succeeds with no
-/// eligible candidate returns an empty response and a nil error, so its id is the empty string, and
-/// that empty id is sent: it is how a watcher learns the suggestion went away. This fork's empty
-/// [`Response::ExitNodeSuggestion`](crate::localapi::Response) covers that case and a pick
-/// `AllowedSuggestedExitNodes` withholds (`withheld_by_policy`). The flag is for the `exit-node
-/// suggest` reply; the bus carries only an id, so both put "" there. For a withheld pick that is
-/// not always Go's answer: Go filters the candidates before ranking and would send the best
-/// permitted node, where this build cannot re-rank (engine ask #44). But "" is the only bus value
-/// that never steers a watcher onto a node the administrator excluded, and keeping the old id
-/// would leave exactly that on screen. Only an error (Go's `ErrNoPreferredDERP`, before any
-/// netcheck) carries nothing.
+/// eligible permitted candidate returns an empty response and a nil error, so its id is the empty
+/// string, and that empty id is sent: it is how a watcher learns the suggestion went away. Only an
+/// error (Go's `ErrNoPreferredDERP`, before any netcheck) carries nothing.
 pub fn suggested_exit_node_id(response: &crate::localapi::Response) -> Option<&str> {
     match response {
         crate::localapi::Response::ExitNodeSuggestion { suggestion, .. } => {
@@ -211,6 +204,23 @@ fn publish_suggested_exit_node(
         );
     }
     published
+}
+
+/// Like [`publish_suggested_exit_node`], but refuses to publish a suggestion computed under a
+/// superseded policy generation.
+fn publish_suggested_exit_node_if_current(
+    cell: &tokio::sync::watch::Sender<String>,
+    computed: &diag::ComputedSuggestion,
+    read_generation: impl Fn() -> u64,
+) -> bool {
+    if read_generation() != computed.policy_generation {
+        tracing::debug!(
+            computed_generation = computed.policy_generation,
+            "exit-node suggestion superseded by policy reload; discarding"
+        );
+        return false;
+    }
+    publish_suggested_exit_node(cell, &computed.response)
 }
 
 /// Why [`suggested_exit_node_loop`] recomputes the suggestion.
@@ -604,9 +614,9 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) {
-        let response = diag::recompute_exit_node_suggestion(&self.device).await;
+        let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
-        publish_suggested_exit_node(&self.cell, &response);
+        publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
     }
 }
 
@@ -1805,9 +1815,9 @@ const STATUS_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 /// [`STATUS_QUERY_TIMEOUT`]; `None` when it was not run or did not answer in time. Split out of
 /// [`Backend::front_load_suggested_exit_node`] so the gate and the bound are testable without a
 /// live engine. `compute` is a lazy future, so outside `Running` the engine is never asked at all.
-async fn bounded_front_load<F>(state: State, compute: F) -> Option<crate::localapi::Response>
+async fn bounded_front_load<T, F>(state: State, compute: F) -> Option<T>
 where
-    F: std::future::Future<Output = crate::localapi::Response>,
+    F: std::future::Future<Output = T>,
 {
     if state != State::Running {
         return None;
@@ -4306,6 +4316,13 @@ impl Backend {
         self.prefs.ssh_enabled
     }
 
+    /// The configured local operator user (`--operator`), or `None` if unset. Read per LocalAPI
+    /// write request by the server's authorization gate, matching Go's `LocalBackend.OperatorUserID`
+    /// (`ipn/ipnlocal/local.go:8068-8093`, `ipn/ipnserver/server.go:218`).
+    pub fn operator_user(&self) -> Option<&str> {
+        self.prefs.operator_user.as_deref()
+    }
+
     /// Reports whether any explicitly supplied TUN flag in an `Up` request differs from the
     /// currently saved TUN settings. Used to let non-owner operators resubmit unchanged TUN values
     /// while refusing any attempt to alter host TUN configuration.
@@ -4318,13 +4335,6 @@ impl Backend {
         tun.is_some_and(|v| v != self.prefs.tun_enabled)
             || tun_name.is_some_and(|v| self.prefs.tun_name.as_deref() != Some(v))
             || tun_mtu.is_some_and(|v| self.prefs.tun_mtu != Some(v))
-    }
-
-    /// The configured local operator user (`--operator`), or `None` if unset. Read per LocalAPI
-    /// write request by the server's authorization gate, matching Go's `LocalBackend.OperatorUserID`
-    /// (`ipn/ipnlocal/local.go:8068-8093`, `ipn/ipnserver/server.go:218`).
-    pub fn operator_user(&self) -> Option<&str> {
-        self.prefs.operator_user.as_deref()
     }
 
     /// Whether a usable persisted node key exists on disk — the signal the daemon uses to decide
@@ -6572,12 +6582,9 @@ impl Backend {
     /// Suggest the best available exit node (the `tnet exit-node suggest` path; the
     /// `suggested_exit_node` watch bit's front-load is the bounded
     /// [`front_load_suggested_exit_node`](Backend::front_load_suggested_exit_node)) **and put the
-    /// answer on the notify bus if it moved**. See [`diag::suggest_exit_node`] for the `suggest_exit_node()` →
-    /// [`Response::ExitNodeSuggestion`](crate::localapi::Response) mapping (`Ok(None)` = no eligible
-    /// candidate, an honest empty result, not an error) and for the `AllowedSuggestedExitNodes`
-    /// allow-list the engine's answer is filtered through — a suggestion that list excludes comes
-    /// back empty *and flagged* (`withheld_by_policy`), because unlike Go this build cannot re-rank to
-    /// the best permitted node and must not pass its refusal off as an empty tailnet.
+    /// answer on the notify bus if it moved**. See [`diag::suggest_exit_node`] for the
+    /// `suggest_exit_node_allowed()` → [`Response::ExitNodeSuggestion`](crate::localapi::Response)
+    /// mapping (`Ok(None)` = no eligible permitted candidate, an honest empty result, not an error).
     ///
     /// This is the port of Go's `LocalBackend.suggestExitNodeLocked`, which computes the suggestion
     /// and, in the same function, notifies every client when the pick differs from the last one.
@@ -6593,9 +6600,24 @@ impl Backend {
         backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
         dev: &tailscale::Device,
     ) -> crate::localapi::Response {
-        let response = diag::suggest_exit_node(dev).await;
-        backend.lock().await.publish_suggested_exit_node(&response);
-        response
+        let computed = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == computed.policy_generation {
+            guard.publish_suggested_exit_node(&computed.response);
+            return computed.response;
+        }
+        drop(guard);
+        // Policy reloaded after `compute_suggestion` returned and before we took the lock;
+        // recompute once more under the current policy so neither caller nor watchers see a
+        // superseded suggestion.
+        let fresh = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == fresh.policy_generation {
+            guard.publish_suggested_exit_node(&fresh.response);
+            fresh.response
+        } else {
+            crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
+        }
     }
 
     /// The computing half of the `suggested_exit_node` watch bit's front-load (Go
@@ -6626,7 +6648,11 @@ impl Backend {
         dev: &tailscale::Device,
     ) -> Option<crate::localapi::Response> {
         let state = state_from_device(dev.device_state()).0;
-        bounded_front_load(state, diag::suggest_exit_node(dev)).await
+        let computed = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
+        if syspolicy::policy_generation() != computed.policy_generation {
+            return None;
+        }
+        Some(computed.response)
     }
 
     /// Publish a freshly-computed exit-node suggestion to every notify watcher, if it differs from
@@ -8239,26 +8265,13 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
             }),
-            withheld_by_policy: false,
         }
     }
 
-    /// An `ExitNodeSuggestion` reply for a computation that found no eligible candidate — Go's empty
-    /// response with a nil error.
+    /// An `ExitNodeSuggestion` reply for a computation that found no eligible permitted candidate —
+    /// Go's empty response with a nil error.
     fn empty_suggestion() -> crate::localapi::Response {
-        crate::localapi::Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        }
-    }
-
-    /// An `ExitNodeSuggestion` reply whose engine pick `AllowedSuggestedExitNodes` excluded: empty,
-    /// and flagged so the `exit-node suggest` reply does not read as an empty tailnet.
-    fn withheld_suggestion() -> crate::localapi::Response {
-        crate::localapi::Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: true,
-        }
+        crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
     }
 
     /// An engine failure, the shape `diag::suggest_exit_node` returns for Go's `ErrNoPreferredDERP`.
@@ -8389,11 +8402,6 @@ mod tests {
             "no candidate is a nil error in Go, so its empty id is sent"
         );
         assert_eq!(
-            suggested_exit_node_id(&withheld_suggestion()),
-            Some(""),
-            "a pick the allow-list withholds is no suggestion on the bus, never the excluded id"
-        );
-        assert_eq!(
             suggested_exit_node_id(&failed_suggestion()),
             None,
             "an error carries no SuggestedExitNode at all"
@@ -8401,21 +8409,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pick_withheld_by_policy_clears_the_suggestion_for_every_watcher() {
+    async fn an_empty_suggestion_clears_the_suggestion_for_every_watcher() {
         let be = suggestion_backend();
         let mut rx = be.watch_suggested_exit_node();
 
         assert!(be.publish_suggested_exit_node(&suggestion_response("nodeid-a", "berlin")));
         rx.borrow_and_update();
 
-        // The allow-list now excludes the engine's pick. The bus has no withheld flag, and keeping
-        // "nodeid-a" would keep advertising a node the administrator excluded, so it clears.
+        // No eligible permitted candidate remains: clearing must reach watchers as "".
         assert!(
-            be.publish_suggested_exit_node(&withheld_suggestion()),
-            "a withheld pick must not leave the excluded id on watchers"
+            be.publish_suggested_exit_node(&empty_suggestion()),
+            "an empty pick must clear the previous id on watchers"
         );
         assert_eq!(*rx.borrow_and_update(), "");
-        // Remembered as "", the same value a plain empty answer leaves: no second frame.
+        // Remembered as "": a second empty answer produces no second frame.
         assert!(!be.publish_suggested_exit_node(&empty_suggestion()));
         assert!(!rx.has_changed().unwrap());
     }
@@ -8524,7 +8531,7 @@ mod tests {
         ] {
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
-                bounded_front_load(state, std::future::pending()),
+                bounded_front_load(state, std::future::pending::<crate::localapi::Response>()),
             )
             .await
             .unwrap_or_else(|_| panic!("the front-load waited on the engine in {state:?}"));
@@ -8536,7 +8543,10 @@ mod tests {
     async fn the_front_load_gives_up_on_a_running_engine_that_does_not_answer() {
         let answer = tokio::time::timeout(
             STATUS_QUERY_TIMEOUT * 10,
-            bounded_front_load(State::Running, std::future::pending()),
+            bounded_front_load(
+                State::Running,
+                std::future::pending::<crate::localapi::Response>(),
+            ),
         )
         .await
         .expect("the front-load must be bounded even in Running");
@@ -8554,7 +8564,6 @@ mod tests {
             answer,
             Some(crate::localapi::Response::ExitNodeSuggestion {
                 suggestion: Some(s),
-                withheld_by_policy: false,
             }) if s.id == "nodeid-a"
         ));
     }
@@ -16830,32 +16839,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_changes_tun_settings_allows_unchanged_resubmission_and_blocks_changes() {
-        let dir = std::env::temp_dir().join(format!(
-            "tailnetd-tun-change-check-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create state dir");
-        let mut be = Backend::load(&dir).await.expect("load backend");
-        be.prefs.tun_enabled = true;
-        be.prefs.tun_name = Some("ts0".to_string());
-        be.prefs.tun_mtu = Some(1280);
-
-        assert!(
-            !be.up_changes_tun_settings(Some(true), Some("ts0"), Some(1280)),
-            "resubmitting unchanged TUN values must not be treated as a change"
-        );
-        assert!(be.up_changes_tun_settings(Some(false), None, None));
-        assert!(be.up_changes_tun_settings(None, Some("ts1"), None));
-        assert!(be.up_changes_tun_settings(None, None, Some(1400)));
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
     async fn switch_to_empty_profile_preserves_operator_across_login_paths() {
         let dir = std::env::temp_dir().join(format!(
             "tailnetd-login-preserves-op-{}",
@@ -16936,6 +16919,32 @@ mod tests {
             )
             .await;
         assert_eq!(be.operator_user(), None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_changes_tun_settings_allows_unchanged_resubmission_and_blocks_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-tun-change-check-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let mut be = Backend::load(&dir).await.expect("load backend");
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("ts0".to_string());
+        be.prefs.tun_mtu = Some(1280);
+
+        assert!(
+            !be.up_changes_tun_settings(Some(true), Some("ts0"), Some(1280)),
+            "resubmitting unchanged TUN values must not be treated as a change"
+        );
+        assert!(be.up_changes_tun_settings(Some(false), None, None));
+        assert!(be.up_changes_tun_settings(None, Some("ts1"), None));
+        assert!(be.up_changes_tun_settings(None, None, Some(1400)));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
