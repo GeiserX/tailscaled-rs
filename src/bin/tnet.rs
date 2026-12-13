@@ -15395,6 +15395,10 @@ async fn run_serve(
     cmd: Option<ServeCmd>,
     flags: ServeFlags,
 ) -> Result<()> {
+    // Before any LocalAPI round trip (the web forms check again in `build_web_serve`).
+    if let Some(ServeCmd::Tcp { target, .. }) = &cmd {
+        reject_unix_serve_target(target)?;
+    }
     let Some(cmd) = cmd else {
         return run_serve_v2(socket, flags, false).await;
     };
@@ -15402,7 +15406,6 @@ async fn run_serve(
     match cmd {
         ServeCmd::Status { json } => run_serve_status(socket, json).await,
         ServeCmd::Tcp { port, target } => {
-            reject_unix_serve_target(&target)?;
             let mut cfg = get_cfg().await?;
             let if_match = serve_tag(&cfg);
             let fwd = normalize_serve_target(&target);

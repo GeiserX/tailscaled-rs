@@ -923,6 +923,93 @@ mod tests {
     }
 
     #[test]
+    fn unix_tcp_forward_is_not_plain_and_is_refused_by_build_web_serve_state() {
+        let unix_fwd = TcpPortHandler {
+            tcp_forward: "unix:/run/pg.sock".into(),
+            ..Default::default()
+        };
+        assert!(
+            !is_plain_tcp_forward(&unix_fwd),
+            "daemon TCP-forward accept loop only dials TCP, so unix: is not a plain TCP forward"
+        );
+        assert_eq!(serve_type(&unix_fwd), ServeType::Tcp);
+
+        let mut cfg = ServeConfig::default();
+        set_tcp_forward(&mut cfg, 5432, "unix:/run/pg.sock".into());
+        set_tcp_forward(&mut cfg, 22, "127.0.0.1:22".into());
+        cfg.tcp.insert(
+            "443".into(),
+            TcpPortHandler {
+                https: true,
+                ..Default::default()
+            },
+        );
+        cfg.web.insert(
+            "host.ts.net:443".into(),
+            WebServerConfig {
+                handlers: std::collections::BTreeMap::from([(
+                    "/".into(),
+                    HttpHandler {
+                        proxy: "http://127.0.0.1:3000".into(),
+                        ..Default::default()
+                    },
+                )]),
+            },
+        );
+
+        let built = build_web_serve_state(&cfg, "host.ts.net");
+        assert!(
+            built.state.tcp.contains_key(&443) && !built.state.tcp.contains_key(&5432),
+            "valid HTTPS port stays in state while unix: TCPForward is left out: {built:?}"
+        );
+        assert_eq!(
+            built.refused,
+            vec![RefusedPort {
+                port: 5432,
+                error: tailscale::ServeConfigError::Unsupported(
+                    "TCPForward to a unix: socket".into()
+                ),
+            }]
+        );
+        let msg = built.refusal_message().expect("refusal message");
+        assert!(
+            msg.contains("5432") && msg.contains("TCPForward to a unix: socket"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_serve_config_refuses_unix_tcp_forward_before_persisting() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-serve-unix-fwd-refusal-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut be = crate::ipn::Backend::load(&dir).await.unwrap();
+        be.set_netmap_name_for_test("host.ts.net");
+
+        let mut cfg = ServeConfig::default();
+        set_tcp_forward(&mut cfg, 5432, "unix:/run/pg.sock".into());
+        let err = be
+            .set_serve_config_if_match(&cfg, None)
+            .await
+            .expect_err("unix: TCP forward must be refused at SetServeConfig time");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("TCPForward to a unix: socket"),
+            "unexpected refusal error: {msg}"
+        );
+        assert!(
+            load(&dir, DEFAULT_PROFILE_ID).await.tcp.is_empty(),
+            "refused config must not be persisted"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
     fn web_serve_predicate_classifies_handlers() {
         // HTTPS web with a backend → web-serve.
         assert!(is_web_serve(&TcpPortHandler {
@@ -2139,93 +2226,6 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[test]
-    fn unix_tcp_forward_is_not_plain_and_is_refused_by_build_web_serve_state() {
-        let unix_fwd = TcpPortHandler {
-            tcp_forward: "unix:/run/pg.sock".into(),
-            ..Default::default()
-        };
-        assert!(
-            !is_plain_tcp_forward(&unix_fwd),
-            "daemon TCP-forward accept loop only dials TCP, so unix: is not a plain TCP forward"
-        );
-        assert_eq!(serve_type(&unix_fwd), ServeType::Tcp);
-
-        let mut cfg = ServeConfig::default();
-        set_tcp_forward(&mut cfg, 5432, "unix:/run/pg.sock".into());
-        set_tcp_forward(&mut cfg, 22, "127.0.0.1:22".into());
-        cfg.tcp.insert(
-            "443".into(),
-            TcpPortHandler {
-                https: true,
-                ..Default::default()
-            },
-        );
-        cfg.web.insert(
-            "host.ts.net:443".into(),
-            WebServerConfig {
-                handlers: std::collections::BTreeMap::from([(
-                    "/".into(),
-                    HttpHandler {
-                        proxy: "http://127.0.0.1:3000".into(),
-                        ..Default::default()
-                    },
-                )]),
-            },
-        );
-
-        let built = build_web_serve_state(&cfg, "host.ts.net");
-        assert!(
-            built.state.tcp.contains_key(&443) && !built.state.tcp.contains_key(&5432),
-            "valid HTTPS port stays in state while unix: TCPForward is left out: {built:?}"
-        );
-        assert_eq!(
-            built.refused,
-            vec![RefusedPort {
-                port: 5432,
-                error: tailscale::ServeConfigError::Unsupported(
-                    "TCPForward to a unix: socket".into()
-                ),
-            }]
-        );
-        let msg = built.refusal_message().expect("refusal message");
-        assert!(
-            msg.contains("5432") && msg.contains("TCPForward to a unix: socket"),
-            "{msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn set_serve_config_refuses_unix_tcp_forward_before_persisting() {
-        let dir = std::env::temp_dir().join(format!(
-            "tailnetd-serve-unix-fwd-refusal-{}",
-            std::process::id()
-        ));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-
-        let mut be = crate::ipn::Backend::load(&dir).await.unwrap();
-        be.set_netmap_name_for_test("host.ts.net");
-
-        let mut cfg = ServeConfig::default();
-        set_tcp_forward(&mut cfg, 5432, "unix:/run/pg.sock".into());
-        let err = be
-            .set_serve_config_if_match(&cfg, None)
-            .await
-            .expect_err("unix: TCP forward must be refused at SetServeConfig time");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("TCPForward to a unix: socket"),
-            "unexpected refusal error: {msg}"
-        );
-        assert!(
-            load(&dir, DEFAULT_PROFILE_ID).await.tcp.is_empty(),
-            "refused config must not be persisted"
-        );
-
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
