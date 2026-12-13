@@ -88,11 +88,27 @@ pub(super) fn is_valid_profile_id(id: &str) -> bool {
 /// [`Backend::create_profile`](super::Backend::create_profile) (`tnet switch --new`), which uses a
 /// `Some` here as its "already exists" refusal rather than as a target.
 pub(super) fn resolve_target_to_id(target: &str, meta: &ProfilesFile) -> Option<String> {
-    // 1. Exact id match against a KNOWN profile (default is always known).
-    if is_valid_profile_id(target)
-        && (target == DEFAULT_PROFILE_ID || meta.profiles.contains_key(target))
-    {
-        return Some(target.to_string());
+    // 1. Id match against a KNOWN profile (default is always known), ignoring ASCII case so two
+    // ids that share a directory on a case-insensitive volume resolve together. Prefer an exact
+    // match when a legacy map carries both cases, then fall back to the first ASCII
+    // case-insensitive match.
+    if is_valid_profile_id(target) {
+        if target == DEFAULT_PROFILE_ID {
+            return Some(DEFAULT_PROFILE_ID.to_string());
+        }
+        if meta.profiles.contains_key(target) {
+            return Some(target.to_string());
+        }
+        if target.eq_ignore_ascii_case(DEFAULT_PROFILE_ID) {
+            return Some(DEFAULT_PROFILE_ID.to_string());
+        }
+        if let Some(id) = meta
+            .profiles
+            .keys()
+            .find(|id| id.eq_ignore_ascii_case(target))
+        {
+            return Some(id.clone());
+        }
     }
     // 2. Check the first row of `switch --list` before walking the sorted map. Generated ids
     // such as "0001" can sort ahead of "default" even though they appear after it in the list.
@@ -121,14 +137,15 @@ pub(super) fn no_profile_named(target: &str) -> String {
 }
 
 /// Pick an id for a new, empty profile — Go's `profileManager.newUnusedID`
-/// (`ipn/ipnlocal/profiles.go`), which formats two random bytes as four lowercase hex digits and
-/// draws again while the id is already known.
+/// (`ipn/ipnlocal/profiles.go:494-498`), which formats two random bytes as four lowercase hex
+/// digits and draws again while the id is already known.
 ///
-/// "Known" is wider here than in Go: an id that equals another profile's nickname is skipped too,
-/// because [`resolve_target_to_id`] matches ids first and a new id would shadow that profile for
-/// every later `switch`. Go loops without bound; this gives up after a fixed number of draws and
-/// returns `None`, so a hand-edited map cannot hang the daemon. `draw` supplies the random bytes, so
-/// the loop is testable without an entropy source.
+/// "Known" is wider here than in Go: an id that collides ignoring ASCII case with a listed id or
+/// another profile's nickname is skipped too, because profile ids are directory names (which fold
+/// case on case-insensitive volumes) and [`resolve_target_to_id`] matches ids case-insensitively
+/// first. Go loops without bound; this gives up after a fixed number of draws and returns `None`,
+/// so a hand-edited map cannot hang the daemon. `draw` supplies the random bytes, so the loop is
+/// testable without an entropy source.
 pub(super) fn unused_profile_id<E>(
     meta: &ProfilesFile,
     mut draw: impl FnMut() -> Result<[u8; 2], E>,
@@ -136,7 +153,12 @@ pub(super) fn unused_profile_id<E>(
     for _ in 0..256 {
         let [hi, lo] = draw()?;
         let id = format!("{hi:02x}{lo:02x}");
-        if resolve_target_to_id(&id, meta).is_none() {
+        if resolve_target_to_id(&id, meta).is_none()
+            && !meta
+                .profiles
+                .values()
+                .any(|m| m.name.eq_ignore_ascii_case(&id))
+        {
             return Ok(Some(id));
         }
     }
@@ -500,5 +522,70 @@ mod tests {
             .profiles
             .insert("work".into(), ProfileMeta { name: "dup".into() });
         assert_eq!(resolve_target_to_id("dup", &mixed).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn resolve_target_matches_ids_ignoring_ascii_case() {
+        let mut meta = ProfilesFile::default();
+        meta.profiles.insert("work".into(), ProfileMeta::default());
+        meta.profiles
+            .insert("MixedCase".into(), ProfileMeta::default());
+
+        assert_eq!(resolve_target_to_id("Work", &meta).as_deref(), Some("work"));
+        assert_eq!(resolve_target_to_id("WORK", &meta).as_deref(), Some("work"));
+        assert_eq!(
+            resolve_target_to_id("mixedcase", &meta).as_deref(),
+            Some("MixedCase")
+        );
+        assert_eq!(
+            resolve_target_to_id("MixedCase", &meta).as_deref(),
+            Some("MixedCase")
+        );
+        assert_eq!(
+            resolve_target_to_id("DEFAULT", &meta).as_deref(),
+            Some(DEFAULT_PROFILE_ID)
+        );
+
+        // When a legacy map lists both cases, an exact match still wins.
+        let mut legacy = ProfilesFile::default();
+        legacy
+            .profiles
+            .insert("Work".into(), ProfileMeta::default());
+        legacy
+            .profiles
+            .insert("work".into(), ProfileMeta::default());
+        assert_eq!(
+            resolve_target_to_id("Work", &legacy).as_deref(),
+            Some("Work")
+        );
+        assert_eq!(
+            resolve_target_to_id("work", &legacy).as_deref(),
+            Some("work")
+        );
+        assert!(resolve_target_to_id("WORK", &legacy).is_some());
+    }
+
+    #[test]
+    fn unused_profile_id_skips_case_colliding_ids_and_nicknames() {
+        // Go draws lowercase hex (`ipn/ipnlocal/profiles.go:494-498`). An existing uppercase id
+        // such as `ABCD` shares a directory with `abcd` on case-insensitive volumes, so the draw
+        // must skip it.
+        let mut meta = ProfilesFile::default();
+        meta.profiles.insert("ABCD".into(), ProfileMeta::default());
+        meta.profiles.insert(
+            "cafe".into(),
+            ProfileMeta {
+                name: "BEEF".into(),
+            },
+        );
+        let mut draws = [[0xab, 0xcd], [0xbe, 0xef], [0x12, 0x34]].into_iter();
+        let id = unused_profile_id(&meta, || Ok::<_, ()>(draws.next().expect("drew too often")));
+        assert_eq!(id, Ok(Some("1234".to_string())));
+
+        // Repeating only a case-colliding draw gives up rather than returning it.
+        assert_eq!(
+            unused_profile_id(&meta, || Ok::<_, ()>([0xab, 0xcd])),
+            Ok(None)
+        );
     }
 }
