@@ -3588,8 +3588,9 @@ impl Backend {
             })
     }
 
-    /// Remove profile `id`'s prefs and key files and, best effort, its then-empty directory.
-    /// Already-absent files are fine. `id` must be a validated profile id other than `default`.
+    /// Remove profile `id`'s prefs, key, and netmap-cache files and, best effort, its then-empty
+    /// directory (Go `ipn/ipnlocal/local.go:8912-8916`). Already-absent files are fine. `id` must
+    /// be a validated profile id other than `default`.
     async fn remove_profile_files(&self, id: &str) -> Result<()> {
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, id);
         for p in [&prefs_path, &key_path] {
@@ -3598,6 +3599,17 @@ impl Backend {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(anyhow!("removing {}: {e}", p.display())),
             }
+        }
+        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, id);
+        if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                profile = id,
+                path = %cache_dir.display(),
+                error = %e,
+                "failed to remove profile netmap-cache directory"
+            );
         }
         if let Some(dir) = prefs_path.parent() {
             let _ = tokio::fs::remove_dir(dir).await;
@@ -5154,7 +5166,14 @@ impl Backend {
     /// [`config::build_config`] for the full control-server-precedence / leak-safety / preflight
     /// rationale.
     async fn build_config(&self) -> Result<tailscale::Config> {
-        config::build_config(&self.prefs, &self.key_path, self.listen_port).await
+        let mut cfg = config::build_config(&self.prefs, &self.key_path, self.listen_port).await?;
+        // Per-profile netmap cache and Tailnet-Lock chain directory (Go
+        // `ipn/ipnlocal/diskcache.go:76`, `ipn/ipnlocal/local.go:6707-6716`).
+        cfg.netmap_cache_dir = Some(profile::profile_netmap_cache_dir(
+            &self.state_dir,
+            &self.current_profile,
+        ));
+        Ok(cfg)
     }
 
     /// The current profile's display NAME — what `tnet switch --list` shows, and Go's
@@ -5268,19 +5287,34 @@ impl Backend {
             // `true`; a `logout` leaves it `false`. (See the `has_node_key` field invariant.)
             Ok(()) => {
                 self.has_node_key = false;
-                Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.has_node_key = false;
-                Ok(())
             }
             // Wipe FAILED: the file may still be present, so leave the cache untouched (the caller
             // fails closed on this error rather than proceeding as if re-keyed).
-            Err(e) => Err(anyhow!(
-                "could not discard the node key at {}: {e}",
-                self.key_path.display()
-            )),
+            Err(e) => {
+                return Err(anyhow!(
+                    "could not discard the node key at {}: {e}",
+                    self.key_path.display()
+                ));
+            }
         }
+        // Best-effort clear of this profile's netmap cache / TKA chain directory so a re-enrolled
+        // node never replays a previous login's cached netmap (Go
+        // `ipn/ipnlocal/diskcache.go:119-143`, `discardDiskCacheLocked`).
+        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
+        if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                profile = %self.current_profile,
+                path = %cache_dir.display(),
+                error = %e,
+                "failed to clear netmap-cache directory after discarding node key"
+            );
+        }
+        Ok(())
     }
 
     /// Log the node out — the Rust analogue of Go's `tailscale logout`. Distinct from
@@ -14515,5 +14549,84 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn build_config_sets_per_profile_netmap_cache_dir_and_cleans_on_logout_and_delete() {
+        // Go `ipn/ipnlocal/diskcache.go:76,119-143`, `ipn/ipnlocal/local.go:6707-6716,8912-8916`:
+        // every profile gets its own `netmap-cache` directory; logout/key-discard clears only the
+        // active profile's cache; deleting a profile removes its cache and directory.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-netmap-cache-profile-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        let default_cfg = be.build_config().await.unwrap();
+        let default_cache = dir.join("netmap-cache");
+        assert_eq!(
+            default_cfg.netmap_cache_dir.as_deref(),
+            Some(default_cache.as_path()),
+            "default profile must wire <state_dir>/netmap-cache"
+        );
+
+        // Seed a dummy file in the default profile's cache dir.
+        tokio::fs::create_dir_all(&default_cache).await.unwrap();
+        tokio::fs::write(default_cache.join("netmap.json"), b"{}")
+            .await
+            .unwrap();
+
+        // Create and activate a second profile: its config gets its own netmap-cache dir.
+        be.create_profile("work").await.unwrap();
+        let work_cfg = be.build_config().await.unwrap();
+        let work_cache = dir.join("profiles").join("work").join("netmap-cache");
+        assert_eq!(
+            work_cfg.netmap_cache_dir.as_deref(),
+            Some(work_cache.as_path()),
+            "named profile must wire <state_dir>/profiles/<id>/netmap-cache"
+        );
+
+        // Seed a dummy file in `work`'s cache dir, then discard `work`'s node key (logout path):
+        // `work`'s cache is cleared, while `default`'s cache is untouched.
+        tokio::fs::create_dir_all(&work_cache).await.unwrap();
+        tokio::fs::write(work_cache.join("netmap.json"), b"{}")
+            .await
+            .unwrap();
+        be.discard_node_key().await.unwrap();
+        assert!(
+            !tokio::fs::try_exists(&work_cache).await.unwrap(),
+            "discard_node_key must clear the active profile's netmap-cache dir"
+        );
+        assert!(
+            tokio::fs::try_exists(default_cache.join("netmap.json"))
+                .await
+                .unwrap(),
+            "discard_node_key must not touch another profile's netmap-cache dir"
+        );
+
+        // Re-seed `work`'s cache dir, switch back to `default`, and delete `work`:
+        // `delete_profile` must remove `work`'s netmap-cache dir and its profile dir.
+        tokio::fs::create_dir_all(&work_cache).await.unwrap();
+        tokio::fs::write(work_cache.join("tka-chain"), b"chain")
+            .await
+            .unwrap();
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        be.delete_profile("work").await.unwrap();
+        assert!(
+            !tokio::fs::try_exists(&work_cache).await.unwrap(),
+            "delete_profile must remove the deleted profile's netmap-cache dir"
+        );
+        assert!(
+            !tokio::fs::try_exists(dir.join("profiles").join("work"))
+                .await
+                .unwrap(),
+            "delete_profile must remove the emptied profile directory"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
