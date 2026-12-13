@@ -243,14 +243,20 @@ enum Command {
         /// setting unchanged.
         #[arg(long)]
         no_ephemeral: bool,
-        /// Wait up to this many seconds for the node to reach the Running state after bringing it up,
-        /// then exit (Go `tailscale up --timeout`). On timeout, exits non-zero. Omitted = don't wait
-        /// (return as soon as the daemon accepts the up); `0` = wait forever. Handy in scripts as
-        /// `tnet up --authkey <KEY> --timeout 30 && start-my-service`. For an interactive (no-authkey)
-        /// up the wait includes time spent obtaining the login URL and waiting for authorization.
-        /// This takes integer seconds (`--timeout 30`). Go's duration suffix (`30s`) isn't accepted.
-        #[arg(long, value_name = "SECONDS")]
-        timeout: Option<u64>,
+        /// Wait up to this Go duration (e.g. `30s`, `1m30s`, `500ms`) for the node to reach the
+        /// Running state after bringing it up, then exit (Go v1.106.0 `cmd/tailscale/cli/up.go:137`).
+        /// On timeout, exits non-zero. Omitted = don't wait (return as soon as the daemon accepts
+        /// the up); `0`, `0s`, or a negative duration = wait forever. Handy in scripts as
+        /// `tnet up --authkey <KEY> --timeout 30s && start-my-service`. For an interactive
+        /// (no-authkey) up the wait includes time spent obtaining the login URL and waiting for
+        /// authorization.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration
+        )]
+        timeout: Option<i64>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
         /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
         /// very session (it re-registers the node), so it is refused unless you pass
@@ -909,10 +915,16 @@ enum Command {
     /// Block until the node is connected (state `Running` with a tailnet IP), then exit 0. Mirrors
     /// Go `tailscale wait` — handy in scripts as `tnet wait && start-my-service`.
     Wait {
-        /// How long to wait, in seconds, before giving up (omitted / `0` = wait forever). On
-        /// timeout, exits non-zero.
-        #[arg(long, value_name = "SECONDS")]
-        timeout: Option<u64>,
+        /// How long to wait before giving up, as a Go duration (e.g. `30s`, `500ms`, `1m30s`;
+        /// Go v1.106.0 `cmd/tailscale/cli/wait.go:56`). Omitted, `0`, `0s`, or a negative duration
+        /// waits indefinitely. On timeout, exits non-zero.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration
+        )]
+        timeout: Option<i64>,
     },
     /// Show the machine + user identity of THIS node (Go `tailscale whoami`): equivalent to
     /// `tnet whois` against the node's own tailnet IP.
@@ -1003,9 +1015,15 @@ enum Command {
         /// the host resolver can turn into an address.
         #[arg(value_name = "HOSTNAME-OR-IP")]
         target: String,
-        /// Per-attempt timeout in milliseconds (omit for a sensible default).
-        #[arg(long, value_name = "MS")]
-        timeout: Option<u64>,
+        /// Per-attempt timeout as a Go duration (e.g. `5s`, `300ms`, `1m`; default `5s` —
+        /// Go v1.106.0 `cmd/tailscale/cli/ping.go:57`).
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration
+        )]
+        timeout: Option<i64>,
         /// Log how the argument was resolved, to stderr (Go `tailscale ping --verbose`): a
         /// `lookup "my-laptop" => "100.64.0.2"` line, printed only when resolution actually changed
         /// the argument (an IP literal resolves to itself, so it logs nothing).
@@ -1733,7 +1751,14 @@ enum DebugCmd {
     /// the run says so rather than reporting UPnP as absent.
     Portmap {
         /// How long the whole run may take, as a Go duration (`5s`, `1500ms`, `1m`).
-        #[arg(long, value_name = "DURATION", default_value = "5s")]
+        // `allow_hyphen_values` lets a negative duration be typed as its own argument
+        // (`--duration -5s`), as Go's `flag` package allows; `portmap_duration_ms` clamps it.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            default_value = "5s",
+            allow_hyphen_values = true
+        )]
         duration: String,
         /// Exercise only one protocol: `pmp`, `pcp` or `upnp`. Omit for all three. Deliberately a
         /// free-form string rather than a clap value-enum: Go passes this straight to the daemon, so
@@ -2293,6 +2318,17 @@ enum FileCmd {
         /// the fork's compact result lines. Ignored in single-file (`get <name> <dest>`) mode.
         #[arg(long)]
         verbose: bool,
+        /// Directory-drain mode only: wait for a file to arrive if the inbox is empty (Go
+        /// `tailscale file get --wait`, `cmd/tailscale/cli/file.go:620`). Refused with `/dev/null`
+        /// (`file.go:808-810`) and with the two-positional single-file form `get <name> <dest>`.
+        #[arg(long)]
+        wait: bool,
+        /// Directory-drain mode only: run `get` in a loop, receiving files as they arrive (Go
+        /// `tailscale file get --loop`, `cmd/tailscale/cli/file.go:621`). Implies waiting when the
+        /// inbox is empty and backs off 5 s after any failing batch (`file.go:776-796`). Refused
+        /// with the two-positional single-file form `get <name> <dest>`.
+        #[arg(long = "loop")]
+        loop_mode: bool,
     },
 }
 
@@ -3593,7 +3629,7 @@ async fn run_down(
     // Go's `localClient.Status(ctx)` pre-check. A transport failure is Go's `error fetching current
     // status` — surfaced here with the same "talking to daemon" context every other verb uses, so a
     // dead daemon reads the same whether or not this pre-check exists.
-    let state = match round_trip(socket, &Request::Status).await {
+    let state = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(status)) => status.state,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -3812,7 +3848,7 @@ async fn run_up(
     force_reauth: bool,
     ephemeral: bool,
     no_ephemeral: bool,
-    timeout: Option<u64>,
+    timeout: Option<i64>,
     accept_risk: Option<String>,
     wif: WifFlags,
     json: bool,
@@ -4025,7 +4061,7 @@ async fn run_up(
                 if json {
                     // The wait's deadline may already be spent. Give the best-effort lookup its
                     // own short bound so a responsive daemon still reports its state.
-                    let lookup = WaitDeadline::new(Some(STATE_LOOKUP_SECS))?;
+                    let lookup = WaitDeadline::new(Some(STATE_LOOKUP_NANOS))?;
                     let state = fetch_backend_state(socket, lookup).await;
                     println!(
                         "{}",
@@ -4097,7 +4133,7 @@ async fn run_up(
 async fn fetch_backend_state(socket: &std::path::Path, deadline: WaitDeadline) -> Option<String> {
     // An expired wait has no time left for a best-effort JSON field.
     match deadline
-        .run(round_trip(socket, &Request::Status))
+        .run(round_trip(socket, &Request::status()))
         .await
         .ok()?
     {
@@ -4388,7 +4424,10 @@ async fn run_status(
             .await
             .with_context(|| format!("watching status at {}", socket.display()));
     }
-    let response = round_trip(socket, &Request::Status)
+    // Go `runStatus` asks for `StatusWithoutPeers` when `--peers=false`
+    // (`cmd/tailscale/cli/status.go:79-82`), so the daemon never builds a peer list nobody shows.
+    let peers = !(filter.hide_peers || filter.peers == Some(false));
+    let response = round_trip(socket, &Request::Status { peers })
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
     match response {
@@ -4755,6 +4794,7 @@ async fn run_check_prefs(
         advertise_routes,
         ssh,
         auto_update,
+        prefs: None,
     };
     match round_trip(socket, &req).await {
         Ok(Response::Ok { message }) => {
@@ -6073,7 +6113,7 @@ async fn run_appc_routes(socket: &std::path::Path, all: bool, map: bool, n: bool
 /// tailnet IP, then Whois on that IP. Inline because it chains two requests and its `--json` shape is
 /// the whois record. Reuses the same `format_whois` renderer as `whois`.
 async fn run_whoami(socket: &std::path::Path, json: bool) -> Result<()> {
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
         Err(e) => {
@@ -6381,7 +6421,7 @@ async fn run_ip(
         // `tailscaleIPFromArg`), then find the node holding it ([`node_matching_ip`], Go's
         // `peerMatchingIP`) — by name, or by any address the peer or this node holds. We fetch
         // Status (not whois, which is IP-only) so a NAME also works.
-        let status = match round_trip(socket, &Request::Status).await {
+        let status = match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => s,
             Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
             Err(e) => {
@@ -6489,7 +6529,7 @@ async fn run_ip(
             // so `Status` is fetched here, on the one answer that names it. A node that holds an
             // address never pays for it.
             Err(why @ IpUnanswered::NoCurrentIps) => {
-                let status = match round_trip(socket, &Request::Status).await {
+                let status = match round_trip(socket, &Request::status()).await {
                     Ok(Response::Status(s)) => s,
                     Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
                     Err(e) => {
@@ -6519,6 +6559,23 @@ async fn run_ip(
     }
 }
 
+/// Convert a parsed Go duration (`i64` nanoseconds from `ping --timeout`) into the millisecond
+/// wire field `Request::Ping::timeout_ms`.
+///
+/// Go v1.106.0 `cmd/tailscale/cli/ping.go:57,130` defaults `--timeout` to `5s` (the daemon's own
+/// default when `None` is sent) and passes the duration straight to `context.WithTimeout`, so zero
+/// or negative durations expire immediately (`Some(0)`). Any positive sub-millisecond duration
+/// rounds up to `1` ms so it is not silently collapsed into an immediate timeout.
+fn ping_timeout_ms(timeout_nanos: Option<i64>) -> Option<u64> {
+    timeout_nanos.map(|nanos| {
+        if nanos <= 0 {
+            0
+        } else {
+            (nanos as u64).div_ceil(1_000_000)
+        }
+    })
+}
+
 /// `ping` (Go `tailscale ping [-c N] [--until-direct]`): the engine pings one-at-a-time, so the
 /// count + the `--until-direct` early-stop are a CLI-side loop over `Request::Ping`. Inline (the
 /// loop + summary + exit-code contract); each attempt prints a result line reporting the path the
@@ -6537,7 +6594,7 @@ async fn run_ip(
 async fn run_ping(
     socket: &std::path::Path,
     target: String,
-    timeout: Option<u64>,
+    timeout: Option<i64>,
     count: u32,
     until_direct: bool,
     verbose: bool,
@@ -6575,7 +6632,7 @@ async fn run_ping(
             socket,
             &Request::Ping {
                 ip: ip.clone(),
-                timeout_ms: timeout,
+                timeout_ms: ping_timeout_ms(timeout),
             },
         )
         .await
@@ -7004,7 +7061,7 @@ async fn resolve_ping_target(
     target: &str,
     verbose: bool,
 ) -> Result<Option<String>> {
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -7853,6 +7910,11 @@ async fn run_dns_query(
             return Err(e).with_context(|| format!("querying dns at {}", socket.display()));
         }
     };
+    // Go `runDNSQuery`: a NOERROR response whose answers do not parse is an error, not output
+    // (`dns-query.go:96-99`).
+    if let Some(Err(e)) = dns_query_answers(&report) {
+        anyhow::bail!("failed to parse DNS answers: {}", sanitize_for_terminal(&e));
+    }
     print!("{}", format_dns_query(&report, json));
     Ok(())
 }
@@ -8100,7 +8162,7 @@ async fn run_service_list(socket: &std::path::Path, json: bool) -> Result<()> {
             return Err(e).with_context(|| format!("querying services at {}", socket.display()));
         }
     };
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -9074,7 +9136,7 @@ async fn run_exit_node_list(socket: &std::path::Path, filter: &str, args: &[Stri
     if let Some(refusal) = exit_node_list_arg_refusal(args) {
         anyhow::bail!(refusal);
     }
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status: {other:?}"),
         Err(e) => {
@@ -9278,6 +9340,192 @@ async fn run_whois(
     }
 }
 
+/// Per-request server wait chunk for `tnet file get --wait` / `--loop` (Go `time.Hour` in
+/// `cmd/tailscale/cli/file.go:833`).
+const FILE_WAIT_CHUNK_SECS: u64 = 3600;
+
+/// Delay between failing batches under `tnet file get --loop` so persistent conflicts or disk
+/// errors do not busy-loop (Go `5 * time.Second` in `cmd/tailscale/cli/file.go:793`).
+const FILE_LOOP_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait until at least one file is waiting in the Taildrop inbox, looping `wait_sec`-bounded
+/// `FileList` requests across empty deadline-expiry replies (Go `waitForFile`,
+/// `cmd/tailscale/cli/file.go:831-844`).
+async fn wait_for_file_with<F, Fut>(send: &mut F, wait_sec: u64) -> Result<()>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+{
+    loop {
+        match send(Request::FileList {
+            wait_sec: Some(wait_sec),
+        })
+        .await?
+        {
+            Response::Files { files } if !files.is_empty() => return Ok(()),
+            // Empty reply means the server's `wait_sec` deadline elapsed without an arrival; retry.
+            Response::Files { .. } => continue,
+            Response::Error { message } => anyhow::bail!("{message}"),
+            other => anyhow::bail!("unexpected response to file_list wait: {other:?}"),
+        }
+    }
+}
+
+/// Run one `tnet file get <dir>` batch (Go `runFileGetOneBatch`, `cmd/tailscale/cli/file.go:710-760`):
+/// when `wait_or_loop` is true, check the inbox, wait for a file if empty, and recheck before
+/// draining so a file consumed by another caller sends us back to waiting.
+///
+/// `cancel` (Ctrl-C) ends only the idle wait, and then the result is `None`. Once the drain request
+/// is out, the daemon moves the files whether or not anyone reads its reply, so the batch always
+/// collects that reply and reports what moved. A drain that finds the inbox already emptied by
+/// another caller goes back to waiting under `wait_or_loop`; only a plain drain reports it.
+async fn run_file_get_one_batch_with<F, Fut, W, C>(
+    send: &mut F,
+    out: &mut W,
+    dir: &str,
+    conflict: tailscaled_rs::localapi::ConflictPolicy,
+    wait_or_loop: bool,
+    verbose: bool,
+    mut cancel: std::pin::Pin<&mut C>,
+) -> Option<Vec<String>>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+    W: std::io::Write,
+    C: std::future::Future<Output = ()>,
+{
+    loop {
+        if wait_or_loop {
+            let waited = tokio::select! {
+                biased;
+                () = &mut cancel => return None,
+                waited = wait_until_files_waiting(send, out, verbose) => waited,
+            };
+            if let Err(errs) = waited {
+                return Some(errs);
+            }
+        }
+
+        let errs = match send(Request::FileGetDir {
+            dir: dir.to_string(),
+            conflict,
+        })
+        .await
+        {
+            Ok(Response::FilesGot { results }) if wait_or_loop && results.is_empty() => continue,
+            Ok(Response::FilesGot { results }) => {
+                let progress = if verbose {
+                    format_files_got_verbose(&results)
+                } else {
+                    format_files_got(&results)
+                };
+                let _ = write!(out, "{progress}");
+                let _ = out.flush();
+                file_get_errors(&results)
+            }
+            Ok(Response::Error { message }) => vec![format!("error: {message}")],
+            Ok(other) => vec![format!("unexpected response to file_get_dir: {other:?}")],
+            Err(e) => vec![format!("{e:#}")],
+        };
+        return Some(errs);
+    }
+}
+
+/// The wait half of a `--wait` / `--loop` batch: list the inbox, and while it is empty wait for an
+/// arrival and list again (Go `runFileGetOneBatch`'s first loop, `cmd/tailscale/cli/file.go:714-729`).
+async fn wait_until_files_waiting<F, Fut, W>(
+    send: &mut F,
+    out: &mut W,
+    verbose: bool,
+) -> std::result::Result<(), Vec<String>>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+    W: std::io::Write,
+{
+    loop {
+        match send(Request::FileList { wait_sec: None }).await {
+            Ok(Response::Files { files }) if !files.is_empty() => return Ok(()),
+            Ok(Response::Files { .. }) => {
+                if verbose {
+                    let _ = writeln!(out, "waiting for file...");
+                    let _ = out.flush();
+                }
+                if let Err(e) = wait_for_file_with(send, FILE_WAIT_CHUNK_SECS).await {
+                    return Err(vec![format!("{e:#}")]);
+                }
+            }
+            Ok(Response::Error { message }) => {
+                return Err(vec![format!("getting WaitingFiles: {message}")]);
+            }
+            Ok(other) => {
+                return Err(vec![format!(
+                    "getting WaitingFiles: unexpected response: {other:?}"
+                )]);
+            }
+            Err(e) => {
+                return Err(vec![format!("getting WaitingFiles: {e:#}")]);
+            }
+        }
+    }
+}
+
+/// The target directory of a `tnet file get <dir>` drain, made absolute against the CLI's working
+/// directory. Go's CLI writes the files itself, so a relative target means the caller's directory
+/// (`cmd/tailscale/cli/file.go:773-775,694`). Here the daemon writes them, and it would resolve a
+/// relative path against its own working directory, so the CLI sends the path it validated. If the
+/// working directory cannot be read or is not UTF-8, the target goes as given.
+fn absolute_target_dir(target: &str) -> String {
+    std::path::absolute(target)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| target.to_string())
+}
+
+/// Run `tnet file get --loop <dir>` until `cancel` resolves (Go `runFileGet` loop,
+/// `cmd/tailscale/cli/file.go:776-796`), calling `sleep_fn(backoff)` after any failing batch.
+/// A cancel that lands during a drain stops the loop after that batch has been reported.
+#[allow(clippy::too_many_arguments)]
+async fn run_file_get_loop_with<F, Fut, W, S, SFut, C>(
+    send: &mut F,
+    out: &mut W,
+    dir: &str,
+    conflict: tailscaled_rs::localapi::ConflictPolicy,
+    verbose: bool,
+    backoff: std::time::Duration,
+    mut sleep_fn: S,
+    cancel: C,
+) where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+    W: std::io::Write,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+    C: std::future::Future<Output = ()>,
+{
+    tokio::pin!(cancel);
+    loop {
+        let Some(errs) =
+            run_file_get_one_batch_with(send, out, dir, conflict, true, verbose, cancel.as_mut())
+                .await
+        else {
+            return;
+        };
+        let had_errors = !errs.is_empty();
+        for err in errs {
+            let _ = writeln!(out, "{err}");
+        }
+        let _ = out.flush();
+        if had_errors {
+            tokio::select! {
+                biased;
+                () = &mut cancel => return,
+                () = sleep_fn(backoff) => {}
+            }
+        }
+    }
+}
+
 /// Taildrop (`tnet file`). The nested subcommand picks the wire `Request`: `cp` and `get` are writes
 /// (the daemon reads/consumes a file) and reply `Ok`; `list` is read-only and replies `Files`. The
 /// file name in a `list` reply is engine/peer-supplied, so it is run through `sanitize_for_terminal`
@@ -9299,14 +9547,23 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
             name,
             targets,
         } => return run_file_cp(socket, args, name, targets).await,
-        FileCmd::List => Request::FileList,
+        FileCmd::List => Request::FileList { wait_sec: None },
         FileCmd::Get {
             target,
             dest,
             conflict,
             delete_after,
             verbose: _,
+            wait,
+            loop_mode,
         } => match dest {
+            Some(_) if wait || loop_mode => {
+                eprintln!(
+                    "file get: --wait and --loop cannot be used with single-file mode \
+                     (`tnet file get <name> <dest>`)"
+                );
+                std::process::exit(1);
+            }
             // A literal `-` dest means "stream to stdout" in the CLI convention (Go's `file get` uses
             // it; `tnet cert -` does too). The single-file fetch is a daemon-writes-the-path operation
             // (the daemon, not the CLI, has the Taildrop store), so `-` cannot mean the CLI's stdout
@@ -9329,9 +9586,79 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                 dest,
                 delete_after,
             },
+            // `/dev/null` wipes the inbox once; Go refuses `--wait` here before contacting the
+            // daemon (`cmd/tailscale/cli/file.go:769-771,808-810`).
+            None if target == "/dev/null" => {
+                if wait {
+                    eprintln!("can't use --wait with /dev/null target");
+                    std::process::exit(1);
+                }
+                Request::FileGetDir {
+                    dir: target,
+                    conflict: conflict.into(),
+                }
+            }
+            // Directory drain with `--wait` and/or `--loop` (Go `cmd/tailscale/cli/file.go:773-805`).
+            None if wait || loop_mode => {
+                match std::fs::metadata(&target) {
+                    Ok(meta) if meta.is_dir() => {}
+                    _ => {
+                        eprintln!("{target:?} is not a directory");
+                        std::process::exit(1);
+                    }
+                }
+                let target = absolute_target_dir(&target);
+                let conflict: tailscaled_rs::localapi::ConflictPolicy = conflict.into();
+                let mut send = |req: Request| async move {
+                    round_trip(socket, &req)
+                        .await
+                        .with_context(|| format!("talking to daemon at {}", socket.display()))
+                };
+                let mut stdout = std::io::stdout();
+                let ctrl_c = async {
+                    let _ = tokio::signal::ctrl_c().await;
+                };
+                if loop_mode {
+                    run_file_get_loop_with(
+                        &mut send,
+                        &mut stdout,
+                        &target,
+                        conflict,
+                        verbose,
+                        FILE_LOOP_ERROR_BACKOFF,
+                        tokio::time::sleep,
+                        ctrl_c,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                let Some(errs) = run_file_get_one_batch_with(
+                    &mut send,
+                    &mut stdout,
+                    &target,
+                    conflict,
+                    true,
+                    verbose,
+                    std::pin::pin!(ctrl_c),
+                )
+                .await
+                else {
+                    return Ok(());
+                };
+                if !errs.is_empty() {
+                    let mut errs = errs;
+                    let last = errs.pop().expect("non-empty errs");
+                    for e in errs {
+                        println!("{e}");
+                    }
+                    eprintln!("{last}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             // One positional (`get <dir>`) → the Go-faithful inbox drain into a directory.
             None => Request::FileGetDir {
-                dir: target,
+                dir: absolute_target_dir(&target),
                 conflict: conflict.into(),
             },
         },
@@ -10017,15 +10344,15 @@ fn format_dns_status(
 
 /// Render `tnet dns query` from a [`DnsQueryReport`](tailscaled_rs::localapi::DnsQueryReport). Human
 /// form shows the queried name/type, the RCODE (mnemonic + number), the upstream resolver(s)
-/// consulted (or "answered locally" when none egressed), the decoded fixed DNS header (id, flags,
-/// section counts) and the raw response as hex; `json` emits a small serde object. The answer RECORDS
-/// are deliberately NOT decoded — the engine returns raw bytes and this fork has no answer-record
-/// decoder (the honest-omission boundary; surfaced as an explicit note rather than faked). Pure →
-/// unit-testable.
+/// consulted (or "answered locally" when none egressed), the decoded fixed DNS header, and the
+/// decoded RFC 1035 answer records in Go's table layout (`cmd/tailscale/cli/dns-query.go:124-194`);
+/// `json` emits a serde object including `"Answers"` when decoded. Pure → unit-testable.
 fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> String {
-    // Decode the fixed 12-byte DNS header from the raw response hex (RFC 1035 §4.1.1): id (2),
-    // flags (2), then QD/AN/NS/AR counts (2 each). `None` if the response is shorter than a header.
+    // Decode the fixed 12-byte DNS header and RFC 1035 answer records from the raw response hex.
     let header = decode_dns_header(&r.response_hex);
+    // Go parses the answers only for a NOERROR response (`dns-query.go:95-110`); any other RCODE
+    // leaves `Answers` nil, which prints "No answers were returned.".
+    let answers = dns_query_answers(r);
 
     if json {
         use serde_json::{Map, json};
@@ -10044,6 +10371,21 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
                     "NSCount": h.ns, "ARCount": h.ar,
                 }),
             );
+        }
+        if let Some(Ok(ans)) = &answers {
+            let items: Vec<serde_json::Value> = ans
+                .iter()
+                .map(|a| {
+                    json!({
+                        "Name": a.name,
+                        "TTL": a.ttl,
+                        "Class": a.class,
+                        "Type": a.rtype,
+                        "Body": a.body,
+                    })
+                })
+                .collect();
+            root.insert("Answers".into(), json!(items));
         }
         root.insert("ResponseHex".into(), json!(r.response_hex));
         return format!(
@@ -10075,8 +10417,6 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
             out.push_str(&format!("  - {}\n", sanitize_for_terminal(res)));
         }
     }
-    // The decoded fixed header: section counts tell the operator at a glance whether there were any
-    // answers, without us decoding the (undecodable, this build) records themselves.
     match &header {
         Some(h) => {
             out.push_str(&format!(
@@ -10086,12 +10426,359 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
         }
         None => out.push_str("header:   (response too short to decode a DNS header)\n"),
     }
-    out.push_str(&format!("response: {} (hex)\n", r.response_hex));
-    out.push_str(
-        "(note: this build returns the raw DNS response; individual answer records are not decoded \
-         — use the hex above, or `dig`, for the full record set)\n",
-    );
+    match &answers {
+        None => {
+            out.push_str("No answers were returned.\n");
+        }
+        Some(Err(e)) => {
+            out.push_str(&format!(
+                "failed to parse DNS answers: {}\n",
+                sanitize_for_terminal(e)
+            ));
+        }
+        Some(Ok(ans)) if ans.is_empty() => {
+            out.push_str("  (no answers found)\n");
+        }
+        Some(Ok(ans)) => out.push_str(&format_dns_answer_table(ans)),
+    }
     out
+}
+
+/// The answer section as Go's `runDNSQuery` sees it: `None` when the RCODE is not NOERROR (Go never
+/// parses the answers then), else the decode result.
+fn dns_query_answers(
+    r: &tailscaled_rs::localapi::DnsQueryReport,
+) -> Option<Result<Vec<DnsAnswerRecord>, String>> {
+    (r.rcode == 0).then(|| decode_dns_answers(&r.response_hex))
+}
+
+/// Go's answer table (`dns-query.go:150-156`): a `tabwriter` with padding 2, so each column but the
+/// last is as wide as its widest cell (in characters) plus two spaces. Every cell is terminal-sanitized
+/// first, so a hostile record cannot inject escapes or forge rows, and widths are measured after that.
+fn format_dns_answer_table(ans: &[DnsAnswerRecord]) -> String {
+    let mut rows: Vec<[String; 5]> = vec![
+        ["Name", "TTL", "Class", "Type", "Body"].map(String::from),
+        ["----", "---", "-----", "----", "----"].map(String::from),
+    ];
+    rows.extend(ans.iter().map(|a| {
+        [
+            sanitize_for_terminal(&a.name),
+            a.ttl.to_string(),
+            sanitize_for_terminal(&a.class),
+            sanitize_for_terminal(&a.rtype),
+            sanitize_for_terminal(&a.body),
+        ]
+    }));
+    let mut widths = [0usize; 4];
+    for row in &rows {
+        for (w, cell) in widths.iter_mut().zip(row.iter()) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in &rows {
+        for (w, cell) in widths.iter().zip(row.iter()) {
+            out.push_str(cell);
+            out.push_str(&" ".repeat(w - cell.chars().count() + 2));
+        }
+        out.push_str(&row[4]);
+        out.push('\n');
+    }
+    out
+}
+
+/// One decoded RFC 1035 answer resource record (Go `tsdnsjsonv0.Answer`,
+/// `cmd/tailscale/cli/dns-query.go:100-108`). `class` and `rtype` use Go's `dnsmessage`
+/// `Class.String()`/`Type.String()` spellings (`ClassINET`, `TypeA`, or the bare number).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DnsAnswerRecord {
+    name: String,
+    ttl: u32,
+    class: String,
+    rtype: String,
+    body: String,
+}
+
+/// Decode lowercase or uppercase hex. Strict: only hex digits, even length.
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
+        .collect()
+}
+
+fn read_be16(msg: &[u8], off: usize) -> Result<u16, String> {
+    let b = msg
+        .get(off..off.checked_add(2).ok_or("offset overflow")?)
+        .ok_or("insufficient data for calculated length type")?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn read_be32(msg: &[u8], off: usize) -> Result<u32, String> {
+    let b = msg
+        .get(off..off.checked_add(4).ok_or("offset overflow")?)
+        .ok_or("insufficient data for calculated length type")?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Decode an RFC 1035 domain name with compression pointers (RFC 1035 §4.1.4), with the limits Go's
+/// `dnsmessage` `Name.unpack` enforces: at most 10 pointers (a loop ends there), no `.` inside a
+/// label, the `0x40`/`0x80` prefixes refused, and a name under 254 bytes in its dotted form.
+/// Returns the dotted name (always ending in `.`) and the offset just past the name in the stream.
+fn read_dns_name(msg: &[u8], start: usize) -> Result<(String, usize), String> {
+    // Go `nonEncodedNameMax` (dnsmessage message.go).
+    const NAME_MAX: usize = 254;
+    const MAX_PTRS: usize = 10;
+    let mut name: Vec<u8> = Vec::new();
+    let mut cur = start;
+    let mut next: Option<usize> = None;
+    let mut ptrs = 0usize;
+    loop {
+        let c = *msg
+            .get(cur)
+            .ok_or("insufficient data for base length type")?;
+        cur += 1;
+        match c & 0xC0 {
+            0x00 => {
+                if c == 0 {
+                    break;
+                }
+                let end = cur + usize::from(c);
+                let label = msg
+                    .get(cur..end)
+                    .ok_or("insufficient data for calculated length type")?;
+                if label.contains(&b'.') {
+                    return Err("invalid dns name".into());
+                }
+                if name.len() + label.len() >= NAME_MAX {
+                    return Err("name too long".into());
+                }
+                name.extend_from_slice(label);
+                name.push(b'.');
+                cur = end;
+            }
+            0xC0 => {
+                let c1 = *msg.get(cur).ok_or("invalid pointer")?;
+                cur += 1;
+                if ptrs == 0 {
+                    next = Some(cur);
+                }
+                ptrs += 1;
+                if ptrs > MAX_PTRS {
+                    return Err("too many pointers (>10)".into());
+                }
+                cur = (usize::from(c & 0x3F) << 8) | usize::from(c1);
+            }
+            _ => return Err("segment prefix is reserved".into()),
+        }
+    }
+    if name.is_empty() {
+        name.push(b'.');
+    }
+    // Go `Name.String()` returns the raw bytes unescaped; we keep them as lossy UTF-8 and leave
+    // escaping to the renderer (terminal sanitizer / JSON encoder).
+    Ok((
+        String::from_utf8_lossy(&name).into_owned(),
+        next.unwrap_or(cur),
+    ))
+}
+
+/// Go `dnsmessage.Class.String()`.
+fn dns_class_go_name(class: u16) -> String {
+    match class {
+        1 => "ClassINET".into(),
+        2 => "ClassCSNET".into(),
+        3 => "ClassCHAOS".into(),
+        4 => "ClassHESIOD".into(),
+        255 => "ClassANY".into(),
+        n => n.to_string(),
+    }
+}
+
+/// Go `dnsmessage.Type.String()`.
+fn dns_type_go_name(rtype: u16) -> String {
+    match rtype {
+        1 => "TypeA".into(),
+        2 => "TypeNS".into(),
+        5 => "TypeCNAME".into(),
+        6 => "TypeSOA".into(),
+        11 => "TypeWKS".into(),
+        12 => "TypePTR".into(),
+        13 => "TypeHINFO".into(),
+        14 => "TypeMINFO".into(),
+        15 => "TypeMX".into(),
+        16 => "TypeTXT".into(),
+        28 => "TypeAAAA".into(),
+        33 => "TypeSRV".into(),
+        41 => "TypeOPT".into(),
+        64 => "TypeSVCB".into(),
+        65 => "TypeHTTPS".into(),
+        252 => "TypeAXFR".into(),
+        255 => "TypeALL".into(),
+        n => n.to_string(),
+    }
+}
+
+/// Go `strconv.Quote` for one TXT string: printable text as is, `"` and `\` escaped, the usual
+/// short escapes, other control characters as `\xNN`/`\uNNNN`, and invalid UTF-8 bytes as `\xNN`.
+/// So a hostile TXT record cannot put a raw control byte on the terminal.
+fn go_quote(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{b}' => out.push_str("\\v"),
+                c if (c as u32) < 0x80 && c.is_control() => {
+                    let _ = write!(out, "\\x{:02x}", c as u32);
+                }
+                c if c.is_control() || is_display_unsafe(c) => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\x{b:02x}");
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format a resource record body the way Go's `makeAnswerBody` does
+/// (`cmd/tailscale/cli/dns-query.go:171-249`) for A, AAAA, NS, CNAME, PTR, MX, SRV and TXT. Other
+/// types (Go prints a `GoString()` dump) render as the RDATA in hex. Every embedded name must end
+/// inside the record's RDATA, so a record cannot borrow bytes from the next one.
+fn format_dns_rdata(
+    msg: &[u8],
+    rtype: u16,
+    rdata_start: usize,
+    rdata: &[u8],
+) -> Result<String, String> {
+    let rdata_end = rdata_start + rdata.len();
+    let name_at = |off: usize| -> Result<String, String> {
+        let (name, next) = read_dns_name(msg, off)?;
+        if next > rdata_end {
+            return Err("insufficient data for resource body length".into());
+        }
+        Ok(name)
+    };
+    match rtype {
+        // A (RFC 1035 §3.4.1)
+        1 => {
+            let o: [u8; 4] = rdata
+                .try_into()
+                .map_err(|_| "A record body is not 4 bytes".to_string())?;
+            Ok(std::net::Ipv4Addr::from(o).to_string())
+        }
+        // AAAA (RFC 3596 §2.2)
+        28 => {
+            let o: [u8; 16] = rdata
+                .try_into()
+                .map_err(|_| "AAAA record body is not 16 bytes".to_string())?;
+            Ok(std::net::Ipv6Addr::from(o).to_string())
+        }
+        // NS (2), CNAME (5), PTR (12)
+        2 | 5 | 12 => name_at(rdata_start),
+        // MX (15): Go `fmt.Sprintf("%s (Priority=%d)", m.MX, m.Pref)`
+        15 => {
+            let pref = read_be16(rdata, 0)?;
+            let exchange = name_at(rdata_start + 2)?;
+            Ok(format!("{exchange} (Priority={pref})"))
+        }
+        // SRV (33): Go `fmt.Sprintf("Target=%s, Port=%d, Priority=%d, Weight=%d", ...)`
+        33 => {
+            let prio = read_be16(rdata, 0)?;
+            let weight = read_be16(rdata, 2)?;
+            let port = read_be16(rdata, 4)?;
+            let target = name_at(rdata_start + 6)?;
+            Ok(format!(
+                "Target={target}, Port={port}, Priority={prio}, Weight={weight}"
+            ))
+        }
+        // TXT (16): Go `fmt.Sprintf("%q", t.TXT)` → `["str1" "str2"]`
+        16 => {
+            let mut parts = Vec::new();
+            let mut i = 0usize;
+            while i < rdata.len() {
+                let len = usize::from(rdata[i]);
+                let s = rdata
+                    .get(i + 1..i + 1 + len)
+                    .ok_or("insufficient data for calculated length type")?;
+                parts.push(go_quote(s));
+                i += 1 + len;
+            }
+            Ok(format!("[{}]", parts.join(" ")))
+        }
+        _ => {
+            use std::fmt::Write as _;
+            let mut hex = String::with_capacity(rdata.len() * 2);
+            for b in rdata {
+                let _ = write!(hex, "{b:02x}");
+            }
+            Ok(hex)
+        }
+    }
+}
+
+/// Decode every answer-section record of a hex DNS response (Go `dnsmessage.Parser.AllAnswers`).
+/// Any malformed byte is an error, as in Go; nothing here can panic or loop on hostile input.
+fn decode_dns_answers(response_hex: &str) -> Result<Vec<DnsAnswerRecord>, String> {
+    let msg = decode_hex_bytes(response_hex).ok_or("response is not valid hex")?;
+    if msg.len() < 12 {
+        return Err("insufficient data for base length type".into());
+    }
+    let qd_count = read_be16(&msg, 4)?;
+    let an_count = read_be16(&msg, 6)?;
+
+    let mut pos = 12usize;
+    for _ in 0..qd_count {
+        let (_, next) = read_dns_name(&msg, pos)?;
+        pos = next + 4;
+        if pos > msg.len() {
+            return Err("insufficient data for calculated length type".into());
+        }
+    }
+
+    // Capacity from what the bytes can hold, never from the (attacker-chosen) header count.
+    let mut answers = Vec::with_capacity(usize::from(an_count).min(msg.len() / 11));
+    for _ in 0..an_count {
+        let (name, next) = read_dns_name(&msg, pos)?;
+        let rtype = read_be16(&msg, next)?;
+        let rclass = read_be16(&msg, next + 2)?;
+        let ttl = read_be32(&msg, next + 4)?;
+        let rdlen = usize::from(read_be16(&msg, next + 8)?);
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        let rdata = msg
+            .get(rdata_start..rdata_end)
+            .ok_or("insufficient data for resource body length")?;
+        let body = format_dns_rdata(&msg, rtype, rdata_start, rdata)?;
+        answers.push(DnsAnswerRecord {
+            name,
+            ttl,
+            class: dns_class_go_name(rclass),
+            rtype: dns_type_go_name(rtype),
+            body,
+        });
+        pos = rdata_end;
+    }
+    Ok(answers)
 }
 
 /// The fixed 12-byte DNS message header (RFC 1035 §4.1.1) decoded from a response, for display.
@@ -11875,30 +12562,31 @@ async fn run_debug_watch_ipn(
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bound on the best-effort `BackendState` lookup that `up --timeout --json` makes after its wait
-/// fails. The wait's own deadline may already be spent, so the lookup gets its own limit.
-const STATE_LOOKUP_SECS: u64 = 1;
+/// fails. The wait's own deadline may already be spent, so the lookup gets its own limit (1s).
+const STATE_LOOKUP_NANOS: i64 = 1_000_000_000;
 
 /// One deadline for all status requests and retry sleeps, like the shared context in
-/// Go v1.106.0 cmd/tailscale/cli/wait.go:69-128. Zero and omitted timeouts wait indefinitely.
+/// Go v1.106.0 `cmd/tailscale/cli/wait.go:69-128` and `cmd/tailscale/cli/up.go:827-832`.
+/// Zero, negative, and omitted timeouts wait indefinitely.
 #[derive(Clone, Copy)]
 struct WaitDeadline {
     end: Option<tokio::time::Instant>,
-    secs: u64,
+    nanos: i64,
 }
 
 impl WaitDeadline {
-    fn new(timeout_secs: Option<u64>) -> Result<Self> {
-        let secs = timeout_secs.unwrap_or_default();
-        let end = if secs == 0 {
+    fn new(timeout_nanos: Option<i64>) -> Result<Self> {
+        let nanos = timeout_nanos.unwrap_or(0);
+        let end = if nanos <= 0 {
             None
         } else {
             Some(
                 tokio::time::Instant::now()
-                    .checked_add(std::time::Duration::from_secs(secs))
+                    .checked_add(std::time::Duration::from_nanos(nanos as u64))
                     .context("--timeout is too large")?,
             )
         };
-        Ok(Self { end, secs })
+        Ok(Self { end, nanos })
     }
 
     fn has_time_left(self) -> bool {
@@ -11918,8 +12606,8 @@ impl WaitDeadline {
             return Ok(value);
         }
         anyhow::bail!(
-            "timed out waiting for the node to reach Running (waited {}s)",
-            self.secs
+            "timed out waiting for the node to reach Running (waited {})",
+            format_go_duration(self.nanos)
         )
     }
 }
@@ -11946,7 +12634,9 @@ async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> R
         // bead tsd-lr6), `Running` succeeds, everything else keeps waiting until the deadline. The
         // failure reason is control-influenced, so sanitize it at the bail site (the decision fn
         // stays a pure classifier returning the raw reason — same split as `classify_auth`).
-        if let Ok(Response::Status(s)) = deadline.run(round_trip(socket, &Request::Status)).await? {
+        if let Ok(Response::Status(s)) =
+            deadline.run(round_trip(socket, &Request::status())).await?
+        {
             match wait_decision(&s) {
                 WaitStep::Done => return Ok(()),
                 // TUN mode: the node is Running with a tailnet IP, but Go `wait` also requires the
@@ -12095,7 +12785,7 @@ async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
     let deadline = tokio::time::Instant::now() + AUTH_URL_POLL;
     let mut announced = false;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Response::Status(s)) = round_trip(socket, &Request::Status).await {
+        if let Ok(Response::Status(s)) = round_trip(socket, &Request::status()).await {
             match classify_auth(&s) {
                 // A pending URL or a terminal failure are both decisive — return at once. The
                 // failure case is the early-bail: we do NOT keep polling the full window.
@@ -13007,7 +13697,7 @@ fn web_client_log_addr(self_ipv4: Option<&str>, self_ipv6: Option<&str>) -> Stri
 /// Returns whether it turned the pref on. As in Go, a failed prefs read counts as "not on", so an
 /// unreachable daemon logs the line and then fails with `starting web client in tailscaled: …`.
 async fn start_tailscaled_web_client(socket: &std::path::Path) -> Result<bool> {
-    let self_ip = match round_trip(socket, &Request::Status).await {
+    let self_ip = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => {
             web_client_log_addr(s.self_ipv4.as_deref(), s.self_ipv6.as_deref())
         }
@@ -13074,7 +13764,7 @@ async fn run_web_cgi(socket: &std::path::Path, served_path: &str) -> Result<()> 
         path_info.as_deref(),
     );
     let (status, body) = match route_web_request(&method, &path, served_path) {
-        WebRoute::Page => match round_trip(socket, &Request::Status).await {
+        WebRoute::Page => match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => ("200 OK", render_status_html(&s)),
             other => {
                 if let Err(e) = other {
@@ -13211,7 +13901,7 @@ async fn serve_status_connection(
         None => WebRoute::NotFound,
     };
     let (status, body) = match route {
-        WebRoute::Page => match round_trip(socket, &Request::Status).await {
+        WebRoute::Page => match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => ("200 OK", render_status_html(&s)),
             // Both the wrong-variant and the error case collapse to a 500; on a real error, log the
             // cause first so the failure isn't swallowed (the page itself stays generic).
@@ -13336,7 +14026,7 @@ async fn run_ssh(
 
     // 2. Resolve the peer against the netmap. Fetch Status (not whois — that is IP-only) so a NAME
     //    also resolves, mirroring `ip <peer>` / Go's `peerStatusFromArg`.
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -13805,7 +14495,7 @@ fn build_web_serve(
 /// clear message rather than authoring a `Web` key with an empty/placeholder host. Mirrors
 /// `run_funnel`'s resolution.
 async fn serve_host(socket: &std::path::Path) -> Result<String> {
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
         Err(e) => return Err(e).context("querying status"),
@@ -13843,7 +14533,7 @@ async fn run_serve_status(socket: &std::path::Path, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
     } else {
-        let name = match round_trip(socket, &Request::Status).await {
+        let name = match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => s.self_name.filter(|h| !h.is_empty()),
             _ => None,
         };
@@ -14879,7 +15569,7 @@ fn legacy_funnel_toggle(flags: &ServeFlags) -> Option<(u16, bool)> {
 async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Result<()> {
     // The node's MagicDNS name (from Status.self_name) is the Funnel HostPort key. Without it we
     // can't build the `host:port` key Go uses, so require the node to be up + named.
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
         Err(e) => return Err(e).context("querying status"),
@@ -15267,7 +15957,7 @@ async fn run_configure_kubeconfig(
     // https regardless of `--http`.
     let (host, scheme) = kubeconfig_inputs(host, http)?;
     let host = host.as_str();
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -17265,12 +17955,12 @@ mod tests {
         // `--targets`-list, and sends 1..N files via `run_file_cp`), so its logic is covered by the
         // `parse_cp_target` / `basename` / `format_file_targets` unit tests instead.
         let list = match FileCmd::List {
-            FileCmd::List => Request::FileList,
+            FileCmd::List => Request::FileList { wait_sec: None },
             _ => unreachable!(),
         };
         match list {
-            Request::FileList => {}
-            other => panic!("expected Request::FileList, got {other:?}"),
+            Request::FileList { wait_sec: None } => {}
+            other => panic!("expected Request::FileList {{ wait_sec: None }}, got {other:?}"),
         }
 
         // `get` has two shapes, decided by whether a second positional (DEST) is present — this is the
@@ -17283,6 +17973,8 @@ mod tests {
                 conflict,
                 delete_after: da,
                 verbose: false,
+                wait: false,
+                loop_mode: false,
             }) {
                 FileCmd::Get {
                     target,
@@ -17290,6 +17982,8 @@ mod tests {
                     conflict,
                     delete_after,
                     verbose: _,
+                    wait: _,
+                    loop_mode: _,
                 } => match dest {
                     Some(dest) => Request::FileGet {
                         name: target,
@@ -17341,6 +18035,193 @@ mod tests {
             }
             other => panic!("expected Request::FileGetDir, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_get_parses_wait_and_loop_flags() {
+        let cli = Cli::try_parse_from(["tnet", "file", "get", "--wait", "/tmp/inbox"]).unwrap();
+        match cli.command {
+            Command::File {
+                cmd:
+                    FileCmd::Get {
+                        target,
+                        dest,
+                        wait,
+                        loop_mode,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "/tmp/inbox");
+                assert!(dest.is_none());
+                assert!(wait);
+                assert!(!loop_mode);
+            }
+            _ => panic!("expected FileCmd::Get"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tnet",
+            "file",
+            "get",
+            "--loop",
+            "--verbose",
+            "--conflict=rename",
+            "/tmp/inbox",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::File {
+                cmd:
+                    FileCmd::Get {
+                        target,
+                        dest,
+                        verbose,
+                        wait,
+                        loop_mode,
+                        conflict,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "/tmp/inbox");
+                assert!(dest.is_none());
+                assert!(verbose);
+                assert!(!wait);
+                assert!(loop_mode);
+                assert!(matches!(conflict, ConflictArg::Rename));
+            }
+            _ => panic!("expected FileCmd::Get"),
+        }
+    }
+
+    #[tokio::test]
+    async fn file_get_loop_backs_off_five_seconds_on_error_and_stops_on_cancel() {
+        // Go `cmd/tailscale/cli/file.go:782-794`: a failing batch under `--loop` prints the error
+        // and sleeps 5 s before retrying, rather than busy-looping.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Duration>::new()));
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_wait = cancel.clone();
+        let calls_in = calls.clone();
+        let sleeps_in = sleeps.clone();
+
+        let mut out = Vec::<u8>::new();
+        let mut send = move |req: Request| {
+            let calls_in = calls_in.clone();
+            let cancel = cancel.clone();
+            async move {
+                let n = calls_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(matches!(req, Request::FileList { wait_sec: None }));
+                if n == 1 {
+                    // Cancel after the second failing batch so the loop exits cleanly.
+                    cancel.notify_one();
+                }
+                Ok(Response::Error {
+                    message: "disk full".into(),
+                })
+            }
+        };
+
+        run_file_get_loop_with(
+            &mut send,
+            &mut out,
+            "/tmp/inbox",
+            tailscaled_rs::localapi::ConflictPolicy::Skip,
+            false,
+            FILE_LOOP_ERROR_BACKOFF,
+            move |d| {
+                let sleeps_in = sleeps_in.clone();
+                async move {
+                    sleeps_in.lock().unwrap().push(d);
+                }
+            },
+            async move { cancel_wait.notified().await },
+        )
+        .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "expected exactly two batches before cancel"
+        );
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![std::time::Duration::from_secs(5)],
+            "expected one 5 s backoff between the two failing batches"
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("getting WaitingFiles: disk full"),
+            "expected batch error printed, got: {printed:?}"
+        );
+    }
+
+    #[test]
+    fn file_get_sends_the_daemon_an_absolute_target_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            absolute_target_dir("downloads"),
+            cwd.join("downloads").to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(absolute_target_dir(".")).unwrap(),
+            std::fs::canonicalize(&cwd).unwrap()
+        );
+        assert_eq!(absolute_target_dir("/srv/inbox"), "/srv/inbox");
+    }
+
+    #[tokio::test]
+    async fn file_get_loop_reports_a_drain_that_ctrl_c_interrupted() {
+        // The daemon moves the files once `file_get_dir` reaches it, so a Ctrl-C that lands during
+        // the drain must not drop the reply: the batch reports what moved, then the loop stops.
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_wait = cancel.clone();
+        let mut out = Vec::<u8>::new();
+        let mut send = move |req: Request| {
+            let cancel = cancel.clone();
+            async move {
+                match req {
+                    Request::FileList { .. } => Ok(Response::Files {
+                        files: vec![tailscaled_rs::localapi::WaitingFileReport {
+                            name: "a.txt".into(),
+                            size: 1,
+                        }],
+                    }),
+                    Request::FileGetDir { .. } => {
+                        cancel.notify_one();
+                        tokio::task::yield_now().await;
+                        Ok(Response::FilesGot {
+                            results: vec![tailscaled_rs::localapi::FileGotReport {
+                                name: "a.txt".into(),
+                                size: 1,
+                                written: Some("/tmp/inbox/a.txt".into()),
+                                error: None,
+                            }],
+                        })
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                }
+            }
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_file_get_loop_with(
+                &mut send,
+                &mut out,
+                "/tmp/inbox",
+                tailscaled_rs::localapi::ConflictPolicy::Skip,
+                false,
+                FILE_LOOP_ERROR_BACKOFF,
+                |_| async {},
+                async move { cancel_wait.notified().await },
+            ),
+        )
+        .await
+        .expect("the loop must stop after the interrupted batch");
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("wrote a.txt"),
+            "the interrupted drain's result must be reported, got: {printed:?}"
+        );
     }
 
     #[test]
@@ -19620,20 +20501,51 @@ mod tests {
     #[test]
     fn format_dns_query_human_and_json() {
         use tailscaled_rs::localapi::DnsQueryReport;
-        // A forwarded NoError answer: id=0x1234 flags=0x8180 QD=1 AN=1, one resolver consulted.
+        // A valid forwarded NoError answer: id=0x1234 flags=0x8180 QD=1 AN=1,
+        // question: example.com A IN, answer: pointer to question -> A 93.184.216.34 TTL=300.
+        let a_packet_hex = concat!(
+            "123481800001000100000000",   // header
+            "076578616d706c6503636f6d00", // example.com.
+            "00010001",                   // QTYPE=A QCLASS=IN
+            "c00c",                       // NAME pointer to offset 12 (example.com.)
+            "000100010000012c0004",       // TYPE=A CLASS=IN TTL=300 RDLEN=4
+            "5db8d822"                    // 93.184.216.34
+        );
         let r = DnsQueryReport {
             name: "example.com".into(),
             qtype: 1,
             rcode: 0,
             resolvers_consulted: vec!["8.8.8.8:53".into()],
-            response_hex: "12348180000100010000000000".into(),
+            response_hex: a_packet_hex.into(),
         };
         let h = format_dns_query(&r, false);
         assert!(h.contains("query:    example.com A"), "{h}");
         assert!(h.contains("rcode:    NoError (0)"), "{h}");
         assert!(h.contains("- 8.8.8.8:53"), "{h}");
         assert!(h.contains("questions=1 answers=1"), "{h}");
-        assert!(h.contains("answer records are not decoded"), "{h}");
+        assert!(h.contains("Name"), "{h}");
+        assert!(h.contains("example.com."), "{h}");
+        assert!(h.contains("300"), "{h}");
+        assert!(h.contains("93.184.216.34"), "{h}");
+        // Go's tabwriter layout, column widths from the widest cell plus two spaces.
+        assert!(
+            h.contains(
+                "Name          TTL  Class      Type   Body\n\
+                 ----          ---  -----      ----   ----\n\
+                 example.com.  300  ClassINET  TypeA  93.184.216.34\n"
+            ),
+            "{h}"
+        );
+
+        // A non-NOERROR RCODE: Go never parses the answers, so it prints "No answers were returned."
+        let nx = DnsQueryReport {
+            rcode: 3,
+            ..r.clone()
+        };
+        assert!(
+            format_dns_query(&nx, false).contains("No answers were returned."),
+            "NXDOMAIN must not render answers"
+        );
 
         // A locally-answered query (no resolver egressed) → the explicit local note.
         let local = DnsQueryReport {
@@ -19641,20 +20553,223 @@ mod tests {
             qtype: 1,
             rcode: 0,
             resolvers_consulted: vec![],
-            response_hex: "abcd8180000100010000000000".into(),
+            response_hex: a_packet_hex.into(),
         };
         assert!(
             format_dns_query(&local, false).contains("answered locally"),
             "local query must say so"
         );
 
-        // JSON shape: mnemonic + numeric for both qtype and rcode, plus the decoded header.
+        // JSON shape: mnemonic + numeric for both qtype and rcode, decoded header, and Answers.
         let v: serde_json::Value = serde_json::from_str(&format_dns_query(&r, true)).unwrap();
         assert_eq!(v["Name"], serde_json::json!("example.com"));
         assert_eq!(v["QType"], serde_json::json!("A"));
         assert_eq!(v["RCode"], serde_json::json!("NoError"));
         assert_eq!(v["Header"]["ANCount"], serde_json::json!(1));
         assert_eq!(v["ResolversConsulted"], serde_json::json!(["8.8.8.8:53"]));
+        assert_eq!(v["Answers"][0]["Name"], serde_json::json!("example.com."));
+        assert_eq!(v["Answers"][0]["TTL"], serde_json::json!(300));
+        // Go `dnsmessage` `Class.String()` / `Type.String()` spellings.
+        assert_eq!(v["Answers"][0]["Class"], serde_json::json!("ClassINET"));
+        assert_eq!(v["Answers"][0]["Type"], serde_json::json!("TypeA"));
+        assert_eq!(v["Answers"][0]["Body"], serde_json::json!("93.184.216.34"));
+    }
+
+    #[test]
+    fn decode_dns_answers_supports_common_record_types_and_rejects_loops() {
+        // Build a synthetic response with 0 questions and 5 answers:
+        // AAAA (::1), CNAME (b.example.), MX (10 mail.example.), SRV (1 2 443 svc.example.), TXT ("hi" "there").
+        let mut msg: Vec<u8> = Vec::new();
+        msg.extend_from_slice(&[0xab, 0xcd, 0x81, 0x80, 0, 0, 0, 5, 0, 0, 0, 0]);
+
+        let push_rr = |buf: &mut Vec<u8>, name: &[u8], rtype: u16, ttl: u32, rdata: &[u8]| {
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&rtype.to_be_bytes());
+            buf.extend_from_slice(&1u16.to_be_bytes()); // IN
+            buf.extend_from_slice(&ttl.to_be_bytes());
+            buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            buf.extend_from_slice(rdata);
+        };
+
+        let a_name = b"\x01a\x07example\x00";
+        let mut aaaa = [0u8; 16];
+        aaaa[15] = 1;
+        push_rr(&mut msg, a_name, 28, 60, &aaaa);
+        push_rr(&mut msg, a_name, 5, 120, b"\x01b\x07example\x00");
+
+        let mut mx = Vec::new();
+        mx.extend_from_slice(&10u16.to_be_bytes());
+        mx.extend_from_slice(b"\x04mail\x07example\x00");
+        push_rr(&mut msg, a_name, 15, 300, &mx);
+
+        let mut srv = Vec::new();
+        srv.extend_from_slice(&1u16.to_be_bytes());
+        srv.extend_from_slice(&2u16.to_be_bytes());
+        srv.extend_from_slice(&443u16.to_be_bytes());
+        srv.extend_from_slice(b"\x03svc\x07example\x00");
+        push_rr(&mut msg, a_name, 33, 60, &srv);
+
+        push_rr(&mut msg, a_name, 16, 30, b"\x02hi\x05there");
+
+        let hex: String = msg.iter().map(|b| format!("{b:02x}")).collect();
+        let answers = decode_dns_answers(&hex).expect("valid packet must decode");
+        assert_eq!(answers[0].rtype, "TypeAAAA");
+        assert_eq!(answers[0].class, "ClassINET");
+        assert_eq!(answers.len(), 5);
+        assert_eq!(answers[0].body, "::1");
+        assert_eq!(answers[1].body, "b.example.");
+        assert_eq!(answers[2].body, "mail.example. (Priority=10)");
+        assert_eq!(
+            answers[3].body,
+            "Target=svc.example., Port=443, Priority=1, Weight=2"
+        );
+        assert_eq!(answers[4].body, r#"["hi" "there"]"#);
+
+        // Self-pointing compression pointer loop must fail, never hang.
+        let loop_hex = "123481800001000000000000c00c00010001";
+        assert_eq!(
+            decode_dns_answers(loop_hex).unwrap_err(),
+            "too many pointers (>10)"
+        );
+    }
+
+    /// Hand-built hostile packets: each must decode to an error with Go `dnsmessage`'s reason, never
+    /// panic, loop or over-allocate.
+    #[test]
+    fn decode_dns_answers_refuses_hostile_packets_like_go() {
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let hdr = |qd: u16, an: u16| -> Vec<u8> {
+            let mut h = vec![0x12, 0x34, 0x81, 0x80];
+            h.extend_from_slice(&qd.to_be_bytes());
+            h.extend_from_slice(&an.to_be_bytes());
+            h.extend_from_slice(&[0, 0, 0, 0]);
+            h
+        };
+        // Two pointers that point at each other.
+        let mut two_loop = hdr(0, 1);
+        two_loop.extend_from_slice(&[0xc0, 14, 0xc0, 12]);
+        assert_eq!(
+            decode_dns_answers(&hex(&two_loop)).unwrap_err(),
+            "too many pointers (>10)"
+        );
+        // A pointer past the end of the message.
+        let mut far = hdr(0, 1);
+        far.extend_from_slice(&[0xff, 0xff]);
+        assert!(decode_dns_answers(&hex(&far)).is_err());
+        // A pointer cut in half.
+        let mut half = hdr(0, 1);
+        half.push(0xc0);
+        assert_eq!(
+            decode_dns_answers(&hex(&half)).unwrap_err(),
+            "invalid pointer"
+        );
+        // The reserved 0x40 / 0x80 label prefixes.
+        for prefix in [0x40u8, 0x80] {
+            let mut r = hdr(0, 1);
+            r.extend_from_slice(&[prefix, 0]);
+            assert_eq!(
+                decode_dns_answers(&hex(&r)).unwrap_err(),
+                "segment prefix is reserved"
+            );
+        }
+        // A label holding a dot (Go rejects it, golang/go#56246).
+        let mut dotted = hdr(0, 1);
+        dotted.extend_from_slice(b"\x03a.b\x00");
+        assert_eq!(
+            decode_dns_answers(&hex(&dotted)).unwrap_err(),
+            "invalid dns name"
+        );
+        // A name over 254 bytes, built from a chain of 63-byte labels.
+        let mut long = hdr(0, 1);
+        for _ in 0..5 {
+            long.push(63);
+            long.extend_from_slice(&[b'a'; 63]);
+        }
+        long.push(0);
+        assert_eq!(
+            decode_dns_answers(&hex(&long)).unwrap_err(),
+            "name too long"
+        );
+        // RDLENGTH larger than what is left.
+        let mut big_rd = hdr(0, 1);
+        big_rd.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 1, 0xff, 0xff, 1, 2, 3, 4]);
+        assert!(decode_dns_answers(&hex(&big_rd)).is_err());
+        // A CNAME whose target runs past its own RDATA into the next bytes.
+        let mut spill = hdr(0, 1);
+        spill.extend_from_slice(&[0, 0, 5, 0, 1, 0, 0, 0, 1, 0, 2]);
+        spill.extend_from_slice(b"\x01a\x00");
+        assert_eq!(
+            decode_dns_answers(&hex(&spill)).unwrap_err(),
+            "insufficient data for resource body length"
+        );
+        // A header claiming 65535 answers with no bytes behind it.
+        assert!(decode_dns_answers(&hex(&hdr(0, u16::MAX))).is_err());
+        // An A record whose body is not 4 bytes.
+        let mut short_a = hdr(0, 1);
+        short_a.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 3, 1, 2, 3]);
+        assert!(decode_dns_answers(&hex(&short_a)).is_err());
+        // Bad hex never panics: odd length, non-hex, sign characters, non-ASCII.
+        for bad in ["1", "zz", "+1+1+1+1+1+1+1+1+1+1+1+1", "é0"] {
+            assert!(decode_dns_answers(bad).is_err(), "{bad}");
+        }
+        // A TXT record carrying ESC and an invalid UTF-8 byte is Go-quoted, never raw.
+        let mut txt = hdr(0, 1);
+        txt.extend_from_slice(&[0, 0, 16, 0, 1, 0, 0, 0, 1, 0, 5, 4, 0x1b, b'[', b'"', 0xff]);
+        let a = decode_dns_answers(&hex(&txt)).unwrap();
+        assert_eq!(a[0].body, r#"["\x1b[\"\xff"]"#);
+    }
+
+    /// Fuzz-style sweep: every truncation and thousands of deterministic byte mutations of a valid
+    /// multi-record response. The decoder must return (Ok or Err) for each, without panicking, and the
+    /// rendered table must stay free of control characters.
+    #[test]
+    fn decode_dns_answers_survives_truncation_and_mutation() {
+        let base: Vec<u8> = {
+            let mut m = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 4, 0, 0, 0, 0];
+            m.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+            // A, CNAME (compressed), MX (compressed), TXT.
+            m.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 93, 184, 216, 34]);
+            m.extend_from_slice(&[
+                0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 6, 3, b'w', b'w', b'w', 0xc0, 12,
+            ]);
+            m.extend_from_slice(&[
+                0xc0, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, 7, 0, 10, 2, b'm', b'x', 0xc0, 12,
+            ]);
+            m.extend_from_slice(&[0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 3, 2, b'h', b'i']);
+            m
+        };
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let ok = decode_dns_answers(&hex(&base)).expect("base packet decodes");
+        assert_eq!(ok.len(), 4, "{ok:?}");
+        assert_eq!(ok[1].body, "www.example.com.");
+        assert_eq!(ok[2].body, "mx.example.com. (Priority=10)");
+
+        for n in 0..base.len() {
+            let _ = decode_dns_answers(&hex(&base[..n]));
+        }
+        // xorshift64: deterministic, no dependency.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let mut m = base.clone();
+            let flips = 1 + (next() % 4) as usize;
+            for _ in 0..flips {
+                let i = (next() as usize) % m.len();
+                m[i] = next() as u8;
+            }
+            if let Ok(ans) = decode_dns_answers(&hex(&m)) {
+                let table = format_dns_answer_table(&ans);
+                assert!(
+                    !table.chars().any(|c| c.is_control() && c != '\n'),
+                    "control char in rendered table: {table:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -23147,7 +24262,7 @@ mod tests {
         // round-trip fail (which `wait` tolerates), so only the timeout ends the loop.
         let dead = std::path::Path::new("/tmp/tnet-wait-nope-does-not-exist.sock");
         let start = tokio::time::Instant::now();
-        let r = wait_for_running(dead, WaitDeadline::new(Some(1)).unwrap()).await;
+        let r = wait_for_running(dead, WaitDeadline::new(Some(1_000_000_000)).unwrap()).await;
         assert!(
             r.is_err(),
             "wait against a dead socket must time out to Err"
@@ -23166,18 +24281,27 @@ mod tests {
 
     #[test]
     fn up_timeout_flag_parses_into_command_up() {
-        // `tnet up --timeout 30` parses to `Command::Up { timeout: Some(30), .. }`; omitting the flag
-        // leaves it `None` (the fire-and-return default — no wait). This is the CLI-side contract the
-        // post-`up` path keys on (`up_timeout = timeout`), so pin it at the parse boundary.
-        // `Command` doesn't derive Debug, so extract the field with a helper closure rather than a
-        // `match … => panic!("{other:?}")` arm (which would need Debug).
-        let up_timeout_of = |argv: &[&str]| -> Option<u64> {
+        // `tnet up --timeout 30s` parses Go's duration grammar into `Command::Up { timeout, .. }`
+        // (Go v1.106.0 `cmd/tailscale/cli/up.go:137`); omitting the flag leaves it `None` (the
+        // fire-and-return default — no wait).
+        let up_timeout_of = |argv: &[&str]| -> Option<i64> {
             match Cli::try_parse_from(argv).expect("parses").command {
                 Command::Up { timeout, .. } => timeout,
                 _ => panic!("expected Command::Up from {argv:?}"),
             }
         };
-        assert_eq!(up_timeout_of(&["tnet", "up", "--timeout", "30"]), Some(30));
+        assert_eq!(
+            up_timeout_of(&["tnet", "up", "--timeout", "30s"]),
+            Some(30_000_000_000)
+        );
+        assert_eq!(
+            up_timeout_of(&["tnet", "up", "--timeout", "1h2m3.5s"]),
+            Some(3_723_500_000_000)
+        );
+        assert_eq!(
+            up_timeout_of(&["tnet", "up", "--timeout", "-1.5h"]),
+            Some(-5_400_000_000_000)
+        );
         assert_eq!(
             up_timeout_of(&["tnet", "up"]),
             None,
@@ -23186,6 +24310,8 @@ mod tests {
         // `--timeout 0` is the explicit "wait forever" value (Go's 0 = wait indefinitely); it must
         // parse as Some(0), distinct from absent (None) — `wait_for_running` maps both to no deadline.
         assert_eq!(up_timeout_of(&["tnet", "up", "--timeout", "0"]), Some(0));
+        // Bare non-zero integer is rejected by Go's `time.ParseDuration`.
+        assert!(Cli::try_parse_from(["tnet", "up", "--timeout", "30"]).is_err());
     }
 
     #[test]
@@ -27688,6 +28814,36 @@ users:
                 .to_string(),
             r#"time: unknown unit "d" in duration "1d""#
         );
+    }
+
+    #[test]
+    fn negative_go_durations_parse_as_their_own_argument() {
+        // Go's `flag` package takes the next argument as the value without inspecting it, so
+        // `--timeout -1s` reaches `time.ParseDuration` (cmd/tailscale/cli/wait.go:56,
+        // up.go:137, ping.go:57; debug.go `portmap --duration`). clap needs
+        // `allow_hyphen_values` on each flag, or it reads `-1s` as an unknown short flag.
+        let wait = Cli::try_parse_from(["tnet", "wait", "--timeout", "-1s"]).expect("parses");
+        assert!(matches!(
+            wait.command,
+            Command::Wait {
+                timeout: Some(-1_000_000_000)
+            }
+        ));
+        for argv in [
+            &["tnet", "up", "--timeout", "-1s"][..],
+            &["tnet", "ping", "--timeout", "-1s", "100.64.0.2"][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} must parse");
+        }
+        match Cli::try_parse_from(["tnet", "debug", "portmap", "--duration", "-5s"])
+            .expect("parses")
+            .command
+        {
+            Command::Debug {
+                cmd: DebugCmd::Portmap { duration, .. },
+            } => assert_eq!(duration, "-5s"),
+            _ => panic!("expected a `debug portmap` command"),
+        }
     }
 
     #[test]

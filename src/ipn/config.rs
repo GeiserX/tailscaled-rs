@@ -2,16 +2,107 @@
 //!
 //! This is the single seam where the daemon's reconfigurable *intent* ([`Prefs`] + the on-disk key
 //! file) becomes the engine's *immutable* construction config. Split out of [`super`] as a free
-//! function ([`build_config`]) that reads only `prefs` + `key_path` (no `Backend` `self`), so it is
+//! function ([`build_config`]) that reads only `prefs`, `key_path` and the serve config (no `Backend` `self`), so it is
 //! straightforward to read and test in isolation; [`Backend::build_config`](super::Backend) is a
 //! thin shim over it so the internal callers (`begin_up` / `begin_set` / `drive_set` preflight) are
 //! unchanged.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 
 use crate::prefs::Prefs;
+
+use super::serve::ServeConfig;
+
+/// Lowest PeerAPI port: Go sets bit 15, so every port is in `32768..=65535`
+/// (`ipn/ipnlocal/peerapi.go:143`).
+const PEERAPI_PORT_MIN: u16 = 32 << 10;
+
+/// How many hashed ports Go tries before it falls back (`ipn/ipnlocal/peerapi.go:139`).
+const PEERAPI_HASH_TRIES: u8 = 5;
+
+/// CRC-32 (IEEE), the checksum Go's `hash/crc32.ChecksumIEEE` computes.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// The port of a `host:port` serve key (`ServeConfig.web`, `ServeConfig.allow_funnel`).
+fn host_port_port(host_port: &str) -> Option<u16> {
+    host_port.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
+}
+
+/// Every overlay TCP port the daemon's own serve, funnel and foreground-serve listeners use.
+fn serve_ports(cfg: &ServeConfig, out: &mut BTreeSet<u16>) {
+    out.extend(cfg.tcp.keys().filter_map(|k| k.parse::<u16>().ok()));
+    out.extend(cfg.web.keys().filter_map(|k| host_port_port(k)));
+    out.extend(
+        cfg.allow_funnel
+            .iter()
+            .filter(|&(_, &on)| on)
+            .filter_map(|(k, _)| host_port_port(k)),
+    );
+    for fg in cfg.foreground.values() {
+        serve_ports(fg, out);
+    }
+}
+
+/// The PeerAPI port for a node whose identity hashes from `seed`, kept off `taken`.
+///
+/// Go `ipn/ipnlocal/peerapi.go:131-150`: try `(32 << 10) | uint16(crc32(seed))` five times, adding
+/// the try number to `seed[0]`, and take the first port that binds; then fall back to an ephemeral
+/// port. Here a port "binds" when the daemon's own listeners do not use it: the engine binds
+/// PeerAPI on a fresh userspace netstack before anything else listens there, so those listeners
+/// are the only possible collision. The fallback walks up from the last try instead of asking the
+/// OS, so the choice stays the same on every start.
+fn pick_peerapi_port(seed: [u8; 3], taken: &BTreeSet<u16>) -> Option<u16> {
+    let hashed = |try_idx: u8| {
+        let mut data = seed;
+        data[0] = data[0].wrapping_add(try_idx);
+        PEERAPI_PORT_MIN | crc32_ieee(&data) as u16
+    };
+    if let Some(port) = (0..PEERAPI_HASH_TRIES)
+        .map(hashed)
+        .find(|p| !taken.contains(p))
+    {
+        return Some(port);
+    }
+    let start = hashed(PEERAPI_HASH_TRIES - 1) - PEERAPI_PORT_MIN;
+    (1..=PEERAPI_PORT_MIN)
+        .map(|step| PEERAPI_PORT_MIN + (start.wrapping_add(step) & (PEERAPI_PORT_MIN - 1)))
+        .find(|p| !taken.contains(p))
+}
+
+/// The PeerAPI port this node advertises and binds, derived again on every start.
+///
+/// Go hashes the last three bytes of the node's tailnet address (`ipn/ipnlocal/peerapi.go:138-143`)
+/// once the netmap has assigned it, then rebuilds `Hostinfo.Services` from the listener
+/// (`ipn/ipnlocal/local.go:6852-6888`). The engine advertises `peerapi4` from the config in the very
+/// first registration, before any address exists, so we hash the last three bytes of the node
+/// public key instead: it is known before registration and stays the same across restarts. Nothing
+/// is stored, as in Go: peers read the port from the netmap, so a port that changes after a key
+/// rotation or a new serve port is harmless.
+fn peerapi_port(node_public_key: &[u8; 32], serve: &ServeConfig) -> Result<u16> {
+    let mut taken = BTreeSet::new();
+    serve_ports(serve, &mut taken);
+    let seed = [
+        node_public_key[29],
+        node_public_key[30],
+        node_public_key[31],
+    ];
+    pick_peerapi_port(seed, &taken).ok_or_else(|| {
+        anyhow!("no free PeerAPI port in {PEERAPI_PORT_MIN}..=65535: serve uses all of them")
+    })
+}
 
 /// Translate [`Prefs`] + the on-disk key file into a [`tailscale::Config`] for the engine. This is
 /// the single seam where the daemon's reconfigurable intent becomes the engine's immutable
@@ -29,6 +120,7 @@ pub(super) async fn build_config(
     prefs: &Prefs,
     key_path: &Path,
     listen_port: Option<u16>,
+    serve: &ServeConfig,
 ) -> Result<tailscale::Config> {
     // Start from the env-aware default so `TS_CONTROL_URL` (and the other `TS_*` vars) are
     // honored, then fold in the persisted node key — `default_with_key_file` does the same
@@ -256,7 +348,23 @@ pub(super) async fn build_config(
     // firewall needs). The engine falls back to an ephemeral port if `p` is already taken at startup
     // (a collision must not fail bring-up), so this is a *preference*, not a hard requirement.
     config.wireguard_listen_port = listen_port;
+    // PeerAPI (Go runs it on every node: `ipn/ipnlocal/local.go:6827-6888`). Without it a Go client
+    // that picks this node as its exit node sends its DNS to a PeerAPI DoH URL that does not exist
+    // (`local.go:8359-8372,8400-8416`), and peers cannot send it files. It is not tied to
+    // `taildrop_dir`: Go serves PeerAPI with or without a Taildrop store. Netstack mode only: the
+    // engine serves PeerAPI on its userspace netstack and has no listener in TUN mode, so a port
+    // there would advertise a service nobody answers (newer engines refuse that combination).
+    set_peerapi_port(&mut config, serve)?;
     Ok(config)
+}
+
+/// Set `config.peerapi_port` in netstack mode; leave it `None` in TUN mode (see [`build_config`]).
+fn set_peerapi_port(config: &mut tailscale::Config, serve: &ServeConfig) -> Result<()> {
+    if matches!(config.transport_mode, tailscale::TransportMode::Netstack) {
+        let key = config.key_state.node_key.public_key().to_bytes();
+        config.peerapi_port = Some(peerapi_port(&key, serve)?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -278,7 +386,7 @@ mod tests {
             control_url: control_url.map(String::from),
             ..Default::default()
         };
-        let cfg = build_config(&prefs, &key_path, None)
+        let cfg = build_config(&prefs, &key_path, None, &ServeConfig::default())
             .await
             .expect("build_config should succeed for a valid control_url");
         let _ = std::fs::remove_file(&key_path);
@@ -295,9 +403,14 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let cfg = build_config(&Prefs::default(), &key_path, listen_port)
-            .await
-            .expect("build_config should succeed");
+        let cfg = build_config(
+            &Prefs::default(),
+            &key_path,
+            listen_port,
+            &ServeConfig::default(),
+        )
+        .await
+        .expect("build_config should succeed");
         let _ = std::fs::remove_file(&key_path);
         cfg
     }
@@ -312,7 +425,7 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let cfg = build_config(prefs, &key_path, None)
+        let cfg = build_config(prefs, &key_path, None, &ServeConfig::default())
             .await
             .expect("build_config should succeed");
         let _ = std::fs::remove_file(&key_path);
@@ -553,7 +666,7 @@ mod tests {
             tun_enabled: true,
             ..Default::default()
         };
-        let result = build_config(&prefs, &key_path, None).await;
+        let result = build_config(&prefs, &key_path, None, &ServeConfig::default()).await;
         let _ = std::fs::remove_file(&key_path);
         if super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0 {
             let Err(err) = result else {
@@ -568,6 +681,10 @@ mod tests {
             assert!(
                 matches!(cfg.transport_mode, tailscale::TransportMode::Tun(_)),
                 "a TUN pref must select the kernel-TUN transport"
+            );
+            assert_eq!(
+                cfg.peerapi_port, None,
+                "the engine has no PeerAPI listener in TUN mode, so no port may be advertised"
             );
         }
     }
@@ -596,5 +713,161 @@ mod tests {
             "an https:// control_url must NOT relax the /key bootstrap"
         );
         assert_eq!(cfg.control_server_url.scheme(), "https");
+    }
+
+    #[test]
+    fn crc32_ieee_matches_the_standard_check_value() {
+        // Go `hash/crc32.ChecksumIEEE([]byte("123456789")) == 0xcbf43926`.
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn hashed_ports_match_go_for_the_same_three_bytes() {
+        // Go `ipn/ipnlocal/peerapi.go:138-143` for the address 100.101.102.103: the last three
+        // bytes are 0x65 0x66 0x67. These five ports are what Go v1.106.0 prints for its five tries.
+        let go = [59395u16, 54874, 48237, 64336, 37223];
+        let seed = [0x65, 0x66, 0x67];
+        let mut taken = BTreeSet::new();
+        for want in go {
+            assert_eq!(pick_peerapi_port(seed, &taken), Some(want));
+            taken.insert(want);
+        }
+        // All five taken: the fallback is in range, free, and the same on every call.
+        let fallback = pick_peerapi_port(seed, &taken).expect("a free port remains");
+        assert!(fallback >= PEERAPI_PORT_MIN && !taken.contains(&fallback));
+        assert_eq!(pick_peerapi_port(seed, &taken), Some(fallback));
+    }
+
+    #[test]
+    fn the_fallback_skips_taken_ports_and_wraps_inside_the_range() {
+        let seed = [0x65, 0x66, 0x67];
+        // Take everything from the fifth try up to 65535: the walk must wrap to 32768.
+        let mut taken: BTreeSet<u16> = [59395u16, 54874, 48237].into_iter().collect();
+        taken.extend(37223..=u16::MAX);
+        assert_eq!(pick_peerapi_port(seed, &taken), Some(PEERAPI_PORT_MIN));
+        // Every port in the range taken: no port, never one below 32768.
+        taken.extend(PEERAPI_PORT_MIN..37223);
+        assert_eq!(pick_peerapi_port(seed, &taken), None);
+    }
+
+    #[test]
+    fn serve_ports_covers_tcp_web_funnel_and_foreground() {
+        let mut fg = ServeConfig::default();
+        fg.tcp.insert("40100".into(), Default::default());
+        fg.web
+            .insert("node.ts.net:40101".into(), Default::default());
+        let mut serve = ServeConfig::default();
+        serve.tcp.insert("40001".into(), Default::default());
+        serve
+            .web
+            .insert("node.ts.net:40002".into(), Default::default());
+        serve.allow_funnel.insert("node.ts.net:40003".into(), true);
+        serve.allow_funnel.insert("node.ts.net:40004".into(), false);
+        serve.foreground.insert("session-1".into(), fg);
+        let mut ports = BTreeSet::new();
+        serve_ports(&serve, &mut ports);
+        assert_eq!(
+            ports,
+            [40001, 40002, 40003, 40100, 40101].into_iter().collect(),
+            "a funnel entry switched off holds no port"
+        );
+    }
+
+    /// Whatever the host allows, a TUN config never carries a PeerAPI port: the engine has no
+    /// listener there (and newer engines refuse the combination at start).
+    #[cfg(feature = "tun")]
+    #[test]
+    fn tun_mode_never_sets_a_peerapi_port() {
+        let mut cfg = tailscale::Config {
+            transport_mode: tailscale::TransportMode::Tun(tailscale::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            ..Default::default()
+        };
+        set_peerapi_port(&mut cfg, &ServeConfig::default()).unwrap();
+        assert_eq!(cfg.peerapi_port, None);
+        cfg.transport_mode = tailscale::TransportMode::Netstack;
+        set_peerapi_port(&mut cfg, &ServeConfig::default()).unwrap();
+        assert!(cfg.peerapi_port.is_some());
+    }
+
+    /// A unique throwaway key path; `load_key_file` creates the key on first read.
+    fn peerapi_key_path() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "tailnetd-peerapi-{}-{}.key",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[tokio::test]
+    async fn netstack_enables_peerapi_on_a_port_derived_from_the_node_key() {
+        let key_path = peerapi_key_path();
+        let serve = ServeConfig::default();
+        // No `taildrop_dir`: Go runs PeerAPI whether or not a Taildrop store exists.
+        let cfg1 = build_config(&Prefs::default(), &key_path, None, &serve)
+            .await
+            .expect("build_config");
+        let port = cfg1
+            .peerapi_port
+            .expect("netstack mode must enable PeerAPI");
+        let key = cfg1.key_state.node_key.public_key().to_bytes();
+        assert_eq!(
+            Some(port),
+            pick_peerapi_port([key[29], key[30], key[31]], &BTreeSet::new()),
+            "the port is Go's first hashed try over the node key's last three bytes"
+        );
+
+        // Same profile, next start: the same port, with nothing persisted in prefs.
+        let prefs = Prefs {
+            taildrop_dir: Some("/tmp/taildrop-inbox".into()),
+            ..Default::default()
+        };
+        let cfg2 = build_config(&prefs, &key_path, None, &serve)
+            .await
+            .expect("second build_config");
+        assert_eq!(cfg2.peerapi_port, Some(port), "stable across starts");
+        assert_eq!(
+            cfg2.taildrop_dir,
+            Some(PathBuf::from("/tmp/taildrop-inbox")),
+            "taildrop_dir still maps through"
+        );
+
+        // The engine advertises what Go advertises for that listener.
+        let control = ts_control::Config {
+            peerapi_port: cfg1.peerapi_port,
+            ..Default::default()
+        };
+        let services = serde_json::to_value(control.advertised_services()).expect("serialize");
+        let services = services.as_array().expect("array");
+        assert!(
+            services
+                .iter()
+                .any(|s| s["Proto"] == "peerapi4" && s["Port"] == port),
+            "peerapi4:{port} missing from {services:?}"
+        );
+        assert!(
+            services
+                .iter()
+                .any(|s| s["Proto"] == "peerapi-dns-proxy" && s["Port"] == 1),
+            "peerapi-dns-proxy:1 missing from {services:?}"
+        );
+
+        // A serve on that port moves PeerAPI to Go's next try on the next start.
+        let mut busy = ServeConfig::default();
+        busy.tcp.insert(port.to_string(), Default::default());
+        let cfg3 = build_config(&Prefs::default(), &key_path, None, &busy)
+            .await
+            .expect("build_config with a serve on the port");
+        let taken: BTreeSet<u16> = [port].into_iter().collect();
+        assert_eq!(
+            cfg3.peerapi_port,
+            pick_peerapi_port([key[29], key[30], key[31]], &taken),
+        );
+        assert_ne!(cfg3.peerapi_port, Some(port));
+        let _ = std::fs::remove_file(&key_path);
     }
 }

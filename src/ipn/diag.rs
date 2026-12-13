@@ -353,6 +353,89 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
     }
 }
 
+/// Publish a `TXT` DNS record via control's `/machine/set-dns` RPC (Go `serveSetDNS`,
+/// `ipn/localapi/localapi.go:1098-1115`).
+pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) -> Response {
+    // Go asks about the control connection before the arguments (`ipn/ipnlocal/local.go:8131-8148`).
+    if let Some(message) = control_unavailable(&dev.device_state()) {
+        return Response::Error {
+            message: message.into(),
+        };
+    }
+    if let Err(message) = set_dns_precheck(name, value) {
+        return Response::Error { message };
+    }
+    match dev.set_dns(name, value).await {
+        Ok(()) => Response::Ok {
+            message: "DNS record set".to_string(),
+        },
+        Err(e) => Response::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
+/// Why the control runner cannot answer a request right now, or `None` when it can. While the node
+/// registers (`Connecting`, `NeedsLogin`, `NeedsMachineAuth`, `Reauthenticating`) the runner sits in
+/// its registration loop and reads no message until registration ends, so a request to it would wait
+/// for a person or an admin. `Running`, `Expired` and `NodeRemoved` are served from the map loop, and
+/// a `Failed` runner has stopped, so a request fails at once.
+///
+/// The text is Go `LocalBackend.SetDNS`'s (`ipn/ipnlocal/local.go:8136-8141`): a node that has not
+/// registered yet has no node key, and any other registering node has no usable control session.
+fn control_unavailable(state: &tailscale::DeviceState) -> Option<&'static str> {
+    use tailscale::DeviceState;
+    match state {
+        DeviceState::Running
+        | DeviceState::Expired
+        | DeviceState::NodeRemoved
+        | DeviceState::Failed(_) => None,
+        DeviceState::Connecting | DeviceState::NeedsLogin(_) => Some("no nodekey"),
+        _ => Some("not connected"),
+    }
+}
+
+/// Go `feature.ErrUnavailable` (`feature/feature.go:14`), which `LocalBackend.SetDNS` answers first,
+/// before it looks at the connection, in a build without ACME support (`ipn/ipnlocal/local.go:8121-8123`).
+pub(crate) const SET_DNS_UNAVAILABLE: Option<&str> = if cfg!(feature = "acme") {
+    None
+} else {
+    Some("feature not included in this build")
+};
+
+/// Go `LocalBackend.SetDNS`'s argument refusals, asked after the connection checks
+/// (`ipn/ipnlocal/local.go:8143-8148`).
+fn set_dns_precheck(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("missing 'name'".into());
+    }
+    if value.is_empty() {
+        return Err("missing 'value'".into());
+    }
+    Ok(())
+}
+
+/// Return the sorted list of TLS certificate domains (`DNS.CertDomains`) from the current netmap,
+/// or an empty list if no netmap has been received yet (Go `serveCertDomains`,
+/// `ipn/localapi/localapi.go:1128-1143`).
+///
+/// A registering node has no netmap yet, so it answers the empty list without asking the control
+/// runner (see [`control_unavailable`]). Otherwise the ask is bounded like `status`'s netmap read
+/// ([`super::STATUS_QUERY_TIMEOUT`]), and a slow answer is reported as "no netmap yet".
+pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
+    let mut domains = if control_unavailable(&dev.device_state()).is_some() {
+        Vec::new()
+    } else {
+        tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.cert_domains())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    domains.sort();
+    Response::CertDomains { domains }
+}
+
 /// Lowercase-hex-encode a byte slice (for carrying the raw DNS response datagram on the JSON wire).
 /// A tiny local helper so the crate takes no `hex` dependency for this one use.
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1980,6 +2063,52 @@ pub(super) async fn services(dev: &tailscale::Device) -> Response {
 
 #[cfg(test)]
 mod tests {
+    /// Go `LocalBackend.SetDNS` refuses an empty name, then an empty value, with its own text
+    /// (`ipn/ipnlocal/local.go:8143-8148`).
+    #[test]
+    fn set_dns_refuses_an_empty_name_or_value_like_go() {
+        assert_eq!(
+            super::set_dns_precheck("", "v").unwrap_err(),
+            "missing 'name'"
+        );
+        assert_eq!(
+            super::set_dns_precheck("", "").unwrap_err(),
+            "missing 'name'"
+        );
+        assert_eq!(
+            super::set_dns_precheck("_acme-challenge.a.ts.net", "").unwrap_err(),
+            "missing 'value'"
+        );
+        assert!(super::set_dns_precheck("_acme-challenge.a.ts.net", "v").is_ok());
+    }
+
+    /// `cert-domains` and `set-dns` must not ask the control runner while it is stuck in
+    /// registration: it reads no message until a person or an admin finishes it.
+    #[test]
+    fn control_requests_wait_only_for_a_runner_that_answers() {
+        use tailscale::DeviceState;
+        let url = url::Url::parse("https://login.example/a/b").unwrap();
+        assert_eq!(super::control_unavailable(&DeviceState::Running), None);
+        assert_eq!(super::control_unavailable(&DeviceState::Expired), None);
+        assert_eq!(super::control_unavailable(&DeviceState::NodeRemoved), None);
+        assert_eq!(
+            super::control_unavailable(&DeviceState::Connecting),
+            Some("no nodekey")
+        );
+        assert_eq!(
+            super::control_unavailable(&DeviceState::NeedsLogin(url)),
+            Some("no nodekey")
+        );
+        assert_eq!(
+            super::control_unavailable(&DeviceState::NeedsMachineAuth),
+            Some("not connected")
+        );
+        assert_eq!(
+            super::control_unavailable(&DeviceState::Reauthenticating),
+            Some("not connected")
+        );
+    }
+
     /// The engine refuses a send to a peer a received netmap withdrew with `NotFound`, since
     /// control may have given its old address to another node (Go answers "node not found",
     /// `feature/taildrop/localapi.go:115-117`). The message must say that, not `Internal(NotFound)`.

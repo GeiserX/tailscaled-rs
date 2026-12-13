@@ -78,6 +78,7 @@ mod captive;
 mod config;
 mod control_url;
 mod diag;
+pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;
@@ -2457,6 +2458,12 @@ impl SetOptions {
     }
 }
 
+/// The reply of a [`Backend::spawn_taildrop_wait`] task: the engine's result, or a `RecvError`
+/// when `stop_device` ended the wait first.
+pub type TaildropWaitReply = tokio::sync::oneshot::Receiver<
+    std::result::Result<Vec<tailscale::WaitingFile>, tailscale::Error>,
+>;
+
 /// The daemon backend: owns prefs, the key file, and the live engine handle.
 pub struct Backend {
     prefs: Prefs,
@@ -2588,6 +2595,13 @@ pub struct Backend {
     /// [`stop_device`](Backend::stop_device) so nothing deletes or reuses the key file while a save
     /// may still land.
     key_writer: KeyWriter,
+    /// Parked Taildrop long-polls (`file_list` with `wait_sec > 0`, Go `AwaitWaitingFiles`,
+    /// `feature/taildrop/ext.go:293-328`). Each holds an [`Arc`](std::sync::Arc) clone of the
+    /// device for as long as no file arrives (up to an hour per request), so unlike a bounded
+    /// off-lock call it must not outlive the device: [`stop_device`](Backend::stop_device) aborts
+    /// and awaits every one before it reclaims the device `Arc`. Spawned only by
+    /// [`spawn_taildrop_wait`](Backend::spawn_taildrop_wait).
+    taildrop_waits: tokio::task::JoinSet<()>,
     /// Whether **this process** has attempted a boot-time auto-start (set by
     /// [`mark_boot_attempted_up`](Backend::mark_boot_attempted_up)). Process-local and deliberately
     /// NOT persisted: it lets the SIGHUP reload path distinguish "retry a bring-up we already
@@ -2967,6 +2981,7 @@ impl Backend {
             suggested_exit_node_tx,
             suggestion_task: None,
             key_writer: KeyWriter::Idle,
+            taildrop_waits: tokio::task::JoinSet::new(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
             // invariant). `has_persisted_node_key` reads only `key_path`, which is already set above.
@@ -5238,7 +5253,9 @@ impl Backend {
     /// [`config::build_config`] for the full control-server-precedence / leak-safety / preflight
     /// rationale.
     async fn build_config(&self) -> Result<tailscale::Config> {
-        config::build_config(&self.prefs, &self.key_path, self.listen_port).await
+        // The serve config feeds the PeerAPI port choice, which keeps clear of served ports.
+        let serve = self.serve_config().await;
+        config::build_config(&self.prefs, &self.key_path, self.listen_port, &serve).await
     }
 
     /// The current profile's display NAME — what `tnet switch --list` shows, and Go's
@@ -5500,6 +5517,23 @@ impl Backend {
         self.device.clone()
     }
 
+    /// Start a Taildrop long-poll on the live device (Go `AwaitWaitingFiles`,
+    /// `feature/taildrop/ext.go:293-328`) as a task owned by this backend, so that
+    /// [`stop_device`](Backend::stop_device) can end it before reclaiming the device. Returns
+    /// `None` when no device is up. The receiver yields the engine's result, or a `RecvError` when
+    /// the device was stopped first; the [`AbortHandle`](tokio::task::AbortHandle) lets the caller
+    /// end the wait early (deadline, client gone).
+    pub fn spawn_taildrop_wait(&mut self) -> Option<(TaildropWaitReply, tokio::task::AbortHandle)> {
+        let dev = self.device.clone()?;
+        // Reap finished waits so the set does not grow with every request.
+        while self.taildrop_waits.try_join_next().is_some() {}
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let abort = self.taildrop_waits.spawn(async move {
+            let _ = tx.send(dev.taildrop_await_waiting_files().await);
+        });
+        Some((rx, abort))
+    }
+
     /// Produce a [`StatusReport`] reflecting the live engine + netmap.
     ///
     /// State comes from the engine's **cheap, non-blocking** [`device_state`](tailscale::Device::device_state)
@@ -5519,6 +5553,12 @@ impl Backend {
     /// head-of-line block `up`/`down`). On timeout we report `Running` with no addresses yet (the
     /// next poll fills them) — the same shape as the error arm.
     pub async fn status(&self) -> StatusReport {
+        self.status_with_peers(true).await
+    }
+
+    /// Build a [`StatusReport`] with or without the peer list (Go `Status` vs `StatusWithoutPeers`,
+    /// `ipn/ipnlocal/local.go:1540-1544`, `ipn/localapi/localapi.go:852-856`).
+    pub async fn status_with_peers(&self, include_peers: bool) -> StatusReport {
         // Cheap, non-blocking watch borrow → authoritative connection state + any interactive-login
         // URL. `DeviceState::Running` already means "registered, netmap live", so it maps straight to
         // `Running`; the address fill-in below is best-effort on top of that.
@@ -5583,11 +5623,14 @@ impl Backend {
                                 .unwrap_or_else(|| id.0.clone())
                         });
                         let magic_dns_suffix = s.magic_dns_suffix.clone();
-                        let peers = s
-                            .peers
-                            .into_iter()
-                            .map(peer_report_from_status_node)
-                            .collect();
+                        let peers = if include_peers {
+                            s.peers
+                                .into_iter()
+                                .map(peer_report_from_status_node)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         NetmapProjection {
                             self_ipv4,
                             self_name,
@@ -6222,15 +6265,41 @@ impl Backend {
         ssh: Option<bool>,
         auto_update: Option<bool>,
     ) -> Result<()> {
-        // Only pay for the netmap snapshot when the request actually NAMES a selector — that is the
-        // only input rule (1b) reads, and `status` on a Running node is an engine round-trip taken
-        // under the backend lock.
-        let facts = match exit_node.as_ref() {
-            Some(Some(_)) => self.exit_node_facts().await,
-            _ => ExitNodeFacts::default(),
+        self.check_prefs_with_base(
+            None,
+            exit_node,
+            advertise_exit_node,
+            advertise_routes,
+            ssh,
+            auto_update,
+        )
+        .await
+    }
+
+    /// Validate a prospective prefs posture, either against an explicit full [`Prefs`] (`Some`, Go
+    /// `serveCheckPrefs`, `ipn/localapi/localapi.go:1060-1081`) or composed as a patch over the
+    /// daemon's current persisted prefs (`None`).
+    pub async fn check_prefs_with_base(
+        &self,
+        full_prefs: Option<&Prefs>,
+        exit_node: Option<Option<String>>,
+        advertise_exit_node: Option<bool>,
+        advertise_routes: Option<Vec<String>>,
+        ssh: Option<bool>,
+        auto_update: Option<bool>,
+    ) -> Result<()> {
+        // Only pay for the netmap snapshot when the request actually NAMES a selector in
+        // `exit_node`. A full `Prefs` carries an already-chosen exit node, which Go's
+        // `checkExitNodePrefsLocked` never resolves against the netmap (`local.go:5417-5434`).
+        let needs_exit_facts = matches!(exit_node.as_ref(), Some(Some(_)));
+        let facts = if needs_exit_facts {
+            self.exit_node_facts().await
+        } else {
+            ExitNodeFacts::default()
         };
         let auto_update_refusal = selfupdate::auto_update_refusal();
-        self.check_prefs_gated(
+        self.check_prefs_with_base_gated(
+            full_prefs,
             exit_node,
             advertise_exit_node,
             advertise_routes,
@@ -6306,6 +6375,7 @@ impl Backend {
 
     /// [`check_prefs`](Self::check_prefs) with the host-derived inputs passed IN rather than read
     /// from the process environment or the engine — see [`CheckPrefsEnv`] for why they are injected.
+    #[cfg(test)]
     fn check_prefs_gated(
         &self,
         exit_node: Option<Option<String>>,
@@ -6315,22 +6385,48 @@ impl Backend {
         auto_update: Option<bool>,
         env: CheckPrefsEnv<'_>,
     ) -> Result<()> {
-        // Compose the prospective posture: the named override wins, else the current pref.
+        self.check_prefs_with_base_gated(
+            None,
+            exit_node,
+            advertise_exit_node,
+            advertise_routes,
+            ssh,
+            auto_update,
+            env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_prefs_with_base_gated(
+        &self,
+        full_prefs: Option<&Prefs>,
+        exit_node: Option<Option<String>>,
+        advertise_exit_node: Option<bool>,
+        advertise_routes: Option<Vec<String>>,
+        ssh: Option<bool>,
+        auto_update: Option<bool>,
+        env: CheckPrefsEnv<'_>,
+    ) -> Result<()> {
+        let base = full_prefs.unwrap_or(&self.prefs);
+        // Compose the prospective posture: the named override wins, else the base pref (either the
+        // caller-supplied full `Prefs` or the daemon's current persisted prefs).
         let prospective_exit_node = match &exit_node {
             Some(v) => v.clone(),
-            None => self.prefs.exit_node.clone(),
+            None => base.exit_node.clone(),
         };
-        let prospective_advertise_exit =
-            advertise_exit_node.unwrap_or(self.prefs.advertise_exit_node);
+        let prospective_advertise_exit = advertise_exit_node.unwrap_or(base.advertise_exit_node);
         let prospective_routes = advertise_routes
             .clone()
-            .unwrap_or_else(|| self.prefs.advertise_routes.clone());
-        // `check_prefs` is always asked about a PATCH (it has no `--reset`), so the prospective
-        // posture is composed against the live prefs.
-        let prospective_ssh = prospective_ssh(ssh, &self.prefs, false);
-        let prospective_auto_update = self.prospective_auto_update(auto_update);
+            .unwrap_or_else(|| base.advertise_routes.clone());
+        let prospective_ssh = prospective_ssh(ssh, base, false);
+        let prospective_auto_update = auto_update.or(base.auto_update_apply);
 
         let mut errors: Vec<String> = Vec::new();
+
+        // (0) Go's test sentinel hostname check (`ipn/ipnlocal/local.go:5329-5332`).
+        if base.hostname.as_deref() == Some("badhostname.tailscale.") {
+            errors.push("bad hostname [test]".into());
+        }
 
         // (1) exit-node selector must be concrete (reuse the bring-up validator's rule), and
         // (1b) a selector the request NAMES must additionally RESOLVE against the netmap, exactly as
@@ -6340,10 +6436,17 @@ impl Backend {
         // about some unrelated pref, and `check_prefs` is a question about the change being
         // proposed. (1b) runs only when (1) passed, so an `auto:` value reports once, as itself,
         // rather than also as an unresolvable name.
+        // Only a selector the request NAMES is resolved. A full `Prefs` (Go `serveCheckPrefs`) is
+        // checked the way Go checks it: the exit node only for the advertise conflict, never
+        // against the netmap (`ipn/ipnlocal/local.go:5417-5434`).
+        let named_exit_node = match exit_node.as_ref() {
+            Some(Some(sel)) => Some(sel.as_str()),
+            _ => None,
+        };
         match validate_exit_node_selector(prospective_exit_node.as_deref()) {
             Err(e) => errors.push(e.to_string()),
             Ok(()) => {
-                if let Some(Some(sel)) = exit_node.as_ref()
+                if let Some(sel) = named_exit_node
                     && let Err(e) = resolve_exit_node_arg(sel, env.exit_node_facts)
                 {
                     errors.push(e.to_string());
@@ -6423,6 +6526,23 @@ impl Backend {
     /// live datapath endpoint state) — strictly lighter than `rebind` (no socket churn).
     pub async fn re_stun(dev: &tailscale::Device) -> crate::localapi::Response {
         diag::re_stun(dev).await
+    }
+
+    /// Publish a `TXT` DNS record via control's `/machine/set-dns` RPC (Go `serveSetDNS`,
+    /// `ipn/localapi/localapi.go:1098-1115`). Thin `pub` shim over [`diag::set_dns`].
+    pub async fn set_dns(
+        dev: &tailscale::Device,
+        name: &str,
+        value: &str,
+    ) -> crate::localapi::Response {
+        diag::set_dns(dev, name, value).await
+    }
+
+    /// Return the sorted list of TLS certificate domains from the current netmap (Go
+    /// `serveCertDomains`, `ipn/localapi/localapi.go:1128-1143`). Thin `pub` shim over
+    /// [`diag::cert_domains`].
+    pub async fn cert_domains(dev: &tailscale::Device) -> crate::localapi::Response {
+        diag::cert_domains(dev).await
     }
 
     /// Provision a TLS cert+key for `domain` via the tailnet ACME flow (the `tnet cert` path). Thin
@@ -6905,6 +7025,9 @@ impl Backend {
         // Step 1c: likewise stop every `serve` accept-loop task — they also hold device `Arc` clones,
         // so they must be gone before `into_inner` can reclaim the sole `Device`.
         self.stop_serve_tasks().await;
+        // Step 1d: and every parked Taildrop long-poll, which holds a device `Arc` clone while it
+        // waits for a file. Their clients get an empty list and re-query.
+        self.taildrop_waits.shutdown().await;
         // Step 2: reclaim and gracefully shut down the engine. After the abort+await above, the
         // backend holds the only `Arc`, so `into_inner` yields the owned `Device` for `shutdown`.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
@@ -7446,6 +7569,29 @@ mod tests {
     // with NO side effect (checking must never create a key file). These tests roll their own temp
     // dir via `process::id()` + the test name (the prefs-module idiom) so no `tempfile` dep is added.
 
+    #[tokio::test]
+    async fn stop_device_ends_parked_taildrop_waits_before_reclaiming_the_device() {
+        // A parked `file_list` wait holds a device `Arc` clone (see `spawn_taildrop_wait`). If it
+        // survived `stop_device`, `Arc::into_inner` would find the clone and skip the graceful
+        // engine shutdown. The sentinel stands in for that clone.
+        let dir =
+            std::env::temp_dir().join(format!("tsd-taildrop-wait-stop-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        let held = std::sync::Arc::new(());
+        let clone = std::sync::Arc::clone(&held);
+        be.taildrop_waits.spawn(async move {
+            let _clone = clone;
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(std::sync::Arc::strong_count(&held), 2);
+        be.stop_device().await;
+        assert_eq!(
+            std::sync::Arc::strong_count(&held),
+            1,
+            "stop_device must end every parked taildrop wait"
+        );
+    }
+
     /// A throwaway `Backend` pointed at `dir`, used only to exercise `has_persisted_node_key`. We
     /// construct it directly rather than via `Backend::load` so the test is independent of prefs I/O.
     fn backend_for(dir: &std::path::Path) -> Backend {
@@ -7473,6 +7619,7 @@ mod tests {
             suggested_exit_node_tx: tokio::sync::watch::channel(String::new()).0,
             suggestion_task: None,
             key_writer: KeyWriter::Idle,
+            taildrop_waits: tokio::task::JoinSet::new(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
             has_node_key: false,
