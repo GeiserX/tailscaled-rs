@@ -316,20 +316,19 @@ const KEY_SAVE_FINAL_RETRIES: usize = 3;
 
 /// Outcome of a finished [`spawn_key_writer`] task.
 ///
-/// Separates persistence failure from abnormal task failure: a writer that ended with
-/// [`SaveFailed`](KeyWriterOutcome::SaveFailed) has stopped cleanly (no late rename can land),
-/// whereas [`EarlierPanicked`](KeyWriterOutcome::EarlierPanicked) means an earlier writer panicked
-/// and callers that delete the key file must stay fail-closed.
+/// Both variants mean the writer task has stopped cleanly (no late rename can land). A task panic
+/// surfaces directly as a `JoinError` to whoever joins that task; it is logged and never
+/// propagated to later writers or profiles, matching Go v1.106.0 where state writes run under a
+/// single lock (`ipn/ipnlocal/local.go:2083-2089`, `ipn/ipnlocal/profiles.go:563-572`) and a
+/// writer panic crashes the process so later saves after restart are not blocked by an earlier
+/// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyWriterOutcome {
-    /// Every accepted key was written (or no new key arrived) and any earlier chained writer
-    /// finished cleanly.
+    /// Every accepted key was written (or no new key arrived).
     Clean,
     /// The writer stopped (no further write can land), but the latest accepted key could not be
     /// persisted before the feed closed.
     SaveFailed,
-    /// An earlier writer panicked; callers must stay fail-closed.
-    EarlierPanicked,
 }
 
 /// Result of joining the node-key writer during teardown.
@@ -345,21 +344,20 @@ enum KeyWriterStop {
     SaveFailed,
 }
 
-/// The writer slot for the live device's node key. [`Idle`](KeyWriter::Idle) when no device was
-/// installed, [`Running`](KeyWriter::Running) from [`finish_up`](Backend::finish_up) until
-/// [`stop_device`](Backend::stop_device) has seen the writer end, [`Failed`](KeyWriter::Failed)
-/// when a writer panicked: the key file can no longer be trusted to be quiescent, so every later
-/// teardown reports it instead of clearing it.
+/// The writer slot for the live device's node key. [`Idle`](KeyWriter::Idle) when no writer is
+/// running, [`Running`](KeyWriter::Running) from [`finish_up`](Backend::finish_up) until
+/// [`stop_device_checked`](Backend::stop_device_checked) has seen the writer end. A panicked
+/// writer has already exited, so joining it reports the panic once and returns the slot to
+/// [`Idle`](KeyWriter::Idle) instead of poisoning later operations.
 enum KeyWriter {
     Idle,
     Running {
         task: tokio::task::JoinHandle<KeyWriterOutcome>,
         /// Key file paths this writer (or an earlier writer it waits for) may still write. The
-        /// writer drops the earlier paths once the earlier writer has ended cleanly, and the
-        /// channel closes when the writer itself ends.
+        /// writer drops the earlier paths once the earlier writer has ended, and the channel
+        /// closes when the writer itself ends.
         paths: tokio::sync::watch::Receiver<Vec<PathBuf>>,
     },
-    Failed,
 }
 
 /// Retries the save of an accepted node key that a writer gave up on. Resolves `true` once it lands.
@@ -417,23 +415,16 @@ where
 {
     tokio::spawn(async move {
         // A writer the previous device left behind (a save that outlived its teardown's deadline)
-        // finishes first, so its late save never lands after this device's. Its panic is this
-        // writer's: the slot only ever holds one handle, so whoever joins it also answers for the
-        // earlier writer. Reported when this writer ends, not now, so this device's keys are still
-        // saved.
-        let earlier_panicked = match earlier {
-            KeyWriter::Idle => false,
-            KeyWriter::Running { task, .. } => match task.await {
-                Ok(KeyWriterOutcome::Clean | KeyWriterOutcome::SaveFailed) => false,
-                Ok(KeyWriterOutcome::EarlierPanicked) | Err(_) => true,
-            },
-            KeyWriter::Failed => true,
-        };
-        // The earlier writer can no longer write. After a panic its paths stay listed, so a
-        // removal waiting on them joins this writer and stays fail-closed.
-        if !earlier_panicked {
-            paths.send_modify(|ps| ps.retain(|p| p == &path));
+        // finishes first, so its late save never lands after this device's. If the earlier writer
+        // panicked it has already exited (no further write can land from it), so log the panic and
+        // proceed with this writer's own saves and outcome instead of poisoning later profiles.
+        if let KeyWriter::Running { task, .. } = earlier
+            && let Err(e) = task.await
+        {
+            tracing::error!(panic = e.is_panic(), "an earlier node-key writer failed");
         }
+        // The earlier writer has ended (cleanly or via panic) and can no longer write.
+        paths.send_modify(|ps| ps.retain(|p| p == &path));
 
         let mut pending: Option<tailscale::keys::PersistState> = None;
         let mut backoff = KEY_SAVE_RETRY_INITIAL;
@@ -532,19 +523,11 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(path.clone(), retry);
-                return if earlier_panicked {
-                    KeyWriterOutcome::EarlierPanicked
-                } else {
-                    KeyWriterOutcome::SaveFailed
-                };
+                return KeyWriterOutcome::SaveFailed;
             }
         }
 
-        if earlier_panicked {
-            KeyWriterOutcome::EarlierPanicked
-        } else {
-            KeyWriterOutcome::Clean
-        }
+        KeyWriterOutcome::Clean
     })
 }
 
@@ -5084,10 +5067,10 @@ impl Backend {
                     "up --force-reauth: bring-up aborted before anything was persisted; retry",
                 );
             }
-            // A writer that panicked (`Failed`) has ended, so nothing can still land on this path:
-            // `up` goes on as for a save that failed. Only a writer still running blocks it.
+            // Only a writer still running for this path blocks plain `up`; a writer that panicked
+            // has already exited and returned the slot to `Idle`.
             let pending_for_self = match &self.key_writer {
-                KeyWriter::Idle | KeyWriter::Failed => false,
+                KeyWriter::Idle => false,
                 KeyWriter::Running { paths, .. } => {
                     paths.borrow().iter().any(|p| p == &self.key_path)
                 }
@@ -5404,7 +5387,7 @@ impl Backend {
         let earlier = std::mem::replace(&mut self.key_writer, KeyWriter::Idle);
         let mut paths = match &earlier {
             KeyWriter::Running { paths, .. } => paths.borrow().clone(),
-            KeyWriter::Idle | KeyWriter::Failed => Vec::new(),
+            KeyWriter::Idle => Vec::new(),
         };
         if !paths.iter().any(|p| p == &self.key_path) {
             paths.push(self.key_path.clone());
@@ -7455,9 +7438,6 @@ impl Backend {
     async fn join_key_writer(&mut self, deadline: tokio::time::Instant) -> Result<KeyWriterStop> {
         match &mut self.key_writer {
             KeyWriter::Idle => Ok(KeyWriterStop::Clean),
-            KeyWriter::Failed => Err(anyhow!(
-                "the node-key writer failed; restart the daemon before changing this profile's key"
-            )),
             KeyWriter::Running { task, .. } => {
                 match tokio::time::timeout_at(deadline, task).await {
                     Ok(Ok(KeyWriterOutcome::Clean)) => {
@@ -7471,19 +7451,14 @@ impl Backend {
                         self.key_writer = KeyWriter::Idle;
                         Ok(KeyWriterStop::SaveFailed)
                     }
-                    Ok(Ok(KeyWriterOutcome::EarlierPanicked)) => {
-                        tracing::error!(panic = true, "an earlier node-key writer failed");
-                        self.key_writer = KeyWriter::Failed;
-                        Err(anyhow!(
-                            "the node-key writer failed; restart the daemon before changing this profile's key"
-                        ))
-                    }
                     Ok(Err(e)) => {
                         // The category only: a panic payload is the writer's own text.
+                        // The panicked task has already exited, so reset to Idle after reporting
+                        // its failure once instead of poisoning later operations or profiles.
                         tracing::error!(panic = e.is_panic(), "the node-key writer failed");
-                        self.key_writer = KeyWriter::Failed;
+                        self.key_writer = KeyWriter::Idle;
                         Err(anyhow!(
-                            "the node-key writer failed; restart the daemon before changing this profile's key"
+                            "the node-key writer failed; retry before changing this profile's key"
                         ))
                     }
                     // Still saving: keep it in its slot so a retry joins it.
@@ -7503,8 +7478,6 @@ impl Backend {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
         let mut paths = match &self.key_writer {
             KeyWriter::Idle => return Ok(KeyWriterStop::Clean),
-            // A writer that panicked has ended: nothing can recreate the file.
-            KeyWriter::Failed => return Ok(KeyWriterStop::Clean),
             KeyWriter::Running { paths, .. } => paths.clone(),
         };
         let gone = tokio::time::timeout_at(deadline, async {
@@ -7516,8 +7489,7 @@ impl Backend {
         .await;
         match gone {
             Ok(true) => Ok(KeyWriterStop::Clean),
-            // The writer ended with `path` still listed (its own path, or an earlier writer that
-            // panicked): join it for the outcome.
+            // The writer ended with `path` still listed (its own path): join it for the outcome.
             Ok(false) => self.join_key_writer(deadline).await,
             Err(_) => Err(anyhow!("a node-key save is still running; retry shortly")),
         }
@@ -16083,31 +16055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replacement_writer_inherits_an_earlier_failure() {
-        let dir =
-            std::env::temp_dir().join(format!("tailnetd-keywriter-inherit-{}", std::process::id()));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let mut be = backend_for(&dir);
-        tokio::fs::write(&be.key_path, b"{\"key_state\":{}}")
-            .await
-            .unwrap();
-        let k = throwaway_key(&dir, "k.json").await;
-        let (tx, rx) = tokio::sync::watch::channel(k);
-        be.key_writer = KeyWriter::Failed;
-        be.start_key_writer(rx, recording_save(Calls::default(), None, false));
-        drop(tx);
-        let err = be
-            .logout(alwayson::Actor::Operator { reason: None })
-            .await
-            .expect_err("an earlier failure must not be cleared by a new device");
-        assert!(format!("{err:#}").contains("writer failed"), "{err:#}");
-        assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn a_replacement_writer_inherits_a_panic_of_the_writer_it_replaced() {
+    async fn a_replacement_writer_is_not_poisoned_by_a_panic_of_the_writer_it_replaced() {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-keywriter-chain-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -16121,20 +16069,19 @@ mod tests {
         be.start_key_writer(rx1, |_, _| -> SaveFuture { panic!("save blew up") });
         tx1.send(k.clone()).unwrap();
         drop(tx1);
-        let (tx2, rx2) = tokio::sync::watch::channel(k);
-        be.start_key_writer(rx2, recording_save(Calls::default(), None, false));
+        let calls = Calls::default();
+        let (tx2, rx2) = tokio::sync::watch::channel(k.clone());
+        be.start_key_writer(rx2, recording_save(calls.clone(), None, false));
+        tx2.send(k.clone()).unwrap();
         drop(tx2);
-        let err = be
-            .logout(alwayson::Actor::Operator { reason: None })
-            .await
-            .expect_err("the earlier panic must not be cleared by the replacement");
-        assert!(format!("{err:#}").contains("writer failed"), "{err:#}");
-        assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
+        assert_ok(be.logout(alwayson::Actor::Operator { reason: None }).await);
+        assert_eq!(*calls.lock().unwrap(), [json_of(&k)]);
+        assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn a_panicked_key_writer_fails_closed_instead_of_clearing() {
+    async fn a_panicked_key_writer_reports_failure_once_then_clears() {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-keywriter-panic-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -16148,14 +16095,16 @@ mod tests {
         be.start_key_writer(rx, |_, _| -> SaveFuture { panic!("save blew up") });
         tx.send(k).unwrap();
         drop(tx);
-        for _ in 0..2 {
-            let err = be
-                .logout(alwayson::Actor::Operator { reason: None })
-                .await
-                .expect_err("a failed writer must block the key delete");
-            assert!(format!("{err:#}").contains("writer failed"), "{err:#}");
-            assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
-        }
+        let err = be
+            .logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect_err("the panicking writer itself must report its failure");
+        assert!(format!("{err:#}").contains("writer failed"), "{err:#}");
+        assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
+        assert!(matches!(be.key_writer, KeyWriter::Idle));
+        // The panicked task has already exited, so a retry is not poisoned.
+        assert_ok(be.logout(alwayson::Actor::Operator { reason: None }).await);
+        assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16288,13 +16237,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An earlier failure is reported, but only after this device's keys were saved: a writer that
-    /// failed once must not stop every later device from persisting its re-auth.
+    /// A replacement writer chained behind a panicking writer still saves its own keys and reports
+    /// its own outcome instead of propagating the earlier panic.
     #[tokio::test]
-    async fn key_writer_after_a_failed_one_still_saves_then_reports_the_failure() {
-        let dir = writer_dir("after-failed").await;
+    async fn key_writer_after_a_panicked_one_still_saves_and_reports_its_own_outcome() {
+        let dir = writer_dir("after-panicked").await;
         let k1 = throwaway_key(&dir, "k1.json").await;
         let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx1, rx1) = tokio::sync::watch::channel(k1.clone());
+        let earlier_path = dir.join("earlier.json");
+        let (earlier_paths_tx, earlier_paths) =
+            tokio::sync::watch::channel(vec![earlier_path.clone()]);
+        let earlier_task = spawn_tracked_key_writer(
+            rx1,
+            earlier_path,
+            |_, _| -> SaveFuture { panic!("save blew up") },
+            KeyWriter::Idle,
+            earlier_paths_tx,
+            UnsavedKeys::default(),
+        );
+        tx1.send(k2.clone()).unwrap();
+        drop(tx1);
+        let earlier = KeyWriter::Running {
+            task: earlier_task,
+            paths: earlier_paths,
+        };
         let calls = Calls::default();
         let (tx, rx) = tokio::sync::watch::channel(k1);
         tx.send(k2.clone()).unwrap();
@@ -16303,13 +16270,13 @@ mod tests {
             rx,
             dir.join("k.json"),
             recording_save(calls.clone(), None, false),
-            KeyWriter::Failed,
+            earlier,
         )
         .await;
         assert_eq!(
             joined.unwrap(),
-            KeyWriterOutcome::EarlierPanicked,
-            "the earlier failure is reported"
+            KeyWriterOutcome::Clean,
+            "the replacement writer reports its own clean outcome"
         );
         assert_eq!(*calls.lock().unwrap(), [json_of(&k2)]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -16529,28 +16496,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_panicked_key_writer_blocks_key_deletes_but_not_plain_up_or_switch_remove() {
-        // A writer that panicked has ended, so no late rename can land. Logout keeps refusing (it
-        // cannot trust the key file to match the engine's key), but a plain `up` and removing
-        // another profile have nothing to wait for and must not need a daemon restart.
+    async fn a_panicked_key_writer_joined_at_switch_does_not_block_plain_up_remove_or_logout() {
+        // A writer that panicked has ended, so no late rename can land. Once its failure has been
+        // joined during profile switch, plain `up`, removing the old profile, and logging out the
+        // new profile all succeed without a daemon restart.
         let dir = writer_dir("panicked-up-remove").await;
         let mut be = backend_for(&dir);
         be.prefs.save(&be.prefs_path).await.unwrap();
         be.create_profile("work").await.unwrap();
         let work_key_path = be.key_path.clone();
+        let k1 = tailscale::config::load_key_file(&work_key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        be.start_key_writer(rx, |_, _| -> SaveFuture { panic!("save blew up") });
+        tx.send(k2).unwrap();
+        drop(tx);
         assert_ok(drive(Box::pin(be.switch_profile("default"))).await);
-        be.key_writer = KeyWriter::Failed;
+        assert!(matches!(be.key_writer, KeyWriter::Idle));
 
         assert_ok(drive(Box::pin(be.begin_up(UpOptions::default(), None))).await);
         assert_ok(drive(Box::pin(be.delete_profile("work"))).await);
         assert!(!tokio::fs::try_exists(&work_key_path).await.unwrap());
-        assert!(
+        assert_ok(
             drive(Box::pin(
-                be.logout(alwayson::Actor::Operator { reason: None })
+                be.logout(alwayson::Actor::Operator { reason: None }),
             ))
-            .await
-            .is_err(),
-            "logout stays fail-closed after a panicked writer"
+            .await,
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16653,6 +16626,92 @@ mod tests {
         assert_ok(be.logout(alwayson::Actor::Operator { reason: None }).await);
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
         assert!(be.unsaved_keys.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicked_earlier_save_does_not_poison_another_profiles_logout_or_force_reauth() {
+        // Case 1: `work`'s writer outlives a switch and then panics while `default`'s writer is
+        // chained behind it. `default`'s writer must still save its own key and report its own
+        // outcome, so `default`'s logout and removing `work` both succeed without a restart.
+        let dir = writer_dir("panic-chain-other-profile-logout").await;
+        let mut be = backend_for(&dir);
+        be.prefs.save(&be.prefs_path).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        let work_key_path = be.key_path.clone();
+        let k1 = tailscale::config::load_key_file(&work_key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered_cb = entered.clone();
+        let release_cb = release.clone();
+        let (tx1, rx1) = tokio::sync::watch::channel(k1);
+        be.start_key_writer(rx1, move |_, _| -> SaveFuture {
+            let entered = entered_cb.clone();
+            let release = release_cb.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                panic!("save blew up");
+            })
+        });
+        tx1.send(k2).unwrap();
+        entered.notified().await;
+        drop(tx1);
+
+        let mut sw = Box::pin(be.switch_profile("default"));
+        stays_pending(&mut sw).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        assert_ok(drive(sw).await);
+        assert_eq!(be.current_profile, "default");
+
+        let kd = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let k3 = throwaway_key(&dir, "k3.json").await;
+        let calls = Calls::default();
+        let (tx2, rx2) = tokio::sync::watch::channel(kd);
+        be.start_key_writer(rx2, recording_save(calls.clone(), None, false));
+        tx2.send(k3.clone()).unwrap();
+        drop(tx2);
+
+        release.notify_one();
+        assert_ok(
+            drive(Box::pin(
+                be.logout(alwayson::Actor::Operator { reason: None }),
+            ))
+            .await,
+        );
+        assert_eq!(*calls.lock().unwrap(), [json_of(&k3)]);
+        assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
+        assert_ok(drive(Box::pin(be.delete_profile("work"))).await);
+        assert!(!tokio::fs::try_exists(&work_key_path).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Case 2: `work`'s writer panics and is joined during `switch_profile("default")`.
+        // `default`'s `up --force-reauth` must succeed without a daemon restart.
+        let dir = writer_dir("panic-switch-other-profile-reauth").await;
+        let mut be = backend_for(&dir);
+        be.prefs.save(&be.prefs_path).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        let k1 = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        be.start_key_writer(rx, |_, _| -> SaveFuture { panic!("save blew up") });
+        tx.send(k2).unwrap();
+        drop(tx);
+
+        assert_ok(drive(Box::pin(be.switch_profile("default"))).await);
+        assert_eq!(be.current_profile, "default");
+        let opts = UpOptions {
+            force_reauth: true,
+            ..UpOptions::default()
+        };
+        assert_ok(drive(Box::pin(be.begin_up(opts, None))).await);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
