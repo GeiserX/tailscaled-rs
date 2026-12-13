@@ -165,6 +165,14 @@ pub(super) fn unused_profile_id<E>(
     Ok(None)
 }
 
+/// Whether ids `a` and `b` name the same files under [`profile_paths`]. A named profile's id is a
+/// directory, and a case-insensitive file system gives `Work` and `work` the same one, so named ids
+/// compare ignoring ASCII case. The reserved [`DEFAULT_PROFILE_ID`] lives at the top level instead,
+/// so it matches only itself: a legacy named profile `DEFAULT` has its own `profiles/DEFAULT/`.
+pub(super) fn same_profile(a: &str, b: &str) -> bool {
+    a == b || (a != DEFAULT_PROFILE_ID && b != DEFAULT_PROFILE_ID && a.eq_ignore_ascii_case(b))
+}
+
 /// The `(prefs.json, node.key.json)` paths for profile `id` under `state_dir`. The default profile
 /// maps to the legacy top-level paths (so existing installs are untouched); every other profile maps
 /// under `profiles/<id>/`. `id` MUST already be validated by [`is_valid_profile_id`] — this joins it

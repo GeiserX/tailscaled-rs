@@ -3619,7 +3619,7 @@ impl Backend {
     /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile), which is listed once it has
     /// logged in rather than now.
     async fn activate_profile(&mut self, target: &str, register: bool) -> Result<SwitchOutcome> {
-        if target.eq_ignore_ascii_case(&self.current_profile) {
+        if profile::same_profile(target, &self.current_profile) {
             // Already on it: nothing is torn down and nothing is written. Say so — reporting this as
             // a switch would claim a teardown that never happened (Go: `Already on account %q`).
             return Ok(SwitchOutcome::AlreadyCurrent {
@@ -3731,9 +3731,9 @@ impl Backend {
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
         let target: &str = &resolved;
-        if target.eq_ignore_ascii_case(&self.current_profile) {
-            // Go's `if profID == cp.ID`: nothing is removed and the command succeeds.
-            // Compare ignoring ASCII case so a legacy entry differing only in case from the active
+        if profile::same_profile(target, &self.current_profile) {
+            // Go's `if profID == cp.ID`: nothing is removed and the command succeeds. Named ids
+            // compare ignoring ASCII case, so a legacy entry differing only in case from the active
             // profile can never delete the running profile's directory on a case-insensitive volume.
             return Ok(DeleteOutcome::AlreadyCurrent {
                 id: self.current_profile.clone(),
@@ -10695,6 +10695,49 @@ mod tests {
             SwitchOutcome::Switched { ref id, .. } if id == "Work"
         ));
         assert_eq!(be.prefs.hostname.as_deref(), Some("work-host"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_named_default_profile_is_not_the_reserved_default() {
+        // A named profile `DEFAULT` lives under `profiles/DEFAULT/`, not at the top-level paths of
+        // the reserved `default`, so the case-insensitive checks must not merge the two.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-prof-legacy-default-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut meta = profile::ProfilesFile::default();
+        meta.profiles
+            .insert("DEFAULT".into(), profile::ProfileMeta::default());
+        profile::save_profiles_file(&dir, &meta).await.unwrap();
+        profile::save_current_profile(&dir, "DEFAULT")
+            .await
+            .unwrap();
+        let (legacy_prefs, _) = profile::profile_paths(&dir, "DEFAULT");
+        tokio::fs::create_dir_all(legacy_prefs.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&legacy_prefs, br#"{"hostname":"legacy-host"}"#)
+            .await
+            .unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert_eq!(be.current_profile, "DEFAULT");
+        assert!(matches!(
+            be.switch_profile(profile::DEFAULT_PROFILE_ID).await.unwrap(),
+            SwitchOutcome::Switched { ref id, .. } if id == profile::DEFAULT_PROFILE_ID
+        ));
+        assert_eq!(be.current_profile, profile::DEFAULT_PROFILE_ID);
+
+        assert!(matches!(
+            be.delete_profile("DEFAULT").await.unwrap(),
+            DeleteOutcome::Removed { ref id } if id == "DEFAULT"
+        ));
+        assert!(!tokio::fs::try_exists(&legacy_prefs).await.unwrap());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
