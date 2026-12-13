@@ -358,6 +358,10 @@ enum KeyWriter {
         /// writer drops the earlier paths once the earlier writer has ended cleanly, and the
         /// channel closes when the writer itself ends.
         paths: tokio::sync::watch::Receiver<Vec<PathBuf>>,
+        /// Set when teardown could not reclaim the `Arc<Device>` (another request still holds it),
+        /// so the engine's key feed stays open until that request ends. Kept on the running writer
+        /// so retries keep reporting the open feed instead of claiming a save is running.
+        held_open: bool,
     },
     Failed,
 }
@@ -436,6 +440,7 @@ where
             KeyWriter::Running {
                 mut task,
                 paths: mut earlier_paths,
+                ..
             } => {
                 // While waiting, follow the earlier writer's list: when it drops a path whose writer
                 // has ended, this writer drops it too. Otherwise, in a chain of three or more, a
@@ -5136,10 +5141,7 @@ impl Backend {
                 }
             };
             if pending_for_self {
-                return Err(e).context(
-                    "up: bring-up aborted before anything was persisted; retry once the node-key \
-                     save finishes",
-                );
+                return Err(e).context("up: bring-up aborted before anything was persisted; retry");
             }
             tracing::warn!(error = %e, "node-key writer not finished at teardown");
         }
@@ -5463,6 +5465,7 @@ impl Backend {
                 self.unsaved_keys.clone(),
             ),
             paths,
+            held_open: false,
         };
     }
 
@@ -7483,9 +7486,6 @@ impl Backend {
         // Step 2: reclaim and gracefully shut down the engine. After the abort+await above, the
         // backend holds the only `Arc`, so `into_inner` yields the owned `Device` for `shutdown`.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
-        // Another request (an in-flight Taildrop send) can still hold the device. Its key feed then
-        // stays open until that request ends, so the writer cannot end either.
-        let mut held_open = false;
         if let Some(dev) = self.device.take() {
             match std::sync::Arc::into_inner(dev) {
                 Some(owned) => {
@@ -7501,7 +7501,11 @@ impl Backend {
                     tracing::info!("engine stopped, device torn down");
                 }
                 None => {
-                    held_open = true;
+                    // Another request (an in-flight Taildrop send) still holds the device. Its key
+                    // feed stays open until that request ends, so the writer cannot end either.
+                    if let KeyWriter::Running { held_open, .. } = &mut self.key_writer {
+                        *held_open = true;
+                    }
                     // Should not happen after the SSH task was aborted and awaited above (the backend
                     // is then the sole owner). Drop the last clone rather than leak — the engine's
                     // `Runtime::drop` tears down its actors — but flag the unexpected sharing.
@@ -7513,11 +7517,7 @@ impl Backend {
             }
         }
         // Step 3: the key writer ends once the engine's key feed is closed and the last save is done.
-        let joined = self.join_key_writer(deadline).await;
-        if joined.is_err() && held_open && matches!(self.key_writer, KeyWriter::Running { .. }) {
-            return Err(key_feed_held_open());
-        }
-        joined
+        self.join_key_writer(deadline).await
     }
 
     async fn join_key_writer(&mut self, deadline: tokio::time::Instant) -> Result<KeyWriterStop> {
@@ -7526,7 +7526,9 @@ impl Backend {
             KeyWriter::Failed => Err(anyhow!(
                 "the node-key writer failed; restart the daemon before changing this profile's key"
             )),
-            KeyWriter::Running { task, .. } => {
+            KeyWriter::Running {
+                task, held_open, ..
+            } => {
                 match tokio::time::timeout_at(deadline, task).await {
                     Ok(Ok(KeyWriterOutcome::Clean)) => {
                         self.key_writer = KeyWriter::Idle;
@@ -7554,7 +7556,8 @@ impl Backend {
                             "the node-key writer failed; restart the daemon before changing this profile's key"
                         ))
                     }
-                    // Still saving: keep it in its slot so a retry joins it.
+                    // Still running: keep it in its slot so a retry joins it.
+                    Err(_) if *held_open => Err(key_feed_held_open()),
                     Err(_) => Err(anyhow!("a node-key save is still running; retry shortly")),
                 }
             }
@@ -7569,11 +7572,13 @@ impl Backend {
     /// list, not for the live device's writer chained behind it, which ends only at teardown.
     async fn wait_key_writer_for_path(&mut self, path: &std::path::Path) -> Result<KeyWriterStop> {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
-        let mut paths = match &self.key_writer {
+        let (mut paths, held_open) = match &self.key_writer {
             KeyWriter::Idle => return Ok(KeyWriterStop::Clean),
             // A writer that panicked has ended: nothing can recreate the file.
             KeyWriter::Failed => return Ok(KeyWriterStop::Clean),
-            KeyWriter::Running { paths, .. } => paths.clone(),
+            KeyWriter::Running {
+                paths, held_open, ..
+            } => (paths.clone(), *held_open),
         };
         let gone = tokio::time::timeout_at(deadline, async {
             paths
@@ -7587,6 +7592,7 @@ impl Backend {
             // The writer ended with `path` still listed (its own path, or an earlier writer that
             // panicked): join it for the outcome.
             Ok(false) => self.join_key_writer(deadline).await,
+            Err(_) if held_open => Err(key_feed_held_open()),
             Err(_) => Err(anyhow!("a node-key save is still running; retry shortly")),
         }
     }
@@ -16767,11 +16773,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_device_held_open_is_not_reported_as_a_running_save() {
-        let msg = format!("{:#}", key_feed_held_open());
+    #[tokio::test(start_paused = true)]
+    async fn a_device_held_open_is_not_reported_as_a_running_save() {
+        // When another request holds the `Arc<Device>`, its key feed stays open even with no save
+        // running. Both the first teardown and any retry while that holder is still alive must
+        // report that the node is still in use (not that a save is running) and keep the key file
+        // intact; once the holder drops the device (closing the feed), logout succeeds.
+        let dir = writer_dir("held-open-feed").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let k1 = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        be.start_key_writer(rx, |_, _| -> SaveFuture {
+            panic!("no key changed, so save must not run")
+        });
+        if let KeyWriter::Running { held_open, .. } = &mut be.key_writer {
+            *held_open = true;
+        }
+
+        // First attempt and retry of logout while the other request still holds the device.
+        for _ in 0..2 {
+            let mut fut = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
+            stays_pending(&mut fut).await;
+            tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+            let err = drive(fut)
+                .await
+                .expect_err("an open key feed must block logout");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("another request"), "{msg}");
+            assert!(!msg.contains("save is still running"), "{msg}");
+            assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
+        }
+
+        // Plain `up` must also report the open feed without claiming a save is running.
+        let mut up = Box::pin(be.begin_up(UpOptions::default(), None));
+        stays_pending(&mut up).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let Err(err) = drive(up).await else {
+            panic!("an open key feed must block plain up");
+        };
+        let msg = format!("{err:#}");
         assert!(msg.contains("another request"), "{msg}");
         assert!(!msg.contains("save is still running"), "{msg}");
+        assert!(!msg.contains("node-key save finishes"), "{msg}");
+
+        // Once the other request drops the device, the feed closes and logout completes.
+        drop(tx);
+        assert_ok(
+            drive(Box::pin(
+                be.logout(alwayson::Actor::Operator { reason: None }),
+            ))
+            .await,
+        );
+        assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
