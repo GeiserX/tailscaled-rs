@@ -17129,7 +17129,8 @@ mod tests {
         be.ever_configured = true;
         be.persist_prefs().await.unwrap();
 
-        let SwitchOutcome::Switched { id: new_id, .. } = be.switch_to_empty_profile().await.unwrap()
+        let SwitchOutcome::Switched { id: new_id, .. } =
+            be.switch_to_empty_profile().await.unwrap()
         else {
             panic!("expected switch to a new empty profile");
         };
