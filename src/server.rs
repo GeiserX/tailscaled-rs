@@ -3896,16 +3896,22 @@ mod tests {
             other => panic!("expected refusal for foreground web unix target, got {other:?}"),
         }
 
-        // 4. A different unix socket is NOT refused by this check.
+        // 4. A different unix socket is NOT refused by this check. (The engine may still refuse a
+        // `unix:` TCP forward it cannot dial; that is a different refusal.)
         let tcp_other = tcp_cfg(9000, &format!("unix:{}", other.display()));
-        assert!(matches!(
-            send_one(&Request::SetServeConfig {
-                config: tcp_other,
-                if_match: None,
-            })
-            .await,
-            Response::Ok { .. }
-        ));
+        match send_one(&Request::SetServeConfig {
+            config: tcp_other,
+            if_match: None,
+        })
+        .await
+        {
+            Response::Ok { .. } => {}
+            Response::Error { message } => assert_ne!(
+                message, "serving to the tailscaled socket is prohibited for security reasons",
+                "a different unix socket must not hit the LocalAPI-socket refusal"
+            ),
+            other => panic!("unexpected reply for another unix target: {other:?}"),
+        }
 
         let _ = tx.send(());
         server_task.await.unwrap().unwrap();
