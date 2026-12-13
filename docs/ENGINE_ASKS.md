@@ -2304,3 +2304,24 @@ persisted serve config onto the new shape and reports which of its handlers the 
 
 **Ask:** nothing of the engine. This is the daemon's half of engine #588, recorded here so the pin
 bump that pulls it carries the port.
+
+## 48. A host default route for a configured but unresolved exit node — so TUN mode blackholes instead of leaking
+
+**Why:** Go keeps traffic in the tunnel whenever an exit node is configured, whether or not it
+resolves to a peer. Its router config adds `0.0.0.0/0` and `::/0` when `ExitNodeID` or `ExitNodeIP`
+is set and control sent no default route (`ipn/ipnlocal/local.go:6953-6975` at v1.106.0). Automatic
+selection depends on it: `--exit-node=auto:any` parks on the unmatched `UnresolvedExitNodeID` until a
+pick lands (`ipn/prefs.go:1194-1201`), which is at every start until the first netcheck report, and
+again whenever no candidate is left.
+
+At the pin, the TUN host routes carry `0.0.0.0/0` only for a *resolved* exit peer that advertises it
+(engine `ts_runtime/src/tun_actor.rs` `host_routes_from_node`, and the `exit_id` resolution before
+it). An unresolved selector leaves the OS default route on the local network, so OS traffic leaves
+directly. The same gap exists for a concrete exit node that goes offline or leaves the netmap.
+
+The daemon refuses `--exit-node=auto:any` with `--tun` until this lands
+(`config::refuse_auto_exit_node_on_tun` in `src/ipn/config.rs`). The netstack is unaffected.
+
+**Ask:** while `Env::exit_node` is `Some`, install the host `0.0.0.0/0` into the TUN even when the
+selector resolves to no peer or to a peer without a default route, and keep dropping that traffic
+in the overlay router. When it ships, drop the daemon refusal and its tests in the pin bump.

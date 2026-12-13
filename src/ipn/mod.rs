@@ -110,7 +110,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// coming up during bring-up sets the baseline rather than triggering a spurious rebind. A `rebind`
 /// error is non-fatal (logged; the loop keeps polling) — a transient rebind failure must not kill the
 /// monitor.
-async fn link_monitor_loop(device: std::sync::Arc<tailscale::Device>) {
+async fn link_monitor_loop(
+    device: std::sync::Arc<tailscale::Device>,
+    auto_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+) {
     let mut last = linkmon::snapshot();
     tracing::debug!("linkmon: monitor started; baseline snapshot taken");
     loop {
@@ -119,7 +122,21 @@ async fn link_monitor_loop(device: std::sync::Arc<tailscale::Device>) {
         if let Err(e) = last
             .rebind_if_changed(now, async || {
                 tracing::info!("linkmon: host network path changed; rebinding the engine");
-                device.rebind().await
+                let rebound = device.rebind().await;
+                // Go `linkChange`: a network switch makes the automatic exit node a likely bad
+                // choice, so re-select once a report from the new network is in
+                // (`ipn/ipnlocal/local.go:1254-1256`).
+                if auto_tracker.lock().await.expr.is_some() {
+                    let baseline = tokio::time::timeout(STATUS_QUERY_TIMEOUT, device.netcheck())
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    auto_tracker.lock().await.link_refresh = Some(LinkRefresh {
+                        since: tokio::time::Instant::now(),
+                        baseline,
+                    });
+                }
+                rebound
             })
             .await
         {
@@ -221,6 +238,9 @@ enum SuggestionTrigger {
     /// `AllowedSuggestedExitNodes` resolved to a different set (Go's `sysPolicyChanged`:
     /// `refreshAllowedSuggestions`, then `SuggestExitNode`).
     AllowListChanged,
+    /// Auto mode is waiting for a netcheck report — the selection is unresolved, or the host link
+    /// changed — and one arrived (Go's `setNetInfo` → `RefreshExitNode`, `local.go:7552-7596`).
+    NetInfo,
 }
 
 /// Why a [`NotifySource`] stopped delivering.
@@ -305,17 +325,6 @@ async fn next_suggestion_trigger(
     }
 }
 
-/// The exit-node suggestion recompute loop for one device: Go's `suggestExitNodeLocked` calls from
-/// the netmap path and from `sysPolicyChanged`, so a watcher learns of a new pick — or of the pick
-/// going away — without any client having to ask. Runs until the device's bus closes or the task is
-/// aborted (in `stop_device`).
-///
-/// Subscribes with `INITIAL_NETMAP`, so the netmap the device already holds counts as the first
-/// trigger: Go computes on that netmap when it arrives, and this task may start after it did.
-///
-/// The engine call is not bounded. While the node is registering the engine answers nothing until
-/// login completes, and this task is the only thing that waits: it holds no lock, and `stop_device`
-/// aborts it. A long wait can overflow this task's bus queue; [`drive_suggestions`] then re-watches.
 /// Shared state between `Backend` and [`suggested_exit_node_loop`] for automatic exit-node
 /// selection (Go `Prefs.AutoExitNode`, `ipn/ipnlocal/local.go:3023-3066`).
 ///
@@ -329,6 +338,59 @@ struct AutoExitNodeTracker {
     /// Last `StableNodeId` (or [`crate::prefs::UNRESOLVED_EXIT_NODE_ID`]) applied to the active
     /// device while auto mode is on. Cleared when auto mode turns off or the device stops.
     resolved_id: Option<String>,
+    /// Go `LocalBackend.refreshAutoExitNode` (`ipn/ipnlocal/local.go:474-475`): set by the link
+    /// monitor after a host network change while auto mode is on (`local.go:1254-1256`), so the
+    /// suggestion loop re-resolves on the next netcheck report (`local.go:7552-7574`).
+    link_refresh: Option<LinkRefresh>,
+}
+
+/// A pending post-link-change re-selection (see [`AutoExitNodeTracker::link_refresh`]).
+#[derive(Debug)]
+struct LinkRefresh {
+    /// When the link change was seen; bounds the wait for a new report.
+    since: tokio::time::Instant,
+    /// The netcheck report the engine held right after the rebind. Go re-resolves on the next
+    /// report; a report that differs from this one is that next report.
+    baseline: Option<tailscale::NetcheckReport>,
+}
+
+/// How often the suggestion loop looks at the engine's netcheck report while auto mode waits for
+/// one (an unresolved selection, or a link change). Go is called back per report (`setNetInfo`);
+/// the engine has no such event, so the loop polls the cheap last-report read instead.
+const AUTO_EXIT_NODE_POLL: Duration = Duration::from_secs(2);
+
+/// How long a link-change refresh waits for a report that differs from its baseline before it
+/// re-resolves on the current one. Go waits for the next report with a DERP connection up
+/// (`local.go:7552-7574`); an unchanged report after this long is treated as that report.
+const LINK_REFRESH_MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether the suggestion loop should recompute now for auto mode, given the engine's current
+/// netcheck report. Pure, so the Go rules are pinned by tests:
+///
+/// - No report, or one with no preferred DERP region, cannot rank anything
+///   (`ErrNoPreferredDERP`): wait.
+/// - An unresolved selection re-resolves on a report it has not resolved on yet (Go
+///   `setNetInfo`: `AutoExitNode().IsSet() && ExitNodeID() == UnresolvedExitNodeID`,
+///   `local.go:7576-7588`). `last_fired` stops it recomputing on the same report every poll.
+/// - After a link change, re-resolve on the first report that differs from the one held at the
+///   change, or after [`LINK_REFRESH_MAX_WAIT`] (`local.go:1254-1256,7552-7574`).
+fn auto_exit_node_refresh_due(
+    unresolved: bool,
+    link_refresh: Option<&LinkRefresh>,
+    report: Option<&tailscale::NetcheckReport>,
+    last_fired: Option<&tailscale::NetcheckReport>,
+    now: tokio::time::Instant,
+) -> bool {
+    let Some(report) = report.filter(|r| r.preferred_derp.is_some()) else {
+        return false;
+    };
+    if unresolved && last_fired != Some(report) {
+        return true;
+    }
+    link_refresh.is_some_and(|lr| {
+        lr.baseline.as_ref() != Some(report)
+            || now.duration_since(lr.since) >= LINK_REFRESH_MAX_WAIT
+    })
 }
 
 /// Go `isAllowedAutoExitNodeID` (`ipn/ipnlocal/local.go:9629-9637`).
@@ -358,12 +420,13 @@ fn is_allowed_auto_exit_node_id(
 /// - When `auto_exit_node` is unset or empty, returns `None` (auto mode off).
 /// - When `suggested` is `Ok(Some(id))` (non-empty), returns `Some(id)` (selects the best
 ///   permitted candidate).
-/// - When `suggested` is `Err(())` (no netcheck report / netmap yet) and `current_resolved` is
-///   permitted by `allow_list`, retains `current_resolved` (`local_test.go:1122-1156`).
-/// - Otherwise (either `Ok(None)` — the picker ran and found no eligible permitted candidate, e.g.
-///   the chosen exit node went away — or `Err(())` with no allowed current node), returns
-///   `Some(UNRESOLVED_EXIT_NODE_ID)` (`"auto:any"`) so the engine installs a fail-closed blackhole
-///   selector (`ipn/prefs.go:1194-1201`, `local.go:3052-3056`).
+/// - Otherwise — no pick: `Ok(None)` (no eligible permitted candidate; Go clears
+///   `lastSuggestedExitNode`) or `Err(())` (no netcheck report yet) — retains `current_resolved`
+///   when `isAllowedAutoExitNodeID` permits it (`local.go:3046-3051`, `local_test.go:1122-1156`).
+///   A retained node that has left the netmap routes nothing, so this is no less closed than
+///   the sentinel; it is what Go shows and what it keeps when the node comes back.
+/// - Else returns `Some(UNRESOLVED_EXIT_NODE_ID)` (`"auto:any"`), a selector that matches no
+///   peer (`ipn/prefs.go:1194-1201`, `local.go:3052-3056`).
 fn resolve_auto_exit_node_target(
     auto_exit_node: Option<&str>,
     suggested: std::result::Result<Option<&str>, ()>,
@@ -379,7 +442,7 @@ fn resolve_auto_exit_node_target(
     {
         return Some(id.to_string());
     }
-    if suggested.is_err() && is_allowed_auto_exit_node_id(allow_list, current_resolved) {
+    if is_allowed_auto_exit_node_id(allow_list, current_resolved) {
         return current_resolved.map(str::to_string);
     }
     Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string())
@@ -424,6 +487,21 @@ async fn reconcile_auto_exit_node(
     }
 }
 
+/// The exit-node suggestion recompute loop for one device: Go's `suggestExitNodeLocked` calls from
+/// the netmap path and from `sysPolicyChanged`, so a watcher learns of a new pick — or of the pick
+/// going away — without any client having to ask. Runs until the device's bus closes or the task is
+/// aborted (in `stop_device`).
+///
+/// Subscribes with `INITIAL_NETMAP`, so the netmap the device already holds counts as the first
+/// trigger: Go computes on that netmap when it arrives, and this task may start after it did.
+///
+/// The engine call is not bounded. While the node is registering the engine answers nothing until
+/// login completes, and this task is the only thing that waits: it holds no lock, and `stop_device`
+/// aborts it. A long wait can overflow this task's bus queue; [`drive_suggestions`] then re-watches.
+///
+/// While `AutoExitNode` is set it also re-resolves the live exit node from each answer
+/// ([`reconcile_auto_exit_node`]), and recomputes on a netcheck report when the selection is still
+/// unresolved or the host link changed ([`EngineSuggestions::refresh_due`]).
 async fn suggested_exit_node_loop(
     device: std::sync::Arc<tailscale::Device>,
     cell: tokio::sync::watch::Sender<String>,
@@ -434,6 +512,7 @@ async fn suggested_exit_node_loop(
             device,
             cell,
             auto_tracker,
+            last_fired: None,
         },
         Some(syspolicy::watch_policy()),
         syspolicy::allowed_suggested_exit_nodes,
@@ -448,12 +527,19 @@ trait SuggestionHost {
     /// A new bus watch, or `None` when the device is gone.
     async fn watch(&mut self) -> Option<Self::Bus>;
     async fn recompute(&mut self, trigger: SuggestionTrigger);
+    /// Completes when auto mode wants a [`SuggestionTrigger::NetInfo`] recompute. Dropped and
+    /// re-made on every other trigger, so it keeps its state in `self`. Never, by default.
+    async fn refresh_due(&mut self) {
+        std::future::pending::<()>().await;
+    }
 }
 
 struct EngineSuggestions {
     device: std::sync::Arc<tailscale::Device>,
     cell: tokio::sync::watch::Sender<String>,
     auto_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+    /// The netcheck report the last [`SuggestionTrigger::NetInfo`] recompute ran on.
+    last_fired: Option<tailscale::NetcheckReport>,
 }
 
 impl SuggestionHost for EngineSuggestions {
@@ -490,6 +576,48 @@ impl SuggestionHost for EngineSuggestions {
             allow_list.as_ref(),
         )
         .await;
+        if trigger == SuggestionTrigger::NetInfo {
+            self.auto_tracker.lock().await.link_refresh = None;
+        }
+    }
+
+    async fn refresh_due(&mut self) {
+        loop {
+            tokio::time::sleep(AUTO_EXIT_NODE_POLL).await;
+            let (unresolved, waiting_on_link) = {
+                let t = self.auto_tracker.lock().await;
+                if t.expr.is_none() {
+                    continue;
+                }
+                (
+                    t.resolved_id.as_deref() == Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
+                    t.link_refresh.is_some(),
+                )
+            };
+            if !unresolved && !waiting_on_link {
+                continue;
+            }
+            // The last-report read is an actor ask the engine does not answer while it is
+            // registering; bound it like the other front-loaded reads.
+            let report = tokio::time::timeout(STATUS_QUERY_TIMEOUT, self.device.netcheck())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let due = {
+                let t = self.auto_tracker.lock().await;
+                auto_exit_node_refresh_due(
+                    unresolved,
+                    t.link_refresh.as_ref(),
+                    report.as_ref(),
+                    self.last_fired.as_ref(),
+                    tokio::time::Instant::now(),
+                )
+            };
+            if due {
+                self.last_fired = report;
+                return;
+            }
+        }
     }
 }
 
@@ -513,7 +641,11 @@ async fn drive_suggestions(
         return;
     };
     loop {
-        match next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, &read_allowed).await {
+        let next = tokio::select! {
+            next = next_suggestion_trigger(&mut bus, &mut policy_rx, &mut allowed, &read_allowed) => next,
+            () = host.refresh_due() => Ok(SuggestionTrigger::NetInfo),
+        };
+        match next {
             Ok(trigger) => host.recompute(trigger).await,
             Err(BusEnd::Lagged) => {
                 tracing::debug!(
@@ -4302,6 +4434,13 @@ impl Backend {
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
         }
+        // Auto exit-node selection is refused on TUN (see `config::refuse_auto_exit_node_on_tun`);
+        // on a running node `set` applies the exit node live and never reaches `build_config`.
+        if let Some(en) = opts.exit_node.clone() {
+            let mut prospective = self.prefs.clone();
+            apply_exit_node_override(&mut prospective, en);
+            config::refuse_auto_exit_node_on_tun(&prospective)?;
+        }
         // And refuse the edit when the prefs it would LEAVE BEHIND run an SSH server the host or
         // the operator has ruled out. Go's `editPrefsLockedOnEntry` applies the edit to a COPY of
         // the current prefs and hands that copy to `checkPrefsLocked` → `checkSSHPrefsLocked`, so
@@ -4522,21 +4661,34 @@ impl Backend {
                     if let Some(expr) = self.prefs.auto_exit_node.clone() {
                         // Go `set --exit-node=auto:any` (`cmd/tailscale/cli/set.go:187-189`,
                         // `ipn/ipnlocal/local.go:3023-3066`): compute the best permitted exit node
-                        // immediately, or install the unresolved blackhole selector until one
-                        // arrives, and arm the background loop for re-selection.
+                        // immediately, or install the unresolved selector until one arrives, and
+                        // arm the background loop for re-selection.
+                        //
+                        // The engine call is bounded and skipped outside `Running`, exactly like the
+                        // watch front-load: while the node registers the engine answers nothing, and
+                        // this runs under the backend lock. No answer is Go's `ErrNoPreferredDERP`
+                        // arm; the loop re-resolves on the next netcheck report.
                         let allow_list = syspolicy::allowed_suggested_exit_nodes();
                         let allowed_ids: Option<
                             std::collections::HashSet<tailscale::StableNodeId>,
                         > = allow_list
                             .as_ref()
                             .map(|set| set.iter().cloned().map(tailscale::StableNodeId).collect());
-                        let engine_result =
-                            dev.suggest_exit_node_allowed(allowed_ids.as_ref()).await;
-                        let suggested = match &engine_result {
-                            Ok(Some(pick)) => Ok(Some(pick.id.0.as_str())),
-                            Ok(None) => Ok(None),
-                            Err(_) => Err(()),
-                        };
+                        let picked: std::result::Result<Option<String>, ()> =
+                            if state_from_device(dev.device_state()).0 == State::Running {
+                                match tokio::time::timeout(
+                                    STATUS_QUERY_TIMEOUT,
+                                    dev.suggest_exit_node_allowed(allowed_ids.as_ref()),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(pick)) => Ok(pick.map(|p| p.id.0)),
+                                    _ => Err(()),
+                                }
+                            } else {
+                                Err(())
+                            };
+                        let suggested = picked.as_ref().map(Option::as_deref).map_err(|_| ());
                         let mut guard = self.auto_exit_node_tracker.lock().await;
                         guard.expr = Some(expr);
                         let target = resolve_auto_exit_node_target(
@@ -4758,6 +4910,21 @@ impl Backend {
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
         }
+        // Auto exit-node selection is refused on TUN (see `config::refuse_auto_exit_node_on_tun`),
+        // judged on the prefs this `up` leaves behind, before teardown or persist.
+        {
+            let mut prospective = self.prefs.clone();
+            if opts.reset {
+                prospective.reset_up_managed_to_default();
+            }
+            if let Some(en) = opts.exit_node.clone() {
+                apply_exit_node_override(&mut prospective, en);
+            }
+            if let Some(tun) = opts.tun {
+                prospective.tun_enabled = tun;
+            }
+            config::refuse_auto_exit_node_on_tun(&prospective)?;
+        }
         // Same discipline — and the same RESULTING-prefs rule — for the SSH server: Go's
         // `editPrefsLockedOnEntry` gates on the prefs the edit leaves behind
         // (`checkPrefsLocked` → `checkSSHPrefsLocked` → `featureknob.CanRunTailscaleSSH()`), so a
@@ -4931,6 +5098,7 @@ impl Backend {
                 .auto_exit_node
                 .as_ref()
                 .map(|_| crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string());
+            guard.link_refresh = None;
         }
         self.persist_prefs().await?;
 
@@ -5147,7 +5315,10 @@ impl Backend {
     /// (unlike the SSH task, this has no pref gate — every up-node wants to re-home on a link change);
     /// torn down in `stop_device` before the device `Arc` is reclaimed.
     fn spawn_link_monitor(&mut self, device: std::sync::Arc<tailscale::Device>) {
-        let handle = tokio::spawn(link_monitor_loop(device));
+        let handle = tokio::spawn(link_monitor_loop(
+            device,
+            self.auto_exit_node_tracker.clone(),
+        ));
         self.monitor_task = Some(handle);
     }
 
@@ -6457,6 +6628,14 @@ impl Backend {
                 "Cannot advertise an exit node and use an exit node at the same time.".into(),
             );
         }
+        // (2b) Auto selection on TUN, the refusal the real `up`/`set` give.
+        if let Err(e) = config::refuse_auto_exit_node_on_tun(&Prefs {
+            tun_enabled: self.prefs.tun_enabled,
+            auto_exit_node: prospective_auto_exit_node.clone(),
+            ..Prefs::default()
+        }) {
+            errors.push(e.to_string());
+        }
         // (3) SSH-server enable requires the `ssh` build feature (local analogue of Go's
         // capability gate — a faithful build-time check; the netmap-capability check is engine-gated)
         // AND must clear the host/operator gate (Go `checkSSHPrefsLocked` → `CanRunTailscaleSSH`).
@@ -6995,6 +7174,7 @@ impl Backend {
         {
             let mut guard = self.auto_exit_node_tracker.lock().await;
             guard.resolved_id = None;
+            guard.link_refresh = None;
         }
         // Step 1c: likewise stop every `serve` accept-loop task — they also hold device `Arc` clones,
         // so they must be gone before `into_inner` can reclaim the sole `Device`.
@@ -8054,6 +8234,128 @@ mod tests {
             [SuggestionTrigger::NetMap; 3],
             "netmaps after the overflow still recompute the suggestion"
         );
+    }
+
+    /// A device whose bus stays open until auto mode has asked for `refreshes` netcheck recomputes,
+    /// then closes, as the engine closes its bus when the device goes away.
+    struct RefreshHost {
+        bus: Option<tokio::sync::mpsc::UnboundedReceiver<tailscale::Notify>>,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<tailscale::Notify>>,
+        refreshes: usize,
+        triggers: Vec<SuggestionTrigger>,
+    }
+
+    impl SuggestionHost for RefreshHost {
+        type Bus = tokio::sync::mpsc::UnboundedReceiver<tailscale::Notify>;
+
+        async fn watch(&mut self) -> Option<Self::Bus> {
+            self.bus.take()
+        }
+
+        async fn recompute(&mut self, trigger: SuggestionTrigger) {
+            self.triggers.push(trigger);
+        }
+
+        async fn refresh_due(&mut self) {
+            if self.refreshes > 0 {
+                self.refreshes -= 1;
+                return;
+            }
+            self.tx.take();
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_auto_exit_node_refresh_recomputes_between_netmaps() {
+        // Go re-resolves the auto exit node from `setNetInfo` (ipn/ipnlocal/local.go:7552-7596),
+        // not only on a netmap. The loop must take that trigger alongside the bus.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(netmap_notify()).unwrap();
+        let mut host = RefreshHost {
+            bus: Some(rx),
+            tx: Some(tx),
+            refreshes: 2,
+            triggers: Vec::new(),
+        };
+        drive_suggestions(&mut host, None, || None).await;
+        let count = |t| host.triggers.iter().filter(|&&x| x == t).count();
+        assert_eq!(count(SuggestionTrigger::NetMap), 1, "{:?}", host.triggers);
+        assert_eq!(count(SuggestionTrigger::NetInfo), 2, "{:?}", host.triggers);
+    }
+
+    #[test]
+    fn auto_exit_node_refresh_waits_for_a_usable_new_report() {
+        let report = |derp: Option<u32>| tailscale::NetcheckReport {
+            preferred_derp: derp,
+            ..Default::default()
+        };
+        let now = tokio::time::Instant::now();
+        let r1 = report(Some(1));
+        let r2 = report(Some(2));
+
+        // Nothing to rank on yet (Go `ErrNoPreferredDERP`): never due.
+        assert!(!auto_exit_node_refresh_due(true, None, None, None, now));
+        assert!(!auto_exit_node_refresh_due(
+            true,
+            None,
+            Some(&report(None)),
+            None,
+            now
+        ));
+        // Unresolved: the first usable report re-resolves (local.go:7576-7588), once per report.
+        assert!(auto_exit_node_refresh_due(true, None, Some(&r1), None, now));
+        assert!(!auto_exit_node_refresh_due(
+            true,
+            None,
+            Some(&r1),
+            Some(&r1),
+            now
+        ));
+        assert!(auto_exit_node_refresh_due(
+            true,
+            None,
+            Some(&r2),
+            Some(&r1),
+            now
+        ));
+        // Resolved and no link change: nothing to do, whatever the report.
+        assert!(!auto_exit_node_refresh_due(
+            false,
+            None,
+            Some(&r2),
+            None,
+            now
+        ));
+
+        // After a link change: wait for a report that differs from the one held at the change
+        // (local.go:1254-1256,7552-7574)...
+        let pending = LinkRefresh {
+            since: now,
+            baseline: Some(r1.clone()),
+        };
+        assert!(!auto_exit_node_refresh_due(
+            false,
+            Some(&pending),
+            Some(&r1),
+            None,
+            now
+        ));
+        assert!(auto_exit_node_refresh_due(
+            false,
+            Some(&pending),
+            Some(&r2),
+            None,
+            now
+        ));
+        // ...or give up waiting and use the current one.
+        assert!(auto_exit_node_refresh_due(
+            false,
+            Some(&pending),
+            Some(&r1),
+            None,
+            now + LINK_REFRESH_MAX_WAIT
+        ));
     }
 
     #[tokio::test]
@@ -11696,10 +11998,27 @@ mod tests {
             Some("nB")
         );
 
-        // Chosen node goes away and NO eligible permitted node exists (`Ok(None)`) ->
-        // falls back to UNRESOLVED_EXIT_NODE_ID ("auto:any") to fail closed.
+        // Chosen node goes away and NO eligible permitted node exists (`Ok(None)`): Go clears
+        // `lastSuggestedExitNode` and keeps the current id while `isAllowedAutoExitNodeID`
+        // permits it (`local.go:3046-3051`). An absent node routes nothing, so this stays closed.
         assert_eq!(
             resolve_auto_exit_node_target(Some("any"), Ok(None), Some("nA"), None).as_deref(),
+            Some("nA")
+        );
+        // ...but not once the policy excludes it, and never with nothing selected yet.
+        assert_eq!(
+            resolve_auto_exit_node_target(Some("any"), Ok(None), Some("nA"), Some(&allow(&["nB"])))
+                .as_deref(),
+            Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID)
+        );
+        assert_eq!(
+            resolve_auto_exit_node_target(
+                Some("any"),
+                Ok(None),
+                Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
+                None
+            )
+            .as_deref(),
             Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID)
         );
 
@@ -11733,15 +12052,18 @@ mod tests {
 
     #[tokio::test]
     async fn auto_exit_node_reselects_when_chosen_node_goes_away_and_stops_when_cleared() {
-        // Drive `drive_suggestions` across netmap changes to prove end-to-end re-selection:
+        // Replays the loop's apply rule (`reconcile_auto_exit_node` without a device) across
+        // netmap answers:
         // 1. Initial netmap suggests `nExit1` -> live exit node set to `nExit1`.
         // 2. Same suggestion on next netmap -> no redundant `set_exit_node` call.
         // 3. `nExit1` goes away, netmap suggests `nExit2` -> live exit node re-selected to `nExit2`.
-        // 4. All exit nodes disappear (`Ok(None)`) -> fail-closed `UNRESOLVED_EXIT_NODE_ID`.
+        // 4. All exit nodes disappear (`Ok(None)`) -> `nExit2` is kept (Go `local.go:3046-3051`);
+        //    it is gone from the netmap, so it routes nothing.
         // 5. Auto mode is turned off (`expr = None`) -> next netmap does not touch `set_exit_node`.
         let mut tracker = AutoExitNodeTracker {
             expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+            link_refresh: None,
         };
         let mut applied: Vec<String> = Vec::new();
 
@@ -11768,14 +12090,7 @@ mod tests {
         tracker.resolved_id = None;
         step(&mut tracker, &mut applied, Ok(Some("nExit3")));
 
-        assert_eq!(
-            applied,
-            vec![
-                "nExit1".to_string(),
-                "nExit2".to_string(),
-                crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string(),
-            ]
-        );
+        assert_eq!(applied, vec!["nExit1".to_string(), "nExit2".to_string()]);
     }
 
     // --- `--exit-node` value resolution (Go `exitNodeIPOfArg`, ipn/prefs.go) ----------------------
@@ -12360,6 +12675,85 @@ mod tests {
         .expect("clearing exit node must clear auto_exit_node");
         assert_eq!(be.prefs.auto_exit_node, None);
         assert_eq!(be.prefs.exit_node, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn auto_exit_node_on_tun_is_refused_by_up_set_and_check_prefs_without_persisting() {
+        // On TUN an unresolved auto pick would leave the OS default route on the local network,
+        // where Go blackholes it (`ipn/ipnlocal/local.go:6953-6975`). Every edit path refuses it
+        // on the prefs it would leave behind, before anything is written.
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-autoexit-tun-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+
+        // `up --tun --exit-node=auto:any`.
+        let err = match be
+            .begin_up(
+                UpOptions {
+                    exit_node: Some(Some("auto:any".to_string())),
+                    tun: Some(true),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await
+        {
+            Ok(_) => panic!("up --tun --exit-node=auto:any must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("not supported with --tun"),
+            "{err:#}"
+        );
+        assert_eq!(be.prefs.auto_exit_node, None);
+        assert!(!dir.join("prefs.json").exists(), "nothing may be persisted");
+
+        // `up --tun` over a persisted auto pick.
+        be.prefs.auto_exit_node = Some(crate::prefs::ANY_EXIT_NODE.to_string());
+        assert!(
+            be.begin_up(
+                UpOptions {
+                    tun: Some(true),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(!be.prefs.tun_enabled);
+
+        // `set --exit-node=auto:any` on a TUN node, and its `check-prefs` dry run.
+        be.prefs.auto_exit_node = None;
+        be.prefs.tun_enabled = true;
+        assert!(
+            be.begin_set(SetOptions {
+                exit_node: Some(Some("auto:any".to_string())),
+                ..SetOptions::default()
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(be.prefs.auto_exit_node, None);
+        let dry = be
+            .check_prefs(Some(Some("auto:any".into())), None, None, None, None)
+            .await
+            .expect_err("check-prefs must report the TUN refusal");
+        assert!(
+            dry.to_string().contains("not supported with --tun"),
+            "{dry:#}"
+        );
+        // A concrete exit node on TUN still passes this rule (it may fail resolution instead).
+        be.begin_set(SetOptions {
+            exit_node: Some(None),
+            ..SetOptions::default()
+        })
+        .await
+        .expect("clearing the exit node on TUN is fine");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

@@ -13,6 +13,34 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::prefs::Prefs;
 
+/// Refuse automatic exit-node selection on the TUN data path.
+///
+/// Go keeps traffic in the tunnel while an exit node is configured but not resolved: its router
+/// config adds `0.0.0.0/0` and `::/0` whenever `ExitNodeID` or `ExitNodeIP` is set, matched or not
+/// (`ipn/ipnlocal/local.go:6953-6975`), and auto mode parks on the unmatched
+/// `UnresolvedExitNodeID` until a pick lands (`ipn/prefs.go:1194-1201`). This engine installs the
+/// host default route only for a *resolved* exit peer that advertises it (engine
+/// `ts_runtime/src/tun_actor.rs` `host_routes_from_node`), so on TUN an unresolved selector leaves
+/// the OS default route on the local network. Auto mode is unresolved at every start until the
+/// first netcheck report, and again whenever no candidate is left, so on TUN it would leak exactly
+/// when Go blocks. Netstack mode is unaffected: no OS route exists to fall back on, and the engine
+/// drops exit-bound traffic it cannot route. Engine ask #48 removes this refusal.
+pub(super) fn refuse_auto_exit_node_on_tun(prefs: &Prefs) -> Result<()> {
+    if prefs.tun_enabled
+        && prefs
+            .auto_exit_node
+            .as_deref()
+            .is_some_and(|e| !e.is_empty())
+    {
+        return Err(anyhow!(
+            "--exit-node=auto:any is not supported with --tun yet: until an exit node is selected, \
+             this build cannot keep OS traffic from leaving through the local network. Pick an \
+             exit node by IP or name, or use userspace networking"
+        ));
+    }
+    Ok(())
+}
+
 /// Translate [`Prefs`] + the on-disk key file into a [`tailscale::Config`] for the engine. This is
 /// the single seam where the daemon's reconfigurable intent becomes the engine's immutable
 /// construction config (Phase-3 platform config will grow here), so `up` stays a thin orchestrator
@@ -30,6 +58,9 @@ pub(super) async fn build_config(
     key_path: &Path,
     listen_port: Option<u16>,
 ) -> Result<tailscale::Config> {
+    // Final authority for the TUN + auto exit node refusal: `up` and `set` refuse it before
+    // persisting, but `tailnetd --tun` can meet an `auto_exit_node` already on disk.
+    refuse_auto_exit_node_on_tun(prefs)?;
     // Start from the env-aware default so `TS_CONTROL_URL` (and the other `TS_*` vars) are
     // honored, then fold in the persisted node key — `default_with_key_file` does the same
     // `load_key_file` but over the plain (non-env) default, which would silently ignore the env.
@@ -53,9 +84,10 @@ pub(super) async fn build_config(
     // engine wraps the live packet filter in its `ShieldsUpFilter` when this is set.
     config.block_incoming = prefs.shields_up;
     // Exit node: when `auto_exit_node` is set (Go `Prefs.AutoExitNode`, `ipn/prefs.go:101-118`),
-    // seed the engine with the unresolved sentinel `StableId("auto:any")` so the engine fails
-    // closed (blackhole route, `ipn/prefs.go:1194-1201`) until `suggested_exit_node_loop` resolves
-    // the best permitted exit node from the live netmap. Otherwise parse the concrete selector
+    // seed the engine with the unresolved sentinel `StableId("auto:any")`, which matches no peer
+    // (`ipn/prefs.go:1194-1201`), until `suggested_exit_node_loop` resolves the best permitted exit
+    // node from the live netmap. On the netstack the engine drops exit-bound traffic meanwhile;
+    // TUN is refused above because the host default route would not follow. Otherwise parse the concrete selector
     // string (`FromStr` is infallible: bare IP → `Ip`, else `Name`). `None` leaves
     // `config.exit_node` at its default (no exit node = direct egress).
     let has_exit_node = if prefs
@@ -475,6 +507,45 @@ mod tests {
             Some(tailscale::ExitNodeSelector::StableId(
                 tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string())
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_exit_node_on_tun_is_refused_because_an_unresolved_pick_would_leak() {
+        // Go blackholes an unresolved exit node with host default routes
+        // (`ipn/ipnlocal/local.go:6953-6975`); this engine routes the host default only to a
+        // resolved exit peer, so the daemon must not start TUN + auto mode.
+        let prefs = Prefs {
+            tun_enabled: true,
+            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            ..Prefs::default()
+        };
+        let err =
+            super::refuse_auto_exit_node_on_tun(&prefs).expect_err("TUN + auto must be refused");
+        assert!(
+            err.to_string().contains("not supported with --tun"),
+            "{err:#}"
+        );
+        let key_path =
+            std::env::temp_dir().join(format!("tailnetd-autotun-{}.key", std::process::id()));
+        assert!(build_config(&prefs, &key_path, None).await.is_err());
+        let _ = std::fs::remove_file(&key_path);
+
+        // A concrete exit node on TUN, and auto mode on the netstack, are both fine.
+        assert!(
+            super::refuse_auto_exit_node_on_tun(&Prefs {
+                tun_enabled: true,
+                exit_node: Some("100.64.0.9".into()),
+                ..Prefs::default()
+            })
+            .is_ok()
+        );
+        assert!(
+            super::refuse_auto_exit_node_on_tun(&Prefs {
+                auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+                ..Prefs::default()
+            })
+            .is_ok()
         );
     }
 
