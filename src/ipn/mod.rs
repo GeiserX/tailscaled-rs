@@ -204,6 +204,23 @@ fn publish_suggested_exit_node(
     published
 }
 
+/// Like [`publish_suggested_exit_node`], but refuses to publish a suggestion computed under a
+/// superseded policy generation.
+fn publish_suggested_exit_node_if_current(
+    cell: &tokio::sync::watch::Sender<String>,
+    computed: &diag::ComputedSuggestion,
+    read_generation: impl Fn() -> u64,
+) -> bool {
+    if read_generation() != computed.policy_generation {
+        tracing::debug!(
+            computed_generation = computed.policy_generation,
+            "exit-node suggestion superseded by policy reload; discarding"
+        );
+        return false;
+    }
+    publish_suggested_exit_node(cell, &computed.response)
+}
+
 /// Why [`suggested_exit_node_loop`] recomputes the suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SuggestionTrigger {
@@ -353,9 +370,9 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) {
-        let response = diag::recompute_exit_node_suggestion(&self.device).await;
+        let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
-        publish_suggested_exit_node(&self.cell, &response);
+        publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
     }
 }
 
@@ -1381,9 +1398,9 @@ const STATUS_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 /// [`STATUS_QUERY_TIMEOUT`]; `None` when it was not run or did not answer in time. Split out of
 /// [`Backend::front_load_suggested_exit_node`] so the gate and the bound are testable without a
 /// live engine. `compute` is a lazy future, so outside `Running` the engine is never asked at all.
-async fn bounded_front_load<F>(state: State, compute: F) -> Option<crate::localapi::Response>
+async fn bounded_front_load<T, F>(state: State, compute: F) -> Option<T>
 where
-    F: std::future::Future<Output = crate::localapi::Response>,
+    F: std::future::Future<Output = T>,
 {
     if state != State::Running {
         return None;
@@ -6006,9 +6023,24 @@ impl Backend {
         backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
         dev: &tailscale::Device,
     ) -> crate::localapi::Response {
-        let response = diag::suggest_exit_node(dev).await;
-        backend.lock().await.publish_suggested_exit_node(&response);
-        response
+        let computed = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == computed.policy_generation {
+            guard.publish_suggested_exit_node(&computed.response);
+            return computed.response;
+        }
+        drop(guard);
+        // Policy reloaded after `compute_suggestion` returned and before we took the lock;
+        // recompute once more under the current policy so neither caller nor watchers see a
+        // superseded suggestion.
+        let fresh = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == fresh.policy_generation {
+            guard.publish_suggested_exit_node(&fresh.response);
+            fresh.response
+        } else {
+            crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
+        }
     }
 
     /// The `suggested_exit_node` watch bit's front-load (Go `NotifyInitialSuggestedExitNode`): the
@@ -6036,9 +6068,13 @@ impl Backend {
         dev: &tailscale::Device,
     ) -> Option<crate::localapi::Response> {
         let state = state_from_device(dev.device_state()).0;
-        let response = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
-        backend.lock().await.publish_suggested_exit_node(&response);
-        Some(response)
+        let computed = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() != computed.policy_generation {
+            return None;
+        }
+        guard.publish_suggested_exit_node(&computed.response);
+        Some(computed.response)
     }
 
     /// Publish a freshly-computed exit-node suggestion to every notify watcher, if it differs from
@@ -7631,7 +7667,7 @@ mod tests {
         ] {
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
-                bounded_front_load(state, std::future::pending()),
+                bounded_front_load(state, std::future::pending::<crate::localapi::Response>()),
             )
             .await
             .unwrap_or_else(|_| panic!("the front-load waited on the engine in {state:?}"));
@@ -7643,7 +7679,10 @@ mod tests {
     async fn the_front_load_gives_up_on_a_running_engine_that_does_not_answer() {
         let answer = tokio::time::timeout(
             STATUS_QUERY_TIMEOUT * 10,
-            bounded_front_load(State::Running, std::future::pending()),
+            bounded_front_load(
+                State::Running,
+                std::future::pending::<crate::localapi::Response>(),
+            ),
         )
         .await
         .expect("the front-load must be bounded even in Running");

@@ -454,13 +454,20 @@ pub(super) async fn netcheck(dev: &tailscale::Device) -> Response {
 /// returning an empty response, NOT an error); an engine error (e.g. no netcheck report yet → no
 /// measured preferred DERP region for the latency ranking) → a clear [`Response::Error`]. Read-only
 /// — it computes a suggestion, mutates nothing (engaging the node is a separate `set --exit-node`).
-pub(super) async fn suggest_exit_node(dev: &tailscale::Device) -> Response {
+/// An exit-node suggestion paired with the policy generation it was computed under, so callers
+/// can verify the policy did not change before publishing it to watchers.
+pub(super) struct ComputedSuggestion {
+    pub(super) response: Response,
+    pub(super) policy_generation: u64,
+}
+
+pub(super) async fn suggest_exit_node(dev: &tailscale::Device) -> ComputedSuggestion {
     compute_suggestion(dev).await
 }
 
 /// The same computation as [`suggest_exit_node`], for the daemon's own recomputes: the ones Go runs
 /// on every netmap and on an `AllowedSuggestedExitNodes` change, with nobody asking.
-pub(super) async fn recompute_exit_node_suggestion(dev: &tailscale::Device) -> Response {
+pub(super) async fn recompute_exit_node_suggestion(dev: &tailscale::Device) -> ComputedSuggestion {
     compute_suggestion(dev).await
 }
 
@@ -476,18 +483,61 @@ pub(super) fn allowed_exit_node_ids(
     allow_list.map(|set| set.iter().cloned().map(tailscale::StableNodeId).collect())
 }
 
-/// The body of [`suggest_exit_node`] and [`recompute_exit_node_suggestion`]. Reads the
-/// `AllowedSuggestedExitNodes` policy once per call and passes it directly into
-/// `Device::suggest_exit_node_allowed` so the engine filters candidates before ranking.
-async fn compute_suggestion(dev: &tailscale::Device) -> Response {
-    let allow_list = super::syspolicy::allowed_suggested_exit_nodes();
-    let allowed = allowed_exit_node_ids(allow_list.as_ref());
-    match dev.suggest_exit_node_allowed(allowed.as_ref()).await {
-        Ok(suggestion) => suggestion_response(suggestion),
-        Err(e) => Response::Error {
-            message: format!("exit-node suggest failed: {e:?}"),
-        },
+/// Maximum recomputes when system policy reloads concurrently with an in-flight engine call.
+const MAX_SUGGESTION_POLICY_RETRIES: usize = 8;
+
+/// Pure core of [`compute_suggestion`]: snapshots the policy generation and allow-list before
+/// querying the engine, then rechecks the generation after. If the policy reloaded during the
+/// engine call, the stale result is discarded and recomputed under the new policy.
+async fn compute_suggestion_with<F, Fut>(
+    read_generation: impl Fn() -> u64,
+    read_allowed: impl Fn() -> Option<std::collections::BTreeSet<String>>,
+    mut query: F,
+) -> ComputedSuggestion
+where
+    F: FnMut(Option<std::collections::HashSet<tailscale::StableNodeId>>) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<Option<tailscale::ExitNodeSuggestion>, String>,
+        >,
+{
+    for _ in 0..MAX_SUGGESTION_POLICY_RETRIES {
+        let generation = read_generation();
+        let allow_list = read_allowed();
+        let allowed = allowed_exit_node_ids(allow_list.as_ref());
+        let result = query(allowed).await;
+        if read_generation() == generation {
+            let response = match result {
+                Ok(suggestion) => suggestion_response(suggestion),
+                Err(message) => Response::Error { message },
+            };
+            return ComputedSuggestion {
+                response,
+                policy_generation: generation,
+            };
+        }
     }
+    // Policy kept changing across every retry; return an honest empty suggestion rather than
+    // accepting one computed under a superseded policy.
+    ComputedSuggestion {
+        response: Response::ExitNodeSuggestion { suggestion: None },
+        policy_generation: read_generation(),
+    }
+}
+
+/// The body of [`suggest_exit_node`] and [`recompute_exit_node_suggestion`]. Reads the
+/// `AllowedSuggestedExitNodes` policy and generation before calling
+/// `Device::suggest_exit_node_allowed`, and recomputes if the policy reloaded during the call.
+async fn compute_suggestion(dev: &tailscale::Device) -> ComputedSuggestion {
+    compute_suggestion_with(
+        super::syspolicy::policy_generation,
+        super::syspolicy::allowed_suggested_exit_nodes,
+        |allowed| async move {
+            dev.suggest_exit_node_allowed(allowed.as_ref())
+                .await
+                .map_err(|e| format!("exit-node suggest failed: {e:?}"))
+        },
+    )
+    .await
 }
 
 /// Render the engine's policy-filtered answer into the `SuggestExitNode` reply.
@@ -2720,5 +2770,100 @@ mod tests {
             Response::ExitNodeSuggestion { suggestion: None } => {}
             other => panic!("expected ExitNodeSuggestion(None), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn compute_suggestion_recomputes_when_policy_reloads_mid_call() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::compute_suggestion_with;
+        use crate::localapi::Response;
+
+        let generation = AtomicU64::new(1);
+        let calls = AtomicU64::new(0);
+
+        let computed = compute_suggestion_with(
+            || generation.load(Ordering::Acquire),
+            || {
+                if generation.load(Ordering::Acquire) == 1 {
+                    Some(allow(&["nodeA", "nodeB"]))
+                } else {
+                    Some(allow(&["nodeB"]))
+                }
+            },
+            |allowed| {
+                let n = calls.fetch_add(1, Ordering::AcqRel);
+                let gen_ref = &generation;
+                async move {
+                    if n == 0 {
+                        // Simulate policy reloading mid-engine-call to revoke nodeA.
+                        gen_ref.store(2, Ordering::Release);
+                        Ok(Some(suggestion("nodeA", "exit-a.example.ts.net")))
+                    } else {
+                        let allowed = allowed.expect("recompute must pass updated allow-list");
+                        assert!(allowed.contains(&tailscale::StableNodeId("nodeB".to_string())));
+                        assert!(!allowed.contains(&tailscale::StableNodeId("nodeA".to_string())));
+                        Ok(Some(suggestion("nodeB", "exit-b.example.ts.net")))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(computed.policy_generation, 2);
+        match computed.response {
+            Response::ExitNodeSuggestion {
+                suggestion: Some(view),
+            } => {
+                assert_eq!(view.id, "nodeB");
+                assert_eq!(view.name, "exit-b.example.ts.net");
+            }
+            other => panic!("expected recomputed nodeB suggestion, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_suggestion_returns_empty_when_policy_reloads_to_empty_allow_list() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::compute_suggestion_with;
+        use crate::localapi::Response;
+
+        let generation = AtomicU64::new(1);
+        let calls = AtomicU64::new(0);
+
+        let computed = compute_suggestion_with(
+            || generation.load(Ordering::Acquire),
+            || {
+                if generation.load(Ordering::Acquire) == 1 {
+                    None
+                } else {
+                    Some(allow(&[]))
+                }
+            },
+            |allowed| {
+                let n = calls.fetch_add(1, Ordering::AcqRel);
+                let gen_ref = &generation;
+                async move {
+                    if n == 0 {
+                        gen_ref.store(2, Ordering::Release);
+                        Ok(Some(suggestion("nodeA", "exit-a.example.ts.net")))
+                    } else {
+                        let allowed = allowed.expect("empty allow-list must stay Some(empty)");
+                        assert!(allowed.is_empty());
+                        Ok(None)
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(computed.policy_generation, 2);
+        assert!(matches!(
+            computed.response,
+            Response::ExitNodeSuggestion { suggestion: None }
+        ));
     }
 }
