@@ -918,7 +918,17 @@ impl ConnAuth {
                     let be = backend.lock().await;
                     be.operator_user().map(str::to_string)
                 };
-                policy.access_for_uid_live(uid, operator.as_deref())
+                // The operator, admin-group and cert-uid lookups call blocking libc account
+                // functions (`getpwnam_r`, `getgrouplist`). Run them on the blocking pool so a slow
+                // account service parks a blocking thread, not an async worker that root's own
+                // requests need. Go waits for the same lookup with no deadline
+                // (`ipn/ipnlocal/local.go:8080-8093`), so this does not add one. A lookup task that
+                // fails to finish (panic) fails closed.
+                tokio::task::spawn_blocking(move || {
+                    policy.access_for_uid_live(uid, operator.as_deref())
+                })
+                .await
+                .unwrap_or(Access::ReadOnly)
             }
         }
     }
