@@ -4003,22 +4003,7 @@ impl Backend {
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
         let outcome = if !self.prefs.has_logged_in {
-            let saved_tun = keep_tun.then(|| {
-                (
-                    self.prefs.tun_enabled,
-                    self.prefs.tun_name.clone(),
-                    self.prefs.tun_mtu,
-                )
-            });
-            let outcome = self.reset_to_empty_profile().await?;
-            if let (SwitchOutcome::Switched { .. }, Some((tun_enabled, tun_name, tun_mtu))) =
-                (&outcome, saved_tun)
-            {
-                self.prefs.tun_enabled = tun_enabled;
-                self.prefs.tun_name = tun_name;
-                self.prefs.tun_mtu = tun_mtu;
-            }
-            outcome
+            self.reset_to_empty_profile(keep_tun).await?
         } else {
             let mut meta = profile::load_profiles_file(&self.state_dir).await;
             // The current profile is taken even when it is not listed, so its files are never cleared.
@@ -4049,7 +4034,7 @@ impl Backend {
     /// exactly as a new one does, and its name is cleared.
     ///
     /// The node key is kept: `login` sends `force_reauth`, which discards it before it registers.
-    async fn reset_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
+    async fn reset_to_empty_profile(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
         let mut meta = profile::load_profiles_file(&self.state_dir).await;
         let named = meta
             .profiles
@@ -4073,13 +4058,31 @@ impl Backend {
                 .await
                 .with_context(|| "persisting profiles.json")?;
         }
-        match tokio::fs::remove_file(&self.prefs_path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow!("removing {}: {e}", self.prefs_path.display())),
+        let mut next_prefs = Prefs::default();
+        if keep_tun {
+            next_prefs.tun_enabled = self.prefs.tun_enabled;
+            next_prefs.tun_name = self.prefs.tun_name.clone();
+            next_prefs.tun_mtu = self.prefs.tun_mtu;
+        }
+        let has_kept_tun = next_prefs.tun_enabled
+            || next_prefs.tun_name.is_some()
+            || next_prefs.tun_mtu.is_some();
+        if has_kept_tun {
+            // Persist the kept host TUN settings atomically so an operator's in-place reset cannot
+            // wipe them on disk if the daemon restarts before a later `up` writes prefs.
+            next_prefs
+                .save(&self.prefs_path)
+                .await
+                .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+        } else {
+            match tokio::fs::remove_file(&self.prefs_path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("removing {}: {e}", self.prefs_path.display())),
+            }
         }
         self.end_profile_foreground_serves(&self.current_profile.clone());
-        self.prefs = Prefs::default();
+        self.prefs = next_prefs;
         self.ever_configured = false;
         self.boot_attempted_up = false;
         // The same profile-change edge as a switch (see `activate_profile`).
@@ -17025,17 +17028,37 @@ mod tests {
                 be.prefs.tun_name.clone(),
                 be.prefs.tun_mtu,
             );
+            let reloaded = Backend::load(&dir).await.unwrap();
+            let reloaded_tun = (
+                reloaded.prefs.tun_enabled,
+                reloaded.prefs.tun_name.clone(),
+                reloaded.prefs.tun_mtu,
+            );
             if keep_tun {
                 assert_eq!(
                     tun,
                     (true, Some("tn0".into()), Some(1280)),
                     "an operator's in-place reset must keep the host TUN settings"
                 );
+                assert_eq!(
+                    reloaded_tun,
+                    (true, Some("tn0".into()), Some(1280)),
+                    "an operator's in-place reset must keep the host TUN settings on disk across restart"
+                );
+                assert_eq!(
+                    reloaded.prefs.hostname, None,
+                    "the reset must still clear other prefs on disk"
+                );
             } else {
                 assert_eq!(
                     tun,
                     (false, None, None),
                     "root's reset clears them, as before"
+                );
+                assert_eq!(
+                    reloaded_tun,
+                    (false, None, None),
+                    "root's reset clears them on disk, as before"
                 );
             }
         }
