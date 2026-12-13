@@ -165,13 +165,18 @@ impl ShutdownRefusal {
 ///
 /// Authorisation goes through [`auth::authorize`] rather than `access.can_write()` so there stays
 /// exactly one authority on which verbs mutate (its match over `Request` is exhaustive, so a new
-/// verb has to make the decision explicitly). Pure — no lock, no I/O — so every rung is unit-testable
-/// without a socket, a second uid, or a policy file.
-pub fn shutdown_verdict(access: Access, allowed_by_policy: bool) -> Result<(), ShutdownRefusal> {
+/// verb has to make the decision explicitly). The policy comes in as a callback that runs only
+/// after write access is granted, so a refused caller never causes a policy read (Go reads the
+/// policy only past the `PermitWrite` check, `ipn/localapi/localapi.go:1915-1923`). No lock, no
+/// I/O of its own, so every rung is unit-testable without a socket, a second uid, or a policy file.
+pub fn shutdown_verdict(
+    access: Access,
+    allowed_by_policy: impl FnOnce() -> bool,
+) -> Result<(), ShutdownRefusal> {
     if auth::authorize(&Request::Shutdown, access).is_err() {
         return Err(ShutdownRefusal::AccessDenied);
     }
-    if !allowed_by_policy {
+    if !allowed_by_policy() {
         return Err(ShutdownRefusal::DeniedByPolicy);
     }
     Ok(())
@@ -1158,8 +1163,7 @@ async fn handle_conn_with_auth_and_timeout(
                     // HTTP connection open.
                     Ok(Request::Shutdown) => {
                         let access = conn_auth.resolve(peer_uid, &backend).await;
-                        if let Err(refusal) = shutdown_verdict(access, shutdown_allowed_by_policy())
-                        {
+                        if let Err(refusal) = shutdown_verdict(access, shutdown_allowed_by_policy) {
                             // Audit every refused attempt to stop the daemon, naming which rung
                             // answered — an unauthorized caller probing the socket and a permitted
                             // caller hitting a policy that says no are different events. The
@@ -5890,12 +5894,32 @@ mod tests {
     #[test]
     fn an_unauthorized_shutdown_is_refused_before_the_policy_is_read() {
         for allowed_by_policy in [false, true] {
+            let reads = std::cell::Cell::new(0);
             assert_eq!(
-                shutdown_verdict(Access::ReadOnly, allowed_by_policy),
+                shutdown_verdict(Access::ReadOnly, || {
+                    reads.set(reads.get() + 1);
+                    allowed_by_policy
+                }),
                 Err(ShutdownRefusal::AccessDenied),
                 "a read-only caller must get the access refusal with policy={allowed_by_policy}"
             );
+            assert_eq!(
+                reads.get(),
+                0,
+                "a read-only caller must not cause a policy read (policy={allowed_by_policy})"
+            );
         }
+        // An authorized writer does reach the policy, exactly once.
+        let reads = std::cell::Cell::new(0);
+        let _ = shutdown_verdict(Access::ReadWrite, || {
+            reads.set(reads.get() + 1);
+            true
+        });
+        assert_eq!(
+            reads.get(),
+            1,
+            "an authorized writer must consult the policy"
+        );
     }
 
     /// The second rung: write access is necessary and NOT sufficient. A caller that may issue
@@ -5905,12 +5929,12 @@ mod tests {
     #[test]
     fn a_writer_is_refused_until_the_policy_allows_it() {
         assert_eq!(
-            shutdown_verdict(Access::ReadWrite, false),
+            shutdown_verdict(Access::ReadWrite, || false),
             Err(ShutdownRefusal::DeniedByPolicy),
             "write access alone must NOT be enough to stop the daemon"
         );
         assert_eq!(
-            shutdown_verdict(Access::ReadWrite, true),
+            shutdown_verdict(Access::ReadWrite, || true),
             Ok(()),
             "write access AND the policy must together permit the shutdown"
         );
@@ -6111,7 +6135,7 @@ mod tests {
             "with no policy source registered, `AllowTailscaledRestart` must read false"
         );
         assert_eq!(
-            shutdown_verdict(Access::ReadWrite, shutdown_allowed_by_policy()),
+            shutdown_verdict(Access::ReadWrite, shutdown_allowed_by_policy),
             Err(ShutdownRefusal::DeniedByPolicy),
             "an unconfigured daemon must refuse `shutdown` even from its owner"
         );
