@@ -2933,18 +2933,36 @@ fn format_sudo_hint(err_msg: &str, args: &[String], uid: u32, is_windows: bool) 
     if !is_access_denied_message(err_msg) || uid == 0 || is_windows {
         return None;
     }
+    // The operator setup must reach the same daemon as the refused command, so a custom
+    // `--socket` is carried into it. With the default socket the line is Go's text unchanged.
+    let socket = explicit_socket_arg(args)
+        .map(|s| format!(" --socket {}", shell_quote_arg(s)))
+        .unwrap_or_default();
+    let operator =
+        format!("To not require root, use 'sudo tnet{socket} set --operator=$USER' once.");
     if args_contain_secret(args) {
-        return Some(
-            "Re-run this command with 'sudo'.\n\
-             To not require root, use 'sudo tnet set --operator=$USER' once."
-                .to_string(),
-        );
+        return Some(format!("Re-run this command with 'sudo'.\n{operator}"));
     }
     let quoted: Vec<String> = args.iter().map(|a| shell_quote_arg(a)).collect();
-    Some(format!(
-        "Use 'sudo tnet {}'.\nTo not require root, use 'sudo tnet set --operator=$USER' once.",
-        quoted.join(" ")
-    ))
+    Some(format!("Use 'sudo tnet {}'.\n{operator}", quoted.join(" ")))
+}
+
+/// The `--socket` value given on the command line (`--socket X` or `--socket=X`, last one wins,
+/// as clap resolves the global flag), or `None` when the default socket is in use.
+fn explicit_socket_arg(args: &[String]) -> Option<&str> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--socket" {
+            found = it.next().map(String::as_str);
+        } else if let Some(v) = arg.strip_prefix("--socket=") {
+            found = Some(v);
+        }
+    }
+    found
 }
 
 /// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, current argv).
@@ -4796,6 +4814,9 @@ async fn run_debug_portmap(
             PortmapFrame::Log(line) => println!("{line}"),
             PortmapFrame::Failed(message) => {
                 eprintln!("error: {message}");
+                if let Some(hint) = current_sudo_hint(&message) {
+                    eprintln!("\n{hint}");
+                }
                 std::process::exit(1);
             }
             PortmapFrame::Unexpected(warning) => eprintln!("warning: {warning}"),
@@ -5554,6 +5575,9 @@ async fn send_switch_or_die(socket: &std::path::Path, request: Request) -> Resul
         }
         Ok(Response::Error { message }) => {
             eprintln!("{message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
@@ -5590,6 +5614,9 @@ async fn run_switch(
             }
             Ok(Response::Error { message }) => {
                 eprintln!("error: {message}");
+                if let Some(hint) = current_sudo_hint(&message) {
+                    eprintln!("\n{hint}");
+                }
                 std::process::exit(1);
             }
             Ok(other) => anyhow::bail!("unexpected response to profile list: {other:?}"),
@@ -9935,6 +9962,8 @@ async fn run_file_cp(
     // Send each file as its own transfer. A failure on one file is reported and makes the command
     // exit non-zero, but does not abort the remaining sends (mirrors a best-effort batch).
     let mut had_error = false;
+    // Go's sudo/operator hint, printed once after the whole batch (`cli.go:167-170`).
+    let mut hint = None;
     for file in files {
         let (path, send_name) = resolve_cp_file(file, name.as_deref())?;
         let req = Request::FileCp {
@@ -9953,11 +9982,17 @@ async fn run_file_cp(
             Response::Error { message } => {
                 eprintln!("error: sending {send_name}: {message}");
                 had_error = true;
+                if hint.is_none() {
+                    hint = current_sudo_hint(&message);
+                }
             }
             other => anyhow::bail!("unexpected response to file cp: {other:?}"),
         }
     }
     if had_error {
+        if let Some(hint) = hint {
+            eprintln!("\n{hint}");
+        }
         std::process::exit(1);
     }
     Ok(())
@@ -30139,6 +30174,38 @@ users:
     }
 
     #[test]
+    fn sudo_hint_operator_setup_targets_the_selected_socket() {
+        let deny = "prefs write access denied";
+        let args: Vec<String> = ["--socket", "/tmp/my dir/t.sock", "up"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            format_sudo_hint(deny, &args, 1000, false),
+            Some(
+                "Use 'sudo tnet --socket \"/tmp/my dir/t.sock\" up'.\n\
+                 To not require root, use 'sudo tnet --socket \"/tmp/my dir/t.sock\" set \
+                 --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // `--socket=X` after the subcommand (the flag is global), on the secret-bearing branch too.
+        let args: Vec<String> = ["lock", "disable", "s3cr3t", "--socket=/run/t.sock"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            format_sudo_hint(deny, &args, 1000, false),
+            Some(
+                "Re-run this command with 'sudo'.\n\
+                 To not require root, use 'sudo tnet --socket /run/t.sock set --operator=$USER' \
+                 once."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn sudo_hint_quotes_arguments_that_need_quoting() {
         let args = vec![
             "set".to_string(),
@@ -30177,14 +30244,9 @@ users:
                 .to_string(),
         );
         let cases: &[&[&str]] = &[
+            // With `--socket` the operator line names it; that case is covered by
+            // `sudo_hint_operator_setup_targets_the_selected_socket`.
             &["lock", "disable", "deadbeef0123456789"],
-            &[
-                "--socket",
-                "/tmp/tnet.sock",
-                "lock",
-                "disable",
-                "deadbeef0123456789",
-            ],
             &["lock", "init", "--disablement-secret", "deadbeef"],
             &["lock", "init", "--disablement-secret=deadbeef"],
             &["up", "--authkey", "tskey-auth-secret"],
