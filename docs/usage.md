@@ -61,7 +61,7 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 ./target/release/tnet up --force-reauth
 
 # Bring up and wait (up to 30s) for the node to reach Running — handy in scripts:
-./target/release/tnet up --authkey tskey-auth-XXXX --timeout 30 && echo connected
+./target/release/tnet up --authkey tskey-auth-XXXX --timeout 30s && echo connected
 
 # Serve a live HTML status page (default http://127.0.0.1:8384; opens a browser):
 ./target/release/tnet status --web            # add --no-browser / --listen ADDR to customize
@@ -70,9 +70,11 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 ./target/release/tnet set --hostname my-node --accept-routes
 ```
 
-`tnet up --timeout <SECONDS>` (Go `tailscale up --timeout`) waits for the node to reach the Running
+`tnet up --timeout <DURATION>` (Go `tailscale up --timeout`) waits for the node to reach the Running
 state after bringing it up, exiting non-zero on timeout — useful to gate a follow-up step on
-connectivity. Omit it to return as soon as the daemon accepts the up; `0` waits forever.
+connectivity. The value is a Go duration such as `30s` or `1m30s`; a bare number other than `0` is
+refused, as in Go. Omit it to return as soon as the daemon accepts the up; `0` or a negative
+duration waits forever.
 
 `tnet up --force-reauth` (Go `tailscale up --force-reauth`) discards this node's key and registers
 fresh, surfacing a new login URL — handy to re-authenticate without changing any settings. It may

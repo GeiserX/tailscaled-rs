@@ -94,7 +94,7 @@ async fn serve(args: &[&str], reply: Option<(u64, &str)>, later: Option<&str>) -
 
 #[tokio::test]
 async fn wait_times_out_while_status_is_silent() {
-    let out = run(&["wait", "--timeout=1"], None).await;
+    let out = run(&["wait", "--timeout=1s"], None).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains(TIMEOUT));
@@ -102,14 +102,14 @@ async fn wait_times_out_while_status_is_silent() {
 
 #[tokio::test]
 async fn wait_rejects_running_after_the_deadline() {
-    let out = run(&["wait", "--timeout=1"], Some((1300, RUNNING))).await;
+    let out = run(&["wait", "--timeout=1s"], Some((1300, RUNNING))).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains(TIMEOUT));
 }
 
 #[tokio::test]
 async fn up_timeout_json_does_not_hang_fetching_state() {
-    let out = run(&["up", "--authkey=test", "--timeout=1", "--json"], None).await;
+    let out = run(&["up", "--authkey=test", "--timeout=1s", "--json"], None).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
@@ -120,7 +120,7 @@ async fn up_timeout_json_does_not_hang_fetching_state() {
 
 #[tokio::test]
 async fn interactive_up_timeout_covers_auth_url_polling() {
-    let out = run(&["up", "--timeout=1"], None).await;
+    let out = run(&["up", "--timeout=1s"], None).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(out.stdout, b"ok: accepted\n");
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), TIMEOUT);
@@ -139,14 +139,14 @@ async fn zero_and_omitted_wait_accept_a_delayed_running_reply() {
 async fn wait_does_not_poll_again_when_the_deadline_falls_during_backoff() {
     // Less than one 500 ms retry interval remains. Another request would hang.
     let starting = r#"{"kind":"status","state":"Starting"}"#;
-    let out = run(&["wait", "--timeout=1"], Some((750, starting))).await;
+    let out = run(&["wait", "--timeout=1s"], Some((750, starting))).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains(TIMEOUT));
 }
 
 #[tokio::test]
 async fn up_json_reports_confirmed_running_without_another_reply() {
-    let args = ["up", "--authkey=test", "--timeout=3", "--json"];
+    let args = ["up", "--authkey=test", "--timeout=3s", "--json"];
     let out = run(&args, Some((0, RUNNING))).await;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
@@ -159,7 +159,7 @@ async fn up_json_reports_confirmed_running_without_another_reply() {
 #[tokio::test]
 async fn up_json_preserves_terminal_error_when_state_lookup_stalls() {
     let failed = r#"{"kind":"status","state":"NeedsLogin","error":"key expired"}"#;
-    let args = ["up", "--authkey=test", "--timeout=3", "--json"];
+    let args = ["up", "--authkey=test", "--timeout=3s", "--json"];
     let out = run(&args, Some((0, failed))).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
@@ -185,7 +185,7 @@ async fn up_json_without_timeout_does_not_wait_for_running() {
 async fn up_timeout_json_reports_state_from_a_responsive_daemon() {
     // The wait's deadline is spent, but the daemon still answers the state lookup.
     let starting = r#"{"kind":"status","state":"Starting"}"#;
-    let args = ["up", "--authkey=test", "--timeout=1", "--json"];
+    let args = ["up", "--authkey=test", "--timeout=1s", "--json"];
     let out = serve(&args, Some((0, starting)), Some(starting)).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(

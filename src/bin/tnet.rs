@@ -243,14 +243,20 @@ enum Command {
         /// setting unchanged.
         #[arg(long)]
         no_ephemeral: bool,
-        /// Wait up to this many seconds for the node to reach the Running state after bringing it up,
-        /// then exit (Go `tailscale up --timeout`). On timeout, exits non-zero. Omitted = don't wait
-        /// (return as soon as the daemon accepts the up); `0` = wait forever. Handy in scripts as
-        /// `tnet up --authkey <KEY> --timeout 30 && start-my-service`. For an interactive (no-authkey)
-        /// up the wait includes time spent obtaining the login URL and waiting for authorization.
-        /// This takes integer seconds (`--timeout 30`). Go's duration suffix (`30s`) isn't accepted.
-        #[arg(long, value_name = "SECONDS")]
-        timeout: Option<u64>,
+        /// Wait up to this Go duration (e.g. `30s`, `1m30s`, `500ms`) for the node to reach the
+        /// Running state after bringing it up, then exit (Go v1.106.0 `cmd/tailscale/cli/up.go:137`).
+        /// On timeout, exits non-zero. Omitted = don't wait (return as soon as the daemon accepts
+        /// the up); `0`, `0s`, or a negative duration = wait forever. Handy in scripts as
+        /// `tnet up --authkey <KEY> --timeout 30s && start-my-service`. For an interactive
+        /// (no-authkey) up the wait includes time spent obtaining the login URL and waiting for
+        /// authorization.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration
+        )]
+        timeout: Option<i64>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
         /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
         /// very session (it re-registers the node), so it is refused unless you pass
@@ -909,10 +915,16 @@ enum Command {
     /// Block until the node is connected (state `Running` with a tailnet IP), then exit 0. Mirrors
     /// Go `tailscale wait` — handy in scripts as `tnet wait && start-my-service`.
     Wait {
-        /// How long to wait, in seconds, before giving up (omitted / `0` = wait forever). On
-        /// timeout, exits non-zero.
-        #[arg(long, value_name = "SECONDS")]
-        timeout: Option<u64>,
+        /// How long to wait before giving up, as a Go duration (e.g. `30s`, `500ms`, `1m30s`;
+        /// Go v1.106.0 `cmd/tailscale/cli/wait.go:56`). Omitted, `0`, `0s`, or a negative duration
+        /// waits indefinitely. On timeout, exits non-zero.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration
+        )]
+        timeout: Option<i64>,
     },
     /// Show the machine + user identity of THIS node (Go `tailscale whoami`): equivalent to
     /// `tnet whois` against the node's own tailnet IP.
@@ -1003,9 +1015,15 @@ enum Command {
         /// the host resolver can turn into an address.
         #[arg(value_name = "HOSTNAME-OR-IP")]
         target: String,
-        /// Per-attempt timeout in milliseconds (omit for a sensible default).
-        #[arg(long, value_name = "MS")]
-        timeout: Option<u64>,
+        /// Per-attempt timeout as a Go duration (e.g. `5s`, `300ms`, `1m`; default `5s` —
+        /// Go v1.106.0 `cmd/tailscale/cli/ping.go:57`).
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration
+        )]
+        timeout: Option<i64>,
         /// Log how the argument was resolved, to stderr (Go `tailscale ping --verbose`): a
         /// `lookup "my-laptop" => "100.64.0.2"` line, printed only when resolution actually changed
         /// the argument (an IP literal resolves to itself, so it logs nothing).
@@ -1733,7 +1751,14 @@ enum DebugCmd {
     /// the run says so rather than reporting UPnP as absent.
     Portmap {
         /// How long the whole run may take, as a Go duration (`5s`, `1500ms`, `1m`).
-        #[arg(long, value_name = "DURATION", default_value = "5s")]
+        // `allow_hyphen_values` lets a negative duration be typed as its own argument
+        // (`--duration -5s`), as Go's `flag` package allows; `portmap_duration_ms` clamps it.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            default_value = "5s",
+            allow_hyphen_values = true
+        )]
         duration: String,
         /// Exercise only one protocol: `pmp`, `pcp` or `upnp`. Omit for all three. Deliberately a
         /// free-form string rather than a clap value-enum: Go passes this straight to the daemon, so
@@ -3812,7 +3837,7 @@ async fn run_up(
     force_reauth: bool,
     ephemeral: bool,
     no_ephemeral: bool,
-    timeout: Option<u64>,
+    timeout: Option<i64>,
     accept_risk: Option<String>,
     wif: WifFlags,
     json: bool,
@@ -4025,7 +4050,7 @@ async fn run_up(
                 if json {
                     // The wait's deadline may already be spent. Give the best-effort lookup its
                     // own short bound so a responsive daemon still reports its state.
-                    let lookup = WaitDeadline::new(Some(STATE_LOOKUP_SECS))?;
+                    let lookup = WaitDeadline::new(Some(STATE_LOOKUP_NANOS))?;
                     let state = fetch_backend_state(socket, lookup).await;
                     println!(
                         "{}",
@@ -6519,6 +6544,23 @@ async fn run_ip(
     }
 }
 
+/// Convert a parsed Go duration (`i64` nanoseconds from `ping --timeout`) into the millisecond
+/// wire field `Request::Ping::timeout_ms`.
+///
+/// Go v1.106.0 `cmd/tailscale/cli/ping.go:57,130` defaults `--timeout` to `5s` (the daemon's own
+/// default when `None` is sent) and passes the duration straight to `context.WithTimeout`, so zero
+/// or negative durations expire immediately (`Some(0)`). Any positive sub-millisecond duration
+/// rounds up to `1` ms so it is not silently collapsed into an immediate timeout.
+fn ping_timeout_ms(timeout_nanos: Option<i64>) -> Option<u64> {
+    timeout_nanos.map(|nanos| {
+        if nanos <= 0 {
+            0
+        } else {
+            (nanos as u64).div_ceil(1_000_000)
+        }
+    })
+}
+
 /// `ping` (Go `tailscale ping [-c N] [--until-direct]`): the engine pings one-at-a-time, so the
 /// count + the `--until-direct` early-stop are a CLI-side loop over `Request::Ping`. Inline (the
 /// loop + summary + exit-code contract); each attempt prints a result line reporting the path the
@@ -6537,7 +6579,7 @@ async fn run_ip(
 async fn run_ping(
     socket: &std::path::Path,
     target: String,
-    timeout: Option<u64>,
+    timeout: Option<i64>,
     count: u32,
     until_direct: bool,
     verbose: bool,
@@ -6575,7 +6617,7 @@ async fn run_ping(
             socket,
             &Request::Ping {
                 ip: ip.clone(),
-                timeout_ms: timeout,
+                timeout_ms: ping_timeout_ms(timeout),
             },
         )
         .await
@@ -11875,30 +11917,31 @@ async fn run_debug_watch_ipn(
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bound on the best-effort `BackendState` lookup that `up --timeout --json` makes after its wait
-/// fails. The wait's own deadline may already be spent, so the lookup gets its own limit.
-const STATE_LOOKUP_SECS: u64 = 1;
+/// fails. The wait's own deadline may already be spent, so the lookup gets its own limit (1s).
+const STATE_LOOKUP_NANOS: i64 = 1_000_000_000;
 
 /// One deadline for all status requests and retry sleeps, like the shared context in
-/// Go v1.106.0 cmd/tailscale/cli/wait.go:69-128. Zero and omitted timeouts wait indefinitely.
+/// Go v1.106.0 `cmd/tailscale/cli/wait.go:69-128` and `cmd/tailscale/cli/up.go:827-832`.
+/// Zero, negative, and omitted timeouts wait indefinitely.
 #[derive(Clone, Copy)]
 struct WaitDeadline {
     end: Option<tokio::time::Instant>,
-    secs: u64,
+    nanos: i64,
 }
 
 impl WaitDeadline {
-    fn new(timeout_secs: Option<u64>) -> Result<Self> {
-        let secs = timeout_secs.unwrap_or_default();
-        let end = if secs == 0 {
+    fn new(timeout_nanos: Option<i64>) -> Result<Self> {
+        let nanos = timeout_nanos.unwrap_or(0);
+        let end = if nanos <= 0 {
             None
         } else {
             Some(
                 tokio::time::Instant::now()
-                    .checked_add(std::time::Duration::from_secs(secs))
+                    .checked_add(std::time::Duration::from_nanos(nanos as u64))
                     .context("--timeout is too large")?,
             )
         };
-        Ok(Self { end, secs })
+        Ok(Self { end, nanos })
     }
 
     fn has_time_left(self) -> bool {
@@ -11918,8 +11961,8 @@ impl WaitDeadline {
             return Ok(value);
         }
         anyhow::bail!(
-            "timed out waiting for the node to reach Running (waited {}s)",
-            self.secs
+            "timed out waiting for the node to reach Running (waited {})",
+            format_go_duration(self.nanos)
         )
     }
 }
@@ -23147,7 +23190,7 @@ mod tests {
         // round-trip fail (which `wait` tolerates), so only the timeout ends the loop.
         let dead = std::path::Path::new("/tmp/tnet-wait-nope-does-not-exist.sock");
         let start = tokio::time::Instant::now();
-        let r = wait_for_running(dead, WaitDeadline::new(Some(1)).unwrap()).await;
+        let r = wait_for_running(dead, WaitDeadline::new(Some(1_000_000_000)).unwrap()).await;
         assert!(
             r.is_err(),
             "wait against a dead socket must time out to Err"
@@ -23166,18 +23209,27 @@ mod tests {
 
     #[test]
     fn up_timeout_flag_parses_into_command_up() {
-        // `tnet up --timeout 30` parses to `Command::Up { timeout: Some(30), .. }`; omitting the flag
-        // leaves it `None` (the fire-and-return default — no wait). This is the CLI-side contract the
-        // post-`up` path keys on (`up_timeout = timeout`), so pin it at the parse boundary.
-        // `Command` doesn't derive Debug, so extract the field with a helper closure rather than a
-        // `match … => panic!("{other:?}")` arm (which would need Debug).
-        let up_timeout_of = |argv: &[&str]| -> Option<u64> {
+        // `tnet up --timeout 30s` parses Go's duration grammar into `Command::Up { timeout, .. }`
+        // (Go v1.106.0 `cmd/tailscale/cli/up.go:137`); omitting the flag leaves it `None` (the
+        // fire-and-return default — no wait).
+        let up_timeout_of = |argv: &[&str]| -> Option<i64> {
             match Cli::try_parse_from(argv).expect("parses").command {
                 Command::Up { timeout, .. } => timeout,
                 _ => panic!("expected Command::Up from {argv:?}"),
             }
         };
-        assert_eq!(up_timeout_of(&["tnet", "up", "--timeout", "30"]), Some(30));
+        assert_eq!(
+            up_timeout_of(&["tnet", "up", "--timeout", "30s"]),
+            Some(30_000_000_000)
+        );
+        assert_eq!(
+            up_timeout_of(&["tnet", "up", "--timeout", "1h2m3.5s"]),
+            Some(3_723_500_000_000)
+        );
+        assert_eq!(
+            up_timeout_of(&["tnet", "up", "--timeout", "-1.5h"]),
+            Some(-5_400_000_000_000)
+        );
         assert_eq!(
             up_timeout_of(&["tnet", "up"]),
             None,
@@ -23186,6 +23238,8 @@ mod tests {
         // `--timeout 0` is the explicit "wait forever" value (Go's 0 = wait indefinitely); it must
         // parse as Some(0), distinct from absent (None) — `wait_for_running` maps both to no deadline.
         assert_eq!(up_timeout_of(&["tnet", "up", "--timeout", "0"]), Some(0));
+        // Bare non-zero integer is rejected by Go's `time.ParseDuration`.
+        assert!(Cli::try_parse_from(["tnet", "up", "--timeout", "30"]).is_err());
     }
 
     #[test]
@@ -27688,6 +27742,36 @@ users:
                 .to_string(),
             r#"time: unknown unit "d" in duration "1d""#
         );
+    }
+
+    #[test]
+    fn negative_go_durations_parse_as_their_own_argument() {
+        // Go's `flag` package takes the next argument as the value without inspecting it, so
+        // `--timeout -1s` reaches `time.ParseDuration` (cmd/tailscale/cli/wait.go:56,
+        // up.go:137, ping.go:57; debug.go `portmap --duration`). clap needs
+        // `allow_hyphen_values` on each flag, or it reads `-1s` as an unknown short flag.
+        let wait = Cli::try_parse_from(["tnet", "wait", "--timeout", "-1s"]).expect("parses");
+        assert!(matches!(
+            wait.command,
+            Command::Wait {
+                timeout: Some(-1_000_000_000)
+            }
+        ));
+        for argv in [
+            &["tnet", "up", "--timeout", "-1s"][..],
+            &["tnet", "ping", "--timeout", "-1s", "100.64.0.2"][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} must parse");
+        }
+        match Cli::try_parse_from(["tnet", "debug", "portmap", "--duration", "-5s"])
+            .expect("parses")
+            .command
+        {
+            Command::Debug {
+                cmd: DebugCmd::Portmap { duration, .. },
+            } => assert_eq!(duration, "-5s"),
+            _ => panic!("expected a `debug portmap` command"),
+        }
     }
 
     #[test]

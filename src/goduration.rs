@@ -327,6 +327,143 @@ fn fmt_int(buf: &mut Vec<u8>, mut v: u64) {
 mod tests {
     use super::*;
 
+    /// Every valid case from Go 1.27.4's `parseDurationTests` table (`src/time/time_test.go:945-1005`),
+    /// including compound durations, >9 fractional digits, `1<<53+1`, and `i64::MAX`/`i64::MIN`
+    /// boundaries.
+    #[test]
+    fn parse_matches_go_stdlib_parse_duration_tests() {
+        let ns = 1i64;
+        let us = 1_000 * ns;
+        let ms = 1_000 * us;
+        let sec = 1_000 * ms;
+        let min = 60 * sec;
+        let hour = 60 * min;
+
+        let cases: &[(&str, i64)] = &[
+            // simple
+            ("0", 0),
+            ("5s", 5 * sec),
+            ("30s", 30 * sec),
+            ("1478s", 1478 * sec),
+            // sign
+            ("-5s", -5 * sec),
+            ("+5s", 5 * sec),
+            ("-0", 0),
+            ("+0", 0),
+            // decimal
+            ("5.0s", 5 * sec),
+            ("5.6s", 5 * sec + 600 * ms),
+            ("5.s", 5 * sec),
+            (".5s", 500 * ms),
+            ("1.0s", sec),
+            ("1.00s", sec),
+            ("1.004s", sec + 4 * ms),
+            ("1.0040s", sec + 4 * ms),
+            ("100.00100s", 100 * sec + ms),
+            // different units
+            ("10ns", 10 * ns),
+            ("11us", 11 * us),
+            ("12\u{00b5}s", 12 * us), // U+00B5 micro sign
+            ("12\u{03bc}s", 12 * us), // U+03BC Greek small letter mu
+            ("13ms", 13 * ms),
+            ("14s", 14 * sec),
+            ("15m", 15 * min),
+            ("16h", 16 * hour),
+            // composite durations
+            ("3h30m", 3 * hour + 30 * min),
+            ("10.5s4m", 4 * min + 10 * sec + 500 * ms),
+            ("-2m3.4s", -(2 * min + 3 * sec + 400 * ms)),
+            (
+                "1h2m3s4ms5us6ns",
+                hour + 2 * min + 3 * sec + 4 * ms + 5 * us + 6 * ns,
+            ),
+            ("39h9m14.425s", 39 * hour + 9 * min + 14 * sec + 425 * ms),
+            // large value
+            ("52763797000ns", 52_763_797_000 * ns),
+            // more than 9 digits after decimal point (Go issue 6617)
+            ("0.3333333333333333333h", 20 * min),
+            // 9007199254740993 = 1<<53+1 cannot be stored precisely in a float64
+            ("9007199254740993ns", ((1i64 << 53) + 1) * ns),
+            // largest duration that can be represented by int64 in nanoseconds
+            ("9223372036854775807ns", i64::MAX),
+            ("9223372036854775.807us", i64::MAX),
+            ("9223372036s854ms775us807ns", i64::MAX),
+            ("-9223372036854775808ns", i64::MIN),
+            ("-9223372036854775.808us", i64::MIN),
+            ("-9223372036s854ms775us808ns", i64::MIN),
+            // largest negative round trip value (Go issue 48629)
+            ("-2562047h47m16.854775808s", i64::MIN),
+            // huge string (Go issue 15011)
+            ("0.100000000000000000000h", 6 * min),
+            // tests the first overflow check in leadingFraction
+            (
+                "0.830103483285477580700h",
+                49 * min + 48 * sec + 372_539_827 * ns,
+            ),
+        ];
+
+        for &(input, want) in cases {
+            assert_eq!(parse_go_duration(input), Ok(want), "input={input:?}");
+        }
+    }
+
+    /// Every UTF-8 error case from Go 1.27.4's `parseDurationErrorTests` table
+    /// (`src/time/time_test.go:1016-1043`), verifying both refusal and Go's quoted error substring.
+    #[test]
+    fn parse_errors_match_go_stdlib_parse_duration_error_tests() {
+        let cases: &[(&str, &str)] = &[
+            // invalid
+            ("", r#""""#),
+            ("3", r#""3""#),
+            ("-", r#""-""#),
+            ("s", r#""s""#),
+            (".", r#"".""#),
+            ("-.", r#""-.""#),
+            (".s", r#"".s""#),
+            ("+.s", r#""+.s""#),
+            ("1d", r#""1d""#),
+            ("\u{FFFD}", r#""\xef\xbf\xbd""#),
+            (
+                "\u{FFFD} hello \u{FFFD} world",
+                r#""\xef\xbf\xbd hello \xef\xbf\xbd world""#,
+            ),
+            // overflow
+            ("9223372036854775810ns", r#""9223372036854775810ns""#),
+            ("9223372036854775808ns", r#""9223372036854775808ns""#),
+            ("-9223372036854775809ns", r#""-9223372036854775809ns""#),
+            ("9223372036854776us", r#""9223372036854776us""#),
+            ("3000000h", r#""3000000h""#),
+            ("9223372036854775.808us", r#""9223372036854775.808us""#),
+            (
+                "9223372036854ms775us808ns",
+                r#""9223372036854ms775us808ns""#,
+            ),
+        ];
+
+        for &(input, expect_substring) in cases {
+            let err = parse_go_duration(input)
+                .expect_err(&format!("expected error for Go error case {input:?}"));
+            assert!(
+                err.contains(expect_substring),
+                "parse_go_duration({input:?}) = Err({err:?}), want substring {expect_substring:?}"
+            );
+        }
+    }
+
+    /// Go 1.27.4 `TestParseDurationRoundTrip` (`src/time/time_test.go:1056-1068`): `i64::MAX` and
+    /// `i64::MIN` must round-trip through `format_go_duration` -> `parse_go_duration`.
+    #[test]
+    fn parse_round_trips_extreme_int64_durations() {
+        for extreme in [i64::MAX, i64::MIN] {
+            let formatted = format_go_duration(extreme);
+            assert_eq!(
+                parse_go_duration(&formatted),
+                Ok(extreme),
+                "{extreme} => {formatted:?}"
+            );
+        }
+    }
+
     #[test]
     fn parse_errors_quote_bytes_like_go_time() {
         // Exact err.Error() strings from Go 1.27.4 time.ParseDuration (src/time/format.go:865-899,
