@@ -2506,10 +2506,9 @@ mod tests {
             // Chained exactly as the server chains them: the policy read feeds the verdict, and a
             // caller who may already write is refused until the administrator says otherwise.
             sees: |s| {
-                crate::server::shutdown_verdict(
-                    crate::auth::Access::ReadWrite,
-                    boolean_setting(&s.settings, PKEY_ALLOW_TAILSCALED_RESTART, false),
-                )
+                crate::server::shutdown_verdict(crate::auth::Access::ReadWrite, || {
+                    boolean_setting(&s.settings, PKEY_ALLOW_TAILSCALED_RESTART, false)
+                })
                 .is_ok()
             },
         },
