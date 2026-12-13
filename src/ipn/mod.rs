@@ -3526,9 +3526,9 @@ impl Backend {
         }
         self.stop_device().await;
         self.bump_generation();
-        // A profile reset drops the netmap and the serve config (Go `resetForProfileChangeLocked`).
+        // A profile reset drops the netmap (Go `resetForProfileChangeLocked`). The foreground serves
+        // end once the reset's disk writes succeeded, below, as in `activate_profile`.
         self.netmap_name = None;
-        self.end_profile_foreground_serves(&self.current_profile.clone());
         if named {
             if let Some(m) = meta.profiles.get_mut(&self.current_profile) {
                 m.name.clear();
@@ -3542,6 +3542,7 @@ impl Backend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(anyhow!("removing {}: {e}", self.prefs_path.display())),
         }
+        self.end_profile_foreground_serves(&self.current_profile.clone());
         self.prefs = Prefs::default();
         self.ever_configured = false;
         self.boot_attempted_up = false;
@@ -3632,9 +3633,9 @@ impl Backend {
         // rebuilt from the new profile on the next `up`.)
         self.stop_device().await;
         self.bump_generation();
-        // A profile switch drops the netmap and the serve config (Go `resetForProfileChangeLocked`).
+        // A profile switch drops the netmap (Go `resetForProfileChangeLocked`). The outgoing
+        // profile's foreground serves end only once the switch is certain, below.
         self.netmap_name = None;
-        self.end_profile_foreground_serves(&self.current_profile.clone());
 
         // Compute the target's state into LOCALS first, and do every fallible disk write BEFORE
         // committing anything to `self`. This is the D1 fix: the in-memory active-profile identity
@@ -3669,6 +3670,11 @@ impl Backend {
             .with_context(|| "persisting current-profile pointer")?;
 
         // (3) Only now — every persisted write succeeded — commit the in-memory swap.
+        // The switch is certain, so the outgoing profile's foreground serves end here and not
+        // earlier: Go resets them only after `SwitchToProfileByID` succeeded
+        // (`ipn/ipnlocal/local.go:8810-8819`). A failed prefs load or pointer write above keeps the
+        // node on the old profile, so its foreground serves and their watches stay intact.
+        self.end_profile_foreground_serves(&self.current_profile.clone());
         self.prefs = prefs;
         self.prefs_path = prefs_path;
         self.key_path = key_path;
