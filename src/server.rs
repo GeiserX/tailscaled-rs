@@ -2533,6 +2533,23 @@ async fn dispatch(
                         .to_string(),
                 };
             }
+            // Go `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`): when `up --reset`
+            // omits `--operator`, preserve the invoking operator's own grant so the reset does not
+            // lock them out of subsequent writes. An explicit `--operator=` still clears it.
+            let preserve_operator_on_reset = if reset && operator.is_none() {
+                if let Some(uid) = peer_uid {
+                    let current_op = backend
+                        .lock()
+                        .await
+                        .operator_user()
+                        .map(std::borrow::ToOwned::to_owned);
+                    current_op.as_deref().and_then(auth::operator_uid_from_name) == Some(uid)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             // The routing fields (exit node + advertised exit/routes) flow straight through to
             // prefs via `UpOptions`; their semantics are documented on the field types.
             let opts = ipn::UpOptions {
@@ -2556,6 +2573,7 @@ async fn dispatch(
                 reset,
                 force_reauth,
                 ephemeral,
+                preserve_operator_on_reset,
             };
             // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
             // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't
