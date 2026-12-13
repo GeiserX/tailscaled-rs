@@ -1013,13 +1013,17 @@ async fn stream_notify(
         //
         // While the status snapshot is owed it runs after the snapshot instead (below), so that the
         // snapshot is the session's first frame.
-        if suggestion_pending && !status_pending {
+        let dev = if suggestion_pending && !status_pending {
             suggestion_pending = false;
+            let (weak, response) = released_after(dev, async |d| {
+                Backend::front_load_suggested_exit_node(d).await
+            })
+            .await;
             if emit_suggested_exit_node_front_load(
                 write_half,
                 &mut session,
                 backend,
-                &dev,
+                response,
                 &mut suggested_rx,
             )
             .await
@@ -1027,7 +1031,14 @@ async fn stream_notify(
             {
                 return Ok(()); // client hung up
             }
-        }
+            // The device may have been replaced while the publish waited for the lock.
+            let Some(dev) = weak.upgrade() else {
+                continue;
+            };
+            dev
+        } else {
+            dev
+        };
 
         // Attach a fresh IPN-bus watcher OFF-LOCK. The mask front-loads this device's current
         // state/peer set as the first `Notify` (so a replacement device re-snapshots). On failure the
@@ -1047,6 +1058,10 @@ async fn stream_notify(
             Ok(w) => w,
             Err(e) => {
                 tracing::debug!(error = %e, "watch_ipn_bus failed; awaiting lifecycle change");
+                // The handle goes back before anything waits on the backend lock or on a lifecycle
+                // change: a teardown holds that lock while it reclaims the device.
+                let weak = Arc::downgrade(&dev);
+                drop(dev);
                 // No bus to order against: an owed snapshot does not wait for the next change.
                 if std::mem::take(&mut status_pending) {
                     if emit_status_front_loads(
@@ -1063,17 +1078,24 @@ async fn stream_notify(
                         return Ok(()); // client hung up
                     }
                     if std::mem::take(&mut suggestion_pending)
-                        && emit_suggested_exit_node_front_load(
+                        && let Some(dev) = weak.upgrade()
+                    {
+                        let (_, response) = released_after(dev, async |d| {
+                            Backend::front_load_suggested_exit_node(d).await
+                        })
+                        .await;
+                        if emit_suggested_exit_node_front_load(
                             write_half,
                             &mut session,
                             backend,
-                            &dev,
+                            response,
                             &mut suggested_rx,
                         )
                         .await
                         .is_err()
-                    {
-                        return Ok(()); // client hung up
+                        {
+                            return Ok(()); // client hung up
+                        }
                     }
                 }
                 // No engine frame is coming either. A no-op when the snapshot carried the id.
@@ -1096,7 +1118,7 @@ async fn stream_notify(
         let epoch_dev = Arc::downgrade(&dev);
         let mut had_self = false;
 
-        let (watcher, dev) = if std::mem::take(&mut status_pending) {
+        let watcher = if std::mem::take(&mut status_pending) {
             // Prompt by construction: the bus task pushes its initial frame into a fresh channel as
             // soon as it runs, or ends (closing the channel) if the runtime is already shutting down.
             // If the watcher already lagged before the baseline could be read, the watch ends there
@@ -1121,6 +1143,9 @@ async fn stream_notify(
                 }
                 None => None,
             };
+            // The status frames and the publish below wait for the backend lock, which a teardown
+            // holds while it reclaims the device: the handle goes back first.
+            drop(dev);
             if emit_status_front_loads(
                 write_half,
                 &mut session,
@@ -1134,27 +1159,38 @@ async fn stream_notify(
             {
                 return Ok(()); // client hung up
             }
-            if std::mem::take(&mut suggestion_pending)
-                && emit_suggested_exit_node_front_load(
-                    write_half,
-                    &mut session,
-                    backend,
-                    &dev,
-                    &mut suggested_rx,
-                )
+            // A suggestion still owed is computed on a brief upgrade of the weak handle.
+            let response = if std::mem::take(&mut suggestion_pending)
+                && let Some(dev) = epoch_dev.upgrade()
+            {
+                released_after(dev, async |d| {
+                    Backend::front_load_suggested_exit_node(d).await
+                })
                 .await
-                .is_err()
+                .1
+            } else {
+                None
+            };
+            if emit_suggested_exit_node_front_load(
+                write_half,
+                &mut session,
+                backend,
+                response,
+                &mut suggested_rx,
+            )
+            .await
+            .is_err()
             {
                 return Ok(()); // client hung up
             }
             if bus_closed {
                 continue; // re-derive at the top, exactly as the epoch loop does on a closed bus
             }
-            (watcher, dev)
+            watcher
         } else {
-            (watcher, dev)
+            drop(dev);
+            watcher
         };
-        drop(dev);
 
         // Stream this epoch's notifications until the bus closes or a lifecycle change supersedes
         // it (re-derive at the top), or the watch is over.
@@ -1630,19 +1666,37 @@ async fn emit_suggested_exit_node_frame(
     .await
 }
 
-/// The `suggested_exit_node` front-load: compute this device's suggestion, then send this client that
-/// computation's answer through [`emit_suggestion_front_load`] — nothing when it was not run.
+/// Run `f` on the device, then give the handle back before returning: only a `Weak` survives, and `T`
+/// must not borrow from the device. A caller about to wait on the backend lock, or to park for the
+/// life of a connection, calls this first so it never pins the engine across the wait; a teardown
+/// that holds the lock while it reclaims the device could otherwise never succeed, because the waiter
+/// holds the very handle it is reclaiming.
+async fn released_after<D, T>(
+    dev: Arc<D>,
+    f: impl AsyncFnOnce(&D) -> T,
+) -> (std::sync::Weak<D>, T) {
+    let out = f(&dev).await;
+    let weak = Arc::downgrade(&dev);
+    drop(dev);
+    (weak, out)
+}
+
+/// The `suggested_exit_node` front-load: publish the answer this device's computation gave (see
+/// [`Backend::front_load_suggested_exit_node`]), then send this client that answer through
+/// [`emit_suggestion_front_load`] — nothing when it was not computed. Publishing takes the backend
+/// lock, so the caller computes first and releases its device handle before calling this.
 /// Returns `Err` if the client hung up.
 async fn emit_suggested_exit_node_front_load(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
     backend: &Arc<Mutex<Backend>>,
-    dev: &tailscale::Device,
+    response: Option<Response>,
     suggested_rx: &mut tokio::sync::watch::Receiver<String>,
 ) -> Result<()> {
-    let Some(response) = Backend::front_load_suggested_exit_node(backend, dev).await else {
+    let Some(response) = response else {
         return Ok(()); // not computed: Go's error arm, no field
     };
+    backend.lock().await.publish_suggested_exit_node(&response);
     emit_suggestion_front_load(write_half, session, &response, suggested_rx).await
 }
 
@@ -1846,8 +1900,13 @@ async fn stream_nc(
     // (no host-network egress). Bounded by NC_CONNECT_TIMEOUT so an nc to a black-holed tailnet
     // address can't park this task (holding a stream permit) for the netstack's full dead-connection
     // window — mirroring the proxies' HANDSHAKE_TIMEOUT.
-    let tcp = match tokio::time::timeout(NC_CONNECT_TIMEOUT, dev.connect_by_name(host, port)).await
-    {
+    // The handle goes back as soon as the connect returns: the splice below can run for hours, and
+    // holding the device through it would keep a teardown from reclaiming the engine.
+    let (_, connected) = released_after(dev, async |d| {
+        tokio::time::timeout(NC_CONNECT_TIMEOUT, d.connect_by_name(host, port)).await
+    })
+    .await;
+    let tcp = match connected {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             write_response(
@@ -4213,7 +4272,8 @@ mod tests {
         let be = backend.lock().await;
         let mut rx = be.watch_suggested_exit_node();
 
-        // What `Backend::front_load_suggested_exit_node` does: compute, then publish.
+        // What the watch session does around `Backend::front_load_suggested_exit_node`: compute, then
+        // publish.
         let response = suggestion("nodeid-a");
         assert!(be.publish_suggested_exit_node(&response));
         assert_eq!(
@@ -5000,5 +5060,48 @@ mod tests {
             view.error.is_some(),
             "permanent registration error carries both state and error: {view:?}"
         );
+    }
+
+    /// The handle is gone once the helper returns, even while its result (an `nc` splice's stream) is
+    /// still alive and in use.
+    #[tokio::test]
+    async fn released_after_hands_the_device_back_while_the_result_lives() {
+        let dev = Arc::new(7u32);
+        let probe = Arc::downgrade(&dev);
+        let (back, held) = released_after(dev, async |d| {
+            assert!(probe.upgrade().is_some(), "held during the call");
+            Box::new(*d + 1) // a result that owns its data, like a connected stream
+        })
+        .await;
+        assert_eq!(*held, 8);
+        assert!(
+            back.upgrade().is_none(),
+            "nothing keeps the device while the result lives"
+        );
+    }
+
+    /// A publish parked on the backend lock (a teardown holds it while reclaiming the device) must not
+    /// be holding the device it waits behind.
+    #[tokio::test]
+    async fn a_front_load_waiting_for_the_lock_does_not_hold_the_device() {
+        let dev = Arc::new(7u32);
+        let lock = Arc::new(Mutex::new(()));
+        let teardown = lock.lock().await;
+        let (weak, answer) = released_after(dev, async |d| *d).await;
+        let waiter = {
+            let lock = lock.clone();
+            tokio::spawn(async move {
+                let _g = lock.lock().await;
+                answer
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "the publish is parked on the lock");
+        assert!(
+            weak.upgrade().is_none(),
+            "the teardown can reclaim the device while the publish waits"
+        );
+        drop(teardown);
+        assert_eq!(waiter.await.unwrap(), 7);
     }
 }
