@@ -919,6 +919,32 @@ enum ConnAuth {
     Policy(AuthPolicy),
 }
 
+/// Run a blocking OS account lookup (`getpwnam_r`, `getgrouplist`) on a detached OS thread rather
+/// than Tokio's blocking pool.
+///
+/// Tokio's runtime drop waits for every started `spawn_blocking` job to finish, so a stalled
+/// account service on the blocking pool would prevent daemon exit after `serve` drains and tears
+/// down the backend (even though `handle_conn` was aborted). Spawning a detached thread with a
+/// oneshot reply keeps async workers free, isolates shutdown from stalled OS lookups, and fails
+/// closed (`fallback`) if spawning fails or the lookup panics.
+async fn run_detached_account_lookup<T, F>(fallback: T, f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("localapi-auth".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "LocalAPI: failed to spawn account-lookup thread; failing closed");
+        return fallback;
+    }
+    rx.await.unwrap_or(fallback)
+}
+
 impl ConnAuth {
     async fn resolve(self, peer_uid: Option<u32>, backend: &Arc<Mutex<Backend>>) -> Access {
         match self {
@@ -936,16 +962,15 @@ impl ConnAuth {
                     be.operator_user().map(str::to_string)
                 };
                 // The operator, admin-group and cert-uid lookups call blocking libc account
-                // functions (`getpwnam_r`, `getgrouplist`). Run them on the blocking pool so a slow
-                // account service parks a blocking thread, not an async worker that root's own
-                // requests need. Go waits for the same lookup with no deadline
-                // (`ipn/ipnlocal/local.go:8080-8093`), so this does not add one. A lookup task that
-                // fails to finish (panic) fails closed.
-                tokio::task::spawn_blocking(move || {
+                // functions (`getpwnam_r`, `getgrouplist`). Run them on a detached thread so a
+                // slow account service neither parks an async worker nor holds Tokio runtime drop
+                // after daemon teardown. Go waits for the same lookup with no deadline
+                // (`ipn/ipnlocal/local.go:8080-8093`), so this does not add one. A lookup that
+                // fails to finish (spawn error or panic) fails closed.
+                run_detached_account_lookup(Access::ReadOnly, move || {
                     policy.access_for_uid_live(uid, operator.as_deref())
                 })
                 .await
-                .unwrap_or(Access::ReadOnly)
             }
         }
     }
@@ -1018,9 +1043,10 @@ async fn resolve_under_profile_hold(
         backend,
         req,
         |policy, uid, op| async move {
-            tokio::task::spawn_blocking(move || policy.resolve_uid_live(uid, op.as_deref()))
-                .await
-                .unwrap_or((Access::ReadOnly, false))
+            run_detached_account_lookup((Access::ReadOnly, false), move || {
+                policy.resolve_uid_live(uid, op.as_deref())
+            })
+            .await
         },
     )
     .await
@@ -6781,6 +6807,47 @@ mod tests {
         drop(be);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stalled blocking account lookup must not hold Tokio runtime drop after connection
+    /// handlers are aborted on daemon teardown.
+    #[test]
+    fn stalled_account_lookup_does_not_block_runtime_shutdown() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let handle = rt.spawn(async move {
+            run_detached_account_lookup(Access::ReadOnly, move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Access::ReadWrite
+            })
+            .await
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking lookup must start");
+        handle.abort();
+
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        let dropper = std::thread::spawn(move || {
+            drop(rt);
+            let _ = dropped_tx.send(());
+        });
+        let dropped = dropped_rx.recv_timeout(std::time::Duration::from_millis(500));
+        // Always release the parked lookup thread so the test never leaks it, even on failure.
+        let _ = release_tx.send(());
+        let _ = dropper.join();
+        assert!(
+            dropped.is_ok(),
+            "Tokio runtime drop must not wait on a stalled account lookup"
+        );
     }
 
     /// `nc` and a waiting `file_list` read the grant and take the device under one profile hold:
