@@ -2705,18 +2705,26 @@ async fn dispatch(
             audience,
         } => {
             // The data path is a launch setting in Go; see `check_host_setting_caller`.
-            if (tun.is_some() || tun_name.is_some() || tun_mtu.is_some())
-                && let Err(message) = crate::ipn::check_host_setting_caller(
-                    peer_uid,
-                    auth::current_euid(),
-                    "up --tun",
-                )
+            // Non-owner operators cannot change TUN settings (or reset them via `--reset`), but
+            // resubmitting already-saved unchanged TUN values is allowed so the revert guard and
+            // authorization check agree.
+            let host_setting_err =
+                crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "up --tun")
+                    .err();
+            if let Some(ref message) = host_setting_err
+                && (tun.is_some() || tun_name.is_some() || tun_mtu.is_some())
+                && backend
+                    .lock()
+                    .await
+                    .up_changes_tun_settings(tun, tun_name.as_deref(), tun_mtu)
             {
                 tracing::warn!(
                     peer_uid = ?peer_uid,
                     "denied LocalAPI up: TUN settings from a caller that is not root or the daemon owner"
                 );
-                return Response::Error { message };
+                return Response::Error {
+                    message: message.clone(),
+                };
             }
             // Confine the plaintext authkey to the smallest scope: wrap it into a `SecretString`
             // right at the boundary and hand the engine path the secret. (The wire type stays
@@ -2740,13 +2748,7 @@ async fn dispatch(
                         .to_string(),
                 };
             }
-            let preserve_tun_on_reset = reset
-                && crate::ipn::check_host_setting_caller(
-                    peer_uid,
-                    auth::current_euid(),
-                    "up --tun",
-                )
-                .is_err();
+            let preserve_tun_on_reset = host_setting_err.is_some();
             // The routing fields (exit node + advertised exit/routes) flow straight through to
             // prefs via `UpOptions`; their semantics are documented on the field types.
             let opts = ipn::UpOptions {

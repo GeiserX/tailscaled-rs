@@ -3835,6 +3835,20 @@ impl Backend {
         self.prefs.ssh_enabled
     }
 
+    /// Reports whether any explicitly supplied TUN flag in an `Up` request differs from the
+    /// currently saved TUN settings. Used to let non-owner operators resubmit unchanged TUN values
+    /// while refusing any attempt to alter host TUN configuration.
+    pub fn up_changes_tun_settings(
+        &self,
+        tun: Option<bool>,
+        tun_name: Option<&str>,
+        tun_mtu: Option<u16>,
+    ) -> bool {
+        tun.is_some_and(|v| v != self.prefs.tun_enabled)
+            || tun_name.is_some_and(|v| self.prefs.tun_name.as_deref() != Some(v))
+            || tun_mtu.is_some_and(|v| self.prefs.tun_mtu != Some(v))
+    }
+
     /// Whether a usable persisted node key exists on disk — the signal the daemon uses to decide
     /// whether it can *resume* a prior registration without an auth key (see `tailnetd`'s auto-start).
     ///
@@ -14589,6 +14603,32 @@ mod tests {
         assert!(!be.prefs.tun_enabled);
         assert_eq!(be.prefs.tun_name, None);
         assert_eq!(be.prefs.tun_mtu, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_changes_tun_settings_allows_unchanged_resubmission_and_blocks_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-tun-change-check-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let mut be = Backend::load(&dir).await.expect("load backend");
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("ts0".to_string());
+        be.prefs.tun_mtu = Some(1280);
+
+        assert!(
+            !be.up_changes_tun_settings(Some(true), Some("ts0"), Some(1280)),
+            "resubmitting unchanged TUN values must not be treated as a change"
+        );
+        assert!(be.up_changes_tun_settings(Some(false), None, None));
+        assert!(be.up_changes_tun_settings(None, Some("ts1"), None));
+        assert!(be.up_changes_tun_settings(None, None, Some(1400)));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
