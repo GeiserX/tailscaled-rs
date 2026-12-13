@@ -2690,6 +2690,10 @@ pub struct Backend {
     /// Foreground serves (Go `ServeConfig.Foreground`): session id → (profile it was set on, its
     /// config). Never persisted; see [`crate::localapi::ServeConfig::foreground`].
     serve_foreground: std::collections::BTreeMap<String, (String, serve::ServeConfig)>,
+    /// Path of the daemon's own LocalAPI Unix socket, set by `server::serve` when it binds. Used
+    /// by [`set_serve_config_if_match`](Backend::set_serve_config_if_match) to refuse serve
+    /// targets pointing at the LocalAPI socket (Go `ipn/ipnlocal/serve.go:389-391,933-947`).
+    localapi_socket_path: Option<PathBuf>,
 }
 
 /// One arming of the always-on reconnect timer — the state Go's `startReconnectTimerLocked` captures
@@ -2949,6 +2953,7 @@ impl Backend {
             netmap_name: None,
             watch_sessions: Default::default(),
             serve_foreground: Default::default(),
+            localapi_socket_path: None,
         };
         backend.has_node_key = backend.has_persisted_node_key().await;
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
@@ -3603,11 +3608,13 @@ impl Backend {
             })
     }
 
-    /// Remove profile `id`'s prefs and key files and, best effort, its then-empty directory.
-    /// Already-absent files are fine. `id` must be a validated profile id other than `default`.
+    /// Remove profile `id`'s prefs, key and serve-config files and, best effort, its then-empty
+    /// directory. Already-absent files are fine. `id` must be a validated profile id other than
+    /// `default`.
     async fn remove_profile_files(&self, id: &str) -> Result<()> {
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, id);
-        for p in [&prefs_path, &key_path] {
+        let serve_path = serve::config_path(&self.state_dir, id);
+        for p in [&prefs_path, &key_path, &serve_path] {
             match tokio::fs::remove_file(p).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -6482,6 +6489,12 @@ impl Backend {
         }
     }
 
+    /// Record the path of the daemon's own LocalAPI Unix socket so `SetServeConfig` can refuse
+    /// `unix:` targets that point at it (Go `ipn/ipnlocal/serve.go:389-391,933-947`).
+    pub fn set_localapi_socket_path(&mut self, path: PathBuf) {
+        self.localapi_socket_path = Some(path);
+    }
+
     /// Give a test backend the netmap name a serve write needs (see [`netmap_name`](Backend::netmap_name)).
     #[cfg(test)]
     pub(crate) fn set_netmap_name_for_test(&mut self, name: &str) {
@@ -6635,6 +6648,13 @@ impl Backend {
         }
         if let Err(conflict) = serve::validate_serve_config_update(&existing, cfg) {
             anyhow::bail!(conflict);
+        }
+        // Go refuses any `unix:` serve target (Web, TCP or Foreground) that resolves to the
+        // daemon's own LocalAPI socket (`ipn/ipnlocal/serve.go:389-391,1941-1971`).
+        if let Some(socket_path) = self.localapi_socket_path.as_deref()
+            && serve::targets_localapi_socket(cfg, socket_path)
+        {
+            anyhow::bail!("serving to the tailscaled socket is prohibited for security reasons");
         }
         let mut cfg = cfg.clone();
         cfg.foreground
@@ -7501,6 +7521,7 @@ mod tests {
             netmap_name: None,
             watch_sessions: Default::default(),
             serve_foreground: Default::default(),
+            localapi_socket_path: None,
         }
     }
 
@@ -14661,6 +14682,38 @@ mod tests {
             "only the engine may say the control plane wants a fresh login"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_profile_removes_serve_config_and_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-delete-profile-serve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        let mut sc = serve::ServeConfig::default();
+        serve::set_tcp_forward(&mut sc, 8443, "127.0.0.1:5000".into());
+        serve::save(&sc, &dir, "work").await.unwrap();
+        let serve_file = serve::config_path(&dir, "work");
+        assert!(serve_file.exists());
+
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        be.delete_profile("work").await.unwrap();
+        assert!(
+            !serve_file.exists(),
+            "deleting a profile must remove its serve-config.json"
+        );
+        assert!(
+            !serve_file.parent().unwrap().exists(),
+            "removing serve-config.json should let the empty profile directory be removed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

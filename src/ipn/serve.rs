@@ -656,6 +656,69 @@ pub fn serve_config_etag(cfg: &ServeConfig) -> String {
         .collect()
 }
 
+/// Whether `cfg` (including any `Foreground` entries) configures any `unix:` serve target that
+/// refers to the same file as `localapi_socket` — Go `serveTargetsTailscaledSocket` +
+/// `isTailscaledSocket` (`ipn/ipnlocal/serve.go:933-947,1941-1971`).
+///
+/// Uses file identity (`stat` dev + ino on Unix, following symlinks like Go's `os.Stat` +
+/// `os.SameFile`) so symlinks, relative paths and `..` segments cannot bypass the check.
+pub fn targets_localapi_socket(cfg: &ServeConfig, localapi_socket: &Path) -> bool {
+    if localapi_socket.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(sock_meta) = std::fs::metadata(localapi_socket) else {
+        return false;
+    };
+    let is_prohibited = |target: &str| -> bool {
+        let Some(p) = target.strip_prefix("unix:") else {
+            return false;
+        };
+        let Ok(target_meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        same_file(&target_meta, &sock_meta)
+    };
+    fn check(cfg: &ServeConfig, is_prohibited: &dyn Fn(&str) -> bool) -> bool {
+        for wc in cfg.web.values() {
+            for h in wc.handlers.values() {
+                if is_prohibited(&h.proxy) {
+                    return true;
+                }
+            }
+        }
+        for h in cfg.tcp.values() {
+            if is_prohibited(&h.tcp_forward) {
+                return true;
+            }
+            for m in h.mounts.values() {
+                if let crate::localapi::WebMount::Proxy { to } = m
+                    && is_prohibited(to)
+                {
+                    return true;
+                }
+            }
+        }
+        for fg in cfg.foreground.values() {
+            if check(fg, is_prohibited) {
+                return true;
+            }
+        }
+        false
+    }
+    check(cfg, &is_prohibited)
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The set of tailnet ports with Funnel enabled, parsed from the `host:port` keys of
 /// [`allow_funnel`](crate::localapi::ServeConfig::allow_funnel) whose value is `true`. The port is the
 /// substring after the LAST `:` (a MagicDNS host has no colon, so this is unambiguous). A
