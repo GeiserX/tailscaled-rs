@@ -146,7 +146,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
     match request {
         // Reads: never gated. `ip`/`whois`/`ping` are diagnostics that mutate no state, so they are
         // classified exactly like `status`/`watch` (ping sends overlay traffic but changes nothing).
-        Request::Status
+        Request::Status { .. }
         // Both watch paths (bare status-stream and masked notify-stream) are reads — the mask fields
         // only select which feed streams, never whether it mutates — so match the struct variant
         // ignoring them.
@@ -183,7 +183,13 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         | Request::GetServeConfig
         // `file cp --targets` only enumerates peers we could send to. Go gates `serveFileTargets` on
         // `PermitRead` (`feature/taildrop/localapi.go:472-475`).
-        | Request::FileTargets => None,
+        | Request::FileTargets
+        // `cert-domains` returns the sorted DNS.CertDomains list from the current netmap. Go gates
+        // `serveCertDomains` on `PermitRead` (`ipn/localapi/localapi.go:1131-1135`).
+        | Request::CertDomains
+        // `debug-optional-features` reports compiled-in and env-disabled features. Go's
+        // `serveDebugOptionalFeatures` has no write check (`ipn/localapi/debug.go:565-572`).
+        | Request::DebugOptionalFeatures => None,
         // Writes: lifecycle/prefs mutations. `tailscale up` drives Go's `start`
         // (`ipn/localapi/localapi.go:966-968`, a bare "access denied"); `set` and `down` PATCH
         // `prefs` (`ipn/localapi/localapi.go:1018-1020`).
@@ -211,7 +217,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // send; `FileGet`/`FileGetDir` write files as the daemon's uid and delete them from the
         // receive store.
         Request::FileCp { .. }
-        | Request::FileList
+        | Request::FileList { .. }
         | Request::FileGet { .. }
         | Request::FileGetDir { .. } => Some("file access denied"),
         // `IdToken` MINTS a bearer credential: control signs an OIDC JWT whose subject is this node's
@@ -264,6 +270,9 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // `serveCheckPrefs` on `PermitWrite` (it is the pre-flight for a write)
         // (`ipn/localapi/localapi.go:1060-1063`).
         Request::CheckPrefs { .. } => Some("checkprefs access denied"),
+        // `set-dns` publishes a TXT record into the tailnet's `ts.net` zone via control. Go gates
+        // `serveSetDNS` on `PermitWrite` with `"access denied"` (`ipn/localapi/localapi.go:1098-1102`).
+        Request::SetDns { .. } => Some("access denied"),
     }
 }
 
@@ -381,7 +390,7 @@ mod tests {
 
     #[test]
     fn requires_write_classifies_commands() {
-        assert!(!requires_write(&Request::Status));
+        assert!(!requires_write(&Request::status()));
         assert!(requires_write(&Request::Down { reason: None }));
         assert!(
             requires_write(&Request::Logout { reason: None }),
@@ -461,7 +470,10 @@ mod tests {
         // (feature/taildrop/localapi.go:397-401), so it is a write too.
         assert!(requires_write(&file_cp()));
         assert!(requires_write(&file_get()));
-        assert!(requires_write(&Request::FileList));
+        assert!(requires_write(&Request::FileList { wait_sec: None }));
+        assert!(requires_write(&Request::FileList {
+            wait_sec: Some(3600)
+        }));
         // `file cp --targets` only enumerates eligible peers — a read, like `status`.
         assert!(!requires_write(&Request::FileTargets));
         assert_eq!(authorize(&Request::FileTargets, Access::ReadOnly), Ok(()));
@@ -626,14 +638,14 @@ mod tests {
 
     #[test]
     fn read_only_caller_may_still_read() {
-        assert_eq!(authorize(&Request::Status, Access::ReadOnly), Ok(()));
+        assert_eq!(authorize(&Request::status(), Access::ReadOnly), Ok(()));
         // Listing Taildrop send targets is a read — allowed without write.
         assert_eq!(authorize(&Request::FileTargets, Access::ReadOnly), Ok(()));
     }
 
     #[test]
     fn read_write_caller_may_do_everything() {
-        assert_eq!(authorize(&Request::Status, Access::ReadWrite), Ok(()));
+        assert_eq!(authorize(&Request::status(), Access::ReadWrite), Ok(()));
         assert_eq!(
             authorize(&Request::Down { reason: None }, Access::ReadWrite),
             Ok(())
@@ -641,7 +653,19 @@ mod tests {
         assert_eq!(authorize(&up(), Access::ReadWrite), Ok(()));
         assert_eq!(authorize(&set(), Access::ReadWrite), Ok(()));
         assert_eq!(authorize(&file_cp(), Access::ReadWrite), Ok(()));
-        assert_eq!(authorize(&Request::FileList, Access::ReadWrite), Ok(()));
+        assert_eq!(
+            authorize(&Request::FileList { wait_sec: None }, Access::ReadWrite),
+            Ok(())
+        );
+        assert_eq!(
+            authorize(
+                &Request::FileList {
+                    wait_sec: Some(3600)
+                },
+                Access::ReadWrite
+            ),
+            Ok(())
+        );
         assert_eq!(authorize(&file_get(), Access::ReadWrite), Ok(()));
     }
 
@@ -656,9 +680,18 @@ mod tests {
 
     #[test]
     fn file_list_requires_write_like_go() {
-        // `serveFiles` checks `PermitWrite` for the whole `files/` tree, the GET list included
-        // (feature/taildrop/localapi.go:397-401).
-        assert!(authorize(&Request::FileList, Access::ReadOnly).is_err());
+        // `serveFiles` checks `PermitWrite` for the whole `files/` tree, the GET list and wait
+        // included (feature/taildrop/localapi.go:397-401).
+        assert!(authorize(&Request::FileList { wait_sec: None }, Access::ReadOnly).is_err());
+        assert!(
+            authorize(
+                &Request::FileList {
+                    wait_sec: Some(3600)
+                },
+                Access::ReadOnly
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -681,7 +714,7 @@ mod tests {
     fn go_gates() -> Vec<(Request, Option<&'static str>)> {
         vec![
             // localapi.go:845-848 `serveStatus`.
-            (Request::Status, None),
+            (Request::status(), None),
             // localapi.go:888-891 `serveWatchIPNBus`.
             (
                 Request::Watch {
@@ -776,6 +809,7 @@ mod tests {
                     advertise_routes: None,
                     ssh: None,
                     auto_update: None,
+                    prefs: None,
                 },
                 Some("checkprefs access denied"),
             ),
@@ -844,7 +878,16 @@ mod tests {
             ),
             // taildrop/localapi.go:67-70 (`file-put`) and 397-401 (`files/`).
             (file_cp(), Some("file access denied")),
-            (Request::FileList, Some("file access denied")),
+            (
+                Request::FileList { wait_sec: None },
+                Some("file access denied"),
+            ),
+            (
+                Request::FileList {
+                    wait_sec: Some(3600),
+                },
+                Some("file access denied"),
+            ),
             (file_get(), Some("file access denied")),
             (
                 Request::FileGetDir {
@@ -880,6 +923,18 @@ mod tests {
             (Request::ReloadConfig, Some("reload-config access denied")),
             // localapi.go:1914-1917.
             (Request::Shutdown, Some("shutdown access denied")),
+            // localapi.go:1098-1102.
+            (
+                Request::SetDns {
+                    name: "_acme-challenge.node.example.ts.net".into(),
+                    value: "token".into(),
+                },
+                Some("access denied"),
+            ),
+            // localapi.go:1131-1135.
+            (Request::CertDomains, None),
+            // debug.go:565-572.
+            (Request::DebugOptionalFeatures, None),
         ]
     }
 
@@ -920,6 +975,6 @@ mod tests {
                 assert!(!msg.contains("up/down"), "{req:?}: {msg}");
             }
         }
-        assert_eq!(denied_message(&Request::Status), "access denied");
+        assert_eq!(denied_message(&Request::status()), "access denied");
     }
 }
