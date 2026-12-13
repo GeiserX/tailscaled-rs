@@ -1,5 +1,6 @@
 //! End-to-end checks for the non-root access-denied sudo/operator hint on commands that exit
-//! directly from their handlers (`tnet up`, `tnet up --json`, `tnet login`, `tnet lock disable`).
+//! directly from their handlers (`tnet up`, `tnet up --json`, `tnet login`, `tnet lock disable`,
+//! `tnet switch`, `tnet file cp`, `tnet debug portmap`).
 
 #![cfg(unix)]
 
@@ -80,8 +81,17 @@ fn up_and_up_json_print_sudo_hint_on_stderr_without_breaking_json() {
     let out = stub.run_tnet(&["up", "--accept-routes"]);
     assert!(!out.status.success(), "up must exit non-zero on denial");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // The operator setup targets the same daemon as the refused command.
+    let operator_line = format!(
+        "To not require root, use 'sudo tnet --socket {} set --operator=$USER' once.",
+        stub.socket.display()
+    );
     assert!(
-        stderr.contains("sudo tnet set --operator=$USER"),
+        stderr.contains(&operator_line),
+        "expected {operator_line:?} on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("set --operator=$USER' once"),
         "expected operator hint on stderr, got: {stderr}"
     );
     assert!(
@@ -100,7 +110,7 @@ fn up_and_up_json_print_sudo_hint_on_stderr_without_breaking_json() {
     assert_eq!(parsed["Error"], "start access denied");
     let json_stderr = String::from_utf8_lossy(&json_out.stderr);
     assert!(
-        json_stderr.contains("sudo tnet set --operator=$USER"),
+        json_stderr.contains("set --operator=$USER' once"),
         "expected operator hint on stderr for --json, got: {json_stderr}"
     );
 }
@@ -118,7 +128,7 @@ fn login_prints_sudo_hint_on_first_request_denial() {
     assert!(!out.status.success(), "login must exit non-zero on denial");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("sudo tnet set --operator=$USER"),
+        stderr.contains("set --operator=$USER' once"),
         "expected operator hint on stderr for login, got: {stderr}"
     );
 }
@@ -137,11 +147,48 @@ fn lock_disable_hint_does_not_echo_disablement_secret() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("sudo tnet set --operator=$USER"),
+        stderr.contains("set --operator=$USER' once"),
         "expected generic operator hint on stderr, got: {stderr}"
     );
     assert!(
         !stderr.contains(secret),
         "disablement secret must not appear in stderr: {stderr}"
     );
+}
+
+/// Commands that exit straight from their own error branch still print the hint once.
+#[test]
+fn switch_file_cp_and_portmap_print_sudo_hint_on_denial() {
+    if is_root() {
+        return;
+    }
+    let cases: [(&str, &[&str]); 4] = [
+        ("profiles access denied", &["switch", "work"]),
+        ("profiles access denied", &["switch", "--list"]),
+        (
+            "file access denied",
+            &["file", "cp", "/tmp/a.txt", "/tmp/b.txt", "peer:"],
+        ),
+        ("debug access denied", &["debug", "portmap"]),
+    ];
+    for (message, args) in cases {
+        let stub = StubDaemon::start(Response::Error {
+            message: message.to_string(),
+        });
+        let out = stub.run_tnet(args);
+        assert!(
+            !out.status.success(),
+            "{args:?} must exit non-zero on denial"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.matches("set --operator=$USER' once").count(),
+            1,
+            "expected exactly one operator hint for {args:?}, got: {stderr}"
+        );
+        assert!(
+            stderr.contains(message),
+            "expected the daemon's refusal for {args:?}, got: {stderr}"
+        );
+    }
 }
