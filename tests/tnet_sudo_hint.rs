@@ -184,7 +184,7 @@ fn switch_file_cp_and_portmap_print_sudo_hint_on_denial() {
     if is_root() {
         return;
     }
-    let cases: [(&str, &[&str]); 4] = [
+    let cases: [(&str, &[&str]); 5] = [
         ("profiles access denied", &["switch", "work"]),
         ("profiles access denied", &["switch", "--list"]),
         (
@@ -192,6 +192,9 @@ fn switch_file_cp_and_portmap_print_sudo_hint_on_denial() {
             &["file", "cp", "/tmp/a.txt", "/tmp/b.txt", "peer:"],
         ),
         ("debug access denied", &["debug", "portmap"]),
+        // The initial inbox listing of a waiting `file get` is refused
+        // (Go `cmd/tailscale/cli/file.go:715-718`, returned by `runFileGet` at 795-804).
+        ("file access denied", &["file", "get", "--wait", "/"]),
     ];
     for (message, args) in cases {
         let stub = StubDaemon::start(Response::Error {
