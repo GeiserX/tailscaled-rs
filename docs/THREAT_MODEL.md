@@ -115,9 +115,10 @@ matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go
   that Go gates on write: `switch --list`, `file list`, `dns query`) are granted only to:
   1. `root` (uid 0),
   2. the daemon's own non-root effective UID,
-  3. the user named or numbered by the active profile's `--operator` pref (`Prefs.operator_user`,
-     re-read per request so setting/clearing `--operator` or switching profiles takes effect
-     immediately even on an open connection), or
+  3. the user named by the active profile's `--operator` pref (`Prefs.operator_user`, looked up
+     by username only, as Go's `OperatorUserID` does, so `--operator=1000` names a user called
+     `1000`, not uid 1000; re-read per request so setting/clearing `--operator` or switching
+     profiles takes effect immediately even on an open connection), or
   4. on macOS (`darwin`), members of the local `admin` group.
 - **Cert-only access (`Access::ReadAndCert`):** the user named or numbered by
   `TS_PERMIT_CERT_UID` (re-read per request) may call `cert` (and read verbs) without gaining
@@ -130,7 +131,17 @@ matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go
   open caller-supplied host paths inside the daemon process. `ipn::check_path_caller`
   (`src/ipn/diag.rs`, enforced in `dispatch`) refuses these verbs unless `peer_uid` is root (`0`)
   or the daemon's own effective UID, so a non-root `--operator` or macOS `admin` user cannot use
-  them to make a root daemon read or write arbitrary host files.
+  them to make a root daemon read or write arbitrary host files. The refusal is not worded as
+  "access denied", so `tnet` does not suggest `--operator`, which would not help.
+- **`tnet up --tun/--tun-name/--tun-mtu` follow the same rule** (`ipn::check_host_setting_caller`).
+  In Go the data path is a `tailscaled --tun` launch flag that no LocalAPI caller can change; here
+  it reaches the daemon as a request, so write access alone must not let a caller make a root
+  daemon create a kernel interface it names.
+- **Serving a path or a `unix:` socket needs root (uid 0)**, exactly as in Go
+  (`authorizeServeConfigForGOOSAndUserContext`, `ipn/localapi/serve.go:80-108`;
+  `connIsLocalAdmin`, `ipn/ipnserver/actor.go:238-248`). Neither the operator nor the daemon's own
+  non-root user qualifies (`ipn::serve::serve_config_root_refusal`). The engine refuses both
+  handler kinds today; the gate is there for the day it serves them.
 
 A different unprivileged user who is neither an authorized operator nor a macOS `admin` therefore
 cannot bring the node up/down, repoint its control plane, or read private profile/Taildrop/DNS
@@ -144,7 +155,9 @@ The state directory and the LocalAPI socket directory have distinct roles, match
 - The **state dir** (which holds unencrypted node/machine keys) is created and `chmod`ed to `0700`
   on startup; a pre-existing group/world-accessible state dir is **tightened and logged**, not
   trusted (`ensure_state_dir_secure`, `src/lib.rs`).
-- The **socket's parent dir** is prepared by `prepare_socket_dir` (`src/server.rs`):
+- The **socket's parent dir** is prepared by `prepare_socket_dir` (`src/server.rs`). A missing
+  directory is created `0755` (Go `os.MkdirAll(sockDir, 0755)`), never `0777 & ~umask`, so a
+  permissive umask cannot leave a directory in which another user could replace the socket:
   - A pre-existing directory's mode is **left untouched** — so when the socket lives inside the
     `0700` state dir (`<state_dir>/tailnetd.sock`), the state dir is never loosened, and when
     `--socket` / `TAILNETD_SOCKET` points to a pre-created `0755` run dir (such as
@@ -154,7 +167,12 @@ The state directory and the LocalAPI socket directory have distinct roles, match
     non-root callers can traverse to the socket.
 - The **socket inode** is `chmod`ed after `bind` to `0666` on platforms with kernel peer
   credentials (`linux`, `macos`, `freebsd`, `solaris`, `illumos`) and `0600` otherwise
-  (`socket_permissions`, `src/server.rs`).
+  (`socket_permissions`, `src/server.rs`). `chmod` follows symlinks, so `chmod_socket_inode` first
+  checks with `lstat` that the path is still a socket owned by the daemon's uid; a symlink swapped
+  in after `bind` is refused, not followed.
+- With the default socket path (`<state_dir>/tailnetd.sock`) the `0700` state directory still keeps
+  every other user away from the `0666` socket, so nothing about reach changes until a deployment
+  moves the socket.
 - Deployments that want non-root local users (`tnet status`, `--operator`, `TS_PERMIT_CERT_UID`)
   to reach the socket should place it in a separate `0755` run directory (via `--socket` or
   `TAILNETD_SOCKET`) while keeping the state directory `0700`.

@@ -28799,5 +28799,16 @@ users:
             None
         );
         assert_eq!(format_sudo_hint("node is not up", &args, 1000, false), None);
+        // Refusals that sudo-or-operator would not fix get no hint: the path verbs and TUN settings
+        // (root or the daemon's own user), and Go's 401 for serving a path or a unix: socket.
+        for msg in [
+            "file cp: refused: the daemon opens this path itself, so only root or the daemon's \
+             own user may name it (caller uid 1000)",
+            "up --tun: refused: the data path is a daemon launch setting, so only root or the \
+             daemon's own user may change it (caller uid 1000)",
+            "must be root to serve a path or Unix socket",
+        ] {
+            assert_eq!(format_sudo_hint(msg, &args, 1000, false), None, "{msg}");
+        }
     }
 }
