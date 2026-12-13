@@ -987,6 +987,16 @@ fn changes_active_profile(req: &Request) -> bool {
     )
 }
 
+/// Result of authorizing a write request under the profile gate.
+struct ResolvedWrite {
+    access: Access,
+    /// True when the caller matched the active profile's `--operator` grant during the initial
+    /// lookup. Carried through the `(profile, operator)` recheck so `up --reset` never starts a
+    /// second account lookup while holding the shared profile gate.
+    matched_operator: bool,
+    hold: Option<ProfileHold>,
+}
+
 /// Resolve a write request's [`Access`] so that the grant still holds when the write runs.
 ///
 /// Go reads the operator grant once per request and runs the handler later
@@ -1001,16 +1011,16 @@ async fn resolve_under_profile_hold(
     peer_uid: Option<u32>,
     backend: &Arc<Mutex<Backend>>,
     req: &Request,
-) -> (Access, Option<ProfileHold>) {
+) -> ResolvedWrite {
     resolve_under_profile_hold_with(
         conn_auth,
         peer_uid,
         backend,
         req,
         |policy, uid, op| async move {
-            tokio::task::spawn_blocking(move || policy.access_for_uid_live(uid, op.as_deref()))
+            tokio::task::spawn_blocking(move || policy.resolve_uid_live(uid, op.as_deref()))
                 .await
-                .unwrap_or(Access::ReadOnly)
+                .unwrap_or((Access::ReadOnly, false))
         },
     )
     .await
@@ -1022,23 +1032,31 @@ async fn resolve_under_profile_hold_with<F, Fut>(
     backend: &Arc<Mutex<Backend>>,
     req: &Request,
     mut lookup: F,
-) -> (Access, Option<ProfileHold>)
+) -> ResolvedWrite
 where
     F: FnMut(AuthPolicy, u32, Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Access>,
+    Fut: std::future::Future<Output = (Access, bool)>,
 {
     let switches = changes_active_profile(req);
     if conn_auth.grant_is_profile_independent(peer_uid) {
         let access = conn_auth.resolve(peer_uid, backend).await;
         if !switches {
-            return (access, None);
+            return ResolvedWrite {
+                access,
+                matched_operator: false,
+                hold: None,
+            };
         }
         // Taken with the backend lock released (the temporary guard ends with this statement).
         let gate = backend.lock().await.profile_gate();
         let hold = ProfileHold::Exclusive {
             _guard: gate.write_owned().await,
         };
-        return (access, Some(hold));
+        return ResolvedWrite {
+            access,
+            matched_operator: false,
+            hold: Some(hold),
+        };
     }
     loop {
         let (gate, profile_before, operator_before) = {
@@ -1052,17 +1070,21 @@ where
         // Resolve the grant BEFORE acquiring `profile_gate`, so a stalled account lookup
         // (`getpwnam_r` / `getgrouplist`) never holds the gate and cannot block root's
         // profile switches.
-        let access = match conn_auth {
+        let (access, matched_operator) = match conn_auth {
             #[cfg(test)]
-            ConnAuth::Fixed(a) => a,
+            ConnAuth::Fixed(a) => (a, false),
             ConnAuth::Policy(policy) => match peer_uid {
-                None => Access::ReadOnly,
-                Some(uid) if policy.is_root_or_owner(uid) => Access::ReadWrite,
+                None => (Access::ReadOnly, false),
+                Some(uid) if policy.is_root_or_owner(uid) => (Access::ReadWrite, false),
                 Some(uid) => lookup(policy, uid, operator_before.clone()).await,
             },
         };
         if auth::authorize(req, access).is_err() {
-            return (access, None);
+            return ResolvedWrite {
+                access,
+                matched_operator: false,
+                hold: None,
+            };
         }
         let hold = if switches {
             ProfileHold::Exclusive {
@@ -1081,7 +1103,11 @@ where
                 && be.operator_user() == operator_before.as_deref()
         };
         if unchanged {
-            return (access, Some(hold));
+            return ResolvedWrite {
+                access,
+                matched_operator,
+                hold: Some(hold),
+            };
         }
         drop(hold);
     }
@@ -1113,8 +1139,8 @@ async fn grant_stream<T>(
     stream_limit: &Arc<ConnPool>,
     take: impl AsyncFnOnce(&Arc<Mutex<Backend>>) -> T,
 ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, T), StreamRefusal> {
-    let (access, hold) = resolve_under_profile_hold(conn_auth, peer_uid, backend, req).await;
-    if auth::authorize(req, access).is_err() {
+    let resolved = resolve_under_profile_hold(conn_auth, peer_uid, backend, req).await;
+    if auth::authorize(req, resolved.access).is_err() {
         return Err(StreamRefusal::Denied);
     }
     // After the auth check, so a denied request never consumes a permit.
@@ -1122,7 +1148,7 @@ async fn grant_stream<T>(
         .try_acquire(is_privileged_peer(peer_uid))
         .ok_or(StreamRefusal::AtCap)?;
     let taken = take(backend).await;
-    drop(hold);
+    drop(resolved.hold);
     Ok((permit, taken))
 }
 
@@ -1611,14 +1637,25 @@ async fn handle_conn_with_auth_and_timeout(
                         }
                     }
                     Ok(req) => {
-                        let (access, profile_hold) = if auth::requires_write(&req) {
+                        let resolved = if auth::requires_write(&req) {
                             resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await
                         } else {
-                            (Access::ReadOnly, None)
+                            ResolvedWrite {
+                                access: Access::ReadOnly,
+                                matched_operator: false,
+                                hold: None,
+                            }
                         };
-                        let response = dispatch(req, access, peer_uid, &backend).await;
+                        let response = dispatch_with_operator_match(
+                            req,
+                            resolved.access,
+                            peer_uid,
+                            resolved.matched_operator,
+                            &backend,
+                        )
+                        .await;
                         // The write is done: a waiting profile switch may go ahead.
-                        drop(profile_hold);
+                        drop(resolved.hold);
                         write_response(&mut write_half, &response).await?;
                     }
                     Err(e) => {
@@ -3254,10 +3291,21 @@ async fn read_capped_line(
     }
 }
 
+#[cfg(test)]
 async fn dispatch(
     req: Request,
     access: Access,
     peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+) -> Response {
+    dispatch_with_operator_match(req, access, peer_uid, false, backend).await
+}
+
+async fn dispatch_with_operator_match(
+    req: Request,
+    access: Access,
+    peer_uid: Option<u32>,
+    matched_operator: bool,
     backend: &Arc<Mutex<Backend>>,
 ) -> Response {
     // Authorization gate: writes require root or the daemon's owner. Reads (`status`) are never
@@ -3961,28 +4009,9 @@ async fn dispatch(
             // Go `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`): when `up --reset`
             // omits `--operator`, preserve the invoking operator's own grant so the reset does not
             // lock them out of subsequent writes. An explicit `--operator=` still clears it.
-            let preserve_operator_on_reset = if reset && operator.is_none() {
-                if let Some(uid) = peer_uid {
-                    let current_op = backend
-                        .lock()
-                        .await
-                        .operator_user()
-                        .map(std::borrow::ToOwned::to_owned);
-                    if let Some(op) = current_op {
-                        tokio::task::spawn_blocking(move || auth::operator_uid_from_name(&op))
-                            .await
-                            .ok()
-                            .flatten()
-                            == Some(uid)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            // `matched_operator` was resolved outside the profile gate and rechecked against
+            // `(current_profile, operator_user)` under the gate, so no account lookup runs here.
+            let preserve_operator_on_reset = reset && operator.is_none() && matched_operator;
             // The routing fields (exit node + advertised exit/routes) flow straight through to
             // prefs via `UpOptions`; their semantics are documented on the field types.
             let opts = ipn::UpOptions {
@@ -6497,11 +6526,14 @@ mod tests {
             })
         };
 
-        let (_, first) = resolve_under_profile_hold(operator, Some(1000), &backend, &down()).await;
-        let (_, second) = tokio::time::timeout(Duration::from_secs(5), spawn_resolve(down()))
+        let first = resolve_under_profile_hold(operator, Some(1000), &backend, &down())
+            .await
+            .hold;
+        let second = tokio::time::timeout(Duration::from_secs(5), spawn_resolve(down()))
             .await
             .expect("a second write must not wait for the first")
-            .expect("join");
+            .expect("join")
+            .hold;
         let switching = spawn_resolve(switch());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -6510,10 +6542,11 @@ mod tests {
         );
         drop(first);
         drop(second);
-        let (_, switch_hold) = tokio::time::timeout(Duration::from_secs(5), switching)
+        let switch_hold = tokio::time::timeout(Duration::from_secs(5), switching)
             .await
             .expect("the switch must proceed once the writes are done")
-            .expect("join");
+            .expect("join")
+            .hold;
 
         let writing = spawn_resolve(down());
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -6529,7 +6562,9 @@ mod tests {
 
         // Root and the daemon owner never take the gate for an ordinary write.
         let root = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
-        let (_, hold) = resolve_under_profile_hold(root, Some(0), &backend, &down()).await;
+        let hold = resolve_under_profile_hold(root, Some(0), &backend, &down())
+            .await
+            .hold;
         assert!(
             hold.is_none(),
             "a root write must not hold the profile gate"
@@ -6593,9 +6628,9 @@ mod tests {
                                 }
                             }
                             if op.as_deref() == Some("alice") {
-                                Access::ReadWrite
+                                (Access::ReadWrite, true)
                             } else {
-                                Access::ReadOnly
+                                (Access::ReadOnly, false)
                             }
                         }
                     },
@@ -6614,14 +6649,14 @@ mod tests {
         let root_switch = Request::SwitchProfile {
             target: "root-target".into(),
         };
-        let (root_access, root_hold) = tokio::time::timeout(
+        let root_resolved = tokio::time::timeout(
             Duration::from_millis(500),
             resolve_under_profile_hold(policy, Some(0), &backend, &root_switch),
         )
         .await
         .expect("a stalled non-owner lookup must not block root's profile switch");
-        assert!(root_access.can_write());
-        assert!(root_hold.is_some());
+        assert!(root_resolved.access.can_write());
+        assert!(root_resolved.hold.is_some());
         // Root changes the active profile's operator while holding the exclusive gate.
         {
             let mut be = backend.lock().await;
@@ -6632,28 +6667,118 @@ mod tests {
             .await
             .expect("clear operator");
         }
-        drop(root_hold);
+        drop(root_resolved.hold);
 
         // Release the stalled lookup: it returned ReadWrite for the old operator, so it must notice
         // the change, re-resolve against the new state, and be denied without holding the gate.
         let _ = release_tx.send(());
-        let (non_owner_access, non_owner_hold) =
-            tokio::time::timeout(Duration::from_secs(5), non_owner)
-                .await
-                .expect("non-owner must finish after lookup unblocks")
-                .expect("join");
+        let non_owner_resolved = tokio::time::timeout(Duration::from_secs(5), non_owner)
+            .await
+            .expect("non-owner must finish after lookup unblocks")
+            .expect("join");
         assert!(
-            !non_owner_access.can_write(),
+            !non_owner_resolved.access.can_write(),
             "stale grant from before root's change must not survive re-verification"
         );
         assert!(
-            non_owner_hold.is_none(),
+            non_owner_resolved.hold.is_none(),
             "denied non-owner must not return a profile hold"
+        );
+        assert!(
+            !non_owner_resolved.matched_operator,
+            "denied non-owner must not report an operator match"
         );
         assert!(
             calls.load(Ordering::SeqCst) >= 2,
             "lookup must re-run after operator/profile changed"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `up --reset` must carry the operator match from the initial lookup through the
+    /// `(profile, operator)` recheck instead of running a second `getpwnam_r` account lookup while
+    /// holding the shared profile gate.
+    #[tokio::test]
+    async fn operator_reset_reuses_initial_operator_match_without_lookup_under_gate() {
+        let (backend, dir) = down_backend("operator-reset-no-second-lookup").await;
+        // Use a username that does not exist in the host's passwd database: if `dispatch` did a
+        // second `auth::operator_uid_from_name` lookup under the gate, it would return `None` and
+        // wipe `operator_user` during `up --reset`.
+        let synthetic_op = "tailnetd-no-such-operator-user-9b";
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                operator: Some(Some(synthetic_op.into())),
+                hostname: Some("before-reset".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("seed operator and hostname");
+        }
+        let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
+        let req = Request::Up {
+            authkey: None,
+            hostname: None,
+            control_url: Some("http://127.0.0.1:1".into()),
+            tun: None,
+            tun_name: None,
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: true,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        let resolved = resolve_under_profile_hold_with(
+            policy,
+            Some(1000),
+            &backend,
+            &req,
+            |_policy, _uid, op| async move {
+                if op.as_deref() == Some(synthetic_op) {
+                    (Access::ReadWrite, true)
+                } else {
+                    (Access::ReadOnly, false)
+                }
+            },
+        )
+        .await;
+        assert!(resolved.access.can_write());
+        assert!(resolved.matched_operator);
+        assert!(resolved.hold.is_some());
+
+        let _ = dispatch_with_operator_match(
+            req,
+            resolved.access,
+            Some(1000),
+            resolved.matched_operator,
+            &backend,
+        )
+        .await;
+        drop(resolved.hold);
+
+        let be = backend.lock().await;
+        assert_eq!(
+            be.operator_user(),
+            Some(synthetic_op),
+            "up --reset must preserve operator from initial lookup without a second OS lookup"
+        );
+        drop(be);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6705,8 +6830,9 @@ mod tests {
                 let req = Request::SwitchProfile {
                     target: "work".into(),
                 };
-                let (_, hold) =
-                    resolve_under_profile_hold(operator, Some(1000), &backend, &req).await;
+                let hold = resolve_under_profile_hold(operator, Some(1000), &backend, &req)
+                    .await
+                    .hold;
                 drop(hold);
             })
         };
