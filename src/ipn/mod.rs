@@ -336,15 +336,15 @@ where
 {
     tokio::spawn(async move {
         // A writer the previous device left behind (a save that outlived its teardown's deadline)
-        // finishes first, and its failure is this writer's: the slot only ever holds one handle, so
-        // whoever joins it also answers for the earlier save.
-        match earlier {
-            KeyWriter::Idle => {}
-            KeyWriter::Running(task) => {
-                assert!(task.await.is_ok(), "an earlier node-key writer failed")
-            }
-            KeyWriter::Failed => panic!("an earlier node-key writer failed"),
-        }
+        // finishes first, so its late save never lands after this device's. Its failure is this
+        // writer's: the slot only ever holds one handle, so whoever joins it also answers for the
+        // earlier save. The failure is reported when this writer ends, not now, so this device's
+        // keys are still saved.
+        let earlier_ok = match earlier {
+            KeyWriter::Idle => true,
+            KeyWriter::Running(task) => task.await.is_ok(),
+            KeyWriter::Failed => false,
+        };
         while keys.changed().await.is_ok() {
             let state = keys.borrow_and_update().clone();
             if save(path.clone(), state).await.is_err() {
@@ -354,6 +354,7 @@ where
                 );
             }
         }
+        assert!(earlier_ok, "an earlier node-key writer failed");
     })
 }
 
@@ -15296,6 +15297,32 @@ mod tests {
         release.notify_one();
         task.await.unwrap();
         assert_eq!(*calls.lock().unwrap(), [json_of(&k2), json_of(&k3)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An earlier failure is reported, but only after this device's keys were saved: a writer that
+    /// failed once must not stop every later device from persisting its re-auth.
+    #[tokio::test]
+    async fn key_writer_after_a_failed_one_still_saves_then_reports_the_failure() {
+        let dir = writer_dir("after-failed").await;
+        let k1 = throwaway_key(&dir, "k1.json").await;
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let calls = Calls::default();
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        tx.send(k2.clone()).unwrap();
+        drop(tx);
+        let joined = spawn_key_writer(
+            rx,
+            dir.join("k.json"),
+            recording_save(calls.clone(), None, false),
+            KeyWriter::Failed,
+        )
+        .await;
+        assert!(
+            joined.is_err_and(|e| e.is_panic()),
+            "the earlier failure is reported"
+        );
+        assert_eq!(*calls.lock().unwrap(), [json_of(&k2)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
