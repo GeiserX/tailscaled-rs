@@ -866,6 +866,35 @@ fn ping_peer_relay(peers: &[tailscale::StatusNode], dst: std::net::IpAddr) -> Op
 /// as an [`IpAddr`](std::net::IpAddr) is looked up by tailnet IP, otherwise by MagicDNS name. The
 /// engine derives the destination solely from the resolved peer's own node record, so a raw
 /// address can never be targeted directly.
+/// Refuse daemon-side filesystem IO on a caller-supplied path when the peer's uid is neither root
+/// (uid 0) nor the daemon's own effective uid.
+///
+/// Unlike Go's HTTP LocalAPI (which streams file/pcap bytes so the CLI opens paths as the caller's
+/// uid: `feature/taildrop/localapi.go:65-470`, `feature/capture/capture.go:29`), `FileCp`,
+/// `FileGet`, `FileGetDir` (for host paths), and `DebugCapture` open caller-named paths inside the
+/// daemon process. Once `--operator` or macOS `admin` group membership grants write access to a
+/// non-root user, allowing that caller to name arbitrary host paths for a root daemon to read or
+/// write would be a root file read/write primitive.
+///
+/// Fail closed: `peer_uid == None` (unavailable peer credentials) is also refused.
+pub(crate) fn check_path_caller(
+    peer_uid: Option<u32>,
+    daemon_euid: u32,
+    verb: &str,
+) -> Result<(), String> {
+    match peer_uid {
+        Some(0) => Ok(()),
+        Some(uid) if uid == daemon_euid => Ok(()),
+        Some(uid) => Err(format!(
+            "{verb}: access denied: daemon-side path access requires root or the daemon owner \
+             (peer uid {uid}, daemon uid {daemon_euid})"
+        )),
+        None => Err(format!(
+            "{verb}: access denied: peer credentials unavailable for daemon-side path access"
+        )),
+    }
+}
+
 pub(super) async fn file_cp(
     dev: &tailscale::Device,
     path: &str,
@@ -2975,5 +3004,27 @@ mod tests {
             }
             other => panic!("a permitted node must be suggested, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn check_path_caller_allows_only_root_and_daemon_owner() {
+        use super::check_path_caller;
+        // Root daemon (euid 0): only root peer (uid 0) may hand it host paths.
+        assert_eq!(check_path_caller(Some(0), 0, "file cp"), Ok(()));
+        let err = check_path_caller(Some(1000), 0, "file cp").unwrap_err();
+        assert!(err.contains("access denied"), "got: {err}");
+        assert!(err.contains("file cp"), "got: {err}");
+
+        // Non-root daemon (euid 1000): root (0) and same-uid owner (1000) pass; another user fails.
+        assert_eq!(check_path_caller(Some(0), 1000, "file get"), Ok(()));
+        assert_eq!(check_path_caller(Some(1000), 1000, "file get"), Ok(()));
+        let err = check_path_caller(Some(1001), 1000, "file get").unwrap_err();
+        assert!(err.contains("access denied"), "got: {err}");
+
+        // Missing peer credentials fail closed.
+        let err = check_path_caller(None, 0, "debug capture").unwrap_err();
+        assert!(err.contains("access denied"), "got: {err}");
+        let err = check_path_caller(None, 1000, "debug capture").unwrap_err();
+        assert!(err.contains("access denied"), "got: {err}");
     }
 }

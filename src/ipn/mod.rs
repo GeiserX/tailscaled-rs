@@ -78,6 +78,7 @@ mod captive;
 mod config;
 mod control_url;
 mod diag;
+pub(crate) use diag::check_path_caller;
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;

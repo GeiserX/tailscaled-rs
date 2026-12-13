@@ -2638,6 +2638,15 @@ async fn dispatch(
         // `debug capture` taps the dataplane for `seconds` then writes a pcap. Off-lock (it runs for
         // multiple seconds — never hold the backend Mutex across it), like `ping`/`whois`/`file_cp`.
         Request::DebugCapture { path, seconds } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "debug capture")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI debug capture: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 // Default the window to 10s when the client omits it (matches the CLI default).
@@ -2847,6 +2856,15 @@ async fn dispatch(
         // extra clone and takes the documented benign "drop the last clone" path. That is the correct
         // trade — a `down` no longer blocks for a multi-minute transfer — not a regression.
         Request::FileCp { path, peer, name } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file cp")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file cp: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_cp(&dev, &path, &peer, name.as_deref()).await,
@@ -2880,6 +2898,15 @@ async fn dispatch(
             dest,
             delete_after,
         } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file get")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file get: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_get(&dev, &name, &dest, delete_after).await,
@@ -2891,6 +2918,17 @@ async fn dispatch(
         // `file get <dir>` drains the whole inbox into a directory under a conflict policy. Off-lock
         // (the per-file copies can be large), like `file_get`/`file_cp`.
         Request::FileGetDir { dir, conflict } => {
+            // `/dev/null` only deletes from the Taildrop inbox and never touches a host path.
+            if dir != "/dev/null"
+                && let Err(message) =
+                    crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file get")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file get dir: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_get_dir(&dev, &dir, conflict).await,
@@ -5000,5 +5038,103 @@ mod tests {
             view.error.is_some(),
             "permanent registration error carries both state and error: {view:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_uid_writer_cannot_invoke_path_taking_verbs() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-path-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+
+        let owner = auth::current_euid();
+        // Pick a uid guaranteed to differ from both root (0) and `owner`.
+        let other_uid = if owner == 424_242 { 424_243 } else { 424_242 };
+
+        let path_requests = [
+            Request::FileCp {
+                path: "/etc/shadow".into(),
+                peer: "peer".into(),
+                name: None,
+            },
+            Request::FileGet {
+                name: "x".into(),
+                dest: "/tmp/out".into(),
+                delete_after: false,
+            },
+            Request::FileGetDir {
+                dir: "/tmp".into(),
+                conflict: crate::localapi::ConflictPolicy::Skip,
+            },
+            Request::DebugCapture {
+                path: "/tmp/cap.pcap".into(),
+                seconds: Some(1),
+            },
+        ];
+
+        // Even with Access::ReadWrite (e.g. an `--operator` or macOS admin caller), a non-root
+        // peer whose uid differs from the daemon's own uid must be refused BEFORE touching any path.
+        for req in &path_requests {
+            let resp = dispatch(req.clone(), Access::ReadWrite, Some(other_uid), &backend).await;
+            match resp {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("access denied"),
+                        "cross-uid {req:?} must be denied, got: {message}"
+                    );
+                }
+                other => panic!("cross-uid {req:?} must error, got: {other:?}"),
+            }
+            // Missing peer credentials must also fail closed.
+            let resp_none = dispatch(req.clone(), Access::ReadWrite, None, &backend).await;
+            match resp_none {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("access denied"),
+                        "missing peer cred {req:?} must be denied, got: {message}"
+                    );
+                }
+                other => panic!("missing peer cred {req:?} must error, got: {other:?}"),
+            }
+            // Root (0) and daemon owner pass the path-caller guard (and hit "node is not up" here).
+            for allowed_uid in [0, owner] {
+                let resp_ok =
+                    dispatch(req.clone(), Access::ReadWrite, Some(allowed_uid), &backend).await;
+                match resp_ok {
+                    Response::Error { message } => {
+                        assert_eq!(
+                            message, "node is not up",
+                            "uid {allowed_uid} must pass path guard for {req:?}, got: {message}"
+                        );
+                    }
+                    other => panic!("unexpected response for uid {allowed_uid}: {other:?}"),
+                }
+            }
+        }
+
+        // `/dev/null` only wipes the inbox and touches no host path, so a cross-uid writer is allowed.
+        let wipe = Request::FileGetDir {
+            dir: "/dev/null".into(),
+            conflict: crate::localapi::ConflictPolicy::Skip,
+        };
+        let resp_wipe = dispatch(wipe, Access::ReadWrite, Some(other_uid), &backend).await;
+        match resp_wipe {
+            Response::Error { message } => {
+                assert_eq!(
+                    message, "node is not up",
+                    "/dev/null wipe must pass path guard, got: {message}"
+                );
+            }
+            other => panic!("unexpected response for /dev/null wipe: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
