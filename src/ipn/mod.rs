@@ -1787,15 +1787,18 @@ fn is_tailscale_ipv4(a: std::net::Ipv4Addr) -> bool {
 pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerReport {
     PeerReport {
         name: p.display_name,
-        ipv4: p.ipv4.to_string(),
+        // Go `PeerStatus.TailscaleIPs` holds only the addresses the peer has: an IPv6-only peer's
+        // absent IPv4 is the bare-String wire's "" (the engine reports it as `0.0.0.0`), never a
+        // fabricated address (`ipn/ipnstate/ipnstate.go`, `TailscaleIPs`).
+        ipv4: tailnet_addr(p.ipv4).unwrap_or_default(),
         is_exit_node: p.is_exit_node,
         // The engine's StableNodeId → the Go `status --json` Peer-map key (see PeerReport::stable_id
         // for the keying-deviation note). `p` is owned, so move the inner String rather than clone.
         stable_id: p.stable_id.0,
         // Engine-reported liveness (Option<bool>) → Go `PeerStatus.Online`.
         online: p.online,
-        // IPv6 → Go PeerStatus.TailscaleIPs[1] (rendered as a string).
-        ipv6: Some(p.ipv6.to_string()),
+        // IPv6 → Go PeerStatus.TailscaleIPs[1] (rendered as a string); `None` when the peer has none.
+        ipv6: tailnet_addr(p.ipv6),
         // AllowedIPs → Go PeerStatus.AllowedIPs (CIDR strings).
         allowed_routes: p.allowed_routes.iter().map(|r| r.to_string()).collect(),
         // LastSeen (Go PeerStatus.LastSeen); meaningful when offline. Emit strict RFC3339
@@ -1848,8 +1851,9 @@ fn self_report_from_status_node(
     SelfReport {
         stable_id: n.stable_id.0,
         name: n.display_name,
-        ipv4: n.ipv4.to_string(),
-        ipv6: n.ipv6.to_string(),
+        // "" when the node lacks that family, as `status` omits `self_ipv4`/`self_ipv6` then.
+        ipv4: tailnet_addr(n.ipv4).unwrap_or_default(),
+        ipv6: tailnet_addr(n.ipv6).unwrap_or_default(),
         // Go `Node.KeyExpiry`, rendered RFC3339 exactly as `whois` renders `node_key_expiry`. The
         // engine's `None` is a key that never expires (Go's zero time), not an unknown expiry.
         key_expiry: key_expiry.map(|t| t.to_rfc3339()),
@@ -5686,11 +5690,10 @@ impl Backend {
                     Ok(Ok(s)) => {
                         health = status_health(health, Some(&s), self.prefs.accept_routes);
                         let (self_ipv4, self_name, self_ipv6) = match &s.self_node {
-                            Some(n) => (
-                                Some(n.ipv4.to_string()),
-                                Some(n.display_name.clone()),
-                                Some(n.ipv6.to_string()),
-                            ),
+                            Some(n) => {
+                                let (ipv4, ipv6) = self_addresses_from_status_node(n);
+                                (ipv4, Some(n.display_name.clone()), ipv6)
+                            }
                             None => (None, None, None),
                         };
                         // The raw StableNodeID of the active exit node — Go's `status --json`
@@ -7387,6 +7390,21 @@ pub enum ReloadAction {
     BringDown,
 }
 
+/// Project a self [`tailscale::StatusNode`]'s tailnet addresses onto `StatusReport.self_ipv4` and
+/// `self_ipv6`, omitting unspecified placeholders (`0.0.0.0`, `::`) when a family is absent —
+/// matching Go's `TailscaleIPs` (`cmd/tailscale/cli/whoami.go:44-47`), which never contains
+/// fabricated unspecified addresses.
+fn self_addresses_from_status_node(n: &tailscale::StatusNode) -> (Option<String>, Option<String>) {
+    (tailnet_addr(n.ipv4), tailnet_addr(n.ipv6))
+}
+
+/// One family of an engine [`StatusNode`](tailscale::StatusNode)'s tailnet address, or `None` when
+/// the node has none: the engine fills an absent family with the unspecified address (`0.0.0.0` /
+/// `::`), which Go's `TailscaleIPs` never contains.
+pub(crate) fn tailnet_addr(ip: std::net::IpAddr) -> Option<String> {
+    (!ip.is_unspecified()).then(|| ip.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7417,6 +7435,34 @@ mod tests {
             ssh_host_keys: Vec::new(),
             expired: false,
         }
+    }
+
+    #[test]
+    fn self_addresses_from_status_node_omits_unspecified_placeholders() {
+        let mut dual = route_test_node("nDUAL", &[]);
+        assert_eq!(
+            self_addresses_from_status_node(&dual),
+            (
+                Some("100.64.0.2".to_string()),
+                Some("fd7a:115c:a1e0::2".to_string())
+            )
+        );
+
+        dual.ipv4 = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            self_addresses_from_status_node(&dual),
+            (None, Some("fd7a:115c:a1e0::2".to_string()))
+        );
+
+        dual.ipv4 = "100.64.0.2".parse().unwrap();
+        dual.ipv6 = std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+        assert_eq!(
+            self_addresses_from_status_node(&dual),
+            (Some("100.64.0.2".to_string()), None)
+        );
+
+        dual.ipv4 = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(self_addresses_from_status_node(&dual), (None, None));
     }
 
     /// An engine status with a self node (a netmap is present) and `peers`.
@@ -7615,6 +7661,37 @@ mod tests {
         assert_eq!(report.cur_addr, None);
         assert_eq!(report.peer_relay.as_deref(), Some("192.0.2.9:7777:vni:42"));
         assert_eq!(report.relay.as_deref(), Some("nyc"));
+    }
+
+    /// An IPv6-only node never reports the engine's `0.0.0.0` placeholder, in a peer row or in the
+    /// self frame: Go `PeerStatus.TailscaleIPs` holds only real addresses, and the bare-String wire
+    /// spells "no IPv4" as "".
+    #[test]
+    fn ipv6_only_nodes_report_no_placeholder_ipv4() {
+        let mut node = route_test_node("nV6ONLY", &[]);
+        node.ipv4 = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        node.tailscale_ips = vec![node.ipv6];
+
+        let peer = peer_report_from_status_node(node.clone());
+        assert_eq!(peer.ipv4, "", "no fabricated 0.0.0.0 for a v6-only peer");
+        assert_eq!(peer.ipv6.as_deref(), Some("fd7a:115c:a1e0::2"));
+        assert_eq!(
+            peer_tailnet_ips(&peer).collect::<Vec<_>>(),
+            vec!["fd7a:115c:a1e0::2".parse::<std::net::IpAddr>().unwrap()],
+            "TailscaleIPs[0] of a v6-only peer is its IPv6"
+        );
+
+        let me = self_report_from_status_node(node.clone(), None);
+        assert_eq!(me.ipv4, "");
+        assert_eq!(me.ipv6, "fd7a:115c:a1e0::2");
+
+        // And a v4-only node carries no `::` placeholder for its IPv6.
+        node.ipv4 = "100.64.0.2".parse().unwrap();
+        node.ipv6 = std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+        let peer = peer_report_from_status_node(node.clone());
+        assert_eq!(peer.ipv4, "100.64.0.2");
+        assert_eq!(peer.ipv6, None);
+        assert_eq!(self_report_from_status_node(node, None).ipv6, "");
     }
 
     /// The engine's self-node query waits for the first netmap rather than answering "none", so a
