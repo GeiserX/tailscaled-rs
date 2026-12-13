@@ -1657,13 +1657,14 @@ enum DebugCmd {
         #[arg(long)]
         auto_update: Option<bool>,
     },
-    /// Stream IPN notifications as one JSON object per line. By default the daemon sends
-    /// initial state, peers, preferences, policy and an exit-node suggestion when available,
-    /// then streams changes until interrupted or disconnected. Peer updates are full snapshots.
+    /// Stream IPN notifications as one JSON object per line (Go `tailscale debug watch-ipn`). By
+    /// default the daemon sends peers and policy, then streams changes until interrupted or
+    /// disconnected; `--initial` adds the backend state and prefs, and
+    /// `--initial-suggested-exit-node` the exit-node suggestion, as in Go. Peer updates are full
+    /// snapshots.
     WatchIpn {
         /// Include the initial backend state and prefs in the first notification
-        /// (Go `cmd/tailscale/cli/debug.go:274,668-670`). Defaults to true when omitted to keep
-        /// masked subscriptions backward-compatible; pass `--initial=false` to omit them.
+        /// (Go `cmd/tailscale/cli/debug.go:274,668-670`). Off by default, as in Go.
         #[arg(
             long,
             num_args = 0..=1,
@@ -1675,8 +1676,7 @@ enum DebugCmd {
         )]
         initial: Option<bool>,
         /// Include the initial suggested exit node in the first notification
-        /// (Go `cmd/tailscale/cli/debug.go:281,686-688`). Defaults to true when omitted; pass
-        /// `--initial-suggested-exit-node=false` to omit it.
+        /// (Go `cmd/tailscale/cli/debug.go:281,686-688`). Off by default, as in Go.
         #[arg(
             long,
             num_args = 0..=1,
@@ -3164,8 +3164,9 @@ async fn main() -> Result<()> {
             } => {
                 run_debug_watch_ipn(
                     &socket,
-                    initial.unwrap_or(true),
-                    initial_suggested_exit_node.unwrap_or(true),
+                    // Go's defaults for both are false (debug.go:274,281).
+                    initial.unwrap_or(false),
+                    initial_suggested_exit_node.unwrap_or(false),
                     initial_status.unwrap_or(false),
                     count,
                 )
@@ -4524,52 +4525,114 @@ fn format_debug_prefs(view: &tailscaled_rs::localapi::PrefsView, pretty: bool) -
     serde_json::to_string_pretty(view).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Compact single-line prefs summary mirroring Go's `Prefs.Pretty()` (`ipn/prefs.go:568-673`).
+/// Go's `Prefs.Pretty()` (`ipn/prefs.go:568-673`) over the fields the daemon's [`PrefsView`]
+/// carries, in Go's order and grammar: every item is `key=value ` with its own trailing space, the
+/// booleans Go prints only when set are printed only when set, strings use Go's `%q`, and on Linux
+/// `routes=` is always present (Go's `goos == "linux"` branch). Advertised routes include the two
+/// exit-node routes when this node offers itself as an exit node, because Go keeps them in
+/// `AdvertiseRoutes`.
+///
+/// Fields Go prints that the daemon does not model are left out rather than guessed: `want=`,
+/// `loggedout=`, `sync=`, `server=`, `notepad=`, `remoteconfig=`, `auto=`, `snat=`,
+/// `statefulFiltering=`, `services=`, `nf=`, `url=`, `netfilterKind=`, `tailnet=`, the relay-server
+/// items and the trailing `Persist{...}`. Go's line would end in `Persist...}`; without it the last
+/// item's trailing space is dropped so the line still ends in `}`.
+///
+/// [`PrefsView`]: tailscaled_rs::localapi::PrefsView
 fn format_prefs_pretty(p: &tailscaled_rs::localapi::PrefsView) -> String {
     use std::fmt::Write as _;
-    let mut parts: Vec<String> = Vec::new();
-    parts.push(format!("ra={}", p.accept_routes));
-    parts.push(format!("dns={}", p.accept_dns));
+    let mut sb = String::from("Prefs{");
+    let _ = write!(sb, "ra={} ", p.accept_routes);
+    let _ = write!(sb, "dns={} ", p.accept_dns);
     if p.ssh {
-        parts.push("ssh=true".to_string());
+        sb.push_str("ssh=true ");
     }
     if p.webclient {
-        parts.push("webclient=true".to_string());
+        sb.push_str("webclient=true ");
     }
     if p.shields_up {
-        parts.push("shields=true".to_string());
+        sb.push_str("shields=true ");
     }
     if let Some(en) = p.exit_node.as_deref() {
-        parts.push(format!("exit={en}"));
-        parts.push(format!("lan={}", p.exit_node_allow_lan_access));
+        let _ = write!(
+            sb,
+            "exit={} lan={} ",
+            sanitize_for_terminal(en),
+            p.exit_node_allow_lan_access
+        );
     }
-    if !p.advertise_routes.is_empty() {
-        parts.push(format!("routes=[{}]", p.advertise_routes.join(" ")));
+    let mut routes: Vec<&str> = p.advertise_routes.iter().map(String::as_str).collect();
+    if p.advertise_exit_node {
+        routes.extend(["0.0.0.0/0", "::/0"]);
+    }
+    if !routes.is_empty() || cfg!(target_os = "linux") {
+        // Go's `%v` of a prefix slice: `[a b]`.
+        let _ = write!(sb, "routes=[{}] ", sanitize_for_terminal(&routes.join(" ")));
     }
     if !p.advertise_tags.is_empty() {
-        parts.push(format!("tags={}", p.advertise_tags.join(",")));
+        let _ = write!(
+            sb,
+            "tags={} ",
+            sanitize_for_terminal(&p.advertise_tags.join(","))
+        );
     }
-    if let Some(host) = p.hostname.as_deref() {
-        parts.push(format!("host={host:?}"));
+    if let Some(host) = p.hostname.as_deref().filter(|h| !h.is_empty()) {
+        let _ = write!(sb, "host={} ", go_quote(host));
     }
-    if let Some(op) = p.operator.as_deref() {
-        parts.push(format!("op={op:?}"));
+    if let Some(op) = p.operator.as_deref().filter(|o| !o.is_empty()) {
+        let _ = write!(sb, "op={} ", go_quote(op));
     }
-    if let Some(apply) = p.auto_update {
-        parts.push(format!(
-            "autoUpdate={{check={} apply={apply}}}",
-            p.update_check
-        ));
-    }
+    // Go `AutoUpdatePrefs.Pretty` (`ipn/prefs.go:736-744`): apply wins, then check, else off.
+    sb.push_str(if p.auto_update == Some(true) {
+        "update=on "
+    } else if p.update_check {
+        "update=check "
+    } else {
+        "update=off "
+    });
+    // Go `AppConnectorPrefs.Pretty` (`ipn/prefs.go:746-750`).
     if p.advertise_connector {
-        parts.push("appconnector=true".to_string());
+        sb.push_str("appconnector=advertise ");
     }
     if p.report_posture {
-        parts.push("posture=true".to_string());
+        sb.push_str("posture=true ");
     }
-    let mut out = String::from("Prefs{");
-    let _ = write!(out, "{}", parts.join(" "));
+    let mut out = sb.trim_end().to_string();
     out.push('}');
+    out
+}
+
+/// Go's `%q` / `strconv.Quote` for display: double quotes, backslash escapes for `"` and `\\`, the
+/// C escapes Go uses (`\a \b \f \n \r \t \v`), `\xNN` for the other ASCII controls and DEL, and
+/// `\uNNNN` for the other characters [`is_display_unsafe`] flags (C1 controls, line separators,
+/// bidi overrides; Go's `IsPrint` rejects all of them too). Other text, Unicode included, is kept as
+/// is, as Go does. The escaping also keeps a control-supplied or user-supplied string from
+/// reaching the terminal raw.
+fn go_quote(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{07}' => out.push_str("\\a"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0b}' => out.push_str("\\v"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if is_display_unsafe(c) => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     out
 }
 
@@ -4635,10 +4698,12 @@ async fn run_debug_metrics(socket: &std::path::Path, watch: bool) -> Result<()> 
             print!("{delta}");
             let _ = std::io::stdout().flush();
         }
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-        }
+        // No Ctrl-C handler, on purpose: Go installs none either, so SIGINT ends the loop with the
+        // default disposition at any point, mid-request included. A tokio handler armed only around
+        // this sleep would swallow a Ctrl-C that arrives during the round trip above, because a fresh
+        // `ctrl_c()` future does not see a signal delivered before it was created. A closed stdout
+        // ends the loop the same way: `main` restores the default SIGPIPE disposition.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
@@ -28802,5 +28867,104 @@ users:
                 .await
                 .expect("EOF after a registration failure is an ordinary stop");
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_cli_parity_tests {
+    use super::*;
+    use tailscaled_rs::localapi::PrefsView;
+
+    /// Go's `Prefs.Pretty` (`ipn/prefs.go:568-673`): order, `key=value ` grammar, `%q` strings,
+    /// `update=` always present, `appconnector=advertise`, and exit-node routes folded into
+    /// `routes=` the way Go keeps them in `AdvertiseRoutes`.
+    #[test]
+    fn prefs_pretty_follows_go_order_and_grammar() {
+        let p = PrefsView {
+            hostname: Some("dev-box".into()),
+            exit_node: Some("100.64.0.9".into()),
+            advertise_exit_node: true,
+            advertise_routes: vec!["10.0.0.0/24".into()],
+            advertise_tags: vec!["tag:eng".into(), "tag:ci".into()],
+            accept_routes: true,
+            accept_dns: true,
+            shields_up: true,
+            ssh: true,
+            advertise_connector: true,
+            auto_update: Some(true),
+            update_check: true,
+            operator: Some("alice".into()),
+            report_posture: true,
+            webclient: true,
+            exit_node_allow_lan_access: true,
+            ..PrefsView::default()
+        };
+        assert_eq!(
+            format_prefs_pretty(&p),
+            "Prefs{ra=true dns=true ssh=true webclient=true shields=true exit=100.64.0.9 lan=true \
+             routes=[10.0.0.0/24 0.0.0.0/0 ::/0] tags=tag:eng,tag:ci host=\"dev-box\" op=\"alice\" \
+             update=on appconnector=advertise posture=true}"
+        );
+
+        // A plain node: only the always-printed items. Go prints `routes=[]` on Linux only.
+        let plain = PrefsView {
+            accept_dns: true,
+            update_check: true,
+            ..PrefsView::default()
+        };
+        let routes = if cfg!(target_os = "linux") {
+            "routes=[] "
+        } else {
+            ""
+        };
+        assert_eq!(
+            format_prefs_pretty(&plain),
+            format!("Prefs{{ra=false dns=true {routes}update=check}}")
+        );
+        // Go `AutoUpdatePrefs.Pretty`: apply=false with check off is `update=off`.
+        let off = PrefsView {
+            auto_update: Some(false),
+            ..PrefsView::default()
+        };
+        assert!(format_prefs_pretty(&off).ends_with("update=off}"));
+    }
+
+    /// Go's `%q` keeps printable text and escapes everything that could move the cursor or
+    /// reorder the line.
+    #[test]
+    fn go_quote_matches_strconv_quote() {
+        assert_eq!(go_quote("dev-box"), "\"dev-box\"");
+        assert_eq!(go_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(go_quote("x\ny\tz"), "\"x\\ny\\tz\"");
+        assert_eq!(go_quote("\u{1b}[31m"), "\"\\x1b[31m\"");
+        assert_eq!(go_quote("\u{7f}"), "\"\\x7f\"");
+        assert_eq!(go_quote("ab\u{202e}c"), "\"ab\\u202ec\"");
+        assert_eq!(go_quote("café"), "\"café\"");
+    }
+
+    /// Go `runDaemonMetrics` (`cmd/tailscale/cli/debug.go:938-989`): the first sample only sets
+    /// the baseline, unchanged and non-`name value` lines print nothing, and the changed lines are
+    /// padded to the longest changed name with `%+5d`.
+    #[test]
+    fn metrics_delta_matches_go() {
+        let mut last = std::collections::HashMap::new();
+        assert_eq!(
+            format_metrics_delta(
+                "# HELP a x\na 1\nlong_name 5\nlabels{x=\"y\"} 2\n",
+                &mut last
+            ),
+            ""
+        );
+        assert_eq!(
+            format_metrics_delta("a 1\nlong_name 5\nlabels{x=\"y\"} 2\n", &mut last),
+            ""
+        );
+        assert_eq!(
+            format_metrics_delta(
+                "a 4\nlong_name 3\nlabels{x=\"y\"} 2\nbad line here\n",
+                &mut last
+            ),
+            "a            +3 => 4\nlong_name    -2 => 3\n\n"
+        );
     }
 }

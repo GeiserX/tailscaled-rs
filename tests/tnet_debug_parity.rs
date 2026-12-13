@@ -116,11 +116,13 @@ async fn debug_prefs_pretty_prints_go_single_line_summary() {
         assert!(line.contains("webclient=true"));
         assert!(line.contains("shields=true"));
         assert!(line.contains("exit=100.64.0.9 lan=true"));
-        assert!(line.contains("routes=[10.0.0.0/24]"));
+        assert!(line.contains("routes=[10.0.0.0/24] "));
         assert!(line.contains("tags=tag:eng"));
         assert!(line.contains("host=\"dev-box\""));
         assert!(line.contains("op=\"alice\""));
-        assert!(line.contains("appconnector=true"));
+        // Go `AutoUpdatePrefs.Pretty` / `AppConnectorPrefs.Pretty` (ipn/prefs.go:736-750).
+        assert!(line.contains("update=on"));
+        assert!(line.contains("appconnector=advertise"));
         assert!(line.contains("posture=true"));
     }
 
@@ -246,4 +248,64 @@ async fn debug_watch_ipn_mask_flags_toggle_initial_and_suggested_exit_node() {
             "suggested_exit_node": true
         })
     );
+}
+
+/// A Ctrl-C that lands while `debug metrics --watch` waits on the daemon must end the run, as it
+/// does in Go (no SIGINT handler, default disposition). A handler armed only around the 1 s sleep
+/// would swallow this signal and leave the loop running.
+#[tokio::test]
+async fn debug_metrics_watch_dies_on_sigint_during_a_request() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let path = std::env::temp_dir().join(format!(
+        "cligaps-metrics-sigint-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+        .arg("--socket")
+        .arg(&path)
+        .args(["debug", "metrics", "--watch"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+
+    // First poll: answer it, so the loop reaches its sleep and goes round again.
+    let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("first poll")
+        .unwrap();
+    let mut sock = BufReader::new(stream);
+    let mut req = String::new();
+    sock.read_line(&mut req).await.unwrap();
+    sock.write_all(b"{\"kind\":\"metrics\",\"text\":\"a 1\\n\"}\n")
+        .await
+        .unwrap();
+    sock.shutdown().await.unwrap();
+
+    // Second poll: hold the reply and interrupt the client while it waits.
+    let (stream2, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("second poll")
+        .unwrap();
+    let mut sock2 = BufReader::new(stream2);
+    let mut req2 = String::new();
+    sock2.read_line(&mut req2).await.unwrap();
+    // SAFETY: plain kill(2) on our own child's pid.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+
+    let status = timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || child.wait().unwrap()),
+    )
+    .await
+    .expect("SIGINT mid-request must end `debug metrics --watch`")
+    .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    drop(sock2);
 }

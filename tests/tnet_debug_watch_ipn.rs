@@ -63,10 +63,9 @@ async fn zero_and_omitted_count_keep_streaming_until_daemon_error() {
         let (request, out) = watch(args, &frames).await;
         assert_eq!(
             request,
-            json!({
-                "cmd":"watch", "initial_state":true, "initial_netmap":true,
-                "prefs":true, "policy":true, "suggested_exit_node":true
-            })
+            // Go's `--initial` and `--initial-suggested-exit-node` both default to false
+            // (cmd/tailscale/cli/debug.go:274,281), so neither bit is asked for by default.
+            json!({"cmd":"watch", "initial_netmap":true, "policy":true})
         );
         assert_eq!(out.stdout, format!("{UPDATE}\n{UPDATE}\n").as_bytes());
         assert_eq!(out.status.code(), Some(1));
