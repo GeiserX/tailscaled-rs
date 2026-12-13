@@ -870,6 +870,59 @@ mod tests {
     use super::*;
     use crate::ipn::profile::DEFAULT_PROFILE_ID;
 
+    #[cfg(unix)]
+    #[test]
+    fn localapi_socket_identity_follows_relative_and_dotdot_paths_and_legacy_mounts() {
+        // Go `isTailscaledSocket` (`ipn/ipnlocal/serve.go:933-947`) compares `os.Stat` identity, so
+        // a `..` segment or a symlinked directory cannot hide the socket; a missing target or an
+        // unknown socket path refuses nothing.
+        let dir = std::env::temp_dir().join(format!("tailnetd-sock-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // Identity is all the check reads, so a plain file stands in for the bound socket.
+        let sock = dir.join("tailnetd.sock");
+        std::fs::write(&sock, b"").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("dirlink")).unwrap();
+        let tcp = |target: String| {
+            let mut c = ServeConfig::default();
+            set_tcp_forward(&mut c, 9000, target);
+            c
+        };
+        let dotdot = format!("unix:{}/sub/../tailnetd.sock", dir.display());
+        assert!(targets_localapi_socket(&tcp(dotdot), &sock));
+        let via_dir_link = format!("unix:{}/dirlink/tailnetd.sock", dir.display());
+        assert!(targets_localapi_socket(&tcp(via_dir_link), &sock));
+        // A legacy `Mounts` proxy is a target too.
+        let mut legacy = ServeConfig::default();
+        legacy.tcp.insert(
+            "443".into(),
+            crate::localapi::TcpPortHandler {
+                https: true,
+                mounts: std::collections::BTreeMap::from([(
+                    "/".into(),
+                    crate::localapi::WebMount::Proxy {
+                        to: format!("unix:{}", sock.display()),
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        assert!(targets_localapi_socket(&legacy, &sock));
+        // Not refused: a missing file, a non-`unix:` target, an unknown or vanished socket path.
+        let direct = tcp(format!("unix:{}", sock.display()));
+        assert!(!targets_localapi_socket(
+            &tcp(format!("unix:{}/missing.sock", dir.display())),
+            &sock
+        ));
+        assert!(!targets_localapi_socket(
+            &tcp(sock.display().to_string()),
+            &sock
+        ));
+        assert!(!targets_localapi_socket(&direct, Path::new("")));
+        assert!(!targets_localapi_socket(&direct, &dir.join("gone.sock")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn wire_shape_matches_go() {
         let mut sc = ServeConfig::default();

@@ -6478,6 +6478,12 @@ impl Backend {
         diag::cert_pair(dev, domain, min_validity).await
     }
 
+    /// Record the path of the daemon's own LocalAPI Unix socket so `SetServeConfig` can refuse
+    /// `unix:` targets that point at it (Go `ipn/ipnlocal/serve.go:389-391,933-947`).
+    pub fn set_localapi_socket_path(&mut self, path: PathBuf) {
+        self.localapi_socket_path = Some(path);
+    }
+
     /// Load the current profile's serve config (the `tnet serve status` / GetServeConfig path).
     /// Missing/malformed → empty (no serve). The background part is the profile's serve-config
     /// file; the [`foreground`](crate::localapi::ServeConfig::foreground) part is the live foreground
@@ -6487,12 +6493,6 @@ impl Backend {
             foreground: self.current_serve_foreground(),
             ..serve::load(&self.state_dir, &self.current_profile).await
         }
-    }
-
-    /// Record the path of the daemon's own LocalAPI Unix socket so `SetServeConfig` can refuse
-    /// `unix:` targets that point at it (Go `ipn/ipnlocal/serve.go:389-391,933-947`).
-    pub fn set_localapi_socket_path(&mut self, path: PathBuf) {
-        self.localapi_socket_path = Some(path);
     }
 
     /// Give a test backend the netmap name a serve write needs (see [`netmap_name`](Backend::netmap_name)).

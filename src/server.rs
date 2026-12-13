@@ -3763,6 +3763,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_etag_writes_unconditionally() {
+        // Go: "If it is an empty string, then the config will be overwritten"
+        // (`ipn/ipnlocal/serve.go:343-344`, checked as `etag != ""` at line 375).
+        let (dir, backend) = fg_backend("etag-empty").await;
+        set_cfg(&backend, tcp_cfg(8443, "127.0.0.1:5000"))
+            .await
+            .unwrap();
+        tagged_set(&backend, tcp_cfg(9000, "127.0.0.1:6000"), "")
+            .await
+            .unwrap();
+        assert_eq!(get_cfg(&backend).await, tcp_cfg(9000, "127.0.0.1:6000"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn set_serve_config_refuses_targeting_the_localapi_socket() {
         // Go `ipn/ipnlocal/serve.go:389-391,933-947,1941-1971`: SetServeConfig refuses any
         // `unix:` target (Web proxy, TCP forward, or Foreground) that points at the LocalAPI
@@ -3894,21 +3909,6 @@ mod tests {
 
         let _ = tx.send(());
         server_task.await.unwrap().unwrap();
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn an_empty_etag_writes_unconditionally() {
-        // Go: "If it is an empty string, then the config will be overwritten"
-        // (`ipn/ipnlocal/serve.go:343-344`, checked as `etag != ""` at line 375).
-        let (dir, backend) = fg_backend("etag-empty").await;
-        set_cfg(&backend, tcp_cfg(8443, "127.0.0.1:5000"))
-            .await
-            .unwrap();
-        tagged_set(&backend, tcp_cfg(9000, "127.0.0.1:6000"), "")
-            .await
-            .unwrap();
-        assert_eq!(get_cfg(&backend).await, tcp_cfg(9000, "127.0.0.1:6000"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
