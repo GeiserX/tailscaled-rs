@@ -2748,6 +2748,9 @@ async fn refuse_ssh_toggle_risk_if_needed(
         Ok(Response::Prefs(v)) => v.ssh,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to get-prefs (ssh-risk check): {other:?}"),
@@ -2822,6 +2825,36 @@ fn reset_sigpipe() {
     }
 }
 
+/// Reports whether a daemon error message is a LocalAPI access-denied refusal (the Rust
+/// counterpart of Go `local.IsAccessDeniedError`, `client/local/local.go:225-228`).
+fn is_access_denied_message(msg: &str) -> bool {
+    msg.contains("access denied") || msg.contains("serve config denied")
+}
+
+/// Format Go's non-root access-denied hint (`cmd/tailscale/cli/cli.go:167-170`).
+///
+/// Returns `Some(hint)` when `err_msg` is a LocalAPI access-denied refusal, the caller is not
+/// root (`uid != 0`), and the OS is not Windows.
+fn format_sudo_hint(err_msg: &str, args: &[String], uid: u32, is_windows: bool) -> Option<String> {
+    if !is_access_denied_message(err_msg) || uid == 0 || is_windows {
+        return None;
+    }
+    Some(format!(
+        "Use 'sudo tnet {}'.\nTo not require root, use 'sudo tnet set --operator=$USER' once.",
+        args.join(" ")
+    ))
+}
+
+/// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, current argv).
+fn current_sudo_hint(err_msg: &str) -> Option<String> {
+    #[cfg(unix)]
+    let uid = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    format_sudo_hint(err_msg, &args, uid, cfg!(windows))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // FIRST: restore default SIGPIPE so a broken output pipe (`tnet status | head`) terminates
@@ -2835,7 +2868,7 @@ async fn main() -> Result<()> {
     let explicit_socket = cli.socket.clone();
     let socket = cli.socket.unwrap_or_else(tailscaled_rs::socket_path);
 
-    match cli.command {
+    let result = match cli.command {
         Command::Up {
             authkey,
             authkey_file,
@@ -3459,7 +3492,14 @@ async fn main() -> Result<()> {
         Command::Configure {
             cmd: ConfigureCmd::MacVpn { cmd },
         } => run_configure_mac_vpn(cmd),
+    };
+    if let Err(err) = result {
+        if let Some(hint) = current_sudo_hint(&err.to_string()) {
+            return Err(anyhow::anyhow!("{err}\n\n{hint}"));
+        }
+        return Err(err);
     }
+    Ok(())
 }
 
 /// Print `tnet version` output (thin wrapper over [`format_version`], which is pure + unit-tested).
@@ -3479,6 +3519,9 @@ async fn send_ok_or_die(socket: &std::path::Path, request: Request) -> Result<()
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
@@ -3507,6 +3550,9 @@ async fn dispatch_simple(socket: &std::path::Path, request: Request) -> Result<(
         Response::IdToken { token } => println!("{token}"),
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response: {other:?}"),
@@ -3597,6 +3643,9 @@ async fn run_down(
         Ok(Response::Status(status)) => status.state,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status (down pre-check): {other:?}"),
@@ -3666,6 +3715,9 @@ async fn bugreport_round_trip(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to bugreport request: {other:?}"),
@@ -4262,6 +4314,9 @@ async fn run_login(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         // `login` mentions no pref, so the revert guard never triggers; any other reply is unexpected.
@@ -4354,6 +4409,9 @@ async fn run_set(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to set: {other:?}"),
@@ -4398,6 +4456,9 @@ async fn run_status(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to status: {other:?}"),
@@ -4439,6 +4500,9 @@ async fn run_debug_prefs(socket: &std::path::Path) -> Result<()> {
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug prefs: {other:?}"),
@@ -4466,6 +4530,9 @@ async fn run_debug_rebind(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug rebind: {other:?}"),
@@ -4485,6 +4552,9 @@ async fn run_debug_restun(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug restun: {other:?}"),
@@ -4679,6 +4749,9 @@ async fn run_reload_config(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to reload-config: {other:?}"),
@@ -4707,6 +4780,9 @@ async fn run_shutdown(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to shutdown: {other:?}"),
@@ -4729,6 +4805,9 @@ async fn run_check_ip_forwarding(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to check-ip-forwarding: {other:?}"),
@@ -4763,6 +4842,9 @@ async fn run_check_prefs(
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to check-prefs: {other:?}"),
@@ -5114,6 +5196,9 @@ async fn run_debug_statedir(socket: &std::path::Path, local: bool, args: &[Strin
         },
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug statedir: {other:?}"),
@@ -5934,6 +6019,9 @@ async fn run_get(
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to get request: {other:?}"),
@@ -6053,6 +6141,9 @@ async fn run_appc_routes(socket: &std::path::Path, all: bool, map: bool, n: bool
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to appc-routes request: {other:?}"),
@@ -6117,6 +6208,9 @@ async fn run_whoami(socket: &std::path::Path, json: bool) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to whois request: {other:?}"),
@@ -7008,6 +7102,9 @@ async fn resolve_ping_target(
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -7144,6 +7241,9 @@ async fn run_metrics(socket: &std::path::Path, cmd: Option<MetricsCmd>) -> Resul
         Ok(Response::Metrics { text }) => text,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to metrics: {other:?}"),
@@ -7170,6 +7270,9 @@ async fn run_lock_status(socket: &std::path::Path, json: bool) -> Result<()> {
         Ok(Response::Lock(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to lock status: {other:?}"),
@@ -7276,6 +7379,9 @@ async fn run_lock_log(
         Ok(Response::LockLog(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to lock log: {other:?}"),
@@ -7646,6 +7752,9 @@ async fn run_lock_init(socket: &std::path::Path, args: &LockInitArgs<'_>) -> Res
         Response::Lock(report) => report,
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock status: {other:?}"),
@@ -7685,6 +7794,9 @@ async fn run_lock_init(socket: &std::path::Path, args: &LockInitArgs<'_>) -> Res
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock init: {other:?}"),
@@ -7708,6 +7820,9 @@ async fn run_lock_sign(socket: &std::path::Path, node_key: &str) -> Result<()> {
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock sign: {other:?}"),
@@ -7732,6 +7847,9 @@ async fn run_lock_disable(socket: &std::path::Path, secret: &str) -> Result<()> 
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock disable: {other:?}"),
@@ -7811,6 +7929,9 @@ async fn run_dns_status(socket: &std::path::Path, all: bool, json: bool) -> Resu
         Ok(Response::DnsStatus(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to dns status: {other:?}"),
@@ -7846,6 +7967,9 @@ async fn run_dns_query(
         Ok(Response::DnsQuery(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to dns query: {other:?}"),
@@ -8047,6 +8171,9 @@ async fn fetch_netcheck(
         Ok(Response::Netcheck(r)) => Ok(r),
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to netcheck: {other:?}"),
@@ -8072,6 +8199,9 @@ async fn run_syspolicy(socket: &std::path::Path, request: Request, json: bool) -
         Ok(Response::Policy(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to syspolicy: {other:?}"),
@@ -8093,6 +8223,9 @@ async fn run_service_list(socket: &std::path::Path, json: bool) -> Result<()> {
         Ok(Response::Services { services }) => services,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to services request: {other:?}"),
@@ -8104,6 +8237,9 @@ async fn run_service_list(socket: &std::path::Path, json: bool) -> Result<()> {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -8953,6 +9089,9 @@ async fn run_cert(
         Ok(Response::Cert { cert_pem, key_pem }) => (cert_pem, key_pem),
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to cert: {other:?}"),
@@ -9181,6 +9320,9 @@ async fn run_exit_node_suggest(socket: &std::path::Path, force_probe: bool) -> R
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to exit-node suggest: {other:?}"),
@@ -9272,6 +9414,9 @@ async fn run_whois(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to whois request: {other:?}"),
@@ -9362,6 +9507,9 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to file request: {other:?}"),
@@ -9451,6 +9599,9 @@ async fn run_file_targets(socket: &std::path::Path) -> Result<()> {
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to file targets: {other:?}"),
@@ -13280,6 +13431,9 @@ async fn run_nc(socket: &std::path::Path, host: &str, port: u16) -> Result<()> {
         Response::Ok { .. } => {} // connection live — proceed to pipe
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected nc ack: {other:?}"),
@@ -13340,6 +13494,9 @@ async fn run_ssh(
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -15271,6 +15428,9 @@ async fn run_configure_kubeconfig(
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -28613,5 +28773,31 @@ users:
                 .await
                 .expect("EOF after a registration failure is an ordinary stop");
         }
+    }
+
+    #[test]
+    fn sudo_hint_matches_go_on_access_denied() {
+        let args = vec!["up".to_string(), "--accept-routes".to_string()];
+        // Non-root on Unix gets Go's exact two-line hint (`cmd/tailscale/cli/cli.go:168-170`).
+        assert_eq!(
+            format_sudo_hint("prefs write access denied", &args, 1000, false),
+            Some(
+                "Use 'sudo tnet up --accept-routes'.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // Go's `serve config denied` wording also triggers the hint.
+        assert!(format_sudo_hint("serve config denied", &args, 1000, false).is_some());
+        // Root (uid 0), Windows, and non-access-denied errors get no hint.
+        assert_eq!(
+            format_sudo_hint("prefs write access denied", &args, 0, false),
+            None
+        );
+        assert_eq!(
+            format_sudo_hint("prefs write access denied", &args, 1000, true),
+            None
+        );
+        assert_eq!(format_sudo_hint("node is not up", &args, 1000, false), None);
     }
 }
