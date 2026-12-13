@@ -78,6 +78,7 @@ mod config;
 mod control_url;
 mod diag;
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
+pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;

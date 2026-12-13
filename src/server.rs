@@ -2735,6 +2735,16 @@ async fn dispatch(
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
         // when the node is up; see `Backend::set_serve_config`.
         Request::SetServeConfig { config, if_match } => {
+            // Go refuses a path or `unix:` handler from anyone but root before it looks at the
+            // ETag (`ipn/localapi/serve.go:55-63`), with 401 rather than the 403 of a missing write
+            // permission, so the CLI adds no `--operator` hint to it.
+            if let Some(message) = ipn::serve::serve_config_root_refusal(&config, peer_uid) {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI set serve config: path or unix: handler from a non-root caller"
+                );
+                return Response::Error { message };
+            }
             let mut be = backend.lock().await;
             // The ETag is checked inside, in Go's order (`ipn/ipnlocal/serve.go:355-383`).
             match be
@@ -2940,6 +2950,15 @@ async fn dispatch(
         // `debug capture` taps the dataplane for `seconds` then writes a pcap. Off-lock (it runs for
         // multiple seconds — never hold the backend Mutex across it), like `ping`/`whois`/`file_cp`.
         Request::DebugCapture { path, seconds } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "debug capture")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI debug capture: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 // Default the window to 10s when the client omits it (matches the CLI default).
@@ -2987,6 +3006,20 @@ async fn dispatch(
             id_token,
             audience,
         } => {
+            // The data path is a launch setting in Go; see `check_host_setting_caller`.
+            if (tun.is_some() || tun_name.is_some() || tun_mtu.is_some())
+                && let Err(message) = crate::ipn::check_host_setting_caller(
+                    peer_uid,
+                    auth::current_euid(),
+                    "up --tun",
+                )
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI up: TUN settings from a caller that is not root or the daemon owner"
+                );
+                return Response::Error { message };
+            }
             // Confine the plaintext authkey to the smallest scope: wrap it into a `SecretString`
             // right at the boundary and hand the engine path the secret. (The wire type stays
             // `String` because `SecretString` does not serialize.)
@@ -3149,6 +3182,15 @@ async fn dispatch(
         // extra clone and takes the documented benign "drop the last clone" path. That is the correct
         // trade — a `down` no longer blocks for a multi-minute transfer — not a regression.
         Request::FileCp { path, peer, name } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file cp")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file cp: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_cp(&dev, &path, &peer, name.as_deref()).await,
@@ -3182,6 +3224,15 @@ async fn dispatch(
             dest,
             delete_after,
         } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file get")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file get: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_get(&dev, &name, &dest, delete_after).await,
@@ -3193,6 +3244,17 @@ async fn dispatch(
         // `file get <dir>` drains the whole inbox into a directory under a conflict policy. Off-lock
         // (the per-file copies can be large), like `file_get`/`file_cp`.
         Request::FileGetDir { dir, conflict } => {
+            // `/dev/null` only deletes from the Taildrop inbox and never touches a host path.
+            if dir != "/dev/null"
+                && let Err(message) =
+                    crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file get")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file get dir: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_get_dir(&dev, &dir, conflict).await,
@@ -5853,6 +5915,180 @@ mod tests {
         drop(lines);
         watch_task.abort();
         let _ = watch_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_uid_writer_cannot_invoke_path_taking_verbs() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-path-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+
+        let owner = auth::current_euid();
+        // Pick a uid guaranteed to differ from both root (0) and `owner`.
+        let other_uid = if owner == 424_242 { 424_243 } else { 424_242 };
+
+        let path_requests = [
+            Request::FileCp {
+                path: "/etc/shadow".into(),
+                peer: "peer".into(),
+                name: None,
+            },
+            Request::FileGet {
+                name: "x".into(),
+                dest: "/tmp/out".into(),
+                delete_after: false,
+            },
+            Request::FileGetDir {
+                dir: "/tmp".into(),
+                conflict: crate::localapi::ConflictPolicy::Skip,
+            },
+            Request::DebugCapture {
+                path: "/tmp/cap.pcap".into(),
+                seconds: Some(1),
+            },
+        ];
+
+        // Even with Access::ReadWrite (e.g. an `--operator` or macOS admin caller), a non-root
+        // peer whose uid differs from the daemon's own uid must be refused BEFORE touching any path.
+        for req in &path_requests {
+            let resp = dispatch(req.clone(), Access::ReadWrite, Some(other_uid), &backend).await;
+            match resp {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("refused"),
+                        "cross-uid {req:?} must be denied, got: {message}"
+                    );
+                }
+                other => panic!("cross-uid {req:?} must error, got: {other:?}"),
+            }
+            // Missing peer credentials must also fail closed.
+            let resp_none = dispatch(req.clone(), Access::ReadWrite, None, &backend).await;
+            match resp_none {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("refused"),
+                        "missing peer cred {req:?} must be denied, got: {message}"
+                    );
+                }
+                other => panic!("missing peer cred {req:?} must error, got: {other:?}"),
+            }
+            // Root (0) and daemon owner pass the path-caller guard (and hit "node is not up" here).
+            for allowed_uid in [0, owner] {
+                let resp_ok =
+                    dispatch(req.clone(), Access::ReadWrite, Some(allowed_uid), &backend).await;
+                match resp_ok {
+                    Response::Error { message } => {
+                        assert_eq!(
+                            message, "node is not up",
+                            "uid {allowed_uid} must pass path guard for {req:?}, got: {message}"
+                        );
+                    }
+                    other => panic!("unexpected response for uid {allowed_uid}: {other:?}"),
+                }
+            }
+        }
+
+        // A serve config with a path handler needs uid 0, as in Go; write access is not enough.
+        let mut web = crate::localapi::WebServerConfig::default();
+        web.handlers.insert(
+            "/".into(),
+            crate::localapi::HttpHandler {
+                path: "/etc".into(),
+                ..Default::default()
+            },
+        );
+        let mut path_cfg = crate::localapi::ServeConfig::default();
+        path_cfg.web.insert("host.example.ts.net:443".into(), web);
+        let set_path = Request::SetServeConfig {
+            config: path_cfg,
+            if_match: None,
+        };
+        match dispatch(
+            set_path.clone(),
+            Access::ReadWrite,
+            Some(other_uid),
+            &backend,
+        )
+        .await
+        {
+            Response::Error { message } if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                assert_eq!(message, "must be root to serve a path or Unix socket");
+            }
+            other if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                panic!("a non-root path serve must be refused, got: {other:?}")
+            }
+            _ => {}
+        }
+        if let Response::Error { message } =
+            dispatch(set_path, Access::ReadWrite, Some(0), &backend).await
+        {
+            assert_ne!(message, "must be root to serve a path or Unix socket");
+        }
+
+        // `up --tun*` picks the kernel data path, a launch setting in Go: root or the daemon's own
+        // user only.
+        let up_tun = |tun_name: &str| Request::Up {
+            authkey: None,
+            control_url: None,
+            hostname: None,
+            tun: Some(true),
+            tun_name: Some(tun_name.into()),
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: false,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        for uid in [Some(other_uid), None] {
+            match dispatch(up_tun("eth0"), Access::ReadWrite, uid, &backend).await {
+                Response::Error { message } => assert!(
+                    message.starts_with("up --tun: refused"),
+                    "uid {uid:?} must not pick the data path, got: {message}"
+                ),
+                other => panic!("uid {uid:?} must not pick the data path, got: {other:?}"),
+            }
+        }
+
+        // `/dev/null` only wipes the inbox and touches no host path, so a cross-uid writer is allowed.
+        let wipe = Request::FileGetDir {
+            dir: "/dev/null".into(),
+            conflict: crate::localapi::ConflictPolicy::Skip,
+        };
+        let resp_wipe = dispatch(wipe, Access::ReadWrite, Some(other_uid), &backend).await;
+        match resp_wipe {
+            Response::Error { message } => {
+                assert_eq!(
+                    message, "node is not up",
+                    "/dev/null wipe must pass path guard, got: {message}"
+                );
+            }
+            other => panic!("unexpected response for /dev/null wipe: {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
