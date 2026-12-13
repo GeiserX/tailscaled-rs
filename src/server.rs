@@ -2740,6 +2740,13 @@ async fn dispatch(
                         .to_string(),
                 };
             }
+            let preserve_tun_on_reset = reset
+                && crate::ipn::check_host_setting_caller(
+                    peer_uid,
+                    auth::current_euid(),
+                    "up --tun",
+                )
+                .is_err();
             // The routing fields (exit node + advertised exit/routes) flow straight through to
             // prefs via `UpOptions`; their semantics are documented on the field types.
             let opts = ipn::UpOptions {
@@ -2763,6 +2770,7 @@ async fn dispatch(
                 reset,
                 force_reauth,
                 ephemeral,
+                preserve_tun_on_reset,
             };
             // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
             // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't

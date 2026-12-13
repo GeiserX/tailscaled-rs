@@ -2226,6 +2226,11 @@ pub struct UpOptions {
     /// accidental-revert guard / `--reset` lockstep (changing it on an already-registered node is a
     /// no-op until a fresh register). Default for a fresh node is `false` (persistent).
     pub ephemeral: Option<bool>,
+    /// When `true` alongside `reset: true`, preserve the persisted TUN settings (`tun_enabled`,
+    /// `tun_name`, `tun_mtu`) across the reset. Set by the LocalAPI server when the caller is not
+    /// root or the daemon owner, so a non-owner operator running `up --reset` cannot clear or alter
+    /// host data-path settings.
+    pub preserve_tun_on_reset: bool,
 }
 
 impl UpOptions {
@@ -4638,7 +4643,21 @@ impl Backend {
         // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
         // Placed AFTER the force-reauth wipe (above) so a wipe failure can't leave prefs half-reset.
         if opts.reset {
+            let saved_tun = if opts.preserve_tun_on_reset {
+                Some((
+                    self.prefs.tun_enabled,
+                    self.prefs.tun_name.clone(),
+                    self.prefs.tun_mtu,
+                ))
+            } else {
+                None
+            };
             self.prefs.reset_up_managed_to_default();
+            if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
+                self.prefs.tun_enabled = tun_enabled;
+                self.prefs.tun_name = tun_name;
+                self.prefs.tun_mtu = tun_mtu;
+            }
         }
 
         if let Some(h) = opts.hostname {
@@ -14516,5 +14535,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_tun_settings_for_non_owner_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-preserve-tun-reset-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("tailscale0".into());
+        be.prefs.tun_mtu = Some(1420);
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Non-owner operator reset: `hostname` resets, but TUN settings stay intact even if
+        // `build_config` fails (e.g. non-root without TUN permissions or unconfigured control).
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1420));
+
+        // Verify persisted prefs on disk kept the TUN settings.
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert!(reloaded.prefs.tun_enabled);
+        assert_eq!(reloaded.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(reloaded.prefs.tun_mtu, Some(1420));
+
+        // Root / daemon owner reset (`preserve_tun_on_reset: false`) still resets TUN settings.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name, None);
+        assert_eq!(be.prefs.tun_mtu, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

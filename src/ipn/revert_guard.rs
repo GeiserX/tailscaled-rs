@@ -448,6 +448,8 @@ mod tests {
             //     fresh register), so it IS in mentions_any_pref (mentioning it makes up non-bare, Go-
             //     faithfully checking the OTHER prefs) but is NOT a guard arm and NOT in --reset. ---
             ephemeral: _,
+            // --- SERVER-SIDE RESET GUARDS: set by the server from peer identity, not a CLI pref ---
+            preserve_tun_on_reset: _,
         } = crate::ipn::UpOptions::default();
 
         // Verify the two non-obvious classifications actually hold (so the table can't lie):
