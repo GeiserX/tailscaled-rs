@@ -6833,6 +6833,18 @@ mod tests {
             "up --reset must preserve operator from initial lookup without a second OS lookup"
         );
         drop(be);
+        let persisted = crate::prefs::Prefs::load(&dir.join("prefs.json"))
+            .await
+            .expect("load persisted prefs after reset");
+        assert_eq!(
+            persisted.operator_user.as_deref(),
+            Some(synthetic_op),
+            "persisted prefs must keep operator after up --reset"
+        );
+        assert_eq!(
+            persisted.hostname, None,
+            "up --reset must clear the seeded pre-reset hostname in persisted prefs"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6852,10 +6864,11 @@ mod tests {
             .await
             .begin_set(crate::ipn::SetOptions {
                 operator: Some(Some("nobody".into())),
+                hostname: Some("before-reset".into()),
                 ..Default::default()
             })
             .await
-            .expect("seed operator");
+            .expect("seed operator and hostname");
         let req = Request::Up {
             authkey: None,
             hostname: None,
@@ -6901,6 +6914,18 @@ mod tests {
             backend.lock().await.operator_user(),
             Some("nobody"),
             "an owner who is the operator keeps the grant on up --reset"
+        );
+        let persisted = crate::prefs::Prefs::load(&dir.join("prefs.json"))
+            .await
+            .expect("load persisted prefs after owner reset");
+        assert_eq!(
+            persisted.operator_user.as_deref(),
+            Some("nobody"),
+            "persisted prefs must keep operator after owner up --reset"
+        );
+        assert_eq!(
+            persisted.hostname, None,
+            "owner up --reset must clear the seeded pre-reset hostname in persisted prefs"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
