@@ -5279,6 +5279,27 @@ impl Backend {
     /// still on disk would silently resume the very registration it meant to end. The error names the
     /// key path; callers add their own action context (so the path is not repeated in the chain).
     async fn discard_node_key(&mut self) -> Result<()> {
+        // The profile's netmap cache and Tailnet-Lock chain go FIRST, and a failure is fatal. Go never
+        // carries them across a logout: `Logout` deletes the login profile (`ipn/ipnlocal/local.go:
+        // 7538`), and the next login gets a new profile id and so an empty `netmap-cache` (`ipn/
+        // ipnlocal/diskcache.go:76`); a re-login to another user or tailnet does the same. Here the
+        // profile id outlives the registration, so the directory must be emptied by hand, or the
+        // next registration would start under the old login's chain (refusing every peer of another
+        // tailnet) and replay its netmap. Clearing before the key wipe keeps a failure clean: the
+        // caller aborts with the key still on disk and nothing persisted, and a retry starts over.
+        // The device is already stopped (both callers run `stop_device` first), so no runtime holds
+        // the directory's lease or writes into it.
+        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
+        match tokio::fs::remove_dir_all(&cache_dir).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow!(
+                    "could not clear the netmap cache at {}: {e}",
+                    cache_dir.display()
+                ));
+            }
+        }
         match tokio::fs::remove_file(&self.key_path).await {
             // Key file removed, or it was already absent — either way no node key is on disk now, so
             // the cache is `false`. Set only AFTER a successful wipe (mirrors logout's wipe-before-
@@ -5287,34 +5308,19 @@ impl Backend {
             // `true`; a `logout` leaves it `false`. (See the `has_node_key` field invariant.)
             Ok(()) => {
                 self.has_node_key = false;
+                Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.has_node_key = false;
+                Ok(())
             }
             // Wipe FAILED: the file may still be present, so leave the cache untouched (the caller
             // fails closed on this error rather than proceeding as if re-keyed).
-            Err(e) => {
-                return Err(anyhow!(
-                    "could not discard the node key at {}: {e}",
-                    self.key_path.display()
-                ));
-            }
+            Err(e) => Err(anyhow!(
+                "could not discard the node key at {}: {e}",
+                self.key_path.display()
+            )),
         }
-        // Best-effort clear of this profile's netmap cache / TKA chain directory so a re-enrolled
-        // node never replays a previous login's cached netmap (Go
-        // `ipn/ipnlocal/diskcache.go:119-143`, `discardDiskCacheLocked`).
-        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
-        if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                profile = %self.current_profile,
-                path = %cache_dir.display(),
-                error = %e,
-                "failed to clear netmap-cache directory after discarding node key"
-            );
-        }
-        Ok(())
     }
 
     /// Log the node out — the Rust analogue of Go's `tailscale logout`. Distinct from
@@ -14625,6 +14631,90 @@ mod tests {
                 .await
                 .unwrap(),
             "delete_profile must remove the emptied profile directory"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn logout_clears_the_netmap_cache_and_tka_chain_with_the_key() {
+        // Go never carries a profile's netmap cache or Tailnet-Lock chain past a logout: `Logout`
+        // deletes the profile (`ipn/ipnlocal/local.go:7538`) and the next login starts in a fresh
+        // profile directory (`ipn/ipnlocal/diskcache.go:76`). The daemon keeps the profile id, so a
+        // logout must empty the directory, or the next login replays the old netmap and enforces
+        // the old tailnet's chain.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-netmap-cache-logout-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        let cache = dir.join("netmap-cache");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        tokio::fs::write(cache.join("netmap.json"), b"{}")
+            .await
+            .unwrap();
+        tokio::fs::write(cache.join("tka-chain"), b"chain")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("node.key.json"), b"{}")
+            .await
+            .unwrap();
+
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout must succeed");
+        assert!(
+            !tokio::fs::try_exists(&cache).await.unwrap(),
+            "logout must remove the profile's netmap cache and tailnet-lock chain"
+        );
+        assert!(
+            !tokio::fs::try_exists(dir.join("node.key.json"))
+                .await
+                .unwrap()
+        );
+        assert!(be.prefs.logged_out);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn logout_that_cannot_clear_the_netmap_cache_keeps_the_key_and_records_nothing() {
+        // A cache that cannot be removed must not leave a half logout: the key stays, nothing is
+        // persisted, and a retry starts over (the same fail-closed contract as the key wipe).
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-netmap-cache-logout-fail-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        // A regular file where the cache directory belongs: `remove_dir_all` refuses it.
+        tokio::fs::write(dir.join("netmap-cache"), b"not a directory")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("node.key.json"), b"{}")
+            .await
+            .unwrap();
+
+        let err = be
+            .logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect_err("a cache that cannot be cleared must fail the logout");
+        assert!(
+            format!("{err:#}").contains("could not clear the netmap cache"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            tokio::fs::try_exists(dir.join("node.key.json"))
+                .await
+                .unwrap(),
+            "the key must stay on disk when the cache could not be cleared"
+        );
+        assert!(
+            !be.prefs.logged_out,
+            "nothing may be recorded as logged out"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

@@ -647,5 +647,20 @@ mod tests {
             profile_netmap_cache_dir(root, "work"),
             PathBuf::from("/var/lib/tailnetd/profiles/work/netmap-cache")
         );
+        // The cache sits beside the profile's prefs and key, for every id `profile_paths` accepts:
+        // a mixed-case id keeps its own spelling (#727), and a legacy named `DEFAULT` profile is a
+        // named profile, not the top-level default.
+        for id in [DEFAULT_PROFILE_ID, "work", "Work", "DEFAULT"] {
+            let (prefs, _) = profile_paths(root, id);
+            assert_eq!(
+                profile_netmap_cache_dir(root, id),
+                prefs.parent().unwrap().join("netmap-cache"),
+                "cache dir of {id:?} must sit in its profile directory"
+            );
+        }
+        assert_eq!(
+            profile_netmap_cache_dir(root, "DEFAULT"),
+            PathBuf::from("/var/lib/tailnetd/profiles/DEFAULT/netmap-cache")
+        );
     }
 }
