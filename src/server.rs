@@ -835,25 +835,60 @@ async fn chmod_socket_inode(
 /// Mirrors Go `safesocket/unixsocket.go:57-63`: if a freshly-created socket directory for a `0666`
 /// socket had all group/other bits stripped by a restrictive umask (e.g. `0077`), open it to `0755`
 /// so non-root callers can reach the socket.
+///
+/// Go chmods by path. Here the mode change goes through a descriptor opened with `O_NOFOLLOW` and
+/// applies only to a directory the daemon owns, so a symlink swapped in for the new component after
+/// `mkdir` is never followed and its target is never widened. When that cannot be confirmed the
+/// directory keeps its mode (non-root callers may then not reach the socket), with a warning.
 #[cfg(unix)]
 fn open_new_socket_dir_if_restricted(dir: &Path, socket_perm: u32) {
-    use std::os::unix::fs::PermissionsExt;
     if socket_perm != 0o666 {
         return;
     }
-    if let Ok(meta) = std::fs::metadata(dir)
-        && (meta.permissions().mode() & 0o077) == 0
-    {
-        let mut perms = meta.permissions();
-        perms.set_mode(0o755);
-        if let Err(e) = std::fs::set_permissions(dir, perms) {
-            tracing::warn!(
-                path = %dir.display(),
-                error = %e,
-                "LocalAPI: failed to chmod newly created socket dir to 0755"
-            );
-        }
+    if let Err(e) = widen_new_socket_dir(dir) {
+        tracing::warn!(
+            path = %dir.display(),
+            error = %format!("{e:#}"),
+            "LocalAPI: left the newly created socket dir at its mode"
+        );
     }
+}
+
+#[cfg(unix)]
+fn widen_new_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: `c_dir` is NUL-terminated; the fd is wrapped in `OwnedFd` immediately on success.
+    let raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error()).context("opening the new socket dir");
+    }
+    // SAFETY: `raw >= 0` is a freshly opened owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is valid and `st` is a valid out-pointer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat the new socket dir");
+    }
+    if st.st_uid != auth::current_euid() {
+        anyhow::bail!("the new socket dir is not owned by the daemon");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_mode as u32) & 0o077 != 0 {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a valid descriptor of the directory checked above.
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o755) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("chmod 0755 the new socket dir");
+    }
+    Ok(())
 }
 
 /// How a connection resolves its [`Access`] on each write request.
@@ -5499,6 +5534,32 @@ mod tests {
             & 0o777;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(mode, 0o755, "existing 0755 run dir must stay 0755");
+    }
+
+    /// The `0755` widening applies to the directory itself, never through a symlink swapped in
+    /// for it: the symlink's target keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn open_new_socket_dir_if_restricted_never_follows_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_socket_test_dir("widenlink");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("private");
+        std::fs::create_dir_all(&target).expect("create target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        let link = base.join("run");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        open_new_socket_dir_if_restricted(&link, 0o666);
+        let mode = std::fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(mode, 0o700, "a symlink's target must never be widened");
     }
 
     #[cfg(unix)]
