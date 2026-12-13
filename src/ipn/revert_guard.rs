@@ -275,7 +275,6 @@ mod tests {
             ephemeral: _,
             taildrop_dir: _, // configured out-of-band (engine Config), not an `up` flag.
             has_logged_in: _, // registration signal — the guard's own fresh-node INPUT, never a guarded setting (tsd-i7c).
-            peerapi_port: _, // daemon-managed per-profile PeerAPI port, not a user-facing `up` flag.
             // EXEMPT: Go registers these four on `tailscale set` but NOT on `tailscale up`
             // (`set.go` `newSetFlagSet` vs `up.go` `newUpFlagSet`). An `up` therefore has no flag
             // that could mention them, so it can never revert them and `up --reset` must not clear

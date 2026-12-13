@@ -1850,7 +1850,7 @@ async fn rebuild_running_device(
     // Phase 1: PREFLIGHT the rebuilt config under a brief lock, before anything is torn down (see the
     // doc comment: a bad value must never drop a healthy tunnel).
     {
-        let mut be = backend.lock().await;
+        let be = backend.lock().await;
         be.build_config().await?;
     }
     // Phase 2: brief lock — begin a bring-up from the (already-updated) prefs. No authkey and no WIF
@@ -5133,25 +5133,10 @@ impl Backend {
     /// `drive_set` preflight) and the build_config tests are unchanged by the split. See
     /// [`config::build_config`] for the full control-server-precedence / leak-safety / preflight
     /// rationale.
-    async fn build_config(&mut self) -> Result<tailscale::Config> {
-        let serve_cfg = self.serve_config().await;
-        let prev_port = self.prefs.peerapi_port;
-        let cfg = config::build_config(
-            &mut self.prefs,
-            &self.key_path,
-            self.listen_port,
-            &serve_cfg,
-        )
-        .await?;
-        if self.prefs.peerapi_port != prev_port
-            && let Err(e) = self.persist_prefs().await
-        {
-            tracing::warn!(
-                error = %e,
-                "failed to persist chosen peerapi_port (continuing with in-memory port)"
-            );
-        }
-        Ok(cfg)
+    async fn build_config(&self) -> Result<tailscale::Config> {
+        // The serve config feeds the PeerAPI port choice, which keeps clear of served ports.
+        let serve = self.serve_config().await;
+        config::build_config(&self.prefs, &self.key_path, self.listen_port, &serve).await
     }
 
     /// The current profile's display NAME — what `tnet switch --list` shows, and Go's
@@ -10854,7 +10839,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tailnetd-wif-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let mut be = backend_for(&dir);
+        let be = backend_for(&dir);
         let mut cfg = be.build_config().await.expect("build_config");
         // Prefs-only build leaves WIF fields empty (they are not prefs).
         assert!(cfg.client_id.is_none() && cfg.client_secret.is_none());
@@ -10893,7 +10878,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tailnetd-bc-none-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let mut be = backend_for(&dir); // Prefs::default → exit_node None, advertise_routes empty.
+        let be = backend_for(&dir); // Prefs::default → exit_node None, advertise_routes empty.
 
         let cfg = be.build_config().await.expect("build_config");
         assert!(
@@ -13810,44 +13795,6 @@ mod tests {
             cfg.taildrop_dir,
             Some(std::path::PathBuf::from("/var/lib/tailnetd/taildrop")),
             "a Some(dir) taildrop_dir pref must map to Config.taildrop_dir = Some(PathBuf)"
-        );
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn build_config_persists_peerapi_port_in_profile_prefs() {
-        let dir = std::env::temp_dir().join(format!(
-            "tailnetd-bc-peerapi-persist-{}",
-            std::process::id()
-        ));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-
-        let mut be = backend_for(&dir);
-        let cfg1 = be.build_config().await.expect("first build_config");
-        let port = cfg1.peerapi_port.expect("netstack must set peerapi_port");
-        assert!(port >= 32768);
-
-        let loaded = crate::prefs::Prefs::load(&dir.join("prefs.json"))
-            .await
-            .expect("load persisted prefs");
-        assert_eq!(
-            loaded.peerapi_port,
-            Some(port),
-            "chosen peerapi_port must be persisted to the profile's prefs.json"
-        );
-
-        let mut reloaded = backend_for(&dir);
-        reloaded.prefs = loaded;
-        let cfg2 = reloaded
-            .build_config()
-            .await
-            .expect("reloaded build_config");
-        assert_eq!(
-            cfg2.peerapi_port,
-            Some(port),
-            "reloaded profile must reuse the persisted peerapi_port"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

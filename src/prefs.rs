@@ -243,18 +243,6 @@ pub struct Prefs {
     /// operator didn't just then decline to re-mention on an already-running node).
     #[serde(default)]
     pub has_logged_in: bool,
-    /// Persisted IPv4 TCP port for this profile's PeerAPI server (`32768..=65535`).
-    ///
-    /// Go binds PeerAPI on a port hashed from the node's tailnet IP (`ipn/ipnlocal/peerapi.go:93-155`)
-    /// after registration and builds `Hostinfo.Services` from live listeners
-    /// (`ipn/ipnlocal/local.go:6026-6046,6827-6888`). The Rust engine advertises `peerapi4` and
-    /// `peerapi-dns-proxy` from `Config::peerapi_port` before registration, so the daemon chooses one
-    /// port per profile in `build_config` (Go's 5-try CRC32-IEEE hash over the profile's node public
-    /// key with an ephemeral fallback in `32768..=65535`, avoiding serve/funnel/SSH ports) and
-    /// persists it here so it stays stable across restarts. Only passed to the engine in netstack
-    /// mode (TUN mode leaves `Config::peerapi_port = None` while keeping the persisted value intact).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peerapi_port: Option<u16>,
 }
 
 impl Default for Prefs {
@@ -287,7 +275,6 @@ impl Default for Prefs {
             tun_name: None,
             tun_mtu: None,
             has_logged_in: false,
-            peerapi_port: None,
         }
     }
 }
