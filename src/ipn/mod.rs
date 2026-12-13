@@ -78,6 +78,7 @@ mod config;
 mod control_url;
 mod diag;
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
+pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;
@@ -2645,6 +2646,12 @@ pub struct UpOptions {
     /// accidental-revert guard / `--reset` lockstep (changing it on an already-registered node is a
     /// no-op until a fresh register). Default for a fresh node is `false` (persistent).
     pub ephemeral: Option<bool>,
+    /// Set by the LocalAPI server when the caller is not root or the daemon owner: the persisted TUN
+    /// settings (`tun_enabled`, `tun_name`, `tun_mtu`) are kept across `reset: true`, skipped by the
+    /// accidental-revert guard, and never written from this request. The server only admits explicit
+    /// TUN values from such a caller when they equal the saved ones, so ignoring them here keeps a
+    /// concurrent owner change from being reverted between that check and this write.
+    pub preserve_tun_on_reset: bool,
 }
 
 impl UpOptions {
@@ -4285,6 +4292,20 @@ impl Backend {
         self.prefs.ssh_enabled
     }
 
+    /// Reports whether any explicitly supplied TUN flag in an `Up` request differs from the
+    /// currently saved TUN settings. Used to let non-owner operators resubmit unchanged TUN values
+    /// while refusing any attempt to alter host TUN configuration.
+    pub fn up_changes_tun_settings(
+        &self,
+        tun: Option<bool>,
+        tun_name: Option<&str>,
+        tun_mtu: Option<u16>,
+    ) -> bool {
+        tun.is_some_and(|v| v != self.prefs.tun_enabled)
+            || tun_name.is_some_and(|v| self.prefs.tun_name.as_deref() != Some(v))
+            || tun_mtu.is_some_and(|v| self.prefs.tun_mtu != Some(v))
+    }
+
     /// Whether a usable persisted node key exists on disk — the signal the daemon uses to decide
     /// whether it can *resume* a prior registration without an auth key (see `tailnetd`'s auto-start).
     ///
@@ -5144,7 +5165,21 @@ impl Backend {
         // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
         // Placed AFTER the force-reauth wipe (above) so a wipe failure can't leave prefs half-reset.
         if opts.reset {
+            let saved_tun = if opts.preserve_tun_on_reset {
+                Some((
+                    self.prefs.tun_enabled,
+                    self.prefs.tun_name.clone(),
+                    self.prefs.tun_mtu,
+                ))
+            } else {
+                None
+            };
             self.prefs.reset_up_managed_to_default();
+            if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
+                self.prefs.tun_enabled = tun_enabled;
+                self.prefs.tun_name = tun_name;
+                self.prefs.tun_mtu = tun_mtu;
+            }
         }
 
         if let Some(h) = opts.hostname {
@@ -5157,14 +5192,18 @@ impl Backend {
         }
         // TUN overrides: `Some` sets the persisted pref, `None` leaves it unchanged (so a plain
         // `up` after a `tun`-enabled `up` keeps TUN). The name/mtu only matter when enabled.
-        if let Some(tun) = opts.tun {
-            self.prefs.tun_enabled = tun;
-        }
-        if opts.tun_name.is_some() {
-            self.prefs.tun_name = opts.tun_name;
-        }
-        if opts.tun_mtu.is_some() {
-            self.prefs.tun_mtu = opts.tun_mtu;
+        // A caller that may not change TUN settings never writes them (see
+        // `UpOptions::preserve_tun_on_reset`).
+        if !opts.preserve_tun_on_reset {
+            if let Some(tun) = opts.tun {
+                self.prefs.tun_enabled = tun;
+            }
+            if opts.tun_name.is_some() {
+                self.prefs.tun_name = opts.tun_name;
+            }
+            if opts.tun_mtu.is_some() {
+                self.prefs.tun_mtu = opts.tun_mtu;
+            }
         }
         // Exit-node + route-advertising overrides. Each uses the same "unchanged unless named"
         // sentinel as the rest of `UpOptions`, but `exit_node` is a *double* `Option`: the OUTER
@@ -16654,5 +16693,139 @@ mod tests {
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
         assert!(be.unsaved_keys.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The server admits explicit TUN values from a non-owner only when they equal the saved ones,
+    /// but it checks under one backend lock and `begin_up` writes under another. An owner change in
+    /// between must not be reverted by the non-owner's stale values.
+    #[tokio::test]
+    async fn non_owner_up_never_writes_tun_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-non-owner-tun-write-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        // The owner changed the TUN settings after the server compared the non-owner's values.
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("owner0".into());
+        be.prefs.tun_mtu = Some(1400);
+
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(false),
+                    tun_name: Some("stale0".into()),
+                    tun_mtu: Some(1280),
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("owner0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1400));
+
+        // Root or the daemon owner still writes them.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(false),
+                    tun_name: Some("root0".into()),
+                    tun_mtu: Some(1280),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("root0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1280));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_tun_settings_for_non_owner_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-preserve-tun-reset-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("tailscale0".into());
+        be.prefs.tun_mtu = Some(1420);
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Non-owner operator reset: `hostname` resets, but TUN settings stay intact even if
+        // `build_config` fails (e.g. non-root without TUN permissions or unconfigured control).
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1420));
+
+        // Verify persisted prefs on disk kept the TUN settings.
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert!(reloaded.prefs.tun_enabled);
+        assert_eq!(reloaded.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(reloaded.prefs.tun_mtu, Some(1420));
+
+        // Root / daemon owner reset (`preserve_tun_on_reset: false`) still resets TUN settings.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name, None);
+        assert_eq!(be.prefs.tun_mtu, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_changes_tun_settings_allows_unchanged_resubmission_and_blocks_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-tun-change-check-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let mut be = Backend::load(&dir).await.expect("load backend");
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("ts0".to_string());
+        be.prefs.tun_mtu = Some(1280);
+
+        assert!(
+            !be.up_changes_tun_settings(Some(true), Some("ts0"), Some(1280)),
+            "resubmitting unchanged TUN values must not be treated as a change"
+        );
+        assert!(be.up_changes_tun_settings(Some(false), None, None));
+        assert!(be.up_changes_tun_settings(None, Some("ts1"), None));
+        assert!(be.up_changes_tun_settings(None, None, Some(1400)));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

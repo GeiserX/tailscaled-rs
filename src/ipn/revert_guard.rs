@@ -96,29 +96,31 @@ pub(super) fn check_accidental_reverts(
             value: v.clone(),
         });
     }
-    if opts.tun.is_none() && prefs.tun_enabled != d.tun_enabled {
-        reverts.push(RevertedPref {
-            key: "tun".into(),
-            value: prefs.tun_enabled.to_string(),
-        });
-    }
-    if opts.tun_name.is_none()
-        && prefs.tun_name != d.tun_name
-        && let Some(v) = &prefs.tun_name
-    {
-        reverts.push(RevertedPref {
-            key: "tun_name".into(),
-            value: v.clone(),
-        });
-    }
-    if opts.tun_mtu.is_none()
-        && prefs.tun_mtu != d.tun_mtu
-        && let Some(v) = prefs.tun_mtu
-    {
-        reverts.push(RevertedPref {
-            key: "tun_mtu".into(),
-            value: v.to_string(),
-        });
+    if !opts.preserve_tun_on_reset {
+        if opts.tun.is_none() && prefs.tun_enabled != d.tun_enabled {
+            reverts.push(RevertedPref {
+                key: "tun".into(),
+                value: prefs.tun_enabled.to_string(),
+            });
+        }
+        if opts.tun_name.is_none()
+            && prefs.tun_name != d.tun_name
+            && let Some(v) = &prefs.tun_name
+        {
+            reverts.push(RevertedPref {
+                key: "tun_name".into(),
+                value: v.clone(),
+            });
+        }
+        if opts.tun_mtu.is_none()
+            && prefs.tun_mtu != d.tun_mtu
+            && let Some(v) = prefs.tun_mtu
+        {
+            reverts.push(RevertedPref {
+                key: "tun_mtu".into(),
+                value: v.to_string(),
+            });
+        }
     }
     if opts.exit_node.is_none()
         && prefs.exit_node != d.exit_node
@@ -448,6 +450,8 @@ mod tests {
             //     fresh register), so it IS in mentions_any_pref (mentioning it makes up non-bare, Go-
             //     faithfully checking the OTHER prefs) but is NOT a guard arm and NOT in --reset. ---
             ephemeral: _,
+            // --- SERVER-SIDE RESET GUARDS: set by the server from peer identity, not a CLI pref ---
+            preserve_tun_on_reset: _,
         } = crate::ipn::UpOptions::default();
 
         // Verify the two non-obvious classifications actually hold (so the table can't lie):
@@ -801,5 +805,36 @@ mod tests {
         };
         let reverts = check_accidental_reverts(&prefs, &opts, true);
         assert_eq!(drop_policy_pinned(reverts.clone(), &[]), reverts);
+    }
+
+    #[test]
+    fn non_owner_operator_is_not_blocked_by_saved_tun_in_revert_guard() {
+        let prefs = Prefs {
+            tun_enabled: true,
+            tun_name: Some("ts0".to_string()),
+            tun_mtu: Some(1280),
+            ..Prefs::default()
+        };
+
+        let operator_opts = UpOptions {
+            accept_routes: Some(true),
+            preserve_tun_on_reset: true,
+            ..UpOptions::default()
+        };
+        let reverts = check_accidental_reverts(&prefs, &operator_opts, true);
+        assert!(
+            reverts.is_empty(),
+            "non-owner operator changing another setting must not be asked to repeat saved TUN prefs: {reverts:?}"
+        );
+
+        let owner_opts = UpOptions {
+            accept_routes: Some(true),
+            ..UpOptions::default()
+        };
+        let owner_reverts = check_accidental_reverts(&prefs, &owner_opts, true);
+        let keys: Vec<&str> = owner_reverts.iter().map(|r| r.key.as_str()).collect();
+        assert!(keys.contains(&"tun"), "keys: {keys:?}");
+        assert!(keys.contains(&"tun_name"), "keys: {keys:?}");
+        assert!(keys.contains(&"tun_mtu"), "keys: {keys:?}");
     }
 }

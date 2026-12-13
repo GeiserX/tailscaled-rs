@@ -928,6 +928,66 @@ fn ping_peer_relay(peers: &[tailscale::StatusNode], dst: std::net::IpAddr) -> Op
         .and_then(|p| p.peer_relay.clone())
 }
 
+/// Refuse daemon-side filesystem IO on a caller-supplied path when the peer's uid is neither root
+/// (uid 0) nor the daemon's own effective uid.
+///
+/// Unlike Go's HTTP LocalAPI (which streams file/pcap bytes so the CLI opens paths as the caller's
+/// uid: `feature/taildrop/localapi.go:65-470`, `feature/capture/capture.go:29`), `FileCp`,
+/// `FileGet`, `FileGetDir` (for host paths), and `DebugCapture` open caller-named paths inside the
+/// daemon process. Once `--operator` or macOS `admin` group membership grants write access to a
+/// non-root user, allowing that caller to name arbitrary host paths for a root daemon to read or
+/// write would be a root file read/write primitive.
+///
+/// The same holds for `tnet up --tun/--tun-name/--tun-mtu` (see [`check_host_setting_caller`]).
+///
+/// Fail closed: `peer_uid == None` (unavailable peer credentials) is also refused.
+pub(crate) fn check_path_caller(
+    peer_uid: Option<u32>,
+    daemon_euid: u32,
+    verb: &str,
+) -> Result<(), String> {
+    match peer_uid {
+        Some(0) => Ok(()),
+        Some(uid) if uid == daemon_euid => Ok(()),
+        // Not worded as an "access denied": the CLI answers that with Go's `--operator` hint,
+        // and being the operator is exactly what does not help here.
+        Some(uid) => Err(format!(
+            "{verb}: refused: the daemon opens this path itself, so only root or the daemon's own \
+             user may name it (caller uid {uid})"
+        )),
+        None => Err(format!(
+            "{verb}: refused: the caller's uid is unknown, and the daemon opens this path itself"
+        )),
+    }
+}
+
+/// Refuse `tnet up --tun/--tun-name/--tun-mtu` from a caller that is neither root nor the daemon's
+/// own uid.
+///
+/// Go has no such request: the data path is a `tailscaled --tun` launch flag
+/// (`cmd/tailscaled/tailscaled.go:216`, `args.tunname`), so only whoever starts the daemon picks it.
+/// This fork also accepts it over the LocalAPI, which makes the daemon create (or attach to) a
+/// kernel interface with a caller-chosen name. Write access alone, which `--operator` or the macOS
+/// `admin` group now grants, must not reach that, so it gets the same rule as the path verbs.
+pub(crate) fn check_host_setting_caller(
+    peer_uid: Option<u32>,
+    daemon_euid: u32,
+    verb: &str,
+) -> Result<(), String> {
+    match peer_uid {
+        Some(0) => Ok(()),
+        Some(uid) if uid == daemon_euid => Ok(()),
+        Some(uid) => Err(format!(
+            "{verb}: refused: the data path is a daemon launch setting, so only root or the \
+             daemon's own user may change it (caller uid {uid})"
+        )),
+        None => Err(format!(
+            "{verb}: refused: the caller's uid is unknown, and the data path is a daemon launch \
+             setting"
+        )),
+    }
+}
+
 /// Send a local file to a tailnet peer via Taildrop (the `tnet file cp` / Go `tailscale file cp`
 /// path). Streams the file over the encrypted overlay to the peer's peerAPI.
 ///
@@ -3179,5 +3239,42 @@ mod tests {
             None,
         );
         assert_eq!(v4_report.node_ipv4.as_deref(), Some("100.64.0.7"));
+    }
+
+    #[test]
+    fn check_path_caller_allows_only_root_and_daemon_owner() {
+        use super::check_path_caller;
+        // Root daemon (euid 0): only root peer (uid 0) may hand it host paths.
+        assert_eq!(check_path_caller(Some(0), 0, "file cp"), Ok(()));
+        let err = check_path_caller(Some(1000), 0, "file cp").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+        // Not an "access denied": the CLI would answer that with the `--operator` hint.
+        assert!(!err.contains("access denied"), "got: {err}");
+        assert!(err.contains("file cp"), "got: {err}");
+
+        // Non-root daemon (euid 1000): root (0) and same-uid owner (1000) pass; another user fails.
+        assert_eq!(check_path_caller(Some(0), 1000, "file get"), Ok(()));
+        assert_eq!(check_path_caller(Some(1000), 1000, "file get"), Ok(()));
+        let err = check_path_caller(Some(1001), 1000, "file get").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+
+        // Missing peer credentials fail closed.
+        let err = check_path_caller(None, 0, "debug capture").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+        let err = check_path_caller(None, 1000, "debug capture").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+    }
+
+    #[test]
+    fn check_host_setting_caller_allows_only_root_and_daemon_owner() {
+        use super::check_host_setting_caller;
+        assert_eq!(check_host_setting_caller(Some(0), 0, "up --tun"), Ok(()));
+        assert_eq!(
+            check_host_setting_caller(Some(1000), 1000, "up --tun"),
+            Ok(())
+        );
+        assert!(check_host_setting_caller(Some(1001), 1000, "up --tun").is_err());
+        assert!(check_host_setting_caller(Some(1000), 0, "up --tun").is_err());
+        assert!(check_host_setting_caller(None, 0, "up --tun").is_err());
     }
 }

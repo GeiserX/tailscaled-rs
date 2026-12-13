@@ -596,6 +596,57 @@ pub fn effective(cfg: &ServeConfig) -> ServeConfig {
     out
 }
 
+/// Whether `cfg` has a handler that serves a local file or directory (Go
+/// `ServeConfig.HasPathHandler`, `ipn/serve.go:237-272`), foreground configs included.
+pub fn has_path_handler(cfg: &ServeConfig) -> bool {
+    cfg.web
+        .values()
+        .any(|w| w.handlers.values().any(|h| !h.path.is_empty()))
+        || cfg.foreground.values().any(has_path_handler)
+}
+
+/// Whether `cfg` forwards or proxies to a `unix:` socket anywhere (Go
+/// `ServeConfig.IsServingUnixAny`, `ipn/serve.go:274-310`), foreground configs and this fork's
+/// legacy per-port mounts included.
+pub fn is_serving_unix_any(cfg: &ServeConfig) -> bool {
+    let unix = |s: &str| s.starts_with("unix:");
+    cfg.tcp.values().any(|h| {
+        unix(&h.tcp_forward)
+            || h.mounts
+                .values()
+                .any(|m| matches!(m, WebMount::Proxy { to } if unix(to)))
+    }) || cfg
+        .web
+        .values()
+        .any(|w| w.handlers.values().any(|h| unix(&h.proxy)))
+        || cfg.foreground.values().any(is_serving_unix_any)
+}
+
+/// Go's `authorizeServeConfigForGOOSAndUserContext` (`ipn/localapi/serve.go:80-108`): on Linux,
+/// macOS, illumos and Solaris a serve config that serves a path or a `unix:` socket may only be set
+/// by root (`connIsLocalAdmin`, `ipn/ipnserver/actor.go:238-248`: "Only root is a local admin. The
+/// operator user is not"). Write access is not enough, and neither is being the daemon's own user.
+///
+/// Today's engine refuses both handler kinds anyway, so this is the gate for the day it serves
+/// them: without it, an operator could publish any file a root daemon can read.
+pub fn serve_config_root_refusal(cfg: &ServeConfig, peer_uid: Option<u32>) -> Option<String> {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "illumos",
+        target_os = "solaris"
+    )) {
+        return None;
+    }
+    if !has_path_handler(cfg) && !is_serving_unix_any(cfg) {
+        return None;
+    }
+    if peer_uid == Some(0) {
+        return None;
+    }
+    Some("must be root to serve a path or Unix socket".to_string())
+}
+
 /// Set (or replace) the TCP forward for `port` → `forward_to` (Go `SetTCPForwarding`). `forward_to`
 /// is stored verbatim as the dial target (`IP:port`). The map key is the port rendered as a string
 /// (see [`ServeConfig::tcp`](crate::localapi::ServeConfig::tcp) for why the key is a string).
@@ -804,6 +855,89 @@ pub async fn save(cfg: &ServeConfig, state_dir: &Path, profile_id: &str) -> std:
 
 #[cfg(test)]
 mod tests {
+    /// A config whose one web handler is `h`, on `host:443`.
+    fn web_with(h: HttpHandler) -> ServeConfig {
+        let mut cfg = ServeConfig::default();
+        let mut w = WebServerConfig::default();
+        w.handlers.insert("/".into(), h);
+        cfg.web.insert("host.example.ts.net:443".into(), w);
+        cfg
+    }
+
+    #[test]
+    fn path_and_unix_handlers_need_root_like_go() {
+        // Go `authorizeServeConfigForGOOSAndUserContext` (`ipn/localapi/serve.go:80-108`) with
+        // `connIsLocalAdmin` (`ipn/ipnserver/actor.go:238-248`): only uid 0, never the operator.
+        let path = web_with(HttpHandler {
+            path: "/etc".into(),
+            ..Default::default()
+        });
+        let unix_proxy = web_with(HttpHandler {
+            proxy: "unix:/run/app.sock".into(),
+            ..Default::default()
+        });
+        let mut unix_tcp = ServeConfig::default();
+        unix_tcp.tcp.insert(
+            "5432".into(),
+            TcpPortHandler {
+                tcp_forward: "unix:/run/pg.sock".into(),
+                ..Default::default()
+            },
+        );
+        let mut unix_mount = ServeConfig::default();
+        let mut h = TcpPortHandler {
+            https: true,
+            ..Default::default()
+        };
+        h.mounts.insert(
+            "/".into(),
+            WebMount::Proxy {
+                to: "unix:/run/app.sock".into(),
+            },
+        );
+        unix_mount.tcp.insert("443".into(), h);
+        let mut fg = ServeConfig::default();
+        fg.foreground.insert("session".into(), path.clone());
+        let plain = web_with(HttpHandler {
+            proxy: "http://127.0.0.1:3000".into(),
+            ..Default::default()
+        });
+
+        assert!(has_path_handler(&path) && !is_serving_unix_any(&path));
+        assert!(is_serving_unix_any(&unix_proxy) && !has_path_handler(&unix_proxy));
+        assert!(is_serving_unix_any(&unix_tcp));
+        assert!(is_serving_unix_any(&unix_mount));
+        assert!(has_path_handler(&fg), "a foreground config counts too");
+        assert!(!has_path_handler(&plain) && !is_serving_unix_any(&plain));
+
+        let gated = cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "illumos",
+            target_os = "solaris"
+        ));
+        for cfg in [&path, &unix_proxy, &unix_tcp, &unix_mount, &fg] {
+            assert_eq!(
+                serve_config_root_refusal(cfg, Some(0)),
+                None,
+                "root may: {cfg:?}"
+            );
+            for uid in [Some(1000), None] {
+                let refusal = serve_config_root_refusal(cfg, uid);
+                if gated {
+                    assert_eq!(
+                        refusal.as_deref(),
+                        Some("must be root to serve a path or Unix socket"),
+                        "{uid:?} must be refused: {cfg:?}"
+                    );
+                } else {
+                    assert_eq!(refusal, None);
+                }
+            }
+        }
+        assert_eq!(serve_config_root_refusal(&plain, Some(1000)), None);
+    }
+
     use super::*;
     use crate::ipn::profile::DEFAULT_PROFILE_ID;
 
