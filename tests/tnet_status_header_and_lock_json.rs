@@ -146,9 +146,11 @@ async fn lock_status_json_accepts_go_schema_versions_and_refuses_unknown() {
         assert_eq!(req["cmd"], "lock_status");
         assert!(out.status.success(), "{out:?}");
         let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-        assert_eq!(v["enabled"], true);
-        assert_eq!(v["head"], "aum-head-123");
-        assert_eq!(v["disabled"], false);
+        // Go's schema-1 `tslockjsonv1.StatusResponse` field names, not the old lowercase shape.
+        assert_eq!(
+            v,
+            json!({"SchemaVersion": "1", "Enabled": true, "Head": "aum-head-123"})
+        );
     }
 
     // --json=false selects the human form.

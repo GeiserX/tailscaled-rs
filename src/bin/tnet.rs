@@ -9509,14 +9509,20 @@ fn format_lock_status(
         if json.version != 1 {
             anyhow::bail!("unrecognised version: {}", json.version);
         }
-        let mut m = serde_json::Map::new();
-        m.insert("enabled".into(), serde_json::json!(r.enabled));
-        m.insert("head".into(), serde_json::json!(r.head));
-        m.insert("disabled".into(), serde_json::json!(r.disabled));
-        return Ok(format!(
-            "{}\n",
-            serde_json::to_string_pretty(&m).unwrap_or_else(|_| "{}".to_string())
-        ));
+        // Go's schema-1 document is `tslockjsonv1.StatusResponse`
+        // (cmd/tailscale/tslockjsonv1/tailnet-lock-status.go:11-51), filled by
+        // feature/tailnetlock/tslockjsonv1/status.go: the envelope, `Enabled`, and `Head` only
+        // when lock is on. The node-key, signature, trusted-key and peer fields are omitted here
+        // because the daemon's `LockReport` does not carry them yet; emitting them empty would
+        // assert "no trusted keys" when the truth is "unknown". Go has no pending-disablement
+        // field, so `disabled` stays in the human form only.
+        let doc = LockStatusDocumentV1 {
+            schema_version: "1",
+            enabled: r.enabled,
+            head: (r.enabled && !r.head.is_empty()).then_some(r.head.as_str()),
+        };
+        let body = serde_json::to_string_pretty(&doc).context("encoding the lock status")?;
+        return Ok(format!("{}\n", go_json_escape_html(&body)));
     }
     // Status line + a blank line, matching Go `runTailnetLockStatus` (tailnet-lock.go: prints
     // `Tailnet Lock is {ENABLED.|NOT enabled.}` then an unconditional `fmt.Println()`). The wording is
@@ -9540,6 +9546,17 @@ fn format_lock_status(
         out.push_str("  status: a disablement is pending (control signalled disable).\n");
     }
     Ok(out)
+}
+
+/// Go's `tslockjsonv1.StatusResponse` as far as the daemon can fill it (field order is Go's).
+#[derive(serde::Serialize)]
+struct LockStatusDocumentV1<'a> {
+    #[serde(rename = "SchemaVersion")]
+    schema_version: &'static str,
+    #[serde(rename = "Enabled")]
+    enabled: bool,
+    #[serde(rename = "Head", skip_serializing_if = "Option::is_none")]
+    head: Option<&'a str>,
 }
 
 /// Render `tnet lock log` from a [`LockLogReport`](tailscaled_rs::localapi::LockLogReport), mirroring
@@ -19041,11 +19058,16 @@ mod tests {
         assert!(h.contains("tka-aumhash-abc"), "{h}");
         assert!(h.contains("disablement is pending"), "{h}");
         // JSON shape (typed bools) for schema version 1.
-        let j = format_lock_status(&on, json_v1).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
-        assert_eq!(v["enabled"], serde_json::json!(true));
-        assert_eq!(v["head"], serde_json::json!("tka-aumhash-abc"));
-        assert_eq!(v["disabled"], serde_json::json!(true));
+        // Go's schema-1 `tslockjsonv1.StatusResponse`: envelope first, Go field names and order,
+        // and `Head` only when lock is on (feature/tailnetlock/tslockjsonv1/status.go).
+        assert_eq!(
+            format_lock_status(&on, json_v1).unwrap(),
+            "{\n  \"SchemaVersion\": \"1\",\n  \"Enabled\": true,\n  \"Head\": \"tka-aumhash-abc\"\n}\n"
+        );
+        assert_eq!(
+            format_lock_status(&off, json_v1).unwrap(),
+            "{\n  \"SchemaVersion\": \"1\",\n  \"Enabled\": false\n}\n"
+        );
         // Unrecognised schema versions (0, 2, -1) are refused with Go's exact text.
         for bad in [0, 2, -1] {
             let err = format_lock_status(
