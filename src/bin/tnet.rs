@@ -9493,6 +9493,9 @@ fn absolute_target_dir_in(
     target: &str,
     cwd: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
 ) -> Result<String, String> {
+    if target.is_empty() {
+        return Err(format!("{target:?} is not a directory"));
+    }
     let path = std::path::Path::new(target);
     if path.is_absolute() {
         return Ok(target.to_string());
@@ -18248,6 +18251,14 @@ mod tests {
             absolute_target_dir_in("/srv/inbox", gone).unwrap(),
             "/srv/inbox"
         );
+    }
+
+    /// An empty target must not become the working directory through `cwd.join("")`: Go rejects
+    /// `tailscale file get ""` with `"" is not a directory` (`cmd/tailscale/cli/file.go:773-775`).
+    #[test]
+    fn file_get_refuses_an_empty_target_dir() {
+        let err = absolute_target_dir_in("", || Ok(std::path::PathBuf::from("/tmp"))).unwrap_err();
+        assert_eq!(err, "\"\" is not a directory");
     }
 
     #[tokio::test]
