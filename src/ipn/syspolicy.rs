@@ -1529,6 +1529,22 @@ pub(super) fn apply_to_prefs(prefs: &mut Prefs, overrides: PolicyOverrides) -> P
     apply_settings_to_prefs(&registered_store_settings(), prefs, overrides)
 }
 
+#[cfg(test)]
+pub(super) fn apply_settings_to_prefs_for_test(
+    settings: &[PolicySetting],
+    prefs: &mut Prefs,
+    overrides: PolicyOverrides,
+) -> PolicyApplication {
+    apply_settings_to_prefs(settings, prefs, overrides)
+}
+
+#[cfg(test)]
+pub(super) fn resolve_json_for_test(json: &str) -> Result<Vec<PolicySetting>, String> {
+    let store = parse_json_store(json.as_bytes())?;
+    validate(&store)?;
+    Ok(read_settings(&store, JSON_FILE_SOURCE_NAME))
+}
+
 /// The decision behind [`apply_to_prefs`], over an already-merged setting list so the whole of Go's
 /// `applySysPolicy` is testable without the process-global registry.
 ///
