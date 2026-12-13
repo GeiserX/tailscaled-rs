@@ -5476,11 +5476,10 @@ impl Backend {
                     Ok(Ok(s)) => {
                         health = status_health(health, Some(&s), self.prefs.accept_routes);
                         let (self_ipv4, self_name, self_ipv6) = match &s.self_node {
-                            Some(n) => (
-                                Some(n.ipv4.to_string()),
-                                Some(n.display_name.clone()),
-                                Some(n.ipv6.to_string()),
-                            ),
+                            Some(n) => {
+                                let (ipv4, ipv6) = self_addresses_from_status_node(n);
+                                (ipv4, Some(n.display_name.clone()), ipv6)
+                            }
                             None => (None, None, None),
                         };
                         // The raw StableNodeID of the active exit node — Go's `status --json`
@@ -7034,6 +7033,17 @@ pub enum ReloadAction {
     BringDown,
 }
 
+/// Project a self [`tailscale::StatusNode`]'s tailnet addresses onto `StatusReport.self_ipv4` and
+/// `self_ipv6`, omitting unspecified placeholders (`0.0.0.0`, `::`) when a family is absent —
+/// matching Go's `TailscaleIPs` (`cmd/tailscale/cli/whoami.go:44-47`), which never contains
+/// fabricated unspecified addresses.
+fn self_addresses_from_status_node(n: &tailscale::StatusNode) -> (Option<String>, Option<String>) {
+    (
+        (!n.ipv4.is_unspecified()).then(|| n.ipv4.to_string()),
+        (!n.ipv6.is_unspecified()).then(|| n.ipv6.to_string()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7064,6 +7074,34 @@ mod tests {
             ssh_host_keys: Vec::new(),
             expired: false,
         }
+    }
+
+    #[test]
+    fn self_addresses_from_status_node_omits_unspecified_placeholders() {
+        let mut dual = route_test_node("nDUAL", &[]);
+        assert_eq!(
+            self_addresses_from_status_node(&dual),
+            (
+                Some("100.64.0.2".to_string()),
+                Some("fd7a:115c:a1e0::2".to_string())
+            )
+        );
+
+        dual.ipv4 = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            self_addresses_from_status_node(&dual),
+            (None, Some("fd7a:115c:a1e0::2".to_string()))
+        );
+
+        dual.ipv4 = "100.64.0.2".parse().unwrap();
+        dual.ipv6 = std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+        assert_eq!(
+            self_addresses_from_status_node(&dual),
+            (Some("100.64.0.2".to_string()), None)
+        );
+
+        dual.ipv4 = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(self_addresses_from_status_node(&dual), (None, None));
     }
 
     /// An engine status with a self node (a netmap is present) and `peers`.

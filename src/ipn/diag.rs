@@ -667,14 +667,38 @@ pub(super) async fn re_stun(dev: &tailscale::Device) -> Response {
 /// make either matter.
 ///
 /// Maps the engine outcome to the wire [`WhoisReport`](crate::localapi::WhoisReport):
-/// - `Ok(Some(w))` → `found: true` with the node name/IPv4, the owner `user` (always `None` in
-///   this fork — the domain node model drops the login), and just the capability *names* (the
-///   `(cap, args)` args are dropped — too verbose for a whois summary). The flow-scoped peer-cap
-///   grants `cap_map` (Go `WhoIsResponse.CapMap`) are also surfaced verbatim — name → raw
-///   (JSON-encoded) value strings, which the daemon never parses — distinct from the node-level
-///   capability names.
+/// - `Ok(Some(w))` → `found: true` with the node name/IPv4 (omitting `node_ipv4` when the node has
+///   no IPv4 address), the owner `user` when control supplied a `UserProfile` for the node's owner,
+///   and just the capability *names* (the `(cap, args)` args are dropped — too verbose for a whois
+///   summary). The flow-scoped peer-cap grants `cap_map` (Go `WhoIsResponse.CapMap`) are also
+///   surfaced verbatim — name → raw (JSON-encoded) value strings, which the daemon never parses —
+///   distinct from the node-level capability names.
 /// - `Ok(None)` → `found: false` (the IP matched no known tailnet node), all fields defaulted.
 /// - `Err(e)` → a clear [`Response::Error`] carrying the engine error.
+fn whois_report_from_status_node(
+    node: tailscale::StatusNode,
+    user: Option<String>,
+    capabilities: Vec<String>,
+    cap_map: std::collections::BTreeMap<String, Vec<String>>,
+    tags: Vec<String>,
+    node_key_expiry: Option<String>,
+) -> WhoisReport {
+    WhoisReport {
+        found: true,
+        node_name: Some(node.display_name),
+        // Go `cmd/tailscale/cli/whois.go:81` prints `who.Node.Addresses` and never fabricates
+        // `0.0.0.0` for an IPv6-only node.
+        node_ipv4: (!node.ipv4.is_unspecified()).then(|| node.ipv4.to_string()),
+        user,
+        capabilities,
+        cap_map,
+        tags,
+        node_key_expiry,
+        online: node.online,
+        last_seen: node.last_seen.map(|t| t.to_rfc3339()),
+    }
+}
+
 pub(super) async fn whois(
     dev: &tailscale::Device,
     ip: &str,
@@ -713,27 +737,19 @@ pub(super) async fn whois(
             // separated — is NOT RFC3339 and mis-parses).
             let tags = w.node.tags.clone();
             let node_key_expiry = w.node.node_key_expiry.map(|t| t.to_rfc3339());
-            // Liveness comes off the StatusNode projection (already computed by `from_node`): the
-            // same control-connected `online` signal + `last_seen` time that `status` renders per
-            // peer. Capture into locals before `node.display_name` is moved below. `online` is a
-            // `Copy` bool; `last_seen` → strict RFC3339 (Go-compatible), as above.
-            let online = node.online;
-            let last_seen = node.last_seen.map(|t| t.to_rfc3339());
-            Response::Whois(WhoisReport {
-                found: true,
-                node_name: Some(node.display_name),
-                node_ipv4: Some(node.ipv4.to_string()),
-                user: w.user(),
-                // Keep just the capability names for the summary; drop the verbose args.
-                capabilities: w.capabilities.into_iter().map(|(cap, _args)| cap).collect(),
-                // Flow-scoped peer-cap grants (Go `WhoIsResponse.CapMap`): surfaced verbatim
-                // (name → raw-JSON arg values), distinct from the node-level capability names above.
-                cap_map: w.cap_map,
+            let user = w.user();
+            // Keep just the capability names for the summary; drop the verbose args.
+            let capabilities = w.capabilities.into_iter().map(|(cap, _args)| cap).collect();
+            // Flow-scoped peer-cap grants (Go `WhoIsResponse.CapMap`): surfaced verbatim
+            // (name → raw-JSON arg values), distinct from the node-level capability names above.
+            Response::Whois(whois_report_from_status_node(
+                node,
+                user,
+                capabilities,
+                w.cap_map,
                 tags,
                 node_key_expiry,
-                online,
-                last_seen,
-            })
+            ))
         }
         // No tailnet node owns that IP — a clean negative, not an error.
         Ok(None) => Response::Whois(WhoisReport {
@@ -2975,5 +2991,64 @@ mod tests {
             }
             other => panic!("a permitted node must be suggested, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn whois_report_omits_unspecified_ipv4_for_ipv6_only_node() {
+        // Go `cmd/tailscale/cli/whois.go:81` prints `who.Node.Addresses` and never fabricates
+        // `0.0.0.0` when a node has only an IPv6 tailnet address.
+        let ipv6_only = tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId("nV6ONLY".to_string()),
+            display_name: "v6only.example.ts.net".to_string(),
+            ipv4: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            ipv6: "fd7a:115c:a1e0::1".parse().unwrap(),
+            tailscale_ips: vec!["fd7a:115c:a1e0::1".parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: None,
+            relay: None,
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+        let report = super::whois_report_from_status_node(
+            ipv6_only,
+            Some("alice@example.com".to_string()),
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            None,
+        );
+        assert!(report.found);
+        assert_eq!(report.node_ipv4, None, "must not emit 0.0.0.0");
+        assert_eq!(report.user.as_deref(), Some("alice@example.com"));
+
+        let v4_node = tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId("nV4".to_string()),
+            display_name: "v4.example.ts.net".to_string(),
+            ipv4: "100.64.0.7".parse().unwrap(),
+            ipv6: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            tailscale_ips: vec!["100.64.0.7".parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: None,
+            relay: None,
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+        let v4_report = super::whois_report_from_status_node(
+            v4_node,
+            None,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(v4_report.node_ipv4.as_deref(), Some("100.64.0.7"));
     }
 }

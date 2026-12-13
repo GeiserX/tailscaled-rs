@@ -6080,7 +6080,9 @@ async fn run_whoami(socket: &std::path::Path, json: bool) -> Result<()> {
             return Err(e).with_context(|| format!("querying status at {}", socket.display()));
         }
     };
-    let Some(self_ip) = status.self_ipv4.clone() else {
+    let Some(self_ip) = first_tailnet_ip(status.self_ipv4.as_deref(), status.self_ipv6.as_deref())
+        .map(str::to_owned)
+    else {
         // No tailnet IP yet → not up (Go errors here too, citing the backend state).
         eprintln!(
             "no current tailnet IP address (state: {}); is the node up?",
@@ -6870,11 +6872,16 @@ fn named_node_from_arg(arg: &str, status: &tailscaled_rs::localapi::StatusReport
     NamedNode::Unresolved
 }
 
-/// The first of a node's tailnet addresses — Go's `TailscaleIPs[0]`, which is the IPv4 whenever the
-/// node has one. An empty string is "absent" (the wire carries `ipv4` as a bare `String`, so a node
-/// without one arrives as `""`, not as a missing field).
+/// The first of a node's tailnet addresses — Go's `TailscaleIPs[0]` (`cmd/tailscale/cli/whoami.go:44-47`),
+/// which is the IPv4 whenever the node has one. Empty strings and unspecified placeholders
+/// (`0.0.0.0`, `::`) are treated as absent so IPv6-only nodes fall through to their IPv6 address.
 fn first_tailnet_ip<'a>(ipv4: Option<&'a str>, ipv6: Option<&'a str>) -> Option<&'a str> {
-    [ipv4, ipv6].into_iter().flatten().find(|s| !s.is_empty())
+    [ipv4, ipv6].into_iter().flatten().find(|s| {
+        !s.is_empty()
+            && !s
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified())
+    })
 }
 
 /// Does `arg` name the node whose display name is `name`, in the tailnet with MagicDNS suffix
@@ -11310,7 +11317,12 @@ fn format_whois(w: &tailscaled_rs::localapi::WhoisReport, ip: &str) -> String {
         // is no per-field judgement call about which ones are "safe enough" to print raw).
         out.push_str(&format!("ipv4:         {}\n", sanitize_for_terminal(v4)));
     }
-    if let Some(user) = w.user.as_deref() {
+    // Go `cmd/tailscale/cli/whois.go:85-91` prints `Tags:` when `who.Node.IsTagged()`, and `User:`
+    // only in the untagged `else` branch (control attaches a synthetic `tagged-devices`
+    // `UserProfile` to tagged nodes). Keep `WhoisReport.user` in JSON, but omit `user:` here.
+    if w.tags.is_empty()
+        && let Some(user) = w.user.as_deref()
+    {
         // `user` originates from control too; sanitize it before printing.
         out.push_str(&format!("user:         {}\n", sanitize_for_terminal(user)));
     }
@@ -11355,7 +11367,7 @@ fn format_whois(w: &tailscaled_rs::localapi::WhoisReport, ip: &str) -> String {
     }
     // Flow-scoped peer-capability grants (Go `WhoIsResponse.CapMap`), distinct from the node-level
     // `capabilities` above — these are the grants control's packet-filter authorizes for traffic from
-    // this node to the queried IP, so they carry per-cap arg values (mirroring Go's `tailscale whois`
+    // the looked-up node to this node, so they carry per-cap arg values (mirroring Go's `tailscale whois`
     // CapMap block). The map is a `BTreeMap`, so iteration is sorted by cap name → deterministic
     // output. Unlike Go, which prints a single `json.MarshalIndent` blob of the values, we render each
     // grant value on its own line, individually sanitized — both the cap name and every value are
@@ -17962,7 +17974,9 @@ mod tests {
                 ),
                 ("cap/is-admin".to_string(), vec![]),
             ]),
-            tags: vec!["tag:server".to_string(), "tag:ci".to_string()],
+            // Untagged node so `user:` renders (Go `cmd/tailscale/cli/whois.go:85-91` prints `User:`
+            // only when `who.Node.IsTagged()` is false; tagged nodes are tested below).
+            tags: vec![],
             node_key_expiry: Some("2026-09-01 12:00:00 UTC".to_string()),
             // Offline + a known last-seen: status convention is to show BOTH the `online: no` line
             // and the `last-seen:` line (an online node's last-seen is "now", so it's only shown
@@ -18004,14 +18018,10 @@ mod tests {
             out.contains("{\"foo\":1}"),
             "the cap-grant's raw-JSON value renders on its own line"
         );
-        // ACL tags render under a `tags:` header, one bullet each (Go parity).
+        // Untagged node has no `tags:` block.
         assert!(
-            out.contains("tags:"),
-            "tags header present when tags non-empty"
-        );
-        assert!(
-            out.contains("tag:server") && out.contains("tag:ci"),
-            "every tag present"
+            !out.contains("tags:"),
+            "untagged node must not render a tags block"
         );
         // Node-key expiry renders as a single line when present.
         assert!(
@@ -18027,6 +18037,58 @@ mod tests {
             out.contains("last-seen:    2026-06-11 05:19:14 UTC"),
             "offline node with known last_seen shows the last-seen line"
         );
+    }
+
+    #[test]
+    fn format_whois_omits_user_line_for_tagged_node() {
+        // Go `cmd/tailscale/cli/whois.go:85-91` prints `Tags:` for tagged nodes and `User:` only
+        // in the untagged `else` branch. Control attaches a synthetic `tagged-devices` UserProfile
+        // to tagged nodes; text output must omit `user:` while JSON still preserves `user`.
+        let w = WhoisReport {
+            found: true,
+            node_name: Some("srv.example.ts.net".to_string()),
+            node_ipv4: Some("100.64.0.5".to_string()),
+            user: Some("tagged-devices".to_string()),
+            tags: vec!["tag:server".to_string(), "tag:ci".to_string()],
+            ..Default::default()
+        };
+        let out = format_whois(&w, "100.64.0.5");
+        assert!(out.contains("tags:"), "tags header present for tagged node");
+        assert!(
+            out.contains("tag:server") && out.contains("tag:ci"),
+            "every tag present"
+        );
+        assert!(
+            !out.contains("user:") && !out.contains("tagged-devices"),
+            "tagged node must omit the user line in text output: {out}"
+        );
+        let json = serde_json::to_string(&w).expect("serialize WhoisReport");
+        assert!(
+            json.contains("\"user\":\"tagged-devices\""),
+            "JSON output must still preserve WhoisReport.user: {json}"
+        );
+    }
+
+    #[test]
+    fn first_tailnet_ip_skips_absent_and_unspecified_addresses() {
+        // Go `cmd/tailscale/cli/whoami.go:44-47` uses `st.TailscaleIPs[0]` (first available v4 or
+        // v6). IPv6-only nodes have no v4 (or an older daemon's `0.0.0.0` placeholder); both must
+        // fall through to IPv6, and two unspecified placeholders mean no address.
+        assert_eq!(
+            first_tailnet_ip(Some("100.64.0.1"), Some("fd7a:115c:a1e0::1")),
+            Some("100.64.0.1")
+        );
+        assert_eq!(
+            first_tailnet_ip(None, Some("fd7a:115c:a1e0::1")),
+            Some("fd7a:115c:a1e0::1")
+        );
+        assert_eq!(
+            first_tailnet_ip(Some("0.0.0.0"), Some("fd7a:115c:a1e0::1")),
+            Some("fd7a:115c:a1e0::1")
+        );
+        assert_eq!(first_tailnet_ip(Some("0.0.0.0"), Some("::")), None);
+        assert_eq!(first_tailnet_ip(Some(""), Some("")), None);
+        assert_eq!(first_tailnet_ip(None, None), None);
     }
 
     #[test]

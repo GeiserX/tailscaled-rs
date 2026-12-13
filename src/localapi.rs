@@ -1538,8 +1538,7 @@ impl std::str::FromStr for WhoisProto {
 }
 
 /// The identity behind a tailnet IP, returned by [`Request::Whois`]. The Rust analogue of tsnet's
-/// `WhoIsResponse` (subset). `user` is always `None` in this fork (the domain node model does not
-/// retain the owner login — see the engine `WhoIs` docs).
+/// `WhoIsResponse` (subset).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WhoisReport {
     /// Whether the IP resolved to a known tailnet node.
@@ -1547,10 +1546,10 @@ pub struct WhoisReport {
     /// The owning node's display name (FQDN if known, else hostname).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_name: Option<String>,
-    /// The owning node's tailnet IPv4.
+    /// The owning node's tailnet IPv4 (`None` for an IPv6-only node).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_ipv4: Option<String>,
-    /// The owning user's login/email, if control retained it (always `None` in this fork).
+    /// The owning user's login/display name when control supplied a `UserProfile` for the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// The node's control-granted capabilities (capability name → args). This is the **node-level**
@@ -1558,9 +1557,9 @@ pub struct WhoisReport {
     /// args are dropped for the summary). Distinct from [`cap_map`](WhoisReport::cap_map).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// The **flow-scoped** peer-capability grants for the `this-node → queried-IP` flow — Go
+    /// The **flow-scoped** peer-capability grants for the `looked-up-node → this-node` flow — Go
     /// `apitype.WhoIsResponse.CapMap` (`tailcfg.PeerCapMap`): the capabilities control's packet-filter
-    /// rules authorize for traffic from this node to the queried address, keyed by capability name
+    /// rules authorize for traffic from the looked-up node to this node, keyed by capability name
     /// with raw (JSON-encoded) value strings the daemon never parses (kept here, unlike
     /// [`capabilities`](WhoisReport::capabilities), since the grant *values* are the point). Empty
     /// when no grant matches the flow. `#[serde(default)]` +
