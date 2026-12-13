@@ -315,6 +315,7 @@ pub async fn serve(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        reap_finished_handlers(&mut conns);
                         // Read `peer_cred()` ONCE at accept (before `into_split`), failing closed
                         // to `None` on error. Per-request authorization re-reads `--operator` and
                         // `TS_PERMIT_CERT_UID` on every write request, matching Go
@@ -376,6 +377,19 @@ pub async fn serve(
         return Err(StoppedByLocalApi.into());
     }
     Ok(())
+}
+
+/// Drop the handlers that have already finished, so the set tracks live connections only and does
+/// not keep one entry for every connection the daemon has ever served. The connection cap bounds
+/// live handlers, not finished ones; the shutdown drain still waits for whatever is live.
+fn reap_finished_handlers(conns: &mut JoinSet<()>) {
+    while let Some(joined) = conns.try_join_next() {
+        if let Err(e) = joined
+            && e.is_panic()
+        {
+            tracing::warn!(error = %e, "LocalAPI: connection handler panicked");
+        }
+    }
 }
 
 /// Reports whether `os` (`std::env::consts::OS`) authenticates LocalAPI Unix socket peers via
@@ -5938,6 +5952,25 @@ mod tests {
             Ok(()),
             "write access AND the policy must together permit the shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn finished_connection_handlers_are_reaped() {
+        let mut conns: JoinSet<()> = JoinSet::new();
+        for _ in 0..3 {
+            conns.spawn(async {});
+        }
+        let (_hold, release) = tokio::sync::oneshot::channel::<()>();
+        conns.spawn(async move {
+            let _ = release.await;
+        });
+        // Let the three short handlers run to completion.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        reap_finished_handlers(&mut conns);
+        assert_eq!(conns.len(), 1, "only the live handler may stay tracked");
+        conns.abort_all();
     }
 
     #[tokio::test]
