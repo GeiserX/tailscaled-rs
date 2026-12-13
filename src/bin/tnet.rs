@@ -14509,18 +14509,27 @@ async fn serve_host(socket: &std::path::Path) -> Result<String> {
     }
 }
 
-/// Fetch the daemon's current [`ServeConfig`](tailscaled_rs::localapi::ServeConfig). `GetServeConfig`
-/// is read-only and always replies `ServeConfig`, so anything else is a protocol error. Every
+/// Fetch the daemon's current [`ServeConfig`](tailscaled_rs::localapi::ServeConfig) and its
+/// authoritative ETag (Go `GetServeConfig`, `client/local/serve.go:23-40`). `GetServeConfig` is
+/// read-only and always replies `ServeConfig`, so anything else is a protocol error. Every
 /// mutating serve/funnel path starts here: `SetServeConfig` replaces the config wholesale (matching
 /// Go's `SetServeConfig`), so each set is a read-modify-write of the whole document.
-async fn get_serve_config(
+async fn get_serve_config_with_etag(
     socket: &std::path::Path,
-) -> Result<tailscaled_rs::localapi::ServeConfig> {
+) -> Result<(tailscaled_rs::localapi::ServeConfig, String)> {
     match round_trip(socket, &Request::GetServeConfig).await {
-        Ok(Response::ServeConfig(c)) => Ok(c),
+        Ok(Response::ServeConfig { config, etag }) => Ok((config, etag)),
         Ok(other) => anyhow::bail!("unexpected response to get serve config: {other:?}"),
         Err(e) => Err(e).context("getting serve config"),
     }
+}
+
+/// Fetch only the daemon's current [`ServeConfig`](tailscaled_rs::localapi::ServeConfig) (for
+/// read-only callers such as `serve status` or post-write verification).
+async fn get_serve_config(
+    socket: &std::path::Path,
+) -> Result<tailscaled_rs::localapi::ServeConfig> {
+    Ok(get_serve_config_with_etag(socket).await?.0)
 }
 
 /// Render `serve status` / `funnel status` (Go aliases each other — one ServeConfig backs both).
@@ -15015,10 +15024,16 @@ fn foreground_off_error(verb: &str, port: u16) -> anyhow::Error {
     )
 }
 
-/// The tag a read-modify-write sends with its SET (Go `If-Match`, `ipn/serve.go:79-83`), so the
-/// daemon refuses it when another client changed the config after `cfg` was read.
-fn serve_tag(cfg: &tailscaled_rs::localapi::ServeConfig) -> Option<String> {
-    Some(tailscaled_rs::ipn::serve::serve_config_etag(cfg))
+/// The tag a read-modify-write sends with its SET (Go `If-Match`, `client/local/serve.go:38,57`),
+/// so the daemon refuses it when another client changed the config after `cfg` was read. Uses the
+/// daemon's authoritative ETag verbatim when present; falls back to hashing `cfg` only when talking
+/// to an older daemon that omitted `etag` from `GetServeConfig`.
+fn serve_tag(cfg: &tailscaled_rs::localapi::ServeConfig, etag: String) -> Option<String> {
+    if !etag.is_empty() {
+        Some(etag)
+    } else {
+        Some(tailscaled_rs::ipn::serve::serve_config_etag(cfg))
+    }
 }
 
 /// The IPN-bus watch that owns a FOREGROUND `serve`/`funnel` (Go `serve_v2.go:493-509`): its
@@ -15165,8 +15180,8 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
                 "--set-path cannot be combined with `off` (which removes the whole port)"
             );
         }
-        let mut cfg = get_serve_config(socket).await?;
-        let if_match = serve_tag(&cfg);
+        let (mut cfg, etag) = get_serve_config_with_etag(socket).await?;
+        let if_match = serve_tag(&cfg, etag);
         let held = foreground_holds_port(&cfg, port, funnel);
         if funnel {
             // Funnel-off leaves the serve alone; it only withdraws the public ingress.
@@ -15233,8 +15248,8 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
     } else {
         Some(open_foreground_session(socket).await?)
     };
-    let parent = get_serve_config(socket).await?;
-    let if_match = serve_tag(&parent);
+    let (parent, etag) = get_serve_config_with_etag(socket).await?;
+    let if_match = serve_tag(&parent, etag);
     let (mut cfg, parent) = match &session {
         Some(_) => (
             tailscaled_rs::localapi::ServeConfig::default(),
@@ -15372,12 +15387,12 @@ async fn run_serve(
     let Some(cmd) = cmd else {
         return run_serve_v2(socket, flags, false).await;
     };
-    let get_cfg = || get_serve_config(socket);
+    let get_cfg = || get_serve_config_with_etag(socket);
     match cmd {
         ServeCmd::Status { json } => run_serve_status(socket, json).await,
         ServeCmd::Tcp { port, target } => {
-            let mut cfg = get_cfg().await?;
-            let if_match = serve_tag(&cfg);
+            let (mut cfg, etag) = get_cfg().await?;
+            let if_match = serve_tag(&cfg, etag);
             let fwd = normalize_serve_target(&target);
             cfg.tcp.insert(
                 port.to_string(),
@@ -15412,8 +15427,8 @@ async fn run_serve(
             set_path,
         } => {
             let host = serve_host(socket).await?;
-            let cfg = get_cfg().await?;
-            let if_match = serve_tag(&cfg);
+            let (cfg, etag) = get_cfg().await?;
+            let if_match = serve_tag(&cfg, etag);
             let cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), true)?;
             send_ok_or_die(
                 socket,
@@ -15435,8 +15450,8 @@ async fn run_serve(
             set_path,
         } => {
             let host = serve_host(socket).await?;
-            let cfg = get_cfg().await?;
-            let if_match = serve_tag(&cfg);
+            let (cfg, etag) = get_cfg().await?;
+            let if_match = serve_tag(&cfg, etag);
             let cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), false)?;
             send_ok_or_die(
                 socket,
@@ -15469,8 +15484,8 @@ async fn run_serve(
                 );
             }
             let host = serve_host(socket).await?;
-            let mut cfg = get_cfg().await?;
-            let if_match = serve_tag(&cfg);
+            let (mut cfg, etag) = get_cfg().await?;
+            let if_match = serve_tag(&cfg, etag);
             // Write into the Go Web map: TCP[port]={HTTPS:true} flag + a `/` redirect handler in the
             // Go string form `<status>:<to>`, accreting onto any existing handlers on the port.
             let mut handlers = existing_web_handlers(&cfg, &host, port);
@@ -15581,12 +15596,8 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
         );
     };
 
-    let mut cfg = match round_trip(socket, &Request::GetServeConfig).await {
-        Ok(Response::ServeConfig(c)) => c,
-        Ok(other) => anyhow::bail!("unexpected response to get serve config: {other:?}"),
-        Err(e) => return Err(e).context("getting serve config"),
-    };
-    let if_match = serve_tag(&cfg);
+    let (mut cfg, etag) = get_serve_config_with_etag(socket).await?;
+    let if_match = serve_tag(&cfg, etag);
     let held = !on && foreground_holds_port(&cfg, port, true);
     tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, on);
 
@@ -22088,6 +22099,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn serve_forwards_daemon_etag_as_if_match() {
+        use serde_json::json;
+        // Go `client/local/serve.go:38,57`: GetServeConfig stores the daemon's ETag and
+        // SetServeConfig sends that exact tag in If-Match, without recomputing it client-side.
+        let dir =
+            std::env::temp_dir().join(format!("tnet-serve-etag-forward-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("tailnetd.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        async fn reply(
+            listener: &tokio::net::UnixListener,
+            body: serde_json::Value,
+        ) -> serde_json::Value {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let mut out = serde_json::to_vec(&body).unwrap();
+            out.push(b'\n');
+            stream.write_all(&out).await.unwrap();
+            req
+        }
+
+        let daemon = async {
+            let get = reply(
+                &listener,
+                json!({
+                    "kind": "serve_config",
+                    "TCP": {"80": {"TCPForward": "127.0.0.1:80"}},
+                    "etag": "daemon-authoritative-etag",
+                }),
+            )
+            .await;
+            assert_eq!(get["cmd"], "get_serve_config");
+            let set = reply(&listener, json!({"kind": "ok", "message": "saved"})).await;
+            assert_eq!(set["cmd"], "set_serve_config");
+            assert_eq!(
+                set["if_match"], "daemon-authoritative-etag",
+                "tnet must forward the daemon's ETag verbatim: {set}"
+            );
+        };
+        let (_, flags) = parse_serve(&["--bg", "--tcp=9000", "127.0.0.1:6000"]);
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run_serve_v2(&socket, flags, false), daemon)
+        })
+        .await
+        .expect("run_serve_v2 must finish");
+        result.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn serve_accepts_the_go_flag_grammar_and_the_fork_sub_verbs() {
         // Go v1.100.0: `tailscale serve --https=443 localhost:3000`.
@@ -22700,11 +22766,19 @@ mod tests {
         other
             .foreground
             .insert("session-a".into(), ServeConfig::default());
-        assert_eq!(serve_tag(&empty), serve_tag(&empty.clone()));
+        assert_eq!(
+            serve_tag(&empty, String::new()),
+            serve_tag(&empty.clone(), String::new())
+        );
         assert_ne!(
-            serve_tag(&empty),
-            serve_tag(&other),
+            serve_tag(&empty, String::new()),
+            serve_tag(&other, String::new()),
             "a new foreground entry changes the tag, so a write built before it is refused"
+        );
+        assert_eq!(
+            serve_tag(&empty, "from-daemon".into()),
+            Some("from-daemon".into()),
+            "a daemon-supplied ETag is forwarded verbatim"
         );
     }
 

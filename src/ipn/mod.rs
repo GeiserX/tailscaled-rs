@@ -6482,6 +6482,14 @@ impl Backend {
         }
     }
 
+    /// Current serve config paired with its ETag (Go `ServeConfigETag`,
+    /// `ipn/ipnlocal/serve.go:436-443`).
+    pub async fn serve_config_with_etag(&self) -> (serve::ServeConfig, String) {
+        let cfg = self.serve_config().await;
+        let etag = serve::serve_config_etag(&cfg);
+        (cfg, etag)
+    }
+
     /// Give a test backend the netmap name a serve write needs (see [`netmap_name`](Backend::netmap_name)).
     #[cfg(test)]
     pub(crate) fn set_netmap_name_for_test(&mut self, name: &str) {
