@@ -750,21 +750,28 @@ enum FileWaitOutcome {
 /// (deadline, client gone) aborts the task. When the device stops first (`down`, profile switch,
 /// daemon shutdown), `stop_device` ends the task and this yields an empty list, so `--wait` and
 /// `--loop` re-query and see the new profile or "node is not up".
-async fn backend_taildrop_wait<E>(
+///
+/// The abort guard is built here, before the future exists, so dropping a future that was never
+/// polled (the client hung up before the first poll) still aborts the task.
+fn backend_taildrop_wait<E>(
     rx: tokio::sync::oneshot::Receiver<std::result::Result<Vec<tailscale::WaitingFile>, E>>,
     abort: tokio::task::AbortHandle,
-) -> std::result::Result<Vec<crate::localapi::WaitingFileReport>, E> {
-    let _abort = AbortOnDrop(abort);
-    match rx.await {
-        Ok(Ok(waiting)) => Ok(waiting
-            .into_iter()
-            .map(|w| crate::localapi::WaitingFileReport {
-                name: w.name,
-                size: w.size,
-            })
-            .collect()),
-        Ok(Err(e)) => Err(e),
-        Err(_stopped) => Ok(Vec::new()),
+) -> impl std::future::Future<Output = std::result::Result<Vec<crate::localapi::WaitingFileReport>, E>>
+{
+    let abort = AbortOnDrop(abort);
+    async move {
+        let _abort = abort;
+        match rx.await {
+            Ok(Ok(waiting)) => Ok(waiting
+                .into_iter()
+                .map(|w| crate::localapi::WaitingFileReport {
+                    name: w.name,
+                    size: w.size,
+                })
+                .collect()),
+            Ok(Err(e)) => Err(e),
+            Err(_stopped) => Ok(Vec::new()),
+        }
     }
 }
 
@@ -780,6 +787,12 @@ impl Drop for AbortOnDrop {
 /// Race a Taildrop wait future against `wait_sec` and client disconnect (EOF on `reader`). A
 /// stopped device ends the wait from inside `wait_fut` (see `Backend::spawn_taildrop_wait`).
 ///
+/// Disconnect is seen by peeking the read buffer, never by consuming it: a request the client sends
+/// behind the wait stays buffered for the connection loop. Once such bytes arrive, EOF can no longer
+/// be seen, and the wait runs to its reply or deadline (Go's HTTP server does the same: its
+/// background read stops watching for close once it reads a byte, `net/http/server.go`
+/// `connReader.backgroundRead`).
+///
 /// Mirrors Go `feature/taildrop/localapi.go:419-435`:
 /// - Arrival before deadline -> `Response::Files { files }`.
 /// - Deadline expiry -> `Response::Files { files: [] }` (never `Response::Error`).
@@ -794,7 +807,7 @@ where
     F: std::future::Future<
             Output = std::result::Result<Vec<crate::localapi::WaitingFileReport>, E>,
         >,
-    R: tokio::io::AsyncRead + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
     E: std::fmt::Debug,
 {
     let timeout = std::time::Duration::from_secs(wait_sec.min(MAX_FILE_WAIT_SECS));
@@ -810,10 +823,9 @@ where
     F: std::future::Future<
             Output = std::result::Result<Vec<crate::localapi::WaitingFileReport>, E>,
         >,
-    R: tokio::io::AsyncRead + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
     E: std::fmt::Debug,
 {
-    let mut sink = tokio::io::sink();
     tokio::select! {
         timed = tokio::time::timeout(timeout, wait_fut) => {
             match timed {
@@ -826,9 +838,16 @@ where
         }
         // Client closed the socket (e.g. Ctrl-C): drop `wait_fut` immediately so the engine
         // waiter unregisters and `handle_conn` releases its `stream_limit` permit.
-        _ = tokio::io::copy(reader, &mut sink) => {
-            FileWaitOutcome::ClientDisconnected
-        }
+        () = client_hung_up(reader) => FileWaitOutcome::ClientDisconnected,
+    }
+}
+
+/// Resolve when the client closes its end (EOF or a read error) without consuming any byte. If the
+/// client sends more data instead, stay pending and leave that data buffered for the next read.
+async fn client_hung_up<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+    match reader.fill_buf().await {
+        Ok([]) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
     }
 }
 
@@ -5272,7 +5291,8 @@ mod tests {
     #[tokio::test]
     async fn file_list_wait_returns_files_on_arrival() {
         let (_client, server) = UnixStream::pair().unwrap();
-        let (mut reader, _writer) = server.into_split();
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
         let outcome = await_file_list_response(
             &mut reader,
             async {
@@ -5304,7 +5324,8 @@ mod tests {
         // Go `feature/taildrop/localapi.go:432-435`: deadline expiry returns 200 with an empty
         // file list, NOT an error.
         let (_client, server) = UnixStream::pair().unwrap();
-        let (mut reader, _writer) = server.into_split();
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
         let outcome = await_file_list_response_with_timeout(
             &mut reader,
             std::future::pending::<
@@ -5330,7 +5351,8 @@ mod tests {
     async fn file_list_wait_returns_error_on_store_failure() {
         // Go `feature/taildrop/localapi.go:432-434`: non-timeout store error returns an error.
         let (_client, server) = UnixStream::pair().unwrap();
-        let (mut reader, _writer) = server.into_split();
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
         let outcome = await_file_list_response(
             &mut reader,
             async { Err::<Vec<crate::localapi::WaitingFileReport>, _>("taildrop disabled") },
@@ -5356,7 +5378,8 @@ mod tests {
     #[tokio::test]
     async fn file_list_wait_cancels_on_client_disconnect_and_drops_waiter() {
         let (client, server) = UnixStream::pair().unwrap();
-        let (mut reader, _writer) = server.into_split();
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
 
         struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
@@ -5368,8 +5391,11 @@ mod tests {
             }
         }
 
+        // The guard exists before the future does, so the drop signal fires even when `select!`
+        // sees the EOF first and drops `wait_fut` without ever polling it.
+        let guard = DropSignal(Some(dropped_tx));
         let wait_fut = async move {
-            let _guard = DropSignal(Some(dropped_tx));
+            let _guard = guard;
             std::future::pending::<
                 std::result::Result<Vec<crate::localapi::WaitingFileReport>, &str>,
             >()
@@ -5392,6 +5418,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_list_wait_keeps_a_request_sent_behind_it() {
+        // A client may send its next request on the same socket while a `file_list` wait is open.
+        // That line must still be there for the connection loop once the wait replies.
+        let (client, server) = UnixStream::pair().unwrap();
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
+        let (_client_read, mut client_write) = client.into_split();
+        let (files_tx, files_rx) = tokio::sync::oneshot::channel::<()>();
+        let wait_fut = async move {
+            let _ = files_rx.await;
+            Ok::<_, &str>(vec![crate::localapi::WaitingFileReport {
+                name: "a.txt".into(),
+                size: 1,
+            }])
+        };
+        let task = tokio::spawn(async move {
+            let outcome = await_file_list_response(&mut reader, wait_fut, 60).await;
+            (outcome, reader)
+        });
+        client_write
+            .write_all(b"{\"cmd\":\"status\"}\n")
+            .await
+            .unwrap();
+        // Let the wait see the pipelined bytes before the file arrives.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        files_tx.send(()).unwrap();
+        let (outcome, mut reader) = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, FileWaitOutcome::Reply(_)));
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("the pipelined request must still be buffered")
+        .unwrap();
+        assert_eq!(line, "{\"cmd\":\"status\"}\n");
+        drop(client_write);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unpolled_file_list_wait_aborts_the_backend_task() {
+        // The client can hang up before the wait future is first polled; dropping it then must
+        // still abort the backend task.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<
+            std::result::Result<Vec<tailscale::WaitingFile>, &str>,
+        >();
+        let task = tokio::spawn(std::future::pending::<()>());
+        drop(backend_taildrop_wait(rx, task.abort_handle()));
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap();
+        assert!(joined.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
