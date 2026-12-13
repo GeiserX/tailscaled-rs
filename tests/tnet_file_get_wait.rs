@@ -7,6 +7,7 @@
 //! - `--wait` loops `file_list` with `wait_sec = 3600` across empty timeout replies (`file.go:831-844`)
 //! - `--wait` re-enters wait if the post-wait `file_list` recheck finds the inbox empty again
 //!   (`file.go:714-729`)
+//! - `--wait` goes back to waiting when its drain finds the inbox already emptied by another client
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -314,5 +315,98 @@ async fn file_get_wait_reenters_wait_when_recheck_finds_inbox_empty() {
     assert!(
         stdout.contains("b.txt"),
         "expected b.txt in output: {stdout:?}"
+    );
+}
+
+/// Another client can drain the inbox between our non-empty list and our `file_get_dir`. The drain
+/// then comes back empty, and `--wait` must go back to waiting rather than exit without a file.
+#[tokio::test]
+async fn file_get_wait_keeps_waiting_when_another_client_drained_first() {
+    let sock_path = unique_temp_path("filewait-raced", ".sock");
+    let target_dir = unique_temp_path("filewait-raced-dir", "");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .args(["file", "get", "--wait", target_dir.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let written_path = target_dir.join("b.txt").to_string_lossy().into_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let script = timeout_at(deadline, async {
+        // 1. The inbox holds a.txt.
+        let (req, mut stream) = read_request(&listener).await;
+        assert_eq!(req["cmd"], "file_list");
+        assert!(req.get("wait_sec").is_none());
+        stream
+            .write_all(b"{\"kind\":\"files\",\"files\":[{\"name\":\"a.txt\",\"size\":1}]}\n")
+            .await
+            .unwrap();
+
+        // 2. Another client took a.txt first: the drain moves nothing.
+        let (req, mut stream) = read_request(&listener).await;
+        assert_eq!(req["cmd"], "file_get_dir");
+        stream
+            .write_all(b"{\"kind\":\"files_got\",\"results\":[]}\n")
+            .await
+            .unwrap();
+
+        // 3. Back to the wait: list -> empty, then wait -> b.txt arrives.
+        let (req, mut stream) = read_request(&listener).await;
+        assert_eq!(req["cmd"], "file_list");
+        assert!(req.get("wait_sec").is_none());
+        stream
+            .write_all(b"{\"kind\":\"files\",\"files\":[]}\n")
+            .await
+            .unwrap();
+        let (req, mut stream) = read_request(&listener).await;
+        assert_eq!(req["cmd"], "file_list");
+        assert_eq!(req["wait_sec"], 3600);
+        stream
+            .write_all(b"{\"kind\":\"files\",\"files\":[{\"name\":\"b.txt\",\"size\":2}]}\n")
+            .await
+            .unwrap();
+        let (req, mut stream) = read_request(&listener).await;
+        assert_eq!(req["cmd"], "file_list");
+        assert!(req.get("wait_sec").is_none());
+        stream
+            .write_all(b"{\"kind\":\"files\",\"files\":[{\"name\":\"b.txt\",\"size\":2}]}\n")
+            .await
+            .unwrap();
+
+        // 4. This drain gets b.txt.
+        let (req, mut stream) = read_request(&listener).await;
+        assert_eq!(req["cmd"], "file_get_dir");
+        let reply = serde_json::json!({
+            "kind": "files_got",
+            "results": [{"name": "b.txt", "size": 2, "written": written_path}]
+        });
+        stream
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let (out, exited) = finish_child(child, deadline).await;
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_dir_all(&target_dir);
+
+    assert!(
+        script.is_ok(),
+        "timed out waiting for expected requests: {out:?}"
+    );
+    assert!(exited, "tnet did not exit before the deadline: {out:?}");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("b.txt") && !stdout.contains("no files waiting"),
+        "expected only the b.txt drain to be reported: {stdout:?}"
     );
 }

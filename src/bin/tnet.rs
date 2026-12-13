@@ -9374,71 +9374,105 @@ where
 /// Run one `tnet file get <dir>` batch (Go `runFileGetOneBatch`, `cmd/tailscale/cli/file.go:710-760`):
 /// when `wait_or_loop` is true, check the inbox, wait for a file if empty, and recheck before
 /// draining so a file consumed by another caller sends us back to waiting.
-async fn run_file_get_one_batch_with<F, Fut, W>(
+///
+/// `cancel` (Ctrl-C) ends only the idle wait, and then the result is `None`. Once the drain request
+/// is out, the daemon moves the files whether or not anyone reads its reply, so the batch always
+/// collects that reply and reports what moved. A drain that finds the inbox already emptied by
+/// another caller goes back to waiting under `wait_or_loop`; only a plain drain reports it.
+async fn run_file_get_one_batch_with<F, Fut, W, C>(
     send: &mut F,
     out: &mut W,
     dir: &str,
     conflict: tailscaled_rs::localapi::ConflictPolicy,
     wait_or_loop: bool,
     verbose: bool,
-) -> Vec<String>
+    mut cancel: std::pin::Pin<&mut C>,
+) -> Option<Vec<String>>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+    W: std::io::Write,
+    C: std::future::Future<Output = ()>,
+{
+    loop {
+        if wait_or_loop {
+            let waited = tokio::select! {
+                biased;
+                () = &mut cancel => return None,
+                waited = wait_until_files_waiting(send, out, verbose) => waited,
+            };
+            if let Err(errs) = waited {
+                return Some(errs);
+            }
+        }
+
+        let errs = match send(Request::FileGetDir {
+            dir: dir.to_string(),
+            conflict,
+        })
+        .await
+        {
+            Ok(Response::FilesGot { results }) if wait_or_loop && results.is_empty() => continue,
+            Ok(Response::FilesGot { results }) => {
+                let progress = if verbose {
+                    format_files_got_verbose(&results)
+                } else {
+                    format_files_got(&results)
+                };
+                let _ = write!(out, "{progress}");
+                let _ = out.flush();
+                file_get_errors(&results)
+            }
+            Ok(Response::Error { message }) => vec![format!("error: {message}")],
+            Ok(other) => vec![format!("unexpected response to file_get_dir: {other:?}")],
+            Err(e) => vec![format!("{e:#}")],
+        };
+        return Some(errs);
+    }
+}
+
+/// The wait half of a `--wait` / `--loop` batch: list the inbox, and while it is empty wait for an
+/// arrival and list again (Go `runFileGetOneBatch`'s first loop, `cmd/tailscale/cli/file.go:714-729`).
+async fn wait_until_files_waiting<F, Fut, W>(
+    send: &mut F,
+    out: &mut W,
+    verbose: bool,
+) -> std::result::Result<(), Vec<String>>
 where
     F: FnMut(Request) -> Fut,
     Fut: std::future::Future<Output = Result<Response>>,
     W: std::io::Write,
 {
-    if wait_or_loop {
-        loop {
-            match send(Request::FileList { wait_sec: None }).await {
-                Ok(Response::Files { files }) if !files.is_empty() => break,
-                Ok(Response::Files { .. }) => {
-                    if verbose {
-                        let _ = writeln!(out, "waiting for file...");
-                        let _ = out.flush();
-                    }
-                    if let Err(e) = wait_for_file_with(send, FILE_WAIT_CHUNK_SECS).await {
-                        return vec![format!("{e:#}")];
-                    }
+    loop {
+        match send(Request::FileList { wait_sec: None }).await {
+            Ok(Response::Files { files }) if !files.is_empty() => return Ok(()),
+            Ok(Response::Files { .. }) => {
+                if verbose {
+                    let _ = writeln!(out, "waiting for file...");
+                    let _ = out.flush();
                 }
-                Ok(Response::Error { message }) => {
-                    return vec![format!("getting WaitingFiles: {message}")];
-                }
-                Ok(other) => {
-                    return vec![format!(
-                        "getting WaitingFiles: unexpected response: {other:?}"
-                    )];
-                }
-                Err(e) => {
-                    return vec![format!("getting WaitingFiles: {e:#}")];
+                if let Err(e) = wait_for_file_with(send, FILE_WAIT_CHUNK_SECS).await {
+                    return Err(vec![format!("{e:#}")]);
                 }
             }
+            Ok(Response::Error { message }) => {
+                return Err(vec![format!("getting WaitingFiles: {message}")]);
+            }
+            Ok(other) => {
+                return Err(vec![format!(
+                    "getting WaitingFiles: unexpected response: {other:?}"
+                )]);
+            }
+            Err(e) => {
+                return Err(vec![format!("getting WaitingFiles: {e:#}")]);
+            }
         }
-    }
-
-    match send(Request::FileGetDir {
-        dir: dir.to_string(),
-        conflict,
-    })
-    .await
-    {
-        Ok(Response::FilesGot { results }) => {
-            let progress = if verbose {
-                format_files_got_verbose(&results)
-            } else {
-                format_files_got(&results)
-            };
-            let _ = write!(out, "{progress}");
-            let _ = out.flush();
-            file_get_errors(&results)
-        }
-        Ok(Response::Error { message }) => vec![format!("error: {message}")],
-        Ok(other) => vec![format!("unexpected response to file_get_dir: {other:?}")],
-        Err(e) => vec![format!("{e:#}")],
     }
 }
 
 /// Run `tnet file get --loop <dir>` until `cancel` resolves (Go `runFileGet` loop,
 /// `cmd/tailscale/cli/file.go:776-796`), calling `sleep_fn(backoff)` after any failing batch.
+/// A cancel that lands during a drain stops the loop after that batch has been reported.
 #[allow(clippy::too_many_arguments)]
 async fn run_file_get_loop_with<F, Fut, W, S, SFut, C>(
     send: &mut F,
@@ -9459,10 +9493,11 @@ async fn run_file_get_loop_with<F, Fut, W, S, SFut, C>(
 {
     tokio::pin!(cancel);
     loop {
-        let errs = tokio::select! {
-            biased;
-            () = &mut cancel => return,
-            errs = run_file_get_one_batch_with(send, out, dir, conflict, true, verbose) => errs,
+        let Some(errs) =
+            run_file_get_one_batch_with(send, out, dir, conflict, true, verbose, cancel.as_mut())
+                .await
+        else {
+            return;
         };
         let had_errors = !errs.is_empty();
         for err in errs {
@@ -9584,17 +9619,18 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                     .await;
                     return Ok(());
                 }
-                let errs = tokio::select! {
-                    biased;
-                    () = ctrl_c => return Ok(()),
-                    errs = run_file_get_one_batch_with(
-                        &mut send,
-                        &mut stdout,
-                        &target,
-                        conflict,
-                        true,
-                        verbose,
-                    ) => errs,
+                let Some(errs) = run_file_get_one_batch_with(
+                    &mut send,
+                    &mut stdout,
+                    &target,
+                    conflict,
+                    true,
+                    verbose,
+                    std::pin::pin!(ctrl_c),
+                )
+                .await
+                else {
+                    return Ok(());
                 };
                 if !errs.is_empty() {
                     let mut errs = errs;
@@ -18103,6 +18139,61 @@ mod tests {
         assert!(
             printed.contains("getting WaitingFiles: disk full"),
             "expected batch error printed, got: {printed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_get_loop_reports_a_drain_that_ctrl_c_interrupted() {
+        // The daemon moves the files once `file_get_dir` reaches it, so a Ctrl-C that lands during
+        // the drain must not drop the reply: the batch reports what moved, then the loop stops.
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_wait = cancel.clone();
+        let mut out = Vec::<u8>::new();
+        let mut send = move |req: Request| {
+            let cancel = cancel.clone();
+            async move {
+                match req {
+                    Request::FileList { .. } => Ok(Response::Files {
+                        files: vec![tailscaled_rs::localapi::WaitingFileReport {
+                            name: "a.txt".into(),
+                            size: 1,
+                        }],
+                    }),
+                    Request::FileGetDir { .. } => {
+                        cancel.notify_one();
+                        tokio::task::yield_now().await;
+                        Ok(Response::FilesGot {
+                            results: vec![tailscaled_rs::localapi::FileGotReport {
+                                name: "a.txt".into(),
+                                size: 1,
+                                written: Some("/tmp/inbox/a.txt".into()),
+                                error: None,
+                            }],
+                        })
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                }
+            }
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_file_get_loop_with(
+                &mut send,
+                &mut out,
+                "/tmp/inbox",
+                tailscaled_rs::localapi::ConflictPolicy::Skip,
+                false,
+                FILE_LOOP_ERROR_BACKOFF,
+                |_| async {},
+                async move { cancel_wait.notified().await },
+            ),
+        )
+        .await
+        .expect("the loop must stop after the interrupted batch");
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("wrote a.txt"),
+            "the interrupted drain's result must be reported, got: {printed:?}"
         );
     }
 
