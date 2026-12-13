@@ -993,6 +993,45 @@ async fn resolve_under_profile_hold(
     (conn_auth.resolve(peer_uid, backend).await, Some(hold))
 }
 
+/// Why a profile-scoped stream request was refused before it started.
+enum StreamRefusal {
+    /// The caller lacks write permission.
+    Denied,
+    /// The stream budget is exhausted.
+    AtCap,
+}
+
+/// Authorize a profile-scoped stream request (`nc`, a waiting `file_list`) and take what it acts
+/// on from the backend, both under one profile hold (see [`resolve_under_profile_hold`]).
+///
+/// The grant may come from the active profile's `--operator`, and the device the request acts on
+/// belongs to the active profile too. Reading both under the hold keeps a profile switch from
+/// landing between them, which would hand the outgoing profile's operator the incoming profile's
+/// device. The hold ends here, before the stream runs: what `take` returns stays on the device
+/// the grant was checked against, and a later switch stops that device (a parked wait then answers
+/// an empty list and the client asks again), so a long stream never blocks a switch. Nothing is
+/// written to the client while the hold is kept.
+async fn grant_stream<T>(
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    req: &Request,
+    stream_limit: &Arc<Semaphore>,
+    take: impl AsyncFnOnce(&Arc<Mutex<Backend>>) -> T,
+) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, T), StreamRefusal> {
+    let (access, hold) = resolve_under_profile_hold(conn_auth, peer_uid, backend, req).await;
+    if auth::authorize(req, access).is_err() {
+        return Err(StreamRefusal::Denied);
+    }
+    // After the auth check, so a denied request never consumes a permit.
+    let permit = Arc::clone(stream_limit)
+        .try_acquire_owned()
+        .map_err(|_| StreamRefusal::AtCap)?;
+    let taken = take(backend).await;
+    drop(hold);
+    Ok((permit, taken))
+}
+
 #[cfg(test)]
 async fn handle_conn(
     stream: UnixStream,
@@ -1264,48 +1303,54 @@ async fn handle_conn_with_auth_and_timeout(
                     // overlay TCP stream bidirectionally (taking over `reader` + `write_half`). On a
                     // denied/failed connect it writes a normal error line and keeps the request loop
                     // alive (the connection was never hijacked).
-                    Ok(Request::Nc { host, port }) => {
-                        let access = conn_auth.resolve(peer_uid, &backend).await;
-                        if auth::authorize(
-                            &Request::Nc {
-                                host: host.clone(),
-                                port,
-                            },
-                            access,
+                    Ok(req @ Request::Nc { .. }) => {
+                        // The grant and the device are read under one profile hold, so the
+                        // connect runs on the device of the profile the grant came from.
+                        let granted = grant_stream(
+                            conn_auth,
+                            peer_uid,
+                            &backend,
+                            &req,
+                            &stream_limit,
+                            async |b| b.lock().await.device_handle(),
                         )
-                        .is_err()
-                        {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission");
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: auth::denied_message(&Request::Nc { host, port })
-                                        .into(),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        }
-                        // A long-lived splice: take a permit from the SEPARATE stream budget (after
-                        // the auth check, so a denied nc never consumes one). If exhausted, refuse —
-                        // the connection was never hijacked, so keep the request loop alive.
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
-                        else {
-                            tracing::warn!("LocalAPI: stream cap reached; refusing nc");
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: "too many concurrent watch/nc streams; try again"
-                                        .into(),
-                                },
-                            )
-                            .await?;
-                            continue;
+                        .await;
+                        let (_stream_permit, dev) = match granted {
+                            Ok(granted) => granted,
+                            Err(StreamRefusal::Denied) => {
+                                tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission");
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: auth::denied_message(&req).into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            // A long-lived splice runs on the SEPARATE stream budget. If it is
+                            // exhausted, refuse: the connection was never hijacked, so keep the
+                            // request loop alive.
+                            Err(StreamRefusal::AtCap) => {
+                                tracing::warn!("LocalAPI: stream cap reached; refusing nc");
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: "too many concurrent watch/nc streams; try again"
+                                            .into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
+                        let Request::Nc { host, port } = req else {
+                            unreachable!("matched as nc above");
                         };
                         // `stream_nc` returns Ok(true) if it hijacked the connection (spliced to EOF),
                         // Ok(false) if it only wrote an error line (connect failed) and the loop
                         // should continue serving this peer.
-                        if stream_nc(&mut reader, &mut write_half, &backend, &host, port).await? {
+                        if stream_nc(&mut reader, &mut write_half, dev, &host, port).await? {
                             break;
                         }
                     }
@@ -1405,38 +1450,52 @@ async fn handle_conn_with_auth_and_timeout(
                             wait_sec: Some(secs),
                         },
                     ) if secs > 0 => {
-                        let access = conn_auth.resolve(peer_uid, &backend).await;
-                        if auth::authorize(&req, access).is_err() {
-                            tracing::warn!(
-                                peer_uid = ?peer_uid,
-                                "denied LocalAPI file_list wait: caller lacks write permission (requires root or the same user that owns the daemon)"
-                            );
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: auth::denied_message(&req).into(),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
-                        else {
-                            tracing::warn!("LocalAPI: stream cap reached; refusing file_list wait");
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: "too many concurrent watch/nc streams; try again"
-                                        .into(),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        };
+                        // The grant and the wait are taken under one profile hold, so the wait
+                        // runs on the device of the profile the grant came from. A later switch
+                        // stops that device, which ends the wait with an empty list.
+                        let granted = grant_stream(
+                            conn_auth,
+                            peer_uid,
+                            &backend,
+                            &req,
+                            &stream_limit,
+                            async |b| b.lock().await.spawn_taildrop_wait(),
+                        )
+                        .await;
                         // The wait runs as a backend-owned task (not here), so `down`, a profile
                         // switch or daemon shutdown ends it before reclaiming the device `Arc`
                         // instead of finding it still held by this connection.
-                        let wait = backend.lock().await.spawn_taildrop_wait();
+                        let (_stream_permit, wait) = match granted {
+                            Ok(granted) => granted,
+                            Err(StreamRefusal::Denied) => {
+                                tracing::warn!(
+                                    peer_uid = ?peer_uid,
+                                    "denied LocalAPI file_list wait: caller lacks write permission (requires root or the same user that owns the daemon)"
+                                );
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: auth::denied_message(&req).into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            Err(StreamRefusal::AtCap) => {
+                                tracing::warn!(
+                                    "LocalAPI: stream cap reached; refusing file_list wait"
+                                );
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: "too many concurrent watch/nc streams; try again"
+                                            .into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
                         let Some((rx, abort)) = wait else {
                             write_response(
                                 &mut write_half,
@@ -2826,20 +2885,19 @@ fn project_notify(
 /// wrote an error line because the connect could not be established (the caller keeps the request
 /// loop alive).
 ///
-/// The connect runs off the backend lock (clone the device handle, drop the lock — like the other
-/// diagnostics), so a long-lived `nc` never holds the lock. After the one-line `Ok` ack, the daemon
+/// `dev` is the device handle the caller took together with the grant (see [`grant_stream`]);
+/// `None` means no node is up. The connect runs off the backend lock, so a long-lived `nc` never
+/// holds the lock. After the one-line `Ok` ack, the daemon
 /// copies in both directions concurrently: `reader` (which carries any bytes the client already sent
 /// after the request line) → the overlay stream, and the overlay stream → `write_half`. When either
 /// direction hits EOF the splice ends and the connection closes.
 async fn stream_nc(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
-    backend: &Arc<Mutex<Backend>>,
+    dev: Option<Arc<tailscale::Device>>,
     host: &str,
     port: u16,
 ) -> Result<bool> {
-    // Off-lock device handle, like the other diagnostics.
-    let dev = { backend.lock().await.device_handle() };
     let Some(dev) = dev else {
         write_response(
             write_half,
@@ -6295,6 +6353,148 @@ mod tests {
             "a root write must not hold the profile gate"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `nc` and a waiting `file_list` read the grant and take the device under one profile hold:
+    /// a profile switch cannot land after the grant is read and before the device is taken, and
+    /// the hold ends once the device is taken, so a running stream does not block a switch.
+    #[tokio::test]
+    async fn a_stream_grant_holds_off_a_profile_switch_until_it_has_taken_the_device() {
+        use std::time::Duration;
+
+        let (backend, dir) = down_backend("stream-grant-hold").await;
+        let operator = ConnAuth::Fixed(Access::ReadWrite);
+        let stream_limit = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let granting = {
+            let backend = Arc::clone(&backend);
+            let stream_limit = Arc::clone(&stream_limit);
+            tokio::spawn(async move {
+                let req = Request::Nc {
+                    host: "peer".into(),
+                    port: 22,
+                };
+                grant_stream(
+                    operator,
+                    Some(1000),
+                    &backend,
+                    &req,
+                    &stream_limit,
+                    async |_| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                    },
+                )
+                .await
+                .is_ok()
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the grant reaches the device step")
+            .expect("entered");
+
+        // The grant is read, the device not yet taken: a switch must wait.
+        let spawn_switch = || {
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move {
+                let req = Request::SwitchProfile {
+                    target: "work".into(),
+                };
+                let (_, hold) =
+                    resolve_under_profile_hold(operator, Some(1000), &backend, &req).await;
+                drop(hold);
+            })
+        };
+        let switching = spawn_switch();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !switching.is_finished(),
+            "a profile switch must wait until the stream has taken its device"
+        );
+        release_tx.send(()).expect("release the device step");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), granting)
+                .await
+                .expect("the grant finishes")
+                .expect("join"),
+            "an operator is granted the stream"
+        );
+        tokio::time::timeout(Duration::from_secs(5), switching)
+            .await
+            .expect("the switch proceeds once the device is taken")
+            .expect("join");
+
+        // The stream itself (its permit still held) does not block a later switch.
+        let req = Request::FileList { wait_sec: Some(5) };
+        let held = grant_stream(
+            operator,
+            Some(1000),
+            &backend,
+            &req,
+            &stream_limit,
+            async |_| (),
+        )
+        .await;
+        assert!(held.is_ok(), "an operator is granted the wait");
+        tokio::time::timeout(Duration::from_secs(5), spawn_switch())
+            .await
+            .expect("a running stream must not block a profile switch")
+            .expect("join");
+        drop(held);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `nc` and waiting `file_list` arms read their grant under the profile hold: while a
+    /// profile switch holds it, neither answers; once the switch is done, both are authorized
+    /// against the profile now active (and here find no node up).
+    #[tokio::test]
+    async fn nc_and_file_list_wait_are_authorized_after_an_in_flight_profile_switch() {
+        use std::time::Duration;
+
+        let (backend, dir) = down_backend("stream-arms-hold").await;
+        for req in [
+            r#"{"cmd":"nc","host":"peer","port":22}"#,
+            r#"{"cmd":"file_list","wait_sec":1}"#,
+        ] {
+            let gate = backend.lock().await.profile_gate();
+            let switch_hold = gate.write_owned().await;
+            let (client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_conn(
+                server,
+                Access::ReadWrite,
+                Some(1000),
+                Arc::clone(&backend),
+                Arc::new(Semaphore::new(4)),
+                Arc::new(Notify::new()),
+            ));
+            let mut peer = BufReader::new(client);
+            peer.get_mut()
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), peer.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "{req} must not be answered while a profile switch is in flight, got {line:?}"
+            );
+            drop(switch_hold);
+            tokio::time::timeout(Duration::from_secs(5), peer.read_line(&mut line))
+                .await
+                .expect("answered once the switch is done")
+                .unwrap();
+            assert_eq!(
+                line, "{\"kind\":\"error\",\"message\":\"node is not up\"}\n",
+                "{req}"
+            );
+            drop(peer);
+            task.await.unwrap().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
