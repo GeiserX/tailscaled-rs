@@ -16632,8 +16632,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_panicked_earlier_save_does_not_poison_another_profiles_logout_or_force_reauth() {
         // Case 1: `work`'s writer outlives a switch and then panics while `default`'s writer is
-        // chained behind it. `default`'s writer must still save its own key and report its own
-        // outcome, so `default`'s logout and removing `work` both succeed without a restart.
+        // chained behind it. Removing `work` must not wait for `default`'s live writer, and
+        // `default`'s writer must still save its own key and report its own outcome, so its
+        // logout succeeds without a restart.
         let dir = writer_dir("panic-chain-other-profile-logout").await;
         let mut be = backend_for(&dir);
         be.prefs.save(&be.prefs_path).await.unwrap();
@@ -16675,9 +16676,13 @@ mod tests {
         let (tx2, rx2) = tokio::sync::watch::channel(kd);
         be.start_key_writer(rx2, recording_save(calls.clone(), None, false));
         tx2.send(k3.clone()).unwrap();
-        drop(tx2);
 
         release.notify_one();
+        // `default`'s writer is still live: removing `work` must not wait for it, because the
+        // panicked writer, the only one that could write `work`'s key, has ended.
+        assert_ok(drive(Box::pin(be.delete_profile("work"))).await);
+        assert!(!tokio::fs::try_exists(&work_key_path).await.unwrap());
+        drop(tx2);
         assert_ok(
             drive(Box::pin(
                 be.logout(alwayson::Actor::Operator { reason: None }),
@@ -16686,8 +16691,6 @@ mod tests {
         );
         assert_eq!(*calls.lock().unwrap(), [json_of(&k3)]);
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
-        assert_ok(drive(Box::pin(be.delete_profile("work"))).await);
-        assert!(!tokio::fs::try_exists(&work_key_path).await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
 
         // Case 2: `work`'s writer panics and is joined during `switch_profile("default")`.
