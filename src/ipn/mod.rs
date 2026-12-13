@@ -3526,8 +3526,9 @@ impl Backend {
         }
         self.stop_device().await;
         self.bump_generation();
-        // A profile reset drops the netmap (Go `resetForProfileChangeLocked`).
+        // A profile reset drops the netmap and the serve config (Go `resetForProfileChangeLocked`).
         self.netmap_name = None;
+        self.end_profile_foreground_serves(&self.current_profile.clone());
         if named {
             if let Some(m) = meta.profiles.get_mut(&self.current_profile) {
                 m.name.clear();
@@ -3631,8 +3632,9 @@ impl Backend {
         // rebuilt from the new profile on the next `up`.)
         self.stop_device().await;
         self.bump_generation();
-        // A profile switch drops the netmap (Go `resetForProfileChangeLocked`).
+        // A profile switch drops the netmap and the serve config (Go `resetForProfileChangeLocked`).
         self.netmap_name = None;
+        self.end_profile_foreground_serves(&self.current_profile.clone());
 
         // Compute the target's state into LOCALS first, and do every fallible disk write BEFORE
         // committing anything to `self`. This is the D1 fix: the in-memory active-profile identity
@@ -3744,6 +3746,8 @@ impl Backend {
         }
         // Remove the profile's files (tolerate already-absent — idempotent).
         self.remove_profile_files(target).await?;
+        // A deleted profile keeps no foreground serve (a switch away already ended them).
+        self.end_profile_foreground_serves(target);
         // Drop it from profiles.json. Re-read rather than reusing the map loaded for resolution: the
         // file removals above are `await` points, so the map may be stale by now.
         let mut meta = profile::load_profiles_file(&self.state_dir).await;
@@ -5321,8 +5325,10 @@ impl Backend {
         // 2. Tear down the datapath.
         self.stop_device().await;
         self.bump_generation();
-        // Go's `Logout` ends in `resetForProfileChangeLocked`, which drops the netmap.
+        // Go's `Logout` ends in `resetForProfileChangeLocked`, which drops the netmap and the serve
+        // config.
         self.netmap_name = None;
+        self.end_profile_foreground_serves(&self.current_profile.clone());
         // The registration is ending, so the last suggestion (a node on this tailnet) goes with it.
         self.forget_suggested_exit_node();
 
@@ -6363,6 +6369,32 @@ impl Backend {
             .filter(|(_, (profile, _))| *profile == self.current_profile)
             .map(|(id, (_, cfg))| (id.clone(), cfg.clone()))
             .collect()
+    }
+
+    /// End every foreground serve set on `profile`, and the watch of each session that held one, so
+    /// its foreground CLI exits instead of claiming a serve that is gone. Called on every profile
+    /// change and on logout: Go clears the whole serve config there (`ipn/ipnlocal/local.go:8883`,
+    /// `resetForProfileChangeLocked`), so a foreground serve never carries over to another login or
+    /// comes back on a later `up`. The device is already down on those paths, so nothing is re-armed.
+    ///
+    /// Ending the watch session (so the foreground CLI exits) is deliberately stricter than Go for
+    /// security: Go's `reloadServeConfigLocked` (`ipn/ipnlocal/serve.go:1843-1846`) keeps stored
+    /// `Foreground` entries whose watcher is still alive, which lets a still-running foreground CLI
+    /// re-arm on a switch back. Ending the watch here guarantees the old foreground serve can never
+    /// silently come back.
+    fn end_profile_foreground_serves(&mut self, profile: &str) {
+        let ended: Vec<String> = self
+            .serve_foreground
+            .iter()
+            .filter(|(_, (p, _))| p == profile)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ended {
+            self.serve_foreground.remove(id);
+            if let Some(end) = self.watch_sessions.remove(id) {
+                end.notify_one();
+            }
+        }
     }
 
     /// Register a live watch session `id` (Go adds the watcher to `b.notifyWatchers` under its
