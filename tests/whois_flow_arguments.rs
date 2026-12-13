@@ -16,8 +16,7 @@
 //! this build. Go consults it (and the port) only in its `ProxyMapper` fallback, reached when the
 //! address matches no node in the netmap; for a tailnet address — the only kind this fork resolves —
 //! Go answers by IP and ignores both too. The pinned engine keeps no proxied-flow table (engine ask
-//! #35). That is the *request* half of the gap; `WhoisReport.user` always being empty is the
-//! response half and is tracked separately.
+//! #35).
 //!
 //! Upstream: `cmd/tailscale/cli/whois.go` (and `ipn/ipnlocal.LocalBackend.WhoIs`) @
 //! `53a0d659afa51835dd7a9283873cca44261454f8`.
