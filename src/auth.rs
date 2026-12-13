@@ -1312,9 +1312,11 @@ mod tests {
         let p = AuthPolicy::with_owner_euid(0);
         assert_eq!(operator_uid_from_name("424242"), None);
         assert_eq!(operator_uid_from_name(""), None);
-        assert_eq!(
-            p.access_for_uid_live(424_242, Some("424242")),
-            Access::ReadOnly
+        // Only "cannot write" is asserted: `TS_PERMIT_CERT_UID=424242` in the environment may
+        // rightly grant `ReadAndCert`, which is not what this test is about.
+        assert!(
+            !p.access_for_uid_live(424_242, Some("424242")).can_write(),
+            "a numeric --operator must not grant write access to that uid"
         );
         #[cfg(unix)]
         assert_eq!(operator_uid_from_name("root"), Some(0));
