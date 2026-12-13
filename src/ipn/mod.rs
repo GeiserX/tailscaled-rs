@@ -4064,9 +4064,8 @@ impl Backend {
             next_prefs.tun_name = self.prefs.tun_name.clone();
             next_prefs.tun_mtu = self.prefs.tun_mtu;
         }
-        let has_kept_tun = next_prefs.tun_enabled
-            || next_prefs.tun_name.is_some()
-            || next_prefs.tun_mtu.is_some();
+        let has_kept_tun =
+            next_prefs.tun_enabled || next_prefs.tun_name.is_some() || next_prefs.tun_mtu.is_some();
         if has_kept_tun {
             // Persist the kept host TUN settings atomically so an operator's in-place reset cannot
             // wipe them on disk if the daemon restarts before a later `up` writes prefs.
@@ -6051,6 +6050,11 @@ impl Backend {
     /// The gate that orders operator-authorized writes against profile switches (see the field).
     pub fn profile_gate(&self) -> std::sync::Arc<tokio::sync::RwLock<()>> {
         std::sync::Arc::clone(&self.profile_gate)
+    }
+
+    /// The id of the currently active profile (`"default"` or a 4-hex-char id).
+    pub fn current_profile_id(&self) -> &str {
+        &self.current_profile
     }
 
     /// Start a Taildrop long-poll on the live device (Go `AwaitWaitingFiles`,

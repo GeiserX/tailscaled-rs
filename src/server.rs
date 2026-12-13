@@ -1002,22 +1002,89 @@ async fn resolve_under_profile_hold(
     backend: &Arc<Mutex<Backend>>,
     req: &Request,
 ) -> (Access, Option<ProfileHold>) {
+    resolve_under_profile_hold_with(
+        conn_auth,
+        peer_uid,
+        backend,
+        req,
+        |policy, uid, op| async move {
+            tokio::task::spawn_blocking(move || policy.access_for_uid_live(uid, op.as_deref()))
+                .await
+                .unwrap_or(Access::ReadOnly)
+        },
+    )
+    .await
+}
+
+async fn resolve_under_profile_hold_with<F, Fut>(
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    req: &Request,
+    mut lookup: F,
+) -> (Access, Option<ProfileHold>)
+where
+    F: FnMut(AuthPolicy, u32, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Access>,
+{
     let switches = changes_active_profile(req);
-    if !switches && conn_auth.grant_is_profile_independent(peer_uid) {
-        return (conn_auth.resolve(peer_uid, backend).await, None);
-    }
-    // Taken with the backend lock released (the temporary guard ends with this statement).
-    let gate = backend.lock().await.profile_gate();
-    let hold = if switches {
-        ProfileHold::Exclusive {
+    if conn_auth.grant_is_profile_independent(peer_uid) {
+        let access = conn_auth.resolve(peer_uid, backend).await;
+        if !switches {
+            return (access, None);
+        }
+        // Taken with the backend lock released (the temporary guard ends with this statement).
+        let gate = backend.lock().await.profile_gate();
+        let hold = ProfileHold::Exclusive {
             _guard: gate.write_owned().await,
+        };
+        return (access, Some(hold));
+    }
+    loop {
+        let (gate, profile_before, operator_before) = {
+            let be = backend.lock().await;
+            (
+                be.profile_gate(),
+                be.current_profile_id().to_string(),
+                be.operator_user().map(str::to_string),
+            )
+        };
+        // Resolve the grant BEFORE acquiring `profile_gate`, so a stalled account lookup
+        // (`getpwnam_r` / `getgrouplist`) never holds the gate and cannot block root's
+        // profile switches.
+        let access = match conn_auth {
+            #[cfg(test)]
+            ConnAuth::Fixed(a) => a,
+            ConnAuth::Policy(policy) => match peer_uid {
+                None => Access::ReadOnly,
+                Some(uid) if policy.is_root_or_owner(uid) => Access::ReadWrite,
+                Some(uid) => lookup(policy, uid, operator_before.clone()).await,
+            },
+        };
+        if auth::authorize(req, access).is_err() {
+            return (access, None);
         }
-    } else {
-        ProfileHold::Shared {
-            _guard: gate.read_owned().await,
+        let hold = if switches {
+            ProfileHold::Exclusive {
+                _guard: gate.write_owned().await,
+            }
+        } else {
+            ProfileHold::Shared {
+                _guard: gate.read_owned().await,
+            }
+        };
+        // Verify the active profile and operator did not change while the lookup ran without
+        // the gate. If they did, release the gate and re-resolve against the new state.
+        let unchanged = {
+            let be = backend.lock().await;
+            be.current_profile_id() == profile_before
+                && be.operator_user() == operator_before.as_deref()
+        };
+        if unchanged {
+            return (access, Some(hold));
         }
-    };
-    (conn_auth.resolve(peer_uid, backend).await, Some(hold))
+        drop(hold);
+    }
 }
 
 /// Why a profile-scoped stream request was refused before it started.
@@ -3901,7 +3968,15 @@ async fn dispatch(
                         .await
                         .operator_user()
                         .map(std::borrow::ToOwned::to_owned);
-                    current_op.as_deref().and_then(auth::operator_uid_from_name) == Some(uid)
+                    if let Some(op) = current_op {
+                        tokio::task::spawn_blocking(move || auth::operator_uid_from_name(&op))
+                            .await
+                            .ok()
+                            .flatten()
+                            == Some(uid)
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -6458,6 +6533,126 @@ mod tests {
         assert!(
             hold.is_none(),
             "a root write must not hold the profile gate"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stalled account lookup for a non-owner `SwitchProfile` must not hold the exclusive
+    /// profile gate: root's own profile switch must proceed immediately, and when the stalled
+    /// lookup later returns it must re-resolve against the new active profile rather than reusing
+    /// a stale grant.
+    #[tokio::test]
+    async fn stalled_non_owner_switch_lookup_does_not_block_root_profile_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let (backend, dir) = down_backend("stalled-lookup-profile-gate").await;
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                operator: Some(Some("alice".into())),
+                ..Default::default()
+            })
+            .await
+            .expect("set operator");
+        }
+        let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let non_owner = {
+            let backend = Arc::clone(&backend);
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            let calls = Arc::clone(&calls);
+            tokio::spawn(async move {
+                let req = Request::SwitchProfile {
+                    target: "work".into(),
+                };
+                resolve_under_profile_hold_with(
+                    policy,
+                    Some(1000),
+                    &backend,
+                    &req,
+                    move |_policy, _uid, op| {
+                        let entered_tx = Arc::clone(&entered_tx);
+                        let release_rx = Arc::clone(&release_rx);
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                if let Some(tx) = entered_tx.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = release_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                            }
+                            if op.as_deref() == Some("alice") {
+                                Access::ReadWrite
+                            } else {
+                                Access::ReadOnly
+                            }
+                        }
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("non-owner lookup must start")
+            .expect("entered");
+
+        // While the non-owner's SwitchProfile lookup is stalled, root's SwitchProfile must acquire
+        // the exclusive profile gate without waiting.
+        let root_switch = Request::SwitchProfile {
+            target: "root-target".into(),
+        };
+        let (root_access, root_hold) = tokio::time::timeout(
+            Duration::from_millis(500),
+            resolve_under_profile_hold(policy, Some(0), &backend, &root_switch),
+        )
+        .await
+        .expect("a stalled non-owner lookup must not block root's profile switch");
+        assert!(root_access.can_write());
+        assert!(root_hold.is_some());
+        // Root changes the active profile's operator while holding the exclusive gate.
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                operator: Some(None),
+                ..Default::default()
+            })
+            .await
+            .expect("clear operator");
+        }
+        drop(root_hold);
+
+        // Release the stalled lookup: it returned ReadWrite for the old operator, so it must notice
+        // the change, re-resolve against the new state, and be denied without holding the gate.
+        let _ = release_tx.send(());
+        let (non_owner_access, non_owner_hold) =
+            tokio::time::timeout(Duration::from_secs(5), non_owner)
+                .await
+                .expect("non-owner must finish after lookup unblocks")
+                .expect("join");
+        assert!(
+            !non_owner_access.can_write(),
+            "stale grant from before root's change must not survive re-verification"
+        );
+        assert!(
+            non_owner_hold.is_none(),
+            "denied non-owner must not return a profile hold"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "lookup must re-run after operator/profile changed"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
