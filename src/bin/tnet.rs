@@ -8195,12 +8195,7 @@ async fn run_dns_query(
             return Err(e).with_context(|| format!("querying dns at {}", socket.display()));
         }
     };
-    // Go `runDNSQuery`: a NOERROR response whose answers do not parse is an error, not output
-    // (`dns-query.go:96-99`).
-    if let Some(Err(e)) = dns_query_answers(&report) {
-        anyhow::bail!("failed to parse DNS answers: {}", sanitize_for_terminal(&e));
-    }
-    print!("{}", format_dns_query(&report, json));
+    print!("{}", render_dns_query(&report, json)?);
     Ok(())
 }
 
@@ -10638,17 +10633,29 @@ fn format_dns_status(
     out
 }
 
-/// Render `tnet dns query` from a [`DnsQueryReport`](tailscaled_rs::localapi::DnsQueryReport). Human
-/// form shows the queried name/type, the RCODE (mnemonic + number), the upstream resolver(s)
-/// consulted (or "answered locally" when none egressed), the decoded fixed DNS header, and the
-/// decoded RFC 1035 answer records in Go's table layout (`cmd/tailscale/cli/dns-query.go:124-194`);
-/// `json` emits a serde object including `"Answers"` when decoded. Pure → unit-testable.
-fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> String {
-    // Decode the fixed 12-byte DNS header and RFC 1035 answer records from the raw response hex.
+/// Decode the answer section once (for NOERROR responses only, matching Go
+/// `cmd/tailscale/cli/dns-query.go:95-110`) and render `tnet dns query` in human or JSON form.
+/// A NOERROR response whose answers do not parse returns an error for both output modes.
+fn render_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> Result<String> {
+    let answers = dns_query_answers(r).transpose().map_err(|e| {
+        anyhow::anyhow!("failed to parse DNS answers: {}", sanitize_for_terminal(&e))
+    })?;
+    Ok(format_dns_query(r, answers.as_deref(), json))
+}
+
+/// Format `tnet dns query` from a [`DnsQueryReport`](tailscaled_rs::localapi::DnsQueryReport) and
+/// its pre-decoded answer records (`None` when the RCODE is not NOERROR). Human form shows the
+/// queried name/type, the RCODE (mnemonic + number), the upstream resolver(s) consulted (or
+/// "answered locally" when none egressed), the decoded fixed DNS header, and the answer records in
+/// Go's table layout (`cmd/tailscale/cli/dns-query.go:124-194`); `json` emits a serde object
+/// including `"Answers"` when present. Pure → unit-testable.
+fn format_dns_query(
+    r: &tailscaled_rs::localapi::DnsQueryReport,
+    answers: Option<&[DnsAnswerRecord]>,
+    json: bool,
+) -> String {
+    // Decode the fixed 12-byte DNS header from the raw response hex.
     let header = decode_dns_header(&r.response_hex);
-    // Go parses the answers only for a NOERROR response (`dns-query.go:95-110`); any other RCODE
-    // leaves `Answers` nil, which prints "No answers were returned.".
-    let answers = dns_query_answers(r);
 
     if json {
         use serde_json::{Map, json};
@@ -10668,7 +10675,7 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
                 }),
             );
         }
-        if let Some(Ok(ans)) = &answers {
+        if let Some(ans) = answers {
             let items: Vec<serde_json::Value> = ans
                 .iter()
                 .map(|a| {
@@ -10722,20 +10729,14 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
         }
         None => out.push_str("header:   (response too short to decode a DNS header)\n"),
     }
-    match &answers {
+    match answers {
         None => {
             out.push_str("No answers were returned.\n");
         }
-        Some(Err(e)) => {
-            out.push_str(&format!(
-                "failed to parse DNS answers: {}\n",
-                sanitize_for_terminal(e)
-            ));
-        }
-        Some(Ok(ans)) if ans.is_empty() => {
+        Some([]) => {
             out.push_str("  (no answers found)\n");
         }
-        Some(Ok(ans)) => out.push_str(&format_dns_answer_table(ans)),
+        Some(ans) => out.push_str(&format_dns_answer_table(ans)),
     }
     out
 }
@@ -20889,7 +20890,7 @@ mod tests {
             resolvers_consulted: vec!["8.8.8.8:53".into()],
             response_hex: a_packet_hex.into(),
         };
-        let h = format_dns_query(&r, false);
+        let h = render_dns_query(&r, false).unwrap();
         assert!(h.contains("query:    example.com A"), "{h}");
         assert!(h.contains("rcode:    NoError (0)"), "{h}");
         assert!(h.contains("- 8.8.8.8:53"), "{h}");
@@ -20914,7 +20915,9 @@ mod tests {
             ..r.clone()
         };
         assert!(
-            format_dns_query(&nx, false).contains("No answers were returned."),
+            render_dns_query(&nx, false)
+                .unwrap()
+                .contains("No answers were returned."),
             "NXDOMAIN must not render answers"
         );
 
@@ -20927,12 +20930,15 @@ mod tests {
             response_hex: a_packet_hex.into(),
         };
         assert!(
-            format_dns_query(&local, false).contains("answered locally"),
+            render_dns_query(&local, false)
+                .unwrap()
+                .contains("answered locally"),
             "local query must say so"
         );
 
         // JSON shape: mnemonic + numeric for both qtype and rcode, decoded header, and Answers.
-        let v: serde_json::Value = serde_json::from_str(&format_dns_query(&r, true)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&render_dns_query(&r, true).unwrap()).unwrap();
         assert_eq!(v["Name"], serde_json::json!("example.com"));
         assert_eq!(v["QType"], serde_json::json!("A"));
         assert_eq!(v["RCode"], serde_json::json!("NoError"));
@@ -20944,6 +20950,38 @@ mod tests {
         assert_eq!(v["Answers"][0]["Class"], serde_json::json!("ClassINET"));
         assert_eq!(v["Answers"][0]["Type"], serde_json::json!("TypeA"));
         assert_eq!(v["Answers"][0]["Body"], serde_json::json!("93.184.216.34"));
+
+        // A malformed NOERROR response fails in both human and JSON modes through the single
+        // decode path (Go `cmd/tailscale/cli/dns-query.go:96-99`).
+        let bad = DnsQueryReport {
+            response_hex: "123481800000000100000000".into(), // ANCOUNT=1, truncated answer
+            ..r.clone()
+        };
+        for json in [false, true] {
+            let err = render_dns_query(&bad, json).unwrap_err().to_string();
+            assert!(
+                err.starts_with("failed to parse DNS answers: "),
+                "json={json}: {err}"
+            );
+        }
+
+        // `format_dns_query` uses the caller's decoded answers without re-decoding `response_hex`.
+        let predecoded = [DnsAnswerRecord {
+            name: "pre.example.".into(),
+            ttl: 42,
+            class: "ClassINET".into(),
+            rtype: "TypeA".into(),
+            body: "198.51.100.1".into(),
+        }];
+        let rendered = format_dns_query(&bad, Some(&predecoded), false);
+        assert!(rendered.contains("pre.example."), "{rendered}");
+        assert!(rendered.contains("198.51.100.1"), "{rendered}");
+        let rendered_json: serde_json::Value =
+            serde_json::from_str(&format_dns_query(&bad, Some(&predecoded), true)).unwrap();
+        assert_eq!(
+            rendered_json["Answers"][0]["Body"],
+            serde_json::json!("198.51.100.1")
+        );
     }
 
     #[test]
