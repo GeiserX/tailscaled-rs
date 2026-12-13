@@ -5168,7 +5168,9 @@ impl Backend {
     /// [`config::build_config`] for the full control-server-precedence / leak-safety / preflight
     /// rationale.
     async fn build_config(&self) -> Result<tailscale::Config> {
-        config::build_config(&self.prefs, &self.key_path, self.listen_port).await
+        // The serve config feeds the PeerAPI port choice, which keeps clear of served ports.
+        let serve = self.serve_config().await;
+        config::build_config(&self.prefs, &self.key_path, self.listen_port, &serve).await
     }
 
     /// The current profile's display NAME — what `tnet switch --list` shows, and Go's
