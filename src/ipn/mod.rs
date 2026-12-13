@@ -4411,13 +4411,16 @@ impl Backend {
                 if named_exit_node {
                     // `ExitNodeSelector` `FromStr` is infallible (bare IP → `Ip`, else `Name`; the
                     // `Err` is `Infallible`), the same total parse `build_config` relies on — so
-                    // `.unwrap()` cannot panic. `None` (cleared) clears the exit node.
+                    // `.unwrap()` cannot panic. `None` (cleared) clears the exit node;
+                    // `tun_exit::engine_exit_node` also ensures no TUN-mode exit node ever reaches
+                    // the live engine (even if policy re-applied one).
+                    let engine_exit = tun_exit::engine_exit_node(&self.prefs);
                     let sel: Option<tailscale::ExitNodeSelector> =
-                        self.prefs.exit_node.as_ref().map(|s| s.parse().unwrap());
+                        engine_exit.map(|s| s.parse().unwrap());
                     dev.set_exit_node(sel)
                         .await
                         .map_err(|e| anyhow!("set exit node failed: {e:?}"))?;
-                    ops.push(LiveSetOp::ExitNode(self.prefs.exit_node.clone()));
+                    ops.push(LiveSetOp::ExitNode(engine_exit.map(str::to_string)));
                 }
                 if named_hostname {
                     let hostname = self.prefs.hostname.clone().unwrap_or_default();
@@ -12198,9 +12201,15 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
         be.prefs.tun_enabled = true;
-        // By IP, by name, and by stable node id: every selector form is refused, and before the
-        // netmap is asked (this node has none, which would refuse with a different message).
-        for sel in ["100.64.0.9", "exit-a.tail0123.ts.net", "nAbCdEf1CNTRL"] {
+        // By IP, by name, by stable node id, and `auto:any`: every selector form is refused, and
+        // before the netmap is asked (this node has none, which would refuse with a different
+        // message).
+        for sel in [
+            "100.64.0.9",
+            "exit-a.tail0123.ts.net",
+            "nAbCdEf1CNTRL",
+            "auto:any",
+        ] {
             let err = match be
                 .begin_up(
                     UpOptions {
@@ -12257,16 +12266,24 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
         be.prefs.tun_enabled = true;
-        // `Request::Set` is the LocalAPI prefs edit; it lands here.
-        let err = be
-            .begin_set(SetOptions {
-                exit_node: Some(Some("100.64.0.9".into())),
-                accept_routes: Some(true),
-                ..SetOptions::default()
-            })
-            .await
-            .expect_err("set --exit-node must fail in TUN mode");
-        assert_eq!(format!("{err:#}"), tun_exit::REFUSAL);
+        // `Request::Set` is the LocalAPI prefs edit; it lands here. Every selector form is refused
+        // in TUN mode without mutating prefs or persisting.
+        for sel in [
+            "100.64.0.9",
+            "exit-a.tail0123.ts.net",
+            "nAbCdEf1CNTRL",
+            "auto:any",
+        ] {
+            let err = be
+                .begin_set(SetOptions {
+                    exit_node: Some(Some(sel.into())),
+                    accept_routes: Some(true),
+                    ..SetOptions::default()
+                })
+                .await
+                .expect_err("set --exit-node must fail in TUN mode");
+            assert_eq!(format!("{err:#}"), tun_exit::REFUSAL, "{sel}");
+        }
         assert!(be.prefs.exit_node.is_none() && !be.prefs.accept_routes);
         assert!(!tokio::fs::try_exists(dir.join("prefs.json")).await.unwrap());
 
@@ -12349,7 +12366,7 @@ mod tests {
         .save(&dir.join("prefs.json"))
         .await
         .unwrap();
-        let be = Backend::load(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
         assert_eq!(tun_exit::engine_exit_node(&be.prefs), None);
         assert!(
@@ -12357,6 +12374,78 @@ mod tests {
                 .iter()
                 .any(|w| w == tun_exit::HEALTH_WARNING),
             "status must warn that the saved exit node is not in use"
+        );
+        // Clearing the exit node clears the health warning.
+        be.begin_set(SetOptions {
+            exit_node: Some(None),
+            ..SetOptions::default()
+        })
+        .await
+        .expect("clearing the exit node in TUN mode is allowed");
+        assert!(
+            !be.health_warnings(None)
+                .iter()
+                .any(|w| w == tun_exit::HEALTH_WARNING),
+            "clearing the exit node must clear the health warning"
+        );
+        // Re-arming the saved combination and disabling TUN also clears the warning and restores
+        // the exit node to the engine.
+        be.prefs.exit_node = Some("100.64.0.9".into());
+        assert!(
+            be.health_warnings(None)
+                .iter()
+                .any(|w| w == tun_exit::HEALTH_WARNING)
+        );
+        be.apply_tun_flag(&crate::tunflag::TunTransport::Netstack)
+            .await
+            .unwrap();
+        assert!(
+            !be.health_warnings(None)
+                .iter()
+                .any(|w| w == tun_exit::HEALTH_WARNING),
+            "disabling TUN must clear the health warning"
+        );
+        assert_eq!(tun_exit::engine_exit_node(&be.prefs), Some("100.64.0.9"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reload_config_and_profile_switch_keep_tun_exit_node_from_engine() {
+        let dir = tun_exit_dir("reload-switch");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let cfg_path = dir.join("config.hujson");
+        tokio::fs::write(&cfg_path, r#"{"version":"alpha0","exitNode":"100.64.0.9"}"#)
+            .await
+            .unwrap();
+
+        let mut be = backend_for(&dir);
+        be.prefs.tun_enabled = true;
+        be.set_config_source(crate::conffile::ConfigSource::File(cfg_path));
+        be.reload_config().await.unwrap();
+        assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+        assert_eq!(tun_exit::engine_exit_node(&be.prefs), None);
+        assert!(
+            be.health_warnings(None)
+                .iter()
+                .any(|w| w == tun_exit::HEALTH_WARNING),
+            "reload-config adding an exit node on a TUN node must warn and keep it from the engine"
+        );
+
+        // Switching to a saved profile that combines TUN and an exit node also suppresses it.
+        be.create_profile("tun-exit").await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.exit_node = Some("100.64.0.10".into());
+        be.persist_prefs().await.unwrap();
+        be.switch_profile("default").await.unwrap();
+        be.switch_profile("tun-exit").await.unwrap();
+        assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.10"));
+        assert_eq!(tun_exit::engine_exit_node(&be.prefs), None);
+        assert!(
+            be.health_warnings(None)
+                .iter()
+                .any(|w| w == tun_exit::HEALTH_WARNING),
+            "switching to a profile with TUN + exit node must warn and keep it from the engine"
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
