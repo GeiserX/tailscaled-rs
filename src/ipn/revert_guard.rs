@@ -452,6 +452,7 @@ mod tests {
             ephemeral: _,
             // --- SERVER-SIDE RESET GUARDS: set by the server from peer identity, not a CLI pref ---
             preserve_tun_on_reset: _,
+            preserve_operator_on_reset: _,
         } = crate::ipn::UpOptions::default();
 
         // Verify the two non-obvious classifications actually hold (so the table can't lie):
