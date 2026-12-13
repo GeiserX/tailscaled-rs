@@ -494,6 +494,30 @@ fn stat_is_socket(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
 }
 
+/// The socket dir can be changed by users other than root and the daemon, and the chmod cannot be
+/// bound to the socket inode, so a pathname chmod could hit a file swapped in after the check.
+///
+/// A `0666` socket is only a reach setting: peer credentials still authenticate every caller, so the
+/// daemon keeps the bind-time mode, logs why, and keeps running. macOS `/var/run` (`root:daemon`,
+/// `0775`) is such a dir, and Go puts its socket there (`paths/paths.go:59-60`); refusing to start
+/// would be a regression. A `0600` socket has no peer credentials behind it, so it is refused.
+#[cfg(unix)]
+fn skip_chmod_in_untrusted_dir(parent: &Path, socket_path: &Path, socket_perm: u32) -> Result<()> {
+    if socket_perm == 0o666 {
+        tracing::warn!(
+            socket = %socket_path.display(),
+            dir = %parent.display(),
+            "LocalAPI socket dir is writable by other users; leaving the socket at its bind-time mode, so non-root callers may not reach it"
+        );
+        return Ok(());
+    }
+    anyhow::bail!(
+        "socket dir {} is writable by untrusted users; refusing to chmod {}",
+        parent.display(),
+        socket_path.display()
+    )
+}
+
 /// Reports whether a parent directory cannot have our socket unlinked/replaced by an untrusted
 /// user: owned by root or `current_euid()` and either not group/world-writable (`mode & 0o022 == 0`)
 /// or carrying the sticky bit (`S_ISVTX`, e.g. `/tmp` at `1777`).
@@ -632,11 +656,7 @@ async fn chmod_socket_inode(
         // `/proc` unavailable: fall back to `fchmodat` only if the parent directory cannot be
         // modified by untrusted users.
         if !parent_dir_is_trusted(&dir_st, euid) {
-            anyhow::bail!(
-                "socket dir {} is writable by untrusted users and /proc is unavailable; refusing to chmod {}",
-                parent.display(),
-                socket_path.display()
-            );
+            return skip_chmod_in_untrusted_dir(parent, socket_path, socket_perm);
         }
         #[allow(clippy::unnecessary_cast)]
         if unsafe {
@@ -676,11 +696,7 @@ async fn chmod_socket_inode(
         }
         verify_stat(&st)?;
         if !parent_dir_is_trusted(&dir_st, euid) {
-            anyhow::bail!(
-                "socket dir {} is writable by untrusted users; refusing to chmod {}",
-                parent.display(),
-                socket_path.display()
-            );
+            return skip_chmod_in_untrusted_dir(parent, socket_path, socket_perm);
         }
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let flags = libc::AT_SYMLINK_NOFOLLOW;
@@ -4817,6 +4833,50 @@ mod tests {
         assert!(sock.exists(), "replacement pathname must NOT be unlinked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A socket dir other users can write (macOS `/var/run` is `root:daemon 0775`) must not stop the
+    /// daemon: where the chmod cannot be bound to the inode the `0666` socket keeps its bind-time mode,
+    /// and a `0600` socket is refused. On Linux the chmod goes through `/proc/self/fd`, so it applies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_in_untrusted_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-ud-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).expect("chmod 0775");
+        let sock = dir.join("tailnetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        let bound_id = bound_socket_id(&sock).await;
+
+        let wide = chmod_socket_inode(&sock, 0o666, bound_id).await;
+        let mode = std::fs::metadata(&sock).expect("stat").permissions().mode() & 0o777;
+        let narrow = chmod_socket_inode(&sock, 0o600, bound_id).await;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(wide.is_ok(), "0666 socket must not fail: {wide:?}");
+        if cfg!(target_os = "linux") {
+            assert_eq!(mode, 0o666);
+            assert!(narrow.is_ok(), "{narrow:?}");
+        } else {
+            assert_eq!(mode, 0o700, "bind-time mode must be kept");
+            assert!(
+                narrow.is_err(),
+                "0600 socket in an untrusted dir must be refused"
+            );
+        }
     }
 
     #[cfg(unix)]
