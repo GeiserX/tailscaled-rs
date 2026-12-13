@@ -125,10 +125,24 @@ pub(super) async fn build_config(
     // Start from the env-aware default so `TS_CONTROL_URL` (and the other `TS_*` vars) are
     // honored, then fold in the persisted node key — `default_with_key_file` does the same
     // `load_key_file` but over the plain (non-env) default, which would silently ignore the env.
-    let mut config = tailscale::Config::default_from_env();
-    config.key_state = tailscale::config::load_key_file(key_path, Default::default())
+    let key_state = tailscale::config::load_key_file(key_path, Default::default())
         .await
         .map_err(|e| anyhow!("load key file {}: {e:?}", key_path.display()))?;
+    build_config_with_key(prefs, key_state, listen_port, serve)
+}
+
+/// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
+/// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
+/// legacy one with a rename, and that rename could land over a key the node-key writer has just
+/// saved.
+pub(super) fn build_config_with_key(
+    prefs: &Prefs,
+    key_state: tailscale::keys::PersistState,
+    listen_port: Option<u16>,
+    serve: &ServeConfig,
+) -> Result<tailscale::Config> {
+    let mut config = tailscale::Config::default_from_env();
+    config.key_state = key_state;
     config.requested_hostname = prefs.hostname.clone();
     // Ephemeral defaults to `false` (persistent), matching Go `tailscaled` — a persistent node keeps
     // its registration across reboots and resumes from its key alone. The operator opts INTO an
