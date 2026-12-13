@@ -160,12 +160,17 @@ pub fn peer_uid(stream: &tokio::net::UnixStream) -> Option<u32> {
 /// Resolve a numeric uid string (`"998"`) or OS username (`"caddy"`) to its numeric uid.
 ///
 /// Returns `None` on empty input, unparseable numeric overflow, interior NUL, or unknown user.
-/// Mirrors Go `userIDFromString` (`ipn/ipnserver/server.go:357-378`).
+/// Mirrors Go `userIDFromString` (`ipn/ipnserver/server.go:357-378`). Go keeps an all-digit value
+/// as the string itself and `CanFetchCerts` compares it to the peer's decimal uid string
+/// (`ipn/ipnserver/server.go:390-401`), so a value with a leading zero (`"0998"`) matches no uid.
 pub fn user_id_from_string(v: &str) -> Option<u32> {
     if v.is_empty() {
         return None;
     }
     if v.bytes().all(|b| b.is_ascii_digit()) {
+        if v.len() > 1 && v.starts_with('0') {
+            return None;
+        }
         return v.parse::<u32>().ok();
     }
     lookup_uid_by_name(v)
@@ -1298,6 +1303,10 @@ mod tests {
         assert_eq!(user_id_from_string("998"), Some(998));
         assert_eq!(user_id_from_string("99999999999999999999"), None);
         assert_eq!(user_id_from_string("-1"), None);
+        // Go compares the configured digits as a string to the peer's decimal uid, so a leading
+        // zero matches no uid (`ipn/ipnserver/server.go:390-401`).
+        assert_eq!(user_id_from_string("0998"), None);
+        assert_eq!(user_id_from_string("00"), None);
         assert_eq!(user_id_from_string("bad\0name"), None);
         assert_eq!(user_id_from_string("definitely_no_such_user_998877"), None);
         #[cfg(unix)]
