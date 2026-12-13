@@ -362,6 +362,19 @@ enum KeyWriter {
     Failed,
 }
 
+/// Retries the save of an accepted node key that a writer gave up on. Resolves `true` once it lands.
+type RetryKeySave =
+    Box<dyn FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send>;
+
+/// Accepted node keys that never reached disk, by key file path. A writer that ends with
+/// [`KeyWriterOutcome::SaveFailed`] leaves its last key here, so the file still holds the key it
+/// replaced. Go keeps the new key in its in-memory prefs when the state write fails
+/// (`profileManager.setProfilePrefsNoPermCheck`, `ipn/ipnlocal/profiles.go:513-550`), and its next
+/// start uses it. The daemon builds its config from the file, so plain `up` saves this key first and
+/// refuses if that fails. A successful key wipe or profile removal clears the entry.
+type UnsavedKeys =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, RetryKeySave>>>;
+
 /// Write every node key the engine accepts to `path` (the engine's `tsnet` writer, over
 /// [`tailscale::config::save_key_file`] in production). One task per device and a `watch` that keeps
 /// only the latest value, so an older key never lands after a newer one. The start-up value is not
@@ -380,10 +393,10 @@ fn spawn_key_writer<S, F>(
 ) -> tokio::task::JoinHandle<KeyWriterOutcome>
 where
     S: Fn(PathBuf, tailscale::keys::PersistState) -> F + Send + 'static,
-    F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send,
+    F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send + 'static,
 {
     let (paths, _) = tokio::sync::watch::channel(vec![path.clone()]);
-    spawn_tracked_key_writer(keys, path, save, earlier, paths)
+    spawn_tracked_key_writer(keys, path, save, earlier, paths, UnsavedKeys::default())
 }
 
 /// [`spawn_key_writer`] that also publishes, on `paths`, the key files it may still write: once
@@ -396,10 +409,11 @@ fn spawn_tracked_key_writer<S, F>(
     save: S,
     earlier: KeyWriter,
     paths: tokio::sync::watch::Sender<Vec<PathBuf>>,
+    unsaved_keys: UnsavedKeys,
 ) -> tokio::task::JoinHandle<KeyWriterOutcome>
 where
     S: Fn(PathBuf, tailscale::keys::PersistState) -> F + Send + 'static,
-    F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send,
+    F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send + 'static,
 {
     tokio::spawn(async move {
         // A writer the previous device left behind (a save that outlived its teardown's deadline)
@@ -508,6 +522,16 @@ where
                     path = %path.display(),
                     "node-key writer stopped without persisting the latest accepted key"
                 );
+                // Keep the key for the next `up`, which retries this save before it reads the file.
+                let retry_path = path.clone();
+                let retry: RetryKeySave = Box::new(move || {
+                    let save = save(retry_path.clone(), unsaved.clone());
+                    Box::pin(async move { save.await.is_ok() })
+                });
+                unsaved_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(path.clone(), retry);
                 return if earlier_panicked {
                     KeyWriterOutcome::EarlierPanicked
                 } else {
@@ -2939,6 +2963,9 @@ pub struct Backend {
     /// [`stop_device`](Backend::stop_device) so nothing deletes or reuses the key file while a save
     /// may still land.
     key_writer: KeyWriter,
+    /// Accepted node keys a writer could not save ([`UnsavedKeys`]). Plain `up` saves this
+    /// profile's entry before it reads the key file.
+    unsaved_keys: UnsavedKeys,
     /// Parked Taildrop long-polls (`file_list` with `wait_sec > 0`, Go `AwaitWaitingFiles`,
     /// `feature/taildrop/ext.go:293-328`). Each holds an [`Arc`](std::sync::Arc) clone of the
     /// device for as long as no file arrives (up to an hour per request), so unlike a bounded
@@ -3325,6 +3352,7 @@ impl Backend {
             suggested_exit_node_tx,
             suggestion_task: None,
             key_writer: KeyWriter::Idle,
+            unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
@@ -4179,6 +4207,7 @@ impl Backend {
             })?;
         // Remove the profile's files (tolerate already-absent — idempotent).
         self.remove_profile_files(target).await?;
+        self.forget_unsaved_key(&target_key_path);
         // A deleted profile keeps no foreground serve (a switch away already ended them).
         self.end_profile_foreground_serves(target);
         // Drop it from profiles.json. Re-read rather than reusing the map loaded for resolution: the
@@ -5071,6 +5100,12 @@ impl Backend {
             }
             tracing::warn!(error = %e, "node-key writer not finished at teardown");
         }
+        // A writer that gave up left the accepted key unsaved, so the file still holds the key it
+        // replaced. Plain `up` saves it now and goes on only if it lands; `--force-reauth` discards
+        // the key below, which also clears the entry.
+        if !opts.force_reauth {
+            self.save_unsaved_key().await?;
+        }
 
         // `--reset` (Go `tailscale up --reset`): the one path where `up` is a true wholesale REPLACE.
         // Reset every up-managed pref to its default FIRST, then let the overrides below layer on top
@@ -5364,7 +5399,7 @@ impl Backend {
         save: S,
     ) where
         S: Fn(PathBuf, tailscale::keys::PersistState) -> F + Send + 'static,
-        F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send,
+        F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send + 'static,
     {
         let earlier = std::mem::replace(&mut self.key_writer, KeyWriter::Idle);
         let mut paths = match &earlier {
@@ -5376,7 +5411,14 @@ impl Backend {
         }
         let (paths_tx, paths) = tokio::sync::watch::channel(paths);
         self.key_writer = KeyWriter::Running {
-            task: spawn_tracked_key_writer(keys, self.key_path.clone(), save, earlier, paths_tx),
+            task: spawn_tracked_key_writer(
+                keys,
+                self.key_path.clone(),
+                save,
+                earlier,
+                paths_tx,
+                self.unsaved_keys.clone(),
+            ),
             paths,
         };
     }
@@ -5650,6 +5692,54 @@ impl Backend {
     /// still on disk would silently resume the very registration it meant to end. The error names the
     /// key path; callers add their own action context (so the path is not repeated in the chain).
     async fn discard_node_key(&mut self) -> Result<()> {
+        let wiped = self.discard_node_key_file().await;
+        if wiped.is_ok() {
+            self.forget_unsaved_key(&self.key_path);
+        }
+        wiped
+    }
+
+    /// Drop the unsaved accepted key for `path` ([`UnsavedKeys`]): its file was wiped or removed.
+    fn forget_unsaved_key(&self, path: &std::path::Path) {
+        self.unsaved_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(path);
+    }
+
+    /// Save the accepted key a writer gave up on for this profile ([`UnsavedKeys`]), before `up`
+    /// reads the key file. Refuses while it still cannot be saved: the file holds the key control
+    /// replaced, and a handshake with it would fail or undo the rotation.
+    async fn save_unsaved_key(&mut self) -> Result<()> {
+        let pending = self
+            .unsaved_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key_path);
+        let Some(mut retry) = pending else {
+            return Ok(());
+        };
+        if retry().await {
+            tracing::info!(
+                path = %self.key_path.display(),
+                "saved the node key a stopped writer could not save"
+            );
+            return Ok(());
+        }
+        self.unsaved_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.key_path.clone(), retry);
+        Err(anyhow!(
+            "up: the node key control accepted last could not be saved to {}, which still holds \
+             the key it replaced; bring-up aborted before anything was persisted. Fix the disk and \
+             retry `up`, or discard the key with `up --force-reauth` or `logout`",
+            self.key_path.display()
+        ))
+    }
+
+    /// The file removal behind [`discard_node_key`](Backend::discard_node_key).
+    async fn discard_node_key_file(&mut self) -> Result<()> {
         match tokio::fs::remove_file(&self.key_path).await {
             // Key file removed, or it was already absent — either way no node key is on disk now, so
             // the cache is `false`. Set only AFTER a successful wipe (mirrors logout's wipe-before-
@@ -8043,6 +8133,7 @@ mod tests {
             suggested_exit_node_tx: tokio::sync::watch::channel(String::new()).0,
             suggestion_task: None,
             key_writer: KeyWriter::Idle,
+            unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
@@ -16442,6 +16533,107 @@ mod tests {
             .is_err(),
             "logout stays fail-closed after a panicked writer"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that fails while `failing` is set and otherwise writes the real key file.
+    fn switchable_save(
+        failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl Fn(PathBuf, PersistState) -> SaveFuture + Send + 'static {
+        move |path: PathBuf, state: PersistState| -> SaveFuture {
+            let failing = failing.clone();
+            Box::pin(async move {
+                if failing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(tailscale::Error::KeyFileWrite);
+                }
+                tailscale::config::save_key_file(&path, state)
+                    .await
+                    .map_err(|_| tailscale::Error::KeyFileWrite)
+            })
+        }
+    }
+
+    /// A device-less backend whose writer was handed K2 and gave up saving it: the key file still
+    /// holds K1, and the slot is `Idle` again after `down`.
+    async fn backend_with_unsaved_key(
+        name: &str,
+    ) -> (
+        Backend,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::path::PathBuf,
+        Vec<u8>,
+    ) {
+        let dir = writer_dir(name).await;
+        let mut be = backend_for(&dir);
+        be.prefs.save(&be.prefs_path).await.unwrap();
+        let k1 = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let k2_bytes = tokio::fs::read(dir.join("k2.json")).await.unwrap();
+        let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        be.start_key_writer(rx, switchable_save(failing.clone()));
+        tx.send(k2).unwrap();
+        drop(tx);
+        // `down` joins the writer: it stopped, but K2 never landed.
+        assert_eq!(
+            be.stop_device_checked().await.unwrap(),
+            KeyWriterStop::SaveFailed
+        );
+        assert!(matches!(be.key_writer, KeyWriter::Idle));
+        (be, failing, dir, k2_bytes)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_up_saves_the_unsaved_accepted_key_first_and_refuses_while_it_cannot() {
+        let (mut be, failing, dir, k2_bytes) = backend_with_unsaved_key("unsaved-plain-up").await;
+        let key_before = std::fs::read(&be.key_path).unwrap();
+        let prefs_before = std::fs::read(&be.prefs_path).unwrap();
+        assert_ne!(key_before, k2_bytes);
+
+        // The disk still fails: plain `up` must not build a config from K1.
+        for _ in 0..2 {
+            match drive(Box::pin(be.begin_up(UpOptions::default(), None))).await {
+                Ok(_) => panic!("plain up must refuse while the accepted key is unsaved"),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    assert!(msg.contains("could not be saved"), "{msg}");
+                    assert!(msg.contains("--force-reauth"), "{msg}");
+                }
+            }
+            assert_eq!(std::fs::read(&be.key_path).unwrap(), key_before);
+            assert_eq!(std::fs::read(&be.prefs_path).unwrap(), prefs_before);
+        }
+
+        // The disk recovers: the next `up` saves K2 and goes on with it.
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_ok(drive(Box::pin(be.begin_up(UpOptions::default(), None))).await);
+        assert_eq!(std::fs::read(&be.key_path).unwrap(), k2_bytes);
+        assert!(be.unsaved_keys.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsaved_accepted_key_does_not_block_force_reauth_or_logout() {
+        // `up --force-reauth` discards the key, which also drops the unsaved entry.
+        let (mut be, _failing, dir, k2_bytes) =
+            backend_with_unsaved_key("unsaved-force-reauth").await;
+        let opts = UpOptions {
+            force_reauth: true,
+            ..UpOptions::default()
+        };
+        assert_ok(drive(Box::pin(be.begin_up(opts, None))).await);
+        assert!(be.unsaved_keys.lock().unwrap().is_empty());
+        assert_ne!(std::fs::read(&be.key_path).unwrap(), k2_bytes);
+        assert_ok(drive(Box::pin(be.begin_up(UpOptions::default(), None))).await);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // `logout` wipes the key and drops the entry, so the next `up` is not refused.
+        let (mut be, _failing, dir, _) = backend_with_unsaved_key("unsaved-logout").await;
+        assert_ok(be.logout(alwayson::Actor::Operator { reason: None }).await);
+        assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
+        assert!(be.unsaved_keys.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
