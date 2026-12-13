@@ -789,6 +789,10 @@ async fn serve_accept_loop(
     }
 }
 
+/// The arming future a [`ServeSupervisor`] runs: it borrows the supervisor's `JoinSet` to spawn
+/// the long-lived loops into it.
+type ServeArm<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
 /// Handle to a running serve supervisor task (plain-TCP accept loops + Funnel accept loop).
 ///
 /// Sending on `stop` (or dropping it) cancels the supervisor's work and lets it run
@@ -803,14 +807,26 @@ struct ServeSupervisor {
 }
 
 impl ServeSupervisor {
-    #[cfg(test)]
-    fn from_loops(mut loops: tokio::task::JoinSet<()>) -> Self {
+    /// Spawn a supervisor that runs `arm` (which pushes the long-lived loops into the supervisor's
+    /// own `JoinSet`), then keeps the loops running until they all end or [`stop`](Self::stop) fires.
+    /// Stop (or a dropped sender) cancels `arm` or the wait at its next await point; the supervisor
+    /// then aborts and awaits every child loop (`JoinSet::shutdown`) before its task completes, so
+    /// awaiting [`handle`](Self::handle) proves every loop, and everything it owned, is gone.
+    /// Dropping a `JoinSet` would only schedule the aborts.
+    fn spawn<F>(arm: F) -> Self
+    where
+        F: for<'a> FnOnce(&'a mut tokio::task::JoinSet<()>) -> ServeArm<'a> + Send + 'static,
+    {
         let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
+            let mut loops = tokio::task::JoinSet::new();
             tokio::select! {
                 biased;
                 _ = stop_rx => {}
-                _ = async {
+                () = async {
+                    arm(&mut loops).await;
+                    // Each loop only returns on listener/receiver close or engine teardown. With no
+                    // loops the supervisor exits here; the engine web serve is Device-bound.
                     while loops.join_next().await.is_some() {}
                 } => {}
             }
@@ -818,6 +834,132 @@ impl ServeSupervisor {
         });
         Self { stop, handle }
     }
+}
+
+/// The body of a [`spawn_serve`](Backend::spawn_serve) supervisor: load the effective serve config
+/// (persisted background config plus every live foreground serve) and arm its three lanes, pushing
+/// every long-lived accept loop into `loops`. It runs off the backend lock (it holds only the device
+/// `Arc`). [`ServeSupervisor::spawn`] owns `loops`: it keeps them running after this returns and shuts
+/// them down on stop.
+async fn arm_serve_lanes(
+    device: std::sync::Arc<tailscale::Device>,
+    state_dir: PathBuf,
+    profile: String,
+    foreground: std::collections::BTreeMap<String, serve::ServeConfig>,
+    loops: &mut tokio::task::JoinSet<()>,
+) {
+    // What runs is the persisted background config plus every live foreground serve.
+    let cfg = serve::effective(&serve::ServeConfig {
+        foreground,
+        ..serve::load(&state_dir, &profile).await
+    });
+    // LANE 1 — plain TCP-forward: the daemon's own raw accept→dial→splice loops (no TLS).
+    for (port_str, handler) in &cfg.tcp {
+        let Ok(port) = port_str.parse::<u16>() else {
+            tracing::warn!(port = %port_str, "serve: skipping entry with non-numeric port key");
+            continue;
+        };
+        if serve::is_plain_tcp_forward(handler) {
+            let target = handler.tcp_forward.clone();
+            let dev = device.clone();
+            // Per-loop splice cap (see `serve_accept_loop` / `MAX_SERVE_CONNECTIONS`).
+            let conn_limit =
+                std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
+            loops.spawn(serve_accept_loop(dev, port, target, conn_limit));
+        }
+        // Every other shape (web ports, TLS-terminated forwards) is LANE 2's: the engine
+        // serves it or refuses it, and LANE 2 reports each refusal.
+    }
+    // LANE 2 — HTTPS/HTTP web: delegate to the engine's native serve stack (full-replace
+    // reconcile). The engine's `ServeManager` lives in the `Device` (its per-port accept loops
+    // are owned there, torn down on the next `set_serve_config` or on device shutdown — NOT by
+    // the returned receiver), and `Proxy` targets are reverse-proxied entirely inside it, so we
+    // drop the receiver immediately and the serve stays up regardless of this supervisor.
+    // `get_serve_config` is a pure read; reconcile when the new config has web entries OR the
+    // engine still has a web serve bound (so removing the last web entry clears it too).
+    // Arm LANE 2 for every port that is not a plain TCP forward: web entries (Go `Web`-map,
+    // legacy body, or a bare HTTPS/HTTP flag) AND TLS-terminated forwards. Each maps onto the
+    // engine's Go-shaped `ServeState` via `build_web_serve_state`, or is reported refused.
+    let has_web = cfg
+        .tcp
+        .values()
+        .any(|h| h.https || h.http || !h.terminate_tls.is_empty() || serve::is_web_serve(h));
+    // Arm the web serve (resolve the node MagicDNS name — the shared TLS cert name — and
+    // full-replace the engine serve config). `Ok(())` = armed; `Err` = could not arm (device
+    // not yet reporting self_node, or a fail-closed cert/serve error: the `acme` feature is
+    // off, or the control plane 501s on `set-dns`). Non-fatal either way — the TCP-forward
+    // loops keep running.
+    let armed = if has_web {
+        match device.self_node().await {
+            Ok(node) => {
+                let fqdn = node.fqdn(false);
+                let built = serve::build_web_serve_state(&cfg, &fqdn);
+                // A port the engine refuses is left out and reported with the engine's
+                // reason; the other ports still serve. (A write is refused at
+                // `set_serve_config`, judged with the netmap name; this catches a config
+                // persisted before the engine refused it, or a node renamed since.)
+                for refused in &built.refused {
+                    tracing::warn!(
+                        port = refused.port,
+                        error = %refused.error,
+                        "serve: the engine refuses this port; not served"
+                    );
+                }
+                let ports = built.state.tcp.len();
+                if ports == 0 {
+                    false
+                } else {
+                    match device.set_serve_config(built.state).await {
+                        Ok(_rx) => {
+                            tracing::info!(
+                                name = %fqdn,
+                                ports,
+                                "serve: armed HTTPS web serve via engine delegation"
+                            );
+                            true
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "serve: engine web serve failed (cert/serve error — needs the `acme` \
+                                 feature + a SaaS tailnet that answers set-dns); TCP-forward serve continues"
+                            );
+                            false
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "serve: could not resolve node MagicDNS name for web serve; skipping web lane"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    // Fail-closed reconcile: if we did NOT (re)arm this round but the engine still has a web
+    // serve bound from a PRIOR config, clear it with an empty full-replace — otherwise a stale
+    // web serve keeps exposing the old backend after the config moved on / a re-arm failed.
+    // The engine's `set_serve_config` only swaps in a new config when EVERY port's acceptor
+    // built, so a failed re-arm leaves the previous serve live; this clear is what actually
+    // tears it down. (No cert/fqdn needed for an empty state.) Covers both "web removed" and
+    // "web present but arm failed".
+    if !armed
+        && !device.get_serve_config().tcp.is_empty()
+        && let Err(e) = device
+            .set_serve_config(tailscale::ServeState::default())
+            .await
+    {
+        tracing::warn!(error = %e, "serve: fail-closed clear of stale engine web serve failed");
+    }
+    // LANE 3 — FUNNEL: expose a port's web serve to the PUBLIC internet (Go `tailscale
+    // funnel`). Extracted to `arm_funnel_lane` (it was the deepest nest in this supervisor);
+    // it resolves the node's MagicDNS name, arms each funnel-enabled port via the engine's
+    // fail-closed `listen_funnel`, and spawns a public-ingress splice loop into `loops`.
+    arm_funnel_lane(&device, &cfg, loops).await;
 }
 
 /// LANE 3 of [`spawn_serve`](Backend::spawn_serve) — arm Funnel (Go `tailscale funnel`): expose each
@@ -5032,145 +5174,19 @@ impl Backend {
     /// Spawn a single supervisor task that loads the serve config and arms one accept loop per
     /// plain-TCP-forward entry. Sync (spawns + returns) so it can be called from the non-async
     /// [`finish_up`](Backend::finish_up); the async config read happens INSIDE the supervisor task.
-    /// The supervisor's [`JoinHandle`](tokio::task::JoinHandle) is stored in
-    /// [`serve_tasks`](Backend::serve_tasks); aborting it (in `stop_device`) cancels the supervisor
-    /// and — because they are spawned as its children via a `JoinSet` it owns — all per-port loops.
+    /// The [`ServeSupervisor`] is stored in [`serve_tasks`](Backend::serve_tasks);
+    /// [`stop_serve_tasks`](Backend::stop_serve_tasks) stops it, and it aborts and awaits every
+    /// per-port loop (spawned into a `JoinSet` it owns) before its task completes.
     fn spawn_serve(&mut self, device: std::sync::Arc<tailscale::Device>) {
         let state_dir = self.state_dir.clone();
         let profile = self.current_profile.clone();
         let foreground = self.current_serve_foreground();
-        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let handle = tokio::spawn(async move {
-            // Own the per-port loops in a JoinSet and shut it down on stop so every child loop —
-            // including the Funnel accept loop holding `FunnelAcceptedReceiver` (which withdraws
-            // `HostInfo.IngressEnabled` and `/v0/ingress` on drop; Go `ipn/serve.go:623-638`,
-            // `ipn/ipnlocal/serve.go:1757-1759`) and every TCP loop's `Arc<Device>` — is aborted
-            // and awaited before `stop_serve_tasks` returns.
-            let mut loops: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-            tokio::select! {
-                biased;
-                _ = stop_rx => {}
-                _ = async {
-                    // What runs is the persisted background config plus every live foreground serve.
-                    let cfg = serve::effective(&serve::ServeConfig {
-                        foreground,
-                        ..serve::load(&state_dir, &profile).await
-                    });
-                    // LANE 1 — plain TCP-forward: the daemon's own raw accept→dial→splice loops (no TLS).
-                    for (port_str, handler) in &cfg.tcp {
-                        let Ok(port) = port_str.parse::<u16>() else {
-                            tracing::warn!(port = %port_str, "serve: skipping entry with non-numeric port key");
-                            continue;
-                        };
-                        if serve::is_plain_tcp_forward(handler) {
-                            let target = handler.tcp_forward.clone();
-                            let dev = device.clone();
-                            // Per-loop splice cap (see `serve_accept_loop` / `MAX_SERVE_CONNECTIONS`).
-                            let conn_limit =
-                                std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
-                            loops.spawn(serve_accept_loop(dev, port, target, conn_limit));
-                        }
-                        // Every other shape (web ports, TLS-terminated forwards) is LANE 2's: the engine
-                        // serves it or refuses it, and LANE 2 reports each refusal.
-                    }
-                    // LANE 2 — HTTPS/HTTP web: delegate to the engine's native serve stack (full-replace
-                    // reconcile). The engine's `ServeManager` lives in the `Device` (its per-port accept loops
-                    // are owned there, torn down on the next `set_serve_config` or on device shutdown — NOT by
-                    // the returned receiver), and `Proxy` targets are reverse-proxied entirely inside it, so we
-                    // drop the receiver immediately and the serve stays up regardless of this supervisor.
-                    // `get_serve_config` is a pure read; reconcile when the new config has web entries OR the
-                    // engine still has a web serve bound (so removing the last web entry clears it too).
-                    // Arm LANE 2 for every port that is not a plain TCP forward: web entries (Go `Web`-map,
-                    // legacy body, or a bare HTTPS/HTTP flag) AND TLS-terminated forwards. Each maps onto the
-                    // engine's Go-shaped `ServeState` via `build_web_serve_state`, or is reported refused.
-                    let has_web = cfg.tcp.values().any(|h| {
-                        h.https || h.http || !h.terminate_tls.is_empty() || serve::is_web_serve(h)
-                    });
-                    // Arm the web serve (resolve the node MagicDNS name — the shared TLS cert name — and
-                    // full-replace the engine serve config). `Ok(())` = armed; `Err` = could not arm (device
-                    // not yet reporting self_node, or a fail-closed cert/serve error: the `acme` feature is
-                    // off, or the control plane 501s on `set-dns`). Non-fatal either way — the TCP-forward
-                    // loops keep running.
-                    let armed = if has_web {
-                        match device.self_node().await {
-                            Ok(node) => {
-                                let fqdn = node.fqdn(false);
-                                let built = serve::build_web_serve_state(&cfg, &fqdn);
-                                // A port the engine refuses is left out and reported with the engine's
-                                // reason; the other ports still serve. (A write is refused at
-                                // `set_serve_config`, judged with the netmap name; this catches a config
-                                // persisted before the engine refused it, or a node renamed since.)
-                                for refused in &built.refused {
-                                    tracing::warn!(
-                                        port = refused.port,
-                                        error = %refused.error,
-                                        "serve: the engine refuses this port; not served"
-                                    );
-                                }
-                                let ports = built.state.tcp.len();
-                                if ports == 0 {
-                                    false
-                                } else {
-                                    match device.set_serve_config(built.state).await {
-                                        Ok(_rx) => {
-                                            tracing::info!(
-                                                name = %fqdn,
-                                                ports,
-                                                "serve: armed HTTPS web serve via engine delegation"
-                                            );
-                                            true
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                error = %e,
-                                                "serve: engine web serve failed (cert/serve error — needs the `acme` \
-                                                 feature + a SaaS tailnet that answers set-dns); TCP-forward serve continues"
-                                            );
-                                            false
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "serve: could not resolve node MagicDNS name for web serve; skipping web lane"
-                                );
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    // Fail-closed reconcile: if we did NOT (re)arm this round but the engine still has a web
-                    // serve bound from a PRIOR config, clear it with an empty full-replace — otherwise a stale
-                    // web serve keeps exposing the old backend after the config moved on / a re-arm failed.
-                    // The engine's `set_serve_config` only swaps in a new config when EVERY port's acceptor
-                    // built, so a failed re-arm leaves the previous serve live; this clear is what actually
-                    // tears it down. (No cert/fqdn needed for an empty state.) Covers both "web removed" and
-                    // "web present but arm failed".
-                    if !armed
-                        && !device.get_serve_config().tcp.is_empty()
-                        && let Err(e) = device
-                            .set_serve_config(tailscale::ServeState::default())
-                            .await
-                    {
-                        tracing::warn!(error = %e, "serve: fail-closed clear of stale engine web serve failed");
-                    }
-                    // LANE 3 — FUNNEL: expose a port's web serve to the PUBLIC internet (Go `tailscale
-                    // funnel`). Extracted to `arm_funnel_lane` (it was the deepest nest in this supervisor);
-                    // it resolves the node's MagicDNS name, arms each funnel-enabled port via the engine's
-                    // fail-closed `listen_funnel`, and spawns a public-ingress splice loop into `loops`.
-                    arm_funnel_lane(&device, &cfg, &mut loops).await;
-                    // Keep the supervisor alive while the TCP/funnel loops run (so stopping it tears them down).
-                    // Each loop only returns on listener/receiver close or engine teardown. With no loops the
-                    // supervisor exits here — fine: the engine web serve is Device-bound, not supervisor-bound.
-                    while loops.join_next().await.is_some() {}
-                } => {}
-            }
-            loops.shutdown().await;
+        let supervisor = ServeSupervisor::spawn(move |loops| {
+            Box::pin(arm_serve_lanes(
+                device, state_dir, profile, foreground, loops,
+            ))
         });
-        self.serve_tasks.push(ServeSupervisor { stop, handle });
+        self.serve_tasks.push(supervisor);
     }
 
     /// Stop + await all `serve` supervisors and their child accept loops (so every
@@ -9495,34 +9511,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_serve_tasks_drops_funnel_receiver_before_returning() {
         // Go derives `Hostinfo.IngressEnabled` from `serveConfig.IsFunnelOn()` (ipn/serve.go:623-638,
         // ipn/ipnlocal/serve.go:1757-1759). In tailscale-rs >= 0.66.0, dropping the
-        // `FunnelAcceptedReceiver` (a tokio mpsc::Receiver owned by the funnel loop inside the
-        // serve supervisor's JoinSet) withdraws `IngressEnabled` and `/v0/ingress`.
-        // `stop_serve_tasks` must abort AND await the child loops so the receiver is already
-        // dropped when `stop_serve_tasks` returns — not left for a later poll after `JoinSet::drop`.
+        // `FunnelAcceptedReceiver` (owned by the funnel loop in the supervisor's JoinSet) withdraws
+        // `IngressEnabled` and `/v0/ingress`. `stop_serve_tasks` must abort AND await the child loops,
+        // so the receiver and every loop's `Arc` are gone when it returns, not on a later poll after
+        // `JoinSet::drop`. Built through `ServeSupervisor::spawn`, the constructor `spawn_serve` uses.
+        //
+        // The loop's state drops slowly (`SlowDrop`) on a worker thread, so a supervisor that only
+        // drops its `JoinSet` (scheduling the aborts) returns before the drop ends and this fails.
+        struct SlowDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(300));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         let dir =
             std::env::temp_dir().join(format!("tailnetd-funnel-drop-rx-{}", std::process::id()));
         let mut be = backend_for(&dir);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
-        let mut loops = tokio::task::JoinSet::new();
-        loops.spawn(async move { while rx.recv().await.is_some() {} });
-        be.serve_tasks.push(ServeSupervisor::from_loops(loops));
-        // Let the funnel loop enter `rx.recv().await`.
-        tokio::task::yield_now().await;
+        let held = std::sync::Arc::new(());
+        let in_loop = held.clone();
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SlowDrop(dropped.clone());
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
+        be.serve_tasks.push(ServeSupervisor::spawn(move |loops| {
+            Box::pin(async move {
+                loops.spawn(async move {
+                    let _guard = guard;
+                    let _held = in_loop;
+                    while rx.recv().await.is_some() {}
+                });
+                let _ = armed_tx.send(());
+            })
+        }));
+        armed_rx.await.expect("supervisor armed its loop");
         assert!(
             !tx.is_closed(),
-            "receiver stays alive while supervisor runs"
+            "receiver stays alive while the supervisor runs"
         );
+        assert_eq!(std::sync::Arc::strong_count(&held), 2, "loop holds its Arc");
 
         be.stop_serve_tasks().await;
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "stop_serve_tasks must finish dropping the loop's state before returning"
+        );
         assert!(
             tx.is_closed(),
             "stop_serve_tasks must drop the funnel receiver before returning"
         );
+        assert_eq!(
+            std::sync::Arc::strong_count(&held),
+            1,
+            "stop_serve_tasks must release every loop's Arc before returning (stop_device's \
+             Arc::into_inner depends on it)"
+        );
+        assert!(be.serve_tasks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stop_serve_tasks_stops_a_supervisor_still_arming() {
+        // A stop that lands while the supervisor is still arming (e.g. waiting on `self_node` or
+        // `listen_funnel`) cancels the arm and still shuts down the loops it already spawned.
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-serve-stop-arming-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
+        be.serve_tasks.push(ServeSupervisor::spawn(move |loops| {
+            Box::pin(async move {
+                loops.spawn(async move { while rx.recv().await.is_some() {} });
+                let _ = armed_tx.send(());
+                std::future::pending::<()>().await;
+            })
+        }));
+        armed_rx.await.expect("supervisor spawned its first loop");
+        tokio::time::timeout(Duration::from_secs(5), be.stop_serve_tasks())
+            .await
+            .expect("stop must not wait for the arm to finish");
+        assert!(tx.is_closed(), "the loop spawned before the stop is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stop_serve_tasks_handles_a_supervisor_that_already_exited() {
+        // A supervisor whose loops all ended (or that armed none) has already completed; its stop
+        // receiver is gone, so the send fails. Stopping it must still return at once.
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-serve-stop-exited-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.serve_tasks.push(ServeSupervisor::spawn(|loops| {
+            Box::pin(async move {
+                loops.spawn(async {});
+            })
+        }));
+        while !be.serve_tasks[0].handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), be.stop_serve_tasks())
+            .await
+            .expect("stopping an exited supervisor returns at once");
+        assert!(be.serve_tasks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_serve_supervisor_stops_its_loops() {
+        // The stop sender dropping (the `Backend` dropped without `stop_device`) also ends the
+        // supervisor: before, a dropped `JoinHandle` detached it and its loops ran on.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
+        let sup = ServeSupervisor::spawn(move |loops| {
+            Box::pin(async move {
+                loops.spawn(async move { while rx.recv().await.is_some() {} });
+                let _ = armed_tx.send(());
+            })
+        });
+        armed_rx.await.expect("supervisor armed its loop");
+        let ServeSupervisor { stop, handle } = sup;
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor ends once its stop sender is dropped")
+            .expect("supervisor did not panic");
+        assert!(tx.is_closed(), "the loop's receiver is gone");
     }
 
     #[tokio::test]
