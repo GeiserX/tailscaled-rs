@@ -3174,6 +3174,10 @@ pub struct Backend {
     /// Foreground serves (Go `ServeConfig.Foreground`): session id → (profile it was set on, its
     /// config). Never persisted; see [`crate::localapi::ServeConfig::foreground`].
     serve_foreground: std::collections::BTreeMap<String, (String, serve::ServeConfig)>,
+    /// Test-only system policy settings applied by [`reconcile_sys_policy`](Backend::reconcile_sys_policy)
+    /// without mutating the process-global policy store.
+    #[cfg(test)]
+    test_sys_policy: Option<Vec<crate::localapi::PolicySetting>>,
 }
 
 /// One arming of the always-on reconnect timer — the state Go's `startReconnectTimerLocked` captures
@@ -3436,6 +3440,8 @@ impl Backend {
             netmap_name: None,
             watch_sessions: Default::default(),
             serve_foreground: Default::default(),
+            #[cfg(test)]
+            test_sys_policy: None,
         };
         backend.has_node_key = backend.has_persisted_node_key().await;
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
@@ -3476,13 +3482,18 @@ impl Backend {
     /// log when they go looking, and the alternative — reporting intent that changes nothing — is the
     /// failure this whole path exists to remove.
     fn reconcile_sys_policy(&mut self, at: &'static str) {
-        let applied = syspolicy::apply_to_prefs(
-            &mut self.prefs,
-            syspolicy::PolicyOverrides {
-                always_on: self.override_always_on,
-                exit_node: self.override_exit_node_policy,
-            },
-        );
+        let overrides = syspolicy::PolicyOverrides {
+            always_on: self.override_always_on,
+            exit_node: self.override_exit_node_policy,
+        };
+        #[cfg(test)]
+        let applied = if let Some(settings) = &self.test_sys_policy {
+            syspolicy::apply_settings_to_prefs_for_test(settings, &mut self.prefs, overrides)
+        } else {
+            syspolicy::apply_to_prefs(&mut self.prefs, overrides)
+        };
+        #[cfg(not(test))]
+        let applied = syspolicy::apply_to_prefs(&mut self.prefs, overrides);
         for change in &applied.changed {
             tracing::info!(
                 at,
@@ -3916,7 +3927,7 @@ impl Backend {
         let meta = profile::load_profiles_file(&self.state_dir).await;
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
-        self.activate_profile(&resolved, true).await
+        self.activate_profile(&resolved, true, None).await
     }
 
     /// Create profile `id` and switch to it — the explicit form of what `switch` used to do by
@@ -3952,7 +3963,7 @@ impl Backend {
                 "profile {existing:?} already exists{case_note}; switch to it without --new"
             ));
         }
-        self.activate_profile(id, true).await
+        self.activate_profile(id, true, None).await
     }
 
     /// Switch to a new, empty profile: Go's `LocalBackend.NewProfile` (`profileManager.
@@ -4015,22 +4026,8 @@ impl Backend {
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
             self.remove_profile_files(&id).await?;
-            let outcome = self.activate_profile(&id, false).await?;
-            if matches!(outcome, SwitchOutcome::Switched { .. })
-                && self.prefs.operator_user.is_none()
-                && let Some(op) = prev_operator
-            {
-                self.prefs.operator_user = Some(op);
-                // Persist directly to `prefs_path` (never `persist_prefs` / `profiles.json`) so
-                // the carried operator grant survives a daemon restart while the unfinished profile
-                // stays unlisted until login completes.
-                self.prefs
-                    .save(&self.prefs_path)
-                    .await
-                    .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
-                let _ = self.prefs_tx.send(());
-            }
-            outcome
+            self.activate_profile(&id, false, prev_operator.as_deref())
+                .await?
         };
         Ok(outcome)
     }
@@ -4180,7 +4177,12 @@ impl Backend {
     /// `register` is false only for a new profile from
     /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile), which is listed once it has
     /// logged in rather than now.
-    async fn activate_profile(&mut self, target: &str, register: bool) -> Result<SwitchOutcome> {
+    async fn activate_profile(
+        &mut self,
+        target: &str,
+        register: bool,
+        carry_operator: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         if profile::same_profile(target, &self.current_profile) {
             // Already on it: nothing is torn down and nothing is written. Say so — reporting this as
             // a switch would claim a teardown that never happened (Go: `Already on account %q`).
@@ -4199,18 +4201,37 @@ impl Backend {
 
         // Compute the target's state into LOCALS first, and do every fallible disk write BEFORE
         // committing anything to `self`. This is the D1 fix: the in-memory active-profile identity
-        // (`current_profile`/`prefs`/paths) is mutated only after BOTH persisted writes succeed, so a
-        // failed `profiles.json`/pointer write leaves the live backend coherently on the OLD profile
-        // (matching the unchanged on-disk pointer) rather than diverging — in-memory ahead of disk.
+        // (`current_profile`/`prefs`/paths) is mutated only after every persisted write succeeds, so a
+        // failed prefs/`profiles.json`/pointer write leaves the live backend coherently on the OLD
+        // profile (matching the unchanged on-disk pointer) rather than diverging — in-memory ahead
+        // of disk.
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, target);
         let ever_configured = tokio::fs::try_exists(&prefs_path).await.unwrap_or(false);
         // Re-derive the node-key cache for the TARGET profile (we are about to repoint `key_path` at
         // its key file). Computed here, into a local, alongside the other target state so it is only
         // committed to `self` after every fallible write succeeds (the D1 ordering above).
         let has_node_key = key_file_has_node_key(&key_path).await;
-        let prefs = Prefs::load(&prefs_path)
+        let mut prefs = Prefs::load(&prefs_path)
             .await
             .with_context(|| format!("loading prefs for profile {target:?}"))?;
+
+        // (0) When carrying the outgoing profile's operator grant onto a new empty profile,
+        // durably save the new profile's defaults + carried operator BEFORE registering or
+        // moving `current-profile`, and BEFORE `reconcile_sys_policy` mutates the live in-memory
+        // copy. If this write fails, the previous profile stays current on disk and in memory and
+        // the unfinished profile stays unlisted; if it succeeds, no policy-pinned pref (such as
+        // `Hostname`) is baked into `prefs.json`.
+        let mut carried_operator = false;
+        if prefs.operator_user.is_none()
+            && let Some(op) = carry_operator
+        {
+            prefs.operator_user = Some(op.to_string());
+            prefs
+                .save(&prefs_path)
+                .await
+                .with_context(|| format!("saving prefs to {}", prefs_path.display()))?;
+            carried_operator = true;
+        }
 
         // (1) Register the target in profiles.json (so `--list` shows it) if it is a new named
         // profile — before the pointer, so a crash between them only leaves a harmless extra entry.
@@ -4259,6 +4280,9 @@ impl Backend {
         // profile's prefs too, so a switch cannot be used to step out from under it. In memory only
         // (the swap above already persisted everything a switch owes to disk).
         self.reconcile_sys_policy("profile switch");
+        if carried_operator {
+            let _ = self.prefs_tx.send(());
+        }
         // The device is down (we tore it down above and never auto-`up` the target), so the target's
         // state is already final — derive it from the same source `status` uses. `have_self_node` is
         // false for the same reason: no device, hence no netmap.
@@ -8367,6 +8391,8 @@ mod tests {
             netmap_name: None,
             watch_sessions: Default::default(),
             serve_foreground: Default::default(),
+            #[cfg(test)]
+            test_sys_policy: None,
         }
     }
 
@@ -17151,6 +17177,101 @@ mod tests {
             !listed.iter().any(|p| p.id == new_id),
             "unfinished new empty profile must remain unlisted: {listed:?}"
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_prefs_save_failure_keeps_previous_profile_current() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-empty-profile-save-fail-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        // Force `Prefs::save` for profile `abcd` to fail with EISDIR while `remove_profile_files`
+        // and `Prefs::load` still succeed: `atomic_write` stages into `prefs.json.tmp.<pid>`.
+        let target_id = "abcd";
+        let (target_prefs, _) = profile::profile_paths(&dir, target_id);
+        let blocker = target_prefs
+            .parent()
+            .unwrap()
+            .join(format!("prefs.json.tmp.{}", std::process::id()));
+        tokio::fs::create_dir_all(&blocker).await.unwrap();
+
+        let err = be
+            .switch_to_empty_profile_drawing(false, || Ok::<_, &str>([0xab, 0xcd]))
+            .await
+            .expect_err("prefs save failure must fail the empty-profile switch");
+        assert!(
+            err.to_string().contains("saving prefs"),
+            "unexpected error: {err:#}"
+        );
+
+        // Previous profile must remain current both in memory and on disk, and the unfinished
+        // profile must stay unlisted.
+        assert_eq!(be.current_profile_id(), profile::DEFAULT_PROFILE_ID);
+        assert_eq!(be.operator_user(), Some("alice"));
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(reloaded.current_profile_id(), profile::DEFAULT_PROFILE_ID);
+        assert_eq!(reloaded.operator_user(), Some("alice"));
+        let listed = reloaded.list_profiles().await;
+        assert!(
+            !listed.iter().any(|p| p.id == target_id),
+            "unfinished profile must stay unlisted after failed save: {listed:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_does_not_persist_syspolicy_hostname() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-empty-profile-syspolicy-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+        be.test_sys_policy =
+            Some(syspolicy::resolve_json_for_test(r#"{"Hostname": "policy-pinned"}"#).unwrap());
+
+        let SwitchOutcome::Switched { id: new_id, .. } =
+            be.switch_to_empty_profile().await.unwrap()
+        else {
+            panic!("expected switch to a new empty profile");
+        };
+        assert_eq!(be.operator_user(), Some("alice"));
+        assert_eq!(
+            be.prefs.hostname.as_deref(),
+            Some("policy-pinned"),
+            "live in-memory prefs must still reflect active system policy"
+        );
+
+        // Persisted prefs must hold defaults + carried operator without policy mutations, so a
+        // restart without the policy does not retain the policy-pinned Hostname.
+        let (new_prefs_path, _) = profile::profile_paths(&dir, &new_id);
+        let on_disk = Prefs::load(&new_prefs_path).await.unwrap();
+        assert_eq!(on_disk.operator_user.as_deref(), Some("alice"));
+        assert_eq!(
+            on_disk.hostname, None,
+            "policy-pinned Hostname must not be persisted into the new profile's prefs.json"
+        );
+
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(reloaded.current_profile_id(), new_id);
+        assert_eq!(reloaded.operator_user(), Some("alice"));
+        assert_eq!(reloaded.prefs.hostname, None);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
