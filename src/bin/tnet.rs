@@ -6576,7 +6576,7 @@ async fn run_ping(
             &Request::Ping {
                 ip: ip.clone(),
                 timeout_ms: timeout,
-                ping_type: Some(if probe.icmp { "icmp" } else { "disco" }.to_string()),
+                ping_type: Some(if probe.icmp { "ICMP" } else { "disco" }.to_string()),
                 size: probe.size,
             },
         )
@@ -6587,6 +6587,7 @@ async fn run_ping(
                 ip,
                 endpoint,
                 peer_relay,
+                ..
             }) => {
                 received += 1;
                 let direct = endpoint.is_some();
@@ -6669,12 +6670,12 @@ struct PingProbe {
     tsmp: bool,
     /// Go `--icmp`: an ICMP-level ping, through WireGuard but not the local host OS stack.
     ///
-    /// **Honoured**, alone of the three selectors, because the engine call the daemon already makes
-    /// for every `ping` is exactly that probe: `Device::ping` sends "an ICMPv4 echo … from this
-    /// device's own tailnet IPv4 over the overlay netstack — never a host socket", and "a peer
-    /// answers from its own OS stack". So there is nothing to select and nothing to refuse; what
-    /// the flag changes is the loop, per Go's `if pingArgs.tsmp || pingArgs.icmp { return nil }` —
-    /// the run ends at the first pong rather than waiting for a direct path.
+    /// **Honoured**, alone of the three selectors: the daemon sends the request as Go's `ICMP` ping
+    /// type, which the engine's `Device::ping` implements ("an ICMPv4 echo … from this device's own
+    /// tailnet IPv4 over the overlay netstack — never a host socket"; "a peer answers from its own OS
+    /// stack"). Without the flag the daemon sends a `disco` ping. The flag also changes the loop, per
+    /// Go's `if pingArgs.tsmp || pingArgs.icmp { return nil }`: the run ends at the first pong rather
+    /// than waiting for a direct path.
     icmp: bool,
     /// Go `--peerapi`: hit the peer's peerAPI HTTP server instead of pinging it. Refused.
     peerapi: bool,
@@ -6690,9 +6691,7 @@ struct PingProbe {
 /// with `--size`, to `LocalClient.PingWithOpts`. Of the four knobs:
 ///
 /// * **`--icmp` is honoured**, not refused — see [`PingProbe::icmp`]. The engine's `Device::ping`
-///   *is* an ICMP-level ping through WireGuard that skips the local host OS stack, and it is what
-///   the daemon sends on every `ping`. Refusing it would state something untrue in the one place an
-///   operator would believe it.
+///   *is* an ICMP-level ping through WireGuard that skips the local host OS stack.
 /// * **`--tsmp`** has nothing behind it. TSMP appears in the engine only as an inbound protocol
 ///   number the dataplane admits past the ACL (`ts_dataplane`, Go's `case ipproto.TSMP: return
 ///   Accept`); nothing constructs a TSMP message and nothing answers one, so a TSMP probe would

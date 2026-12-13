@@ -769,7 +769,7 @@ pub(crate) enum PingKind {
     /// fresh direct-path RTT and falls back to ICMP when the peer is relay-only so DERP/peer-relay
     /// peers still succeed.
     Disco,
-    /// Overlay ICMP echo (`"icmp"`).
+    /// Overlay ICMP echo (`"ICMP"`, Go `tailcfg.PingICMP`).
     Icmp,
 }
 
@@ -811,22 +811,31 @@ pub(crate) fn validate_ping_params(
             }
             Ok((dst, PingKind::Disco))
         }
-        "icmp" => Ok((dst, PingKind::Icmp)),
+        // Go's `tailcfg.PingICMP` is the upper-case `"ICMP"` (`tailcfg/tailcfg.go:1909`).
+        "ICMP" => Ok((dst, PingKind::Icmp)),
         "TSMP" | "peerapi" => Err(format!(
             "ping type {ty:?} is not yet supported by the engine"
         )),
+        // Go's engine switch has no default arm (`wgengine/userspace.go:1300-1307`), so an unknown
+        // type there never answers and the request hangs until its context ends. Refusing it at once
+        // is the honest form of that.
         other => Err(format!("unknown ping type {other:?}")),
     }
 }
 
-/// Ping a tailnet peer over the overlay and report the round-trip time (Go `servePing`,
-/// `ipn/localapi/localapi.go:1276-1321`).
+/// Ping a tailnet peer and report the round-trip time and path (Go `servePing` → `LocalBackend.Ping`,
+/// `ipn/localapi/localapi.go:1276-1321`, `ipn/ipnlocal/local.go:5046-5080`).
 ///
-/// For `disco` probes, calls `dev.ping_disco(dst, timeout)` first so a direct peer reports a
-/// single fresh on-demand disco RTT + endpoint. If `ping_disco` returns `Ok(None)` (peer is
-/// relay-only over DERP or peer relay) or fails, falls back to `dev.ping(dst, timeout)` (ICMP) so
-/// relay-only peers still succeed and report their DERP/peer-relay path. For `icmp` probes, calls
-/// `dev.ping(dst, timeout)` directly.
+/// **`ICMP`** sends one overlay ICMP echo ([`icmp_ping`]).
+///
+/// **`disco`** (the default) races a fresh disco ping against an overlay ICMP echo and returns the
+/// first answer. That is how Go behaves: its disco ping goes out on the direct candidates and over
+/// DERP at once, and the first pong wins (`local.go:5068-5079` keeps only the first result). The
+/// engine's `ping_disco` only covers the direct candidates, so the ICMP echo stands in for Go's DERP
+/// leg: a relay-only peer still answers, and the whole attempt stays within one `timeout` instead of
+/// waiting out the disco timeout before trying anything else. The reply's `probe` field says which
+/// probe produced `rtt_ms`. A disco failure is not hidden behind a later ICMP failure: when both
+/// legs fail, the error names both.
 pub(super) async fn ping(
     dev: &tailscale::Device,
     ip: &str,
@@ -839,18 +848,81 @@ pub(super) async fn ping(
         Err(message) => return Response::Error { message },
     };
     let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(5000));
-
-    if kind == PingKind::Disco
-        && let Ok(Some((addr, rtt))) = dev.ping_disco(dst, timeout).await
-    {
-        return Response::Ping {
-            rtt_ms: rtt.as_secs_f64() * 1000.0,
-            ip: ip.to_string(),
-            endpoint: Some(addr.to_string()),
-            peer_relay: None,
-        };
+    match kind {
+        PingKind::Icmp => icmp_ping(dev, dst, ip, timeout).await,
+        PingKind::Disco => {
+            first_pong(
+                async {
+                    dev.ping_disco(dst, timeout).await.map(|r| {
+                        r.map(|(addr, rtt)| Response::Ping {
+                            rtt_ms: rtt.as_secs_f64() * 1000.0,
+                            ip: ip.to_string(),
+                            endpoint: Some(addr.to_string()),
+                            peer_relay: None,
+                            probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
+                        })
+                    })
+                },
+                icmp_ping(dev, dst, ip, timeout),
+            )
+            .await
+        }
     }
+}
 
+/// The disco/ICMP race behind a `disco` ping, generic over the two legs so it is unit-testable
+/// without an engine. The disco leg yields `Ok(Some(pong))`, `Ok(None)` (no direct answer in time)
+/// or `Err`; the ICMP leg yields a [`Response::Ping`] or a [`Response::Error`]. The first pong wins.
+/// With no pong at all, the ICMP error is returned, prefixed with the disco error when there was one.
+async fn first_pong<E: std::fmt::Debug>(
+    disco: impl std::future::Future<Output = Result<Option<Response>, E>>,
+    icmp: impl std::future::Future<Output = Response>,
+) -> Response {
+    tokio::pin!(disco, icmp);
+    let mut disco_done = false;
+    let mut disco_err: Option<String> = None;
+    let mut icmp_res: Option<Response> = None;
+    loop {
+        tokio::select! {
+            r = &mut disco, if !disco_done => {
+                disco_done = true;
+                match r {
+                    Ok(Some(pong)) => return pong,
+                    Ok(None) => {}
+                    Err(e) => disco_err = Some(format!("{e:?}")),
+                }
+            }
+            r = &mut icmp, if icmp_res.is_none() => {
+                if matches!(r, Response::Ping { .. }) {
+                    return r;
+                }
+                icmp_res = Some(r);
+            }
+        }
+        if disco_done && let Some(r) = icmp_res.take() {
+            return match (r, disco_err) {
+                (Response::Error { message }, Some(d)) => Response::Error {
+                    message: format!("disco ping failed: {d}; ICMP ping failed: {message}"),
+                },
+                (r, _) => r,
+            };
+        }
+    }
+}
+
+/// One overlay ICMP echo (Go `PingICMP`), with the path read after the pong.
+///
+/// The path is classified WITHOUT a second network round-trip: `direct_path` is the engine's cached
+/// snapshot of the last disco probe (up to one probe interval stale). `Some` ⇒ direct (`via
+/// endpoint`); otherwise the confirmed peer relay from the status snapshot, else DERP. A
+/// classification failure degrades to "relayed" rather than turning a good pong into an error. The
+/// RTT and the endpoint therefore come from two measurements; `probe: "ICMP"` says so.
+async fn icmp_ping(
+    dev: &tailscale::Device,
+    dst: std::net::IpAddr,
+    ip: &str,
+    timeout: std::time::Duration,
+) -> Response {
     match dev.ping(dst, timeout).await {
         Ok(rtt) => {
             let endpoint = match dev.direct_path(dst).await {
@@ -869,8 +941,11 @@ pub(super) async fn ping(
                 ip: ip.to_string(),
                 endpoint,
                 peer_relay,
+                probe: Some(crate::localapi::PING_PROBE_ICMP.to_string()),
             }
         }
+        // Bare cause only (no `ping <ip> failed:` prefix): the `tnet ping` CLI wraps this with its
+        // own per-attempt label, so prefixing here too would double it.
         Err(e) => Response::Error {
             message: format!("{e:?}"),
         },
@@ -2038,6 +2113,8 @@ pub(super) async fn services(dev: &tailscale::Device) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use super::{Response, first_pong};
+
     /// The engine refuses a send to a peer a received netmap withdrew with `NotFound`, since
     /// control may have given its old address to another node (Go answers "node not found",
     /// `feature/taildrop/localapi.go:115-117`). The message must say that, not `Internal(NotFound)`.
@@ -3035,6 +3112,106 @@ mod tests {
         }
     }
 
+    fn pong(probe: &str, rtt_ms: f64) -> Response {
+        Response::Ping {
+            rtt_ms,
+            ip: "100.64.0.2".into(),
+            endpoint: (probe == "disco").then(|| "192.0.2.1:41641".to_string()),
+            peer_relay: None,
+            probe: Some(probe.to_string()),
+        }
+    }
+
+    fn probe_of(r: &Response) -> Option<&str> {
+        match r {
+            Response::Ping { probe, .. } => probe.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A direct disco pong wins over an ICMP echo still in flight (Go keeps the first result).
+    #[tokio::test]
+    async fn first_pong_takes_a_disco_answer_before_a_pending_icmp() {
+        let r = first_pong::<String>(
+            async { Ok(Some(pong("disco", 1.0))) },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(probe_of(&r), Some("disco"));
+    }
+
+    /// A relay-only peer: the ICMP pong answers while the disco leg has not, and the attempt returns
+    /// at once instead of first waiting out the disco timeout.
+    #[tokio::test]
+    async fn first_pong_returns_an_icmp_answer_without_waiting_for_disco() {
+        let r = first_pong::<String>(std::future::pending(), async { pong("ICMP", 30.0) }).await;
+        assert_eq!(probe_of(&r), Some("ICMP"));
+    }
+
+    /// No direct answer (`Ok(None)`) and a slower ICMP pong: the ICMP pong is the result.
+    #[tokio::test]
+    async fn first_pong_falls_through_a_disco_miss_to_icmp() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let r = first_pong::<String>(
+            async move {
+                let _ = tx.send(());
+                Ok(None)
+            },
+            async move {
+                let _ = rx.await;
+                pong("ICMP", 30.0)
+            },
+        )
+        .await;
+        assert_eq!(probe_of(&r), Some("ICMP"));
+    }
+
+    /// An ICMP failure does not end the attempt while disco can still answer.
+    #[tokio::test]
+    async fn first_pong_waits_for_disco_after_an_icmp_failure() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let r = first_pong::<String>(
+            async move {
+                let _ = rx.await;
+                Ok(Some(pong("disco", 2.0)))
+            },
+            async move {
+                let _ = tx.send(());
+                Response::Error {
+                    message: "Timeout".into(),
+                }
+            },
+        )
+        .await;
+        assert_eq!(probe_of(&r), Some("disco"));
+    }
+
+    /// Both legs fail: the disco error is reported, not swallowed by the ICMP one.
+    #[tokio::test]
+    async fn first_pong_names_both_failures() {
+        let r = first_pong(async { Err::<Option<Response>, _>("ReplyErr") }, async {
+            Response::Error {
+                message: "Timeout".into(),
+            }
+        })
+        .await;
+        match r {
+            Response::Error { message } => assert_eq!(
+                message,
+                "disco ping failed: \"ReplyErr\"; ICMP ping failed: Timeout"
+            ),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        // A plain disco miss is not a failure: only the ICMP error is reported.
+        let r = first_pong::<String>(async { Ok(None) }, async {
+            Response::Error {
+                message: "Timeout".into(),
+            }
+        })
+        .await;
+        assert!(matches!(r, Response::Error { message } if message == "Timeout"));
+    }
+
     #[test]
     fn validate_ping_params_matches_go_serve_ping() {
         use crate::ipn::diag::{PingKind, validate_ping_params};
@@ -3071,7 +3248,7 @@ mod tests {
             PingKind::Disco
         );
         assert_eq!(
-            validate_ping_params("100.64.0.1", Some("icmp"), 0)
+            validate_ping_params("100.64.0.1", Some("ICMP"), 0)
                 .unwrap()
                 .1,
             PingKind::Icmp
@@ -3079,7 +3256,7 @@ mod tests {
 
         // Size validation (Go ipn/localapi/localapi.go:1305-1312).
         assert_eq!(
-            validate_ping_params("100.64.0.1", Some("icmp"), 64).unwrap_err(),
+            validate_ping_params("100.64.0.1", Some("ICMP"), 64).unwrap_err(),
             "'size' parameter is only supported with disco pings"
         );
         assert_eq!(

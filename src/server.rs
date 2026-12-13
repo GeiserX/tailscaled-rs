@@ -4128,7 +4128,7 @@ mod tests {
             Request::Ping {
                 ip: "100.64.0.1".into(),
                 timeout_ms: None,
-                ping_type: Some("icmp".into()),
+                ping_type: Some("ICMP".into()),
                 size: 64,
             },
             Access::ReadOnly,

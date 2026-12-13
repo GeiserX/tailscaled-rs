@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 /// `tstun.MaxPacketSize = device.MaxContentSize = 65535 - 32 - 8 = 65495`).
 pub const MAX_DISCO_PING_SIZE: u32 = 65_467;
 
+/// [`Response::Ping`]`.probe` when a fresh disco pong produced the RTT.
+pub const PING_PROBE_DISCO: &str = "disco";
+/// [`Response::Ping`]`.probe` when an overlay ICMP echo produced the RTT.
+pub const PING_PROBE_ICMP: &str = "ICMP";
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -857,7 +862,7 @@ pub enum Request {
         /// Per-attempt timeout in milliseconds (`None` → a sensible default).
         #[serde(default)]
         timeout_ms: Option<u64>,
-        /// Ping probe type (Go `type` query param: `"disco"`, `"icmp"`, `"TSMP"`, `"peerapi"`).
+        /// Ping probe type (Go `type` query param: `"disco"`, `"ICMP"`, `"TSMP"`, `"peerapi"`).
         /// Omitted (`None`) defaults to `"disco"` for wire compatibility with older clients; an
         /// explicit empty string `Some("")` is rejected with Go's `"missing 'type' parameter"`.
         #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
@@ -1277,13 +1282,10 @@ pub enum Response {
         /// `ip:port` the data plane reaches the peer at); `None` ⇒ no direct path, so the overlay is
         /// relayed through DERP (Go prints `via DERP`). This is what `tnet ping --until-direct` waits
         /// on: it keeps pinging until this becomes `Some`. Backfilled from the engine's
-        /// `Device::direct_path` (a cached snapshot of the last disco probe — no extra network
-        /// round-trip). NOTE the endpoint and the RTT come from **different** measurements: the RTT
-        /// is the netstack-ICMP echo just sent, while the endpoint is the cached disco-path snapshot
-        /// (up to one probe interval stale). So on a peer mid-upgrade DERP→direct the endpoint can
-        /// briefly lag the RTT — `--until-direct` may take a ping or two longer than Go to notice the
-        /// upgrade (it still converges). Sourcing both from one fresh `ping_disco` is a fidelity
-        /// follow-up (see the ping backlog bead).
+        /// When `probe` is `"disco"`, the endpoint is the address that answered the fresh disco ping,
+        /// the same measurement as `rtt_ms`. When `probe` is `"ICMP"`, it is the engine's cached
+        /// direct-path snapshot (`Device::direct_path`, up to one probe interval stale), so on a peer
+        /// mid-upgrade it can lag the RTT by a ping or two.
         #[serde(default)]
         endpoint: Option<String>,
         /// The confirmed peer-relay path the peer's traffic goes over when there is no direct path,
@@ -1293,6 +1295,13 @@ pub enum Response {
         /// when `None`, so an older CLI reads the reply unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_relay: Option<String>,
+        /// Which probe produced `rtt_ms`: [`PING_PROBE_DISCO`] (a fresh disco pong on a direct path;
+        /// `endpoint` is the address that answered) or [`PING_PROBE_ICMP`] (an overlay ICMP echo;
+        /// `endpoint` is then the cached direct-path snapshot, a separate measurement). A `disco`
+        /// request can be answered by either, because the daemon races the two the way Go races its
+        /// direct and DERP disco legs. Left out of the JSON when `None` (an older daemon).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe: Option<String>,
     },
     /// The waiting Taildrop files (reply to [`Request::FileList`]).
     Files {
