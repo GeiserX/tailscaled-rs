@@ -149,20 +149,19 @@ pub(super) async fn build_config(
     // so the parse cannot fail — `Err` is `core::convert::Infallible` and `unwrap` here is
     // unreachable, not a fallible-result-swallow. `None` leaves `config.exit_node` at its
     // default (no exit node = direct egress).
-    if let Some(s) = &prefs.exit_node {
+    if super::tun_exit::suppressed(prefs) {
+        // TEMPORARY (see `super::tun_exit`): saved prefs or a policy combine an exit node with TUN
+        // mode. Bring the node up WITHOUT the exit node rather than route through it unsafely;
+        // `status` carries the matching health warning.
+        tracing::warn!("{}", super::tun_exit::HEALTH_WARNING);
+    }
+    if let Some(s) = super::tun_exit::engine_exit_node(prefs) {
         let sel: tailscale::ExitNodeSelector = s.parse().unwrap();
         config.exit_node = Some(sel);
 
-        // LEAK-SAFETY POSTURE (tsd-iqq.3). An exit node is leak-free ONLY when the OS-wide
-        // traffic + DNS actually traverse it. The two modes differ, and this is the one place
-        // both are visible, so surface the posture here rather than let an operator assume:
+        // LEAK-SAFETY POSTURE (tsd-iqq.3). Only netstack mode reaches this point while TUN mode
+        // is kept from the exit node above:
         //
-        // - TUN mode (`tun_enabled`): the engine captures OS-wide traffic AND takes over the OS
-        //   resolver (points it at the in-datapath MagicDNS responder on `100.100.100.100` and
-        //   delegates recursive resolution to the *exit node's* peerAPI DoH over the overlay —
-        //   never a host socket, v4-only). So OS-wide exit is leak-safe: no real-origin-IP DNS
-        //   leak. Nothing for the daemon to add — the engine's `ts_host_net` does it (and only
-        //   in TUN mode; see `ts_runtime::tun_actor`).
         // - Netstack mode (default, no TUN): the OS default route and resolver are UNTOUCHED, so
         //   exit-node selection only affects traffic that apps send *through the daemon* (via
         //   LocalAPI/loopback). It is NOT OS-wide and has no OS-level DNS-leak surface — but an
@@ -172,8 +171,8 @@ pub(super) async fn build_config(
             tracing::warn!(
                 "config: exit node configured in netstack mode (TUN off): only traffic routed THROUGH \
                  this daemon uses the exit — the OS default route and resolver are untouched, \
-                 so this is NOT machine-wide egress. Enable TUN (`--tun`, root) for OS-wide, \
-                 DNS-leak-free exit."
+                 so this is NOT machine-wide egress. An exit node in TUN mode is not \
+                 supported yet."
             );
         }
     }
@@ -687,6 +686,40 @@ mod tests {
                 "the engine has no PeerAPI listener in TUN mode, so no port may be advertised"
             );
         }
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn a_tun_node_never_hands_its_saved_exit_node_to_the_engine() {
+        // TEMPORARY rule (`super::super::tun_exit`). Netstack keeps its exit node; TUN drops it.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let key_path = std::env::temp_dir().join(format!(
+            "tailnetd-tunexitcfg-{}-{}.key",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let netstack = Prefs {
+            exit_node: Some("100.64.0.9".into()),
+            ..Default::default()
+        };
+        let cfg = build_config(&netstack, &key_path, None, &ServeConfig::default())
+            .await
+            .unwrap();
+        assert!(cfg.exit_node.is_some(), "netstack mode keeps its exit node");
+        let tun = Prefs {
+            tun_enabled: true,
+            ..netstack
+        };
+        let result = build_config(&tun, &key_path, None, &ServeConfig::default()).await;
+        let _ = std::fs::remove_file(&key_path);
+        if super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0 {
+            return; // macOS refuses TUN to non-root before the exit node matters.
+        }
+        assert!(
+            result.unwrap().exit_node.is_none(),
+            "TUN mode must not get the exit node"
+        );
     }
 
     #[tokio::test]

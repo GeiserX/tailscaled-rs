@@ -3134,6 +3134,20 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_exit_node_on_a_tun_node_is_kept_from_the_engine() {
+        // TEMPORARY rule (`tun_exit`): the administrator's pick is stored as the pref (policy wins),
+        // but on a TUN node the engine never gets it and `status` warns.
+        let mut prefs = Prefs {
+            tun_enabled: true,
+            ..Prefs::default()
+        };
+        apply(r#"{"ExitNodeIP": "100.64.0.9"}"#, &mut prefs);
+        assert_eq!(prefs.exit_node.as_deref(), Some("100.64.0.9"));
+        assert_eq!(super::super::tun_exit::engine_exit_node(&prefs), None);
+        assert!(super::super::tun_exit::health_warning(&prefs).is_some());
+    }
+
+    #[test]
     fn an_auto_exit_node_expression_is_refused_by_name() {
         // The `auto:` form needs both an expression resolver and a blackhole state to park on; this
         // build has neither, and refuses `--exit-node auto:…` on the operator path for the same
