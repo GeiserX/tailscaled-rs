@@ -256,11 +256,11 @@ pub async fn serve(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
-                        // Authorize once, at accept: `for_peer` reads `peer_cred()` (which needs the
-                        // whole stream) before `handle_conn` splits it into halves, and returns both
-                        // the access decision and the uid we log — so the logged uid can never
-                        // disagree with the authorization.
-                        let (access, peer_uid) = policy.for_peer(&stream);
+                        // Read `peer_cred()` ONCE at accept (before `into_split`), failing closed
+                        // to `None` on error. Per-request authorization re-reads `--operator` and
+                        // `TS_PERMIT_CERT_UID` on every write request, matching Go
+                        // `ipn/ipnserver/server.go:218-219`.
+                        let peer_uid = auth::peer_uid(&stream);
                         let backend = Arc::clone(&backend);
                         // Acquire a connection permit; if the cap is exhausted, drop the connection
                         // (closing it) rather than queueing unboundedly. Held for the handler's life.
@@ -272,8 +272,15 @@ pub async fn serve(
                         let stop_requested = Arc::clone(&stop_requested);
                         conns.spawn(async move {
                             let _permit = permit;
-                            if let Err(e) =
-                                handle_conn(stream, access, peer_uid, backend, stream_limit, stop_requested).await
+                            if let Err(e) = handle_conn_with_auth(
+                                stream,
+                                ConnAuth::Policy(policy),
+                                peer_uid,
+                                backend,
+                                stream_limit,
+                                stop_requested,
+                            )
+                            .await
                             {
                                 tracing::warn!(error = %e, "LocalAPI: connection error");
                             }
@@ -341,9 +348,62 @@ async fn ensure_dir_0700(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How a connection resolves its [`Access`] on each write request.
+#[derive(Clone, Copy)]
+enum ConnAuth {
+    /// Fixed access tier, used by unit tests driving `handle_conn` directly.
+    #[cfg(test)]
+    Fixed(Access),
+    /// Live policy: re-reads the active profile's `--operator` pref and `TS_PERMIT_CERT_UID`
+    /// per request, matching Go `ipn/ipnserver/server.go:218-219`.
+    Policy(AuthPolicy),
+}
+
+impl ConnAuth {
+    async fn resolve(self, peer_uid: Option<u32>, backend: &Arc<Mutex<Backend>>) -> Access {
+        match self {
+            #[cfg(test)]
+            ConnAuth::Fixed(access) => access,
+            ConnAuth::Policy(policy) => {
+                let Some(uid) = peer_uid else {
+                    return Access::ReadOnly;
+                };
+                if policy.is_root_or_owner(uid) {
+                    return Access::ReadWrite;
+                }
+                let operator = {
+                    let be = backend.lock().await;
+                    be.operator_user().map(str::to_string)
+                };
+                policy.access_for_uid_live(uid, operator.as_deref())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 async fn handle_conn(
     stream: UnixStream,
     access: Access,
+    peer_uid: Option<u32>,
+    backend: Arc<Mutex<Backend>>,
+    stream_limit: Arc<Semaphore>,
+    stop_requested: Arc<Notify>,
+) -> Result<()> {
+    handle_conn_with_auth(
+        stream,
+        ConnAuth::Fixed(access),
+        peer_uid,
+        backend,
+        stream_limit,
+        stop_requested,
+    )
+    .await
+}
+
+async fn handle_conn_with_auth(
+    stream: UnixStream,
+    conn_auth: ConnAuth,
     peer_uid: Option<u32>,
     backend: Arc<Mutex<Backend>>,
     stream_limit: Arc<Semaphore>,
@@ -534,6 +594,7 @@ async fn handle_conn(
                     // denied/failed connect it writes a normal error line and keeps the request loop
                     // alive (the connection was never hijacked).
                     Ok(Request::Nc { host, port }) => {
+                        let access = conn_auth.resolve(peer_uid, &backend).await;
                         if auth::authorize(
                             &Request::Nc {
                                 host: host.clone(),
@@ -543,7 +604,7 @@ async fn handle_conn(
                         )
                         .is_err()
                         {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission (requires root or the same user that owns the daemon)");
+                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission");
                             write_response(
                                 &mut write_half,
                                 &Response::Error {
@@ -582,8 +643,9 @@ async fn handle_conn(
                     // WRITE (it asks the LAN gateway to forward traffic inward), so it is authorized
                     // here before anything is sent, exactly like `nc`.
                     Ok(req @ Request::DebugPortmap { .. }) => {
+                        let access = conn_auth.resolve(peer_uid, &backend).await;
                         if auth::authorize(&req, access).is_err() {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug portmap: caller lacks write permission (requires root or the same user that owns the daemon)");
+                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug portmap: caller lacks write permission");
                             write_response(
                                 &mut write_half,
                                 &Response::Error {
@@ -625,6 +687,7 @@ async fn handle_conn(
                     // "no" still has a usable connection, exactly as a refused `POST` leaves Go's
                     // HTTP connection open.
                     Ok(Request::Shutdown) => {
+                        let access = conn_auth.resolve(peer_uid, &backend).await;
                         if let Err(refusal) = shutdown_verdict(access, shutdown_allowed_by_policy())
                         {
                             // Audit every refused attempt to stop the daemon, naming which rung
@@ -672,6 +735,7 @@ async fn handle_conn(
                             wait_sec: Some(secs),
                         },
                     ) if secs > 0 => {
+                        let access = conn_auth.resolve(peer_uid, &backend).await;
                         if auth::authorize(&req, access).is_err() {
                             tracing::warn!(
                                 peer_uid = ?peer_uid,
@@ -722,6 +786,11 @@ async fn handle_conn(
                         }
                     }
                     Ok(req) => {
+                        let access = if auth::requires_write(&req) {
+                            conn_auth.resolve(peer_uid, &backend).await
+                        } else {
+                            Access::ReadOnly
+                        };
                         let response = dispatch(req, access, peer_uid, &backend).await;
                         write_response(&mut write_half, &response).await?;
                     }
@@ -3051,6 +3120,23 @@ async fn dispatch(
                 };
             }
             let preserve_tun_on_reset = host_setting_err.is_some();
+            // Go `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`): when `up --reset`
+            // omits `--operator`, preserve the invoking operator's own grant so the reset does not
+            // lock them out of subsequent writes. An explicit `--operator=` still clears it.
+            let preserve_operator_on_reset = if reset && operator.is_none() {
+                if let Some(uid) = peer_uid {
+                    let current_op = backend
+                        .lock()
+                        .await
+                        .operator_user()
+                        .map(std::borrow::ToOwned::to_owned);
+                    current_op.as_deref().and_then(auth::operator_uid_from_name) == Some(uid)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             // The routing fields (exit node + advertised exit/routes) flow straight through to
             // prefs via `UpOptions`; their semantics are documented on the field types.
             let opts = ipn::UpOptions {
@@ -3075,6 +3161,7 @@ async fn dispatch(
                 force_reauth,
                 ephemeral,
                 preserve_tun_on_reset,
+                preserve_operator_on_reset,
             };
             // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
             // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't
@@ -4837,6 +4924,132 @@ mod tests {
             Ok(()),
             "write access AND the policy must together permit the shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn operator_pref_change_takes_effect_mid_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        // Mirrors Go `ipn/ipnserver/server.go:218`: `OperatorUserID()` is re-read per request,
+        // so setting or clearing `--operator` takes effect on an already-open connection.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-op-reread-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+
+        // The operator pref is a USERNAME (Go `OperatorUserID` looks it up with
+        // `LookupByUsername`), so the test needs a real non-root, non-admin account: `nobody`
+        // exists on Linux and macOS.
+        let Some(synthetic_uid) = auth::operator_uid_from_name("nobody") else {
+            eprintln!("skipping: no `nobody` user on this host");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_ne!(synthetic_uid, 0);
+        let policy = AuthPolicy::with_owner_euid(0);
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+        let stop_requested = Arc::new(Notify::new());
+        let task = tokio::spawn(handle_conn_with_auth(
+            server,
+            ConnAuth::Policy(policy),
+            Some(synthetic_uid),
+            Arc::clone(&backend),
+            stream_limit,
+            stop_requested,
+        ));
+
+        let (read_half, mut write_half) = client.into_split();
+        let mut reader = BufReader::new(read_half);
+        async fn send_down(w: &mut tokio::net::unix::OwnedWriteHalf) {
+            let line = serde_json::to_string(&Request::Down { reason: None }).unwrap();
+            w.write_all(line.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+        }
+
+        // 1. Before `--operator` is set: denied.
+        send_down(&mut write_half).await;
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert_eq!(
+            resp.trim(),
+            r#"{"kind":"error","message":"prefs write access denied"}"#,
+            "non-operator must be denied before --operator is set"
+        );
+
+        // 2. Root sets `--operator=nobody`: the very next request on the SAME connection succeeds.
+        let set_op = Request::Set {
+            hostname: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            ssh: None,
+            advertise_connector: None,
+            auto_update: None,
+            update_check: None,
+            operator: Some(Some("nobody".to_string())),
+            nickname: None,
+            report_posture: None,
+            webclient: None,
+            exit_node_allow_lan_access: None,
+        };
+        let _ = dispatch(set_op, Access::ReadWrite, Some(0), &backend).await;
+
+        send_down(&mut write_half).await;
+        resp.clear();
+        reader.read_line(&mut resp).await.unwrap();
+        assert!(
+            !resp.contains("prefs write access denied"),
+            "configured operator must be allowed on the next request: got {resp}"
+        );
+
+        // 3. Root clears `--operator`: the next request on the SAME connection is denied again.
+        let clear_op = Request::Set {
+            hostname: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            ssh: None,
+            advertise_connector: None,
+            auto_update: None,
+            update_check: None,
+            operator: Some(None),
+            nickname: None,
+            report_posture: None,
+            webclient: None,
+            exit_node_allow_lan_access: None,
+        };
+        let _ = dispatch(clear_op, Access::ReadWrite, Some(0), &backend).await;
+
+        send_down(&mut write_half).await;
+        resp.clear();
+        reader.read_line(&mut resp).await.unwrap();
+        assert_eq!(
+            resp.trim(),
+            r#"{"kind":"error","message":"prefs write access denied"}"#,
+            "clearing --operator must deny the next request on the same connection"
+        );
+
+        drop(write_half);
+        drop(reader);
+        task.await.expect("join").expect("handle_conn ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each refusal is Go's 403 body and NOTHING ELSE. `http.Error(w, "shutdown access denied",

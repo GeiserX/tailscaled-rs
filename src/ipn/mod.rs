@@ -2652,6 +2652,11 @@ pub struct UpOptions {
     /// TUN values from such a caller when they equal the saved ones, so ignoring them here keeps a
     /// concurrent owner change from being reverted between that check and this write.
     pub preserve_tun_on_reset: bool,
+    /// When `true` alongside `reset: true` and `operator: None`, preserve the current
+    /// `operator_user` across the reset (Go `applyImplicitPrefs`, `cmd/tailscale/cli/up.go:1162-1163`),
+    /// so an invoking operator running `up --reset` does not lock themselves out of subsequent
+    /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
+    pub preserve_operator_on_reset: bool,
 }
 
 impl UpOptions {
@@ -3936,19 +3941,28 @@ impl Backend {
         &mut self,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
-        if !self.prefs.has_logged_in {
-            return self.reset_to_empty_profile().await;
+        // Carry the active profile's operator grant across the empty-profile switch so a
+        // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
+        // requests that follow (and can switch back if login is cancelled).
+        let prev_operator = self.prefs.operator_user.clone();
+        let outcome = if !self.prefs.has_logged_in {
+            self.reset_to_empty_profile().await?
+        } else {
+            let mut meta = profile::load_profiles_file(&self.state_dir).await;
+            // The current profile is taken even when it is not listed, so its files are never cleared.
+            meta.profiles
+                .entry(self.current_profile.clone())
+                .or_default();
+            let id = profile::unused_profile_id(&meta, draw)
+                .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
+                .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
+            self.remove_profile_files(&id).await?;
+            self.activate_profile(&id, false).await?
+        };
+        if matches!(outcome, SwitchOutcome::Switched { .. }) && self.prefs.operator_user.is_none() {
+            self.prefs.operator_user = prev_operator;
         }
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
-        // The current profile is taken even when it is not listed, so its files are never cleared.
-        meta.profiles
-            .entry(self.current_profile.clone())
-            .or_default();
-        let id = profile::unused_profile_id(&meta, draw)
-            .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
-            .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
-        self.remove_profile_files(&id).await?;
-        self.activate_profile(&id, false).await
+        Ok(outcome)
     }
 
     /// Reset the current profile, which has never logged in, to an empty one: the branch of Go's
@@ -4304,6 +4318,13 @@ impl Backend {
         tun.is_some_and(|v| v != self.prefs.tun_enabled)
             || tun_name.is_some_and(|v| self.prefs.tun_name.as_deref() != Some(v))
             || tun_mtu.is_some_and(|v| self.prefs.tun_mtu != Some(v))
+    }
+
+    /// The configured local operator user (`--operator`), or `None` if unset. Read per LocalAPI
+    /// write request by the server's authorization gate, matching Go's `LocalBackend.OperatorUserID`
+    /// (`ipn/ipnlocal/local.go:8068-8093`, `ipn/ipnserver/server.go:218`).
+    pub fn operator_user(&self) -> Option<&str> {
+        self.prefs.operator_user.as_deref()
     }
 
     /// Whether a usable persisted node key exists on disk — the signal the daemon uses to decide
@@ -5174,11 +5195,19 @@ impl Backend {
             } else {
                 None
             };
+            let saved_operator = if opts.preserve_operator_on_reset {
+                self.prefs.operator_user.clone()
+            } else {
+                None
+            };
             self.prefs.reset_up_managed_to_default();
             if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
                 self.prefs.tun_enabled = tun_enabled;
                 self.prefs.tun_name = tun_name;
                 self.prefs.tun_mtu = tun_mtu;
+            }
+            if let Some(op) = saved_operator {
+                self.prefs.operator_user = Some(op);
             }
         }
 
@@ -5254,14 +5283,11 @@ impl Backend {
         // "unchanged unless named" sentinel; `operator` is the double `Option` (`Some(None)` clears,
         // mirroring Go's `--operator=`).
         //
-        // OPERATOR, vs Go's `applyImplicitPrefs`: Go re-carries an `OperatorUser` that equals the
-        // invoking `$USER` across an `up` that did not mention `--operator`, so its REPLACE semantics
-        // cannot lock you out of your own daemon. This PATCH merge needs no such carve-out on the
-        // ordinary path — an unmentioned pref is simply never touched — and on `--reset` (the one
-        // genuine replace) we deliberately DO clear it, because the daemon has no notion of the
-        // invoking user at this layer and, today, `operator_user` gates nothing: the LocalAPI write
-        // policy is still root/same-euid. Whoever wires the operator authorization matrix must
-        // revisit this together with Go's carve-out.
+        // OPERATOR, matching Go's `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`):
+        // an `up --reset` that did not mention `--operator` preserves `operator_user` when the
+        // invoking peer IS that operator (`preserve_operator_on_reset`), so the operator cannot
+        // lock themselves out of their own daemon. An explicit `--operator=` (`Some(None)`) always
+        // clears it below.
         if let Some(op) = opts.operator {
             self.prefs.operator_user = op;
         }
@@ -16825,6 +16851,91 @@ mod tests {
         assert!(be.up_changes_tun_settings(Some(false), None, None));
         assert!(be.up_changes_tun_settings(None, Some("ts1"), None));
         assert!(be.up_changes_tun_settings(None, None, Some(1400)));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_preserves_operator_across_login_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-login-preserves-op-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+
+        // Case 1: unfinished profile (never logged in) with operator set.
+        be.prefs.operator_user = Some("alice".into());
+        be.prefs.hostname = Some("unfinished".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let outcome = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+        assert_eq!(be.prefs.hostname, None);
+        assert_eq!(
+            be.operator_user(),
+            Some("alice"),
+            "unfinished-profile reset must preserve operator grant for login"
+        );
+
+        // Case 2: logged-in profile with operator set switches to a new empty profile.
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let outcome = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+        assert_eq!(
+            be.operator_user(),
+            Some("alice"),
+            "new empty profile must preserve operator grant for login"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_invoking_operator_unless_explicitly_cleared() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-preserve-op-reset-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.operator_user = Some("alice".into());
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Implicit reset by the invoking operator preserves `operator_user`.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_operator_on_reset: true,
+                    operator: None,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert_eq!(be.operator_user(), Some("alice"));
+
+        // Explicit `--operator=` (`Some(None)`) clears `operator_user`.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_operator_on_reset: true,
+                    operator: Some(None),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.operator_user(), None);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
