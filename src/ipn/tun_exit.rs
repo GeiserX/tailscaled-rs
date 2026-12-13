@@ -1,0 +1,122 @@
+//! TEMPORARY: no exit node while the node runs in TUN mode.
+//!
+//! The engine at the current pin cannot run a TUN-mode exit node safely:
+//!
+//! - the node's own WireGuard, DERP and control sockets are not kept out of the tunnel, so routing
+//!   the default route through the exit peer can take the node offline;
+//! - there is no Linux policy-routing table (table 52) and no socket mark, so traffic the split
+//!   default route does not match can go around the exit node;
+//! - IPv6 is not routed through the exit node at all.
+//!
+//! The engine work that fixes this is in flight as one chain (underlay socket bypass, Linux table 52
+//! rules, control socket bypass, the TUN default route, IPv6 and LAN access). Until the daemon is
+//! pinned to an engine release that carries all of it, the daemon refuses every request that would
+//! combine an exit node with TUN mode, and it never hands such an exit node to the engine. Netstack
+//! mode (the default) is unaffected: its exit node only carries traffic sent through the daemon and
+//! never touches the host's routes.
+//!
+//! **Removing the rule:** the pin bump to that engine release sets [`TUN_EXIT_NODE_BLOCKED`] to
+//! `false`, or deletes this module and its call sites (each one calls a function below, so a search
+//! for `tun_exit::` finds them all).
+
+use anyhow::{Result, anyhow};
+
+use crate::prefs::Prefs;
+
+/// The switch. `true` while the engine pin lacks the TUN exit-node routing chain.
+pub(crate) const TUN_EXIT_NODE_BLOCKED: bool = true;
+
+/// The refusal every edit path returns. Says it is temporary and names the way that works today.
+pub(crate) const REFUSAL: &str = "an exit node cannot be used in TUN mode yet: this daemon's \
+     engine does not yet keep its own connections out of the tunnel or route IPv6 through the exit \
+     node, so the node could go offline or leak traffic. This is temporary. Use an exit node in \
+     netstack mode (`tnet up --no-tun`), or keep TUN mode without an exit node \
+     (`tnet set --exit-node=`)";
+
+/// The health warning shown while saved prefs (or an administrator's policy) combine the two. The
+/// node stays up; the exit node is not used.
+pub(crate) const HEALTH_WARNING: &str = "An exit node is configured, but it is not in use because \
+     this node runs in TUN mode, where exit nodes are temporarily unsupported. Traffic leaves \
+     directly from this device. Clear the exit node (`tnet set --exit-node=`) or switch to netstack \
+     mode (`tnet up --no-tun`).";
+
+/// Refuse a request whose RESULT would use an exit node in TUN mode.
+///
+/// `tun` and `exit_node` are the values the request would leave behind. `request_names_it` is
+/// whether the request itself selects an exit node or turns TUN on: a request that does neither
+/// (a plain `up` on boot, a `set --hostname`) is not refused for a combination saved earlier, so a
+/// node with such saved prefs still comes up. [`engine_exit_node`] keeps the exit node out of the
+/// engine in that case, and [`health_warning`] reports it.
+///
+/// Open work that adds other exit-node entry points (automatic selection) calls this same function.
+pub(crate) fn check(tun: bool, exit_node: Option<&str>, request_names_it: bool) -> Result<()> {
+    if TUN_EXIT_NODE_BLOCKED && request_names_it && tun && exit_node.is_some() {
+        return Err(anyhow!(REFUSAL));
+    }
+    Ok(())
+}
+
+/// Whether these prefs ask for a combination the daemon will not run.
+pub(crate) fn suppressed(prefs: &Prefs) -> bool {
+    TUN_EXIT_NODE_BLOCKED && prefs.tun_enabled && prefs.exit_node.is_some()
+}
+
+/// The exit-node selector the engine gets for these prefs: the saved one, or `None` while
+/// [`suppressed`].
+pub(crate) fn engine_exit_node(prefs: &Prefs) -> Option<&str> {
+    if suppressed(prefs) {
+        return None;
+    }
+    prefs.exit_node.as_deref()
+}
+
+/// The health warning for these prefs, if any.
+pub(crate) fn health_warning(prefs: &Prefs) -> Option<&'static str> {
+    suppressed(prefs).then_some(HEALTH_WARNING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefs(tun: bool, exit: Option<&str>) -> Prefs {
+        Prefs {
+            tun_enabled: tun,
+            exit_node: exit.map(str::to_string),
+            ..Prefs::default()
+        }
+    }
+
+    #[test]
+    fn a_request_that_names_the_combination_is_refused() {
+        let err = check(true, Some("100.64.0.9"), true).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TUN mode") && msg.contains("temporary"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("--no-tun"),
+            "the refusal names the mode that works: {msg}"
+        );
+    }
+
+    #[test]
+    fn other_combinations_pass() {
+        check(false, Some("100.64.0.9"), true).unwrap();
+        check(true, None, true).unwrap();
+        // A saved combination does not block an unrelated request; the engine is kept from it.
+        check(true, Some("100.64.0.9"), false).unwrap();
+    }
+
+    #[test]
+    fn saved_combination_keeps_the_exit_node_from_the_engine_and_warns() {
+        let p = prefs(true, Some("exit-a"));
+        assert_eq!(engine_exit_node(&p), None);
+        assert_eq!(health_warning(&p), Some(HEALTH_WARNING));
+        let netstack = prefs(false, Some("exit-a"));
+        assert_eq!(engine_exit_node(&netstack), Some("exit-a"));
+        assert_eq!(health_warning(&netstack), None);
+        assert_eq!(health_warning(&prefs(true, None)), None);
+    }
+}
