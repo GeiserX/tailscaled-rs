@@ -9470,6 +9470,18 @@ where
     }
 }
 
+/// The target directory of a `tnet file get <dir>` drain, made absolute against the CLI's working
+/// directory. Go's CLI writes the files itself, so a relative target means the caller's directory
+/// (`cmd/tailscale/cli/file.go:773-775,694`). Here the daemon writes them, and it would resolve a
+/// relative path against its own working directory, so the CLI sends the path it validated. If the
+/// working directory cannot be read or is not UTF-8, the target goes as given.
+fn absolute_target_dir(target: &str) -> String {
+    std::path::absolute(target)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| target.to_string())
+}
+
 /// Run `tnet file get --loop <dir>` until `cancel` resolves (Go `runFileGet` loop,
 /// `cmd/tailscale/cli/file.go:776-796`), calling `sleep_fn(backoff)` after any failing batch.
 /// A cancel that lands during a drain stops the loop after that batch has been reported.
@@ -9595,6 +9607,7 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                         std::process::exit(1);
                     }
                 }
+                let target = absolute_target_dir(&target);
                 let conflict: tailscaled_rs::localapi::ConflictPolicy = conflict.into();
                 let mut send = |req: Request| async move {
                     round_trip(socket, &req)
@@ -9645,7 +9658,7 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
             }
             // One positional (`get <dir>`) → the Go-faithful inbox drain into a directory.
             None => Request::FileGetDir {
-                dir: target,
+                dir: absolute_target_dir(&target),
                 conflict: conflict.into(),
             },
         },
@@ -18140,6 +18153,20 @@ mod tests {
             printed.contains("getting WaitingFiles: disk full"),
             "expected batch error printed, got: {printed:?}"
         );
+    }
+
+    #[test]
+    fn file_get_sends_the_daemon_an_absolute_target_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            absolute_target_dir("downloads"),
+            cwd.join("downloads").to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(absolute_target_dir(".")).unwrap(),
+            std::fs::canonicalize(&cwd).unwrap()
+        );
+        assert_eq!(absolute_target_dir("/srv/inbox"), "/srv/inbox");
     }
 
     #[tokio::test]

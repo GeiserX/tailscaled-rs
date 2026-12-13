@@ -8,6 +8,7 @@
 //! - `--wait` re-enters wait if the post-wait `file_list` recheck finds the inbox empty again
 //!   (`file.go:714-729`)
 //! - `--wait` goes back to waiting when its drain finds the inbox already emptied by another client
+//! - a relative target directory reaches the daemon as an absolute path (`file.go:773-775,694`)
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -409,4 +410,84 @@ async fn file_get_wait_keeps_waiting_when_another_client_drained_first() {
         stdout.contains("b.txt") && !stdout.contains("no files waiting"),
         "expected only the b.txt drain to be reported: {stdout:?}"
     );
+}
+
+/// The daemon writes the files, and it would resolve a relative target against its own working
+/// directory. Go's CLI writes them itself, relative to the caller (`file.go:773-775,694`), so tnet
+/// sends the daemon the absolute path it validated, in plain, `--wait` and `--loop` drains alike.
+#[tokio::test]
+async fn file_get_sends_the_daemon_the_target_dir_relative_to_the_cli() {
+    let parent = unique_temp_path("filewait-reldir", "");
+    std::fs::create_dir_all(parent.join("inbox")).unwrap();
+    // The CLI's working directory comes back from getcwd with symlinks resolved (macOS `/var`).
+    let expected = std::fs::canonicalize(parent.join("inbox"))
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    for mode in [None, Some("--wait"), Some("--loop")] {
+        let sock_path = unique_temp_path("filewait-reldir", ".sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tnet"));
+        cmd.current_dir(&parent)
+            .arg("--socket")
+            .arg(&sock_path)
+            .args(["file", "get"]);
+        if let Some(flag) = mode {
+            cmd.arg(flag);
+        }
+        let child = cmd
+            .arg("inbox")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let script = timeout_at(deadline, async {
+            if mode.is_some() {
+                let (req, mut stream) = read_request(&listener).await;
+                assert_eq!(req["cmd"], "file_list");
+                stream
+                    .write_all(
+                        b"{\"kind\":\"files\",\"files\":[{\"name\":\"a.txt\",\"size\":1}]}\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let (req, mut stream) = read_request(&listener).await;
+            assert_eq!(req["cmd"], "file_get_dir");
+            let dir = req["dir"].as_str().unwrap().to_string();
+            let reply = serde_json::json!({
+                "kind": "files_got",
+                "results": [{"name": "a.txt", "size": 1, "written": format!("{dir}/a.txt")}]
+            });
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            dir
+        })
+        .await;
+
+        // `--loop` never exits by itself; the other two must.
+        let (out, exited) = finish_child(
+            child,
+            if mode == Some("--loop") {
+                Instant::now()
+            } else {
+                deadline
+            },
+        )
+        .await;
+        let _ = std::fs::remove_file(&sock_path);
+        let dir = script.unwrap_or_else(|_| panic!("mode={mode:?}: timed out: {out:?}"));
+        assert_eq!(dir, expected, "mode={mode:?}: {out:?}");
+        if mode != Some("--loop") {
+            assert!(exited, "mode={mode:?}: tnet did not exit: {out:?}");
+            assert_eq!(out.status.code(), Some(0), "mode={mode:?}: {out:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&parent);
 }
