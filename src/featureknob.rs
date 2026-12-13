@@ -87,9 +87,14 @@ pub fn optional_features() -> crate::localapi::OptionalFeaturesReport {
 /// Pure core of [`optional_features`]: builds [`OptionalFeaturesReport`](crate::localapi::OptionalFeaturesReport)
 /// from an explicit `TS_DISABLE_FEATURE` value (`None` = unset).
 ///
-/// Mirrors Go `feature/disable.go:38-78` (`parseDisabledList`, `normalizeFeatureName`,
-/// `EnvDisabled`) and `feature/feature.go:22-37` (`Registered` omits any feature listed in
-/// `TS_DISABLE_FEATURE`).
+/// `disabled` mirrors Go `feature/disable.go:38-78` (`parseDisabledList`, `normalizeFeatureName`,
+/// `EnvDisabled`). Feature names follow Go's registered names where Go has one (`ssh`,
+/// `identityfederation`); `acme` and `tun` are this fork's own cargo features.
+///
+/// One deliberate difference: Go drops a feature listed in `TS_DISABLE_FEATURE` from `Features`
+/// because its `Register` then really skips the feature's init (`feature/feature.go:32-48`). This
+/// daemon does not act on `TS_DISABLE_FEATURE`, so a listed feature still runs, and `features`
+/// keeps reporting it. Hiding it would tell the operator a feature is off while it is serving.
 pub fn optional_features_in(
     disable_feature_env: Option<&str>,
 ) -> crate::localapi::OptionalFeaturesReport {
@@ -102,17 +107,16 @@ pub fn optional_features_in(
 
     let compiled: &[(&str, bool)] = &[
         ("acme", cfg!(feature = "acme")),
-        ("identity-federation", cfg!(feature = "identity-federation")),
+        ("identityfederation", cfg!(feature = "identity-federation")),
         ("ssh", cfg!(feature = "ssh")),
         ("tun", cfg!(feature = "tun")),
     ];
 
-    let mut features = BTreeMap::new();
-    for &(name, enabled) in compiled {
-        if enabled && !disabled_set.contains(name) {
-            features.insert(name.to_string(), true);
-        }
-    }
+    let features = compiled
+        .iter()
+        .filter(|&&(_, enabled)| enabled)
+        .map(|&(name, _)| (name.to_string(), true))
+        .collect::<BTreeMap<_, _>>();
 
     crate::localapi::OptionalFeaturesReport {
         features,
@@ -329,9 +333,16 @@ mod tests {
                 "taildrop".to_string(),
             ]
         );
-        // Any feature listed in TS_DISABLE_FEATURE must not appear as registered, matching Go
-        // `feature/feature.go:32-37`.
-        assert!(!report.features.contains_key("ssh"));
+        // The daemon does not act on TS_DISABLE_FEATURE, so listing a feature there must not hide
+        // it from `features`: what runs is reported as running.
+        assert_eq!(
+            report.features.get("ssh").copied(),
+            cfg!(feature = "ssh").then_some(true)
+        );
+        assert_eq!(
+            report.features.get("identityfederation").copied(),
+            cfg!(feature = "identity-federation").then_some(true)
+        );
         assert!(!report.features.contains_key("identity-federation"));
     }
 

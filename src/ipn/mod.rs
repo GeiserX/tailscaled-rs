@@ -78,6 +78,7 @@ mod captive;
 mod config;
 mod control_url;
 mod diag;
+pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;
@@ -6145,10 +6146,10 @@ impl Backend {
         ssh: Option<bool>,
         auto_update: Option<bool>,
     ) -> Result<()> {
-        // Only pay for the netmap snapshot when the request actually NAMES a selector — either
-        // directly in `exit_node` or via a full `Prefs` carrying `exit_node: Some(_)`.
-        let needs_exit_facts = matches!(exit_node.as_ref(), Some(Some(_)))
-            || full_prefs.is_some_and(|p| p.exit_node.is_some());
+        // Only pay for the netmap snapshot when the request actually NAMES a selector in
+        // `exit_node`. A full `Prefs` carries an already-chosen exit node, which Go's
+        // `checkExitNodePrefsLocked` never resolves against the netmap (`local.go:5417-5434`).
+        let needs_exit_facts = matches!(exit_node.as_ref(), Some(Some(_)));
         let facts = if needs_exit_facts {
             self.exit_node_facts().await
         } else {
@@ -6293,10 +6294,12 @@ impl Backend {
         // about some unrelated pref, and `check_prefs` is a question about the change being
         // proposed. (1b) runs only when (1) passed, so an `auto:` value reports once, as itself,
         // rather than also as an unresolvable name.
+        // Only a selector the request NAMES is resolved. A full `Prefs` (Go `serveCheckPrefs`) is
+        // checked the way Go checks it: the exit node only for the advertise conflict, never
+        // against the netmap (`ipn/ipnlocal/local.go:5417-5434`).
         let named_exit_node = match exit_node.as_ref() {
             Some(Some(sel)) => Some(sel.as_str()),
-            Some(None) => None,
-            None => full_prefs.and_then(|p| p.exit_node.as_deref()),
+            _ => None,
         };
         match validate_exit_node_selector(prospective_exit_node.as_deref()) {
             Err(e) => errors.push(e.to_string()),

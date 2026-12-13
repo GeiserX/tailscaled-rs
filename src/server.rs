@@ -2144,6 +2144,11 @@ async fn dispatch(
         // `set-dns` (Go `serveSetDNS`, `ipn/localapi/localapi.go:1098-1115`, write-gated above):
         // publish a TXT record via control's `/machine/set-dns` RPC. Off-lock device call.
         Request::SetDns { name, value } => {
+            if let Some(message) = crate::ipn::SET_DNS_UNAVAILABLE {
+                return Response::Error {
+                    message: message.into(),
+                };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::set_dns(&dev, &name, &value).await,
@@ -4178,7 +4183,13 @@ mod tests {
             &backend,
         )
         .await;
-        assert!(matches!(down, Response::Error { message } if message == "node is not up"));
+        // Go answers `feature.ErrUnavailable` before the connection check in a build without ACME.
+        let want = if cfg!(feature = "acme") {
+            "node is not up"
+        } else {
+            "feature not included in this build"
+        };
+        assert!(matches!(down, Response::Error { message } if message == want));
 
         // `cert-domains` is read-only and returns an empty list when no netmap exists yet (Go
         // `ipn/localapi/localapi.go:1136-1142`).
@@ -4229,6 +4240,28 @@ mod tests {
             }
             other => panic!("expected CheckPrefs error, got {other:?}"),
         }
+
+        // A full `Prefs` naming an exit node the netmap does not hold is NOT resolved: Go's
+        // `checkExitNodePrefsLocked` only checks the advertise conflict (`local.go:5417-5434`).
+        let unresolved = crate::prefs::Prefs {
+            exit_node: Some("no-such-peer".into()),
+            ..Default::default()
+        };
+        let checked = dispatch(
+            Request::CheckPrefs {
+                exit_node: None,
+                advertise_exit_node: None,
+                advertise_routes: None,
+                ssh: None,
+                auto_update: None,
+                prefs: Some(Box::new(unresolved)),
+            },
+            Access::ReadWrite,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(checked, Response::Ok { .. }), "{checked:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4388,7 +4388,10 @@ async fn run_status(
             .await
             .with_context(|| format!("watching status at {}", socket.display()));
     }
-    let response = round_trip(socket, &Request::status())
+    // Go `runStatus` asks for `StatusWithoutPeers` when `--peers=false`
+    // (`cmd/tailscale/cli/status.go:79-82`), so the daemon never builds a peer list nobody shows.
+    let peers = !(filter.hide_peers || filter.peers == Some(false));
+    let response = round_trip(socket, &Request::Status { peers })
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
     match response {

@@ -548,3 +548,26 @@ fn a_held_address_asserts_silently() {
     assert_eq!(stdout(&out), "");
     assert_eq!(stderr(&out), "");
 }
+
+/// `tnet status --peers=false` (and `--no-peers`) asks the daemon for Go's `StatusWithoutPeers`
+/// (`cmd/tailscale/cli/status.go:79-82`); a plain `tnet status` still asks for the peers. Kept here
+/// because this file already owns the request-recording stub daemon.
+#[test]
+fn status_without_peers_asks_the_daemon_for_no_peers() {
+    for (args, want_peers) in [
+        (&["status"][..], true),
+        (&["status", "--peers=false"], false),
+        (&["status", "--no-peers"], false),
+        (&["status", "--peers"], true),
+    ] {
+        let daemon = StubDaemon::start(vec![status("Running", vec![])]);
+        let out = daemon.tnet(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        let requests = daemon.requests();
+        assert_eq!(requests.len(), 1, "{args:?}: {requests:?}");
+        assert!(
+            matches!(requests[0], Request::Status { peers } if peers == want_peers),
+            "{args:?}: {requests:?}"
+        );
+    }
+}
