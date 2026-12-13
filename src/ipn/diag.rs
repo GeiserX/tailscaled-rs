@@ -353,6 +353,51 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
     }
 }
 
+/// Publish a `TXT` DNS record via control's `/machine/set-dns` RPC (Go `serveSetDNS`,
+/// `ipn/localapi/localapi.go:1098-1115`).
+pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) -> Response {
+    if let Err(message) = set_dns_precheck(name, value) {
+        return Response::Error { message };
+    }
+    match dev.set_dns(name, value).await {
+        Ok(()) => Response::Ok {
+            message: "DNS record set".to_string(),
+        },
+        Err(e) => Response::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
+/// Go `feature.ErrUnavailable` (`feature/feature.go:14`), which `LocalBackend.SetDNS` answers first,
+/// before it looks at the connection, in a build without ACME support (`ipn/ipnlocal/local.go:8121-8123`).
+pub(crate) const SET_DNS_UNAVAILABLE: Option<&str> = if cfg!(feature = "acme") {
+    None
+} else {
+    Some("feature not included in this build")
+};
+
+/// Go `LocalBackend.SetDNS`'s argument refusals, asked after the connection checks
+/// (`ipn/ipnlocal/local.go:8143-8148`).
+fn set_dns_precheck(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("missing 'name'".into());
+    }
+    if value.is_empty() {
+        return Err("missing 'value'".into());
+    }
+    Ok(())
+}
+
+/// Return the sorted list of TLS certificate domains (`DNS.CertDomains`) from the current netmap,
+/// or an empty list if no netmap has been received yet (Go `serveCertDomains`,
+/// `ipn/localapi/localapi.go:1128-1143`).
+pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
+    let mut domains = dev.cert_domains().await.unwrap_or_default();
+    domains.sort();
+    Response::CertDomains { domains }
+}
+
 /// Lowercase-hex-encode a byte slice (for carrying the raw DNS response datagram on the JSON wire).
 /// A tiny local helper so the crate takes no `hex` dependency for this one use.
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1980,6 +2025,25 @@ pub(super) async fn services(dev: &tailscale::Device) -> Response {
 
 #[cfg(test)]
 mod tests {
+    /// Go `LocalBackend.SetDNS` refuses an empty name, then an empty value, with its own text
+    /// (`ipn/ipnlocal/local.go:8143-8148`).
+    #[test]
+    fn set_dns_refuses_an_empty_name_or_value_like_go() {
+        assert_eq!(
+            super::set_dns_precheck("", "v").unwrap_err(),
+            "missing 'name'"
+        );
+        assert_eq!(
+            super::set_dns_precheck("", "").unwrap_err(),
+            "missing 'name'"
+        );
+        assert_eq!(
+            super::set_dns_precheck("_acme-challenge.a.ts.net", "").unwrap_err(),
+            "missing 'value'"
+        );
+        assert!(super::set_dns_precheck("_acme-challenge.a.ts.net", "v").is_ok());
+    }
+
     /// The engine refuses a send to a peer a received netmap withdrew with `NotFound`, since
     /// control may have given its old address to another node (Go answers "node not found",
     /// `feature/taildrop/localapi.go:115-117`). The message must say that, not `Internal(NotFound)`.

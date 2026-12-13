@@ -3629,7 +3629,7 @@ async fn run_down(
     // Go's `localClient.Status(ctx)` pre-check. A transport failure is Go's `error fetching current
     // status` — surfaced here with the same "talking to daemon" context every other verb uses, so a
     // dead daemon reads the same whether or not this pre-check exists.
-    let state = match round_trip(socket, &Request::Status).await {
+    let state = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(status)) => status.state,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -4133,7 +4133,7 @@ async fn run_up(
 async fn fetch_backend_state(socket: &std::path::Path, deadline: WaitDeadline) -> Option<String> {
     // An expired wait has no time left for a best-effort JSON field.
     match deadline
-        .run(round_trip(socket, &Request::Status))
+        .run(round_trip(socket, &Request::status()))
         .await
         .ok()?
     {
@@ -4424,7 +4424,10 @@ async fn run_status(
             .await
             .with_context(|| format!("watching status at {}", socket.display()));
     }
-    let response = round_trip(socket, &Request::Status)
+    // Go `runStatus` asks for `StatusWithoutPeers` when `--peers=false`
+    // (`cmd/tailscale/cli/status.go:79-82`), so the daemon never builds a peer list nobody shows.
+    let peers = !(filter.hide_peers || filter.peers == Some(false));
+    let response = round_trip(socket, &Request::Status { peers })
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
     match response {
@@ -4791,6 +4794,7 @@ async fn run_check_prefs(
         advertise_routes,
         ssh,
         auto_update,
+        prefs: None,
     };
     match round_trip(socket, &req).await {
         Ok(Response::Ok { message }) => {
@@ -6109,7 +6113,7 @@ async fn run_appc_routes(socket: &std::path::Path, all: bool, map: bool, n: bool
 /// tailnet IP, then Whois on that IP. Inline because it chains two requests and its `--json` shape is
 /// the whois record. Reuses the same `format_whois` renderer as `whois`.
 async fn run_whoami(socket: &std::path::Path, json: bool) -> Result<()> {
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
         Err(e) => {
@@ -6417,7 +6421,7 @@ async fn run_ip(
         // `tailscaleIPFromArg`), then find the node holding it ([`node_matching_ip`], Go's
         // `peerMatchingIP`) — by name, or by any address the peer or this node holds. We fetch
         // Status (not whois, which is IP-only) so a NAME also works.
-        let status = match round_trip(socket, &Request::Status).await {
+        let status = match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => s,
             Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
             Err(e) => {
@@ -6525,7 +6529,7 @@ async fn run_ip(
             // so `Status` is fetched here, on the one answer that names it. A node that holds an
             // address never pays for it.
             Err(why @ IpUnanswered::NoCurrentIps) => {
-                let status = match round_trip(socket, &Request::Status).await {
+                let status = match round_trip(socket, &Request::status()).await {
                     Ok(Response::Status(s)) => s,
                     Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
                     Err(e) => {
@@ -7057,7 +7061,7 @@ async fn resolve_ping_target(
     target: &str,
     verbose: bool,
 ) -> Result<Option<String>> {
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -8158,7 +8162,7 @@ async fn run_service_list(socket: &std::path::Path, json: bool) -> Result<()> {
             return Err(e).with_context(|| format!("querying services at {}", socket.display()));
         }
     };
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -9132,7 +9136,7 @@ async fn run_exit_node_list(socket: &std::path::Path, filter: &str, args: &[Stri
     if let Some(refusal) = exit_node_list_arg_refusal(args) {
         anyhow::bail!(refusal);
     }
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status: {other:?}"),
         Err(e) => {
@@ -12581,7 +12585,9 @@ async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> R
         // bead tsd-lr6), `Running` succeeds, everything else keeps waiting until the deadline. The
         // failure reason is control-influenced, so sanitize it at the bail site (the decision fn
         // stays a pure classifier returning the raw reason — same split as `classify_auth`).
-        if let Ok(Response::Status(s)) = deadline.run(round_trip(socket, &Request::Status)).await? {
+        if let Ok(Response::Status(s)) =
+            deadline.run(round_trip(socket, &Request::status())).await?
+        {
             match wait_decision(&s) {
                 WaitStep::Done => return Ok(()),
                 // TUN mode: the node is Running with a tailnet IP, but Go `wait` also requires the
@@ -12730,7 +12736,7 @@ async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
     let deadline = tokio::time::Instant::now() + AUTH_URL_POLL;
     let mut announced = false;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Response::Status(s)) = round_trip(socket, &Request::Status).await {
+        if let Ok(Response::Status(s)) = round_trip(socket, &Request::status()).await {
             match classify_auth(&s) {
                 // A pending URL or a terminal failure are both decisive — return at once. The
                 // failure case is the early-bail: we do NOT keep polling the full window.
@@ -13642,7 +13648,7 @@ fn web_client_log_addr(self_ipv4: Option<&str>, self_ipv6: Option<&str>) -> Stri
 /// Returns whether it turned the pref on. As in Go, a failed prefs read counts as "not on", so an
 /// unreachable daemon logs the line and then fails with `starting web client in tailscaled: …`.
 async fn start_tailscaled_web_client(socket: &std::path::Path) -> Result<bool> {
-    let self_ip = match round_trip(socket, &Request::Status).await {
+    let self_ip = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => {
             web_client_log_addr(s.self_ipv4.as_deref(), s.self_ipv6.as_deref())
         }
@@ -13709,7 +13715,7 @@ async fn run_web_cgi(socket: &std::path::Path, served_path: &str) -> Result<()> 
         path_info.as_deref(),
     );
     let (status, body) = match route_web_request(&method, &path, served_path) {
-        WebRoute::Page => match round_trip(socket, &Request::Status).await {
+        WebRoute::Page => match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => ("200 OK", render_status_html(&s)),
             other => {
                 if let Err(e) = other {
@@ -13846,7 +13852,7 @@ async fn serve_status_connection(
         None => WebRoute::NotFound,
     };
     let (status, body) = match route {
-        WebRoute::Page => match round_trip(socket, &Request::Status).await {
+        WebRoute::Page => match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => ("200 OK", render_status_html(&s)),
             // Both the wrong-variant and the error case collapse to a 500; on a real error, log the
             // cause first so the failure isn't swallowed (the page itself stays generic).
@@ -13971,7 +13977,7 @@ async fn run_ssh(
 
     // 2. Resolve the peer against the netmap. Fetch Status (not whois — that is IP-only) so a NAME
     //    also resolves, mirroring `ip <peer>` / Go's `peerStatusFromArg`.
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
@@ -14440,7 +14446,7 @@ fn build_web_serve(
 /// clear message rather than authoring a `Web` key with an empty/placeholder host. Mirrors
 /// `run_funnel`'s resolution.
 async fn serve_host(socket: &std::path::Path) -> Result<String> {
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
         Err(e) => return Err(e).context("querying status"),
@@ -14478,7 +14484,7 @@ async fn run_serve_status(socket: &std::path::Path, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
     } else {
-        let name = match round_trip(socket, &Request::Status).await {
+        let name = match round_trip(socket, &Request::status()).await {
             Ok(Response::Status(s)) => s.self_name.filter(|h| !h.is_empty()),
             _ => None,
         };
@@ -15514,7 +15520,7 @@ fn legacy_funnel_toggle(flags: &ServeFlags) -> Option<(u16, bool)> {
 async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Result<()> {
     // The node's MagicDNS name (from Status.self_name) is the Funnel HostPort key. Without it we
     // can't build the `host:port` key Go uses, so require the node to be up + named.
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
         Err(e) => return Err(e).context("querying status"),
@@ -15902,7 +15908,7 @@ async fn run_configure_kubeconfig(
     // https regardless of `--http`.
     let (host, scheme) = kubeconfig_inputs(host, http)?;
     let host = host.as_str();
-    let status = match round_trip(socket, &Request::Status).await {
+    let status = match round_trip(socket, &Request::status()).await {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");

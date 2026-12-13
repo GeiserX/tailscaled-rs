@@ -66,11 +66,71 @@
 //! refusals are unit-testable without `set_var` (which is `unsafe` in edition 2024 and races the
 //! parallel test harness).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, bail};
 
 /// Go `envknob.CanSSHD()`'s knob: set it truthy to refuse to run the Tailscale SSH server on this
 /// machine, whatever the prefs or the tailnet say.
 pub const DISABLE_SSH_SERVER_VAR: &str = "TS_DISABLE_SSH_SERVER";
+
+/// Go `feature.disabledEnv` (`feature/disable.go:28`): comma-separated list of feature names
+/// disabled at runtime.
+pub const DISABLE_FEATURE_VAR: &str = "TS_DISABLE_FEATURE";
+
+/// Report the optional features compiled into this build and any features disabled via
+/// `TS_DISABLE_FEATURE` (Go `serveDebugOptionalFeatures`, `ipn/localapi/debug.go:565-572`).
+pub fn optional_features() -> crate::localapi::OptionalFeaturesReport {
+    optional_features_in(std::env::var(DISABLE_FEATURE_VAR).ok().as_deref())
+}
+
+/// Pure core of [`optional_features`]: builds [`OptionalFeaturesReport`](crate::localapi::OptionalFeaturesReport)
+/// from an explicit `TS_DISABLE_FEATURE` value (`None` = unset).
+///
+/// `disabled` mirrors Go `feature/disable.go:38-78` (`parseDisabledList`, `normalizeFeatureName`,
+/// `EnvDisabled`). Feature names follow Go's registered names where Go has one (`ssh`,
+/// `identityfederation`); `acme` and `tun` are this fork's own cargo features.
+///
+/// One deliberate difference: Go drops a feature listed in `TS_DISABLE_FEATURE` from `Features`
+/// because its `Register` then really skips the feature's init (`feature/feature.go:32-48`). This
+/// daemon does not act on `TS_DISABLE_FEATURE`, so a listed feature still runs, and `features`
+/// keeps reporting it. Hiding it would tell the operator a feature is off while it is serving.
+pub fn optional_features_in(
+    disable_feature_env: Option<&str>,
+) -> crate::localapi::OptionalFeaturesReport {
+    let disabled_set: BTreeSet<String> = disable_feature_env
+        .unwrap_or("")
+        .split(',')
+        .map(normalize_feature_name)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let compiled: &[(&str, bool)] = &[
+        ("acme", cfg!(feature = "acme")),
+        ("identityfederation", cfg!(feature = "identity-federation")),
+        ("ssh", cfg!(feature = "ssh")),
+        ("tun", cfg!(feature = "tun")),
+    ];
+
+    let features = compiled
+        .iter()
+        .filter(|&&(_, enabled)| enabled)
+        .map(|&(name, _)| (name.to_string(), true))
+        .collect::<BTreeMap<_, _>>();
+
+    crate::localapi::OptionalFeaturesReport {
+        features,
+        disabled: disabled_set.into_iter().collect(),
+    }
+}
+
+/// Go `normalizeFeatureName` (`feature/disable.go:54-59`): trim spaces, lowercase, strip an
+/// optional `ts_omit_` build-tag prefix, and map underscores to dashes.
+fn normalize_feature_name(s: &str) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.strip_prefix("ts_omit_").unwrap_or(&s);
+    s.replace('_', "-")
+}
 
 /// The OS names on which Go is willing to run the Tailscale SSH server — its `runtime.GOOS` switch
 /// arms, in Rust's spelling (`darwin` → `macos`). `plan9` has no Rust target today and so can never
@@ -258,5 +318,38 @@ mod tests {
             can_run_tailscale_ssh().is_ok(),
             can_run_tailscale_ssh_in(std::env::consts::OS, live.as_deref()).is_ok()
         );
+    }
+
+    #[test]
+    fn optional_features_normalizes_sorts_and_dedups_disabled_list() {
+        let report = optional_features_in(Some(
+            " ts_omit_SSH , taildrop, , IDENTITY_FEDERATION , ssh , ",
+        ));
+        assert_eq!(
+            report.disabled,
+            vec![
+                "identity-federation".to_string(),
+                "ssh".to_string(),
+                "taildrop".to_string(),
+            ]
+        );
+        // The daemon does not act on TS_DISABLE_FEATURE, so listing a feature there must not hide
+        // it from `features`: what runs is reported as running.
+        assert_eq!(
+            report.features.get("ssh").copied(),
+            cfg!(feature = "ssh").then_some(true)
+        );
+        assert_eq!(
+            report.features.get("identityfederation").copied(),
+            cfg!(feature = "identity-federation").then_some(true)
+        );
+        assert!(!report.features.contains_key("identity-federation"));
+    }
+
+    #[test]
+    fn optional_features_empty_or_unset_env_has_no_disabled() {
+        assert!(optional_features_in(None).disabled.is_empty());
+        assert!(optional_features_in(Some("")).disabled.is_empty());
+        assert!(optional_features_in(Some(" , , ")).disabled.is_empty());
     }
 }
