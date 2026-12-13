@@ -356,6 +356,12 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
 /// Publish a `TXT` DNS record via control's `/machine/set-dns` RPC (Go `serveSetDNS`,
 /// `ipn/localapi/localapi.go:1098-1115`).
 pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) -> Response {
+    // Go asks about the control connection before the arguments (`ipn/ipnlocal/local.go:8131-8148`).
+    if let Some(message) = control_unavailable(&dev.device_state()) {
+        return Response::Error {
+            message: message.into(),
+        };
+    }
     if let Err(message) = set_dns_precheck(name, value) {
         return Response::Error { message };
     }
@@ -366,6 +372,26 @@ pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) ->
         Err(e) => Response::Error {
             message: e.to_string(),
         },
+    }
+}
+
+/// Why the control runner cannot answer a request right now, or `None` when it can. While the node
+/// registers (`Connecting`, `NeedsLogin`, `NeedsMachineAuth`, `Reauthenticating`) the runner sits in
+/// its registration loop and reads no message until registration ends, so a request to it would wait
+/// for a person or an admin. `Running`, `Expired` and `NodeRemoved` are served from the map loop, and
+/// a `Failed` runner has stopped, so a request fails at once.
+///
+/// The text is Go `LocalBackend.SetDNS`'s (`ipn/ipnlocal/local.go:8136-8141`): a node that has not
+/// registered yet has no node key, and any other registering node has no usable control session.
+fn control_unavailable(state: &tailscale::DeviceState) -> Option<&'static str> {
+    use tailscale::DeviceState;
+    match state {
+        DeviceState::Running
+        | DeviceState::Expired
+        | DeviceState::NodeRemoved
+        | DeviceState::Failed(_) => None,
+        DeviceState::Connecting | DeviceState::NeedsLogin(_) => Some("no nodekey"),
+        _ => Some("not connected"),
     }
 }
 
@@ -392,8 +418,20 @@ fn set_dns_precheck(name: &str, value: &str) -> Result<(), String> {
 /// Return the sorted list of TLS certificate domains (`DNS.CertDomains`) from the current netmap,
 /// or an empty list if no netmap has been received yet (Go `serveCertDomains`,
 /// `ipn/localapi/localapi.go:1128-1143`).
+///
+/// A registering node has no netmap yet, so it answers the empty list without asking the control
+/// runner (see [`control_unavailable`]). Otherwise the ask is bounded like `status`'s netmap read
+/// ([`super::STATUS_QUERY_TIMEOUT`]), and a slow answer is reported as "no netmap yet".
 pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
-    let mut domains = dev.cert_domains().await.unwrap_or_default();
+    let mut domains = if control_unavailable(&dev.device_state()).is_some() {
+        Vec::new()
+    } else {
+        tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.cert_domains())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
     domains.sort();
     Response::CertDomains { domains }
 }
@@ -2042,6 +2080,33 @@ mod tests {
             "missing 'value'"
         );
         assert!(super::set_dns_precheck("_acme-challenge.a.ts.net", "v").is_ok());
+    }
+
+    /// `cert-domains` and `set-dns` must not ask the control runner while it is stuck in
+    /// registration: it reads no message until a person or an admin finishes it.
+    #[test]
+    fn control_requests_wait_only_for_a_runner_that_answers() {
+        use tailscale::DeviceState;
+        let url = url::Url::parse("https://login.example/a/b").unwrap();
+        assert_eq!(super::control_unavailable(&DeviceState::Running), None);
+        assert_eq!(super::control_unavailable(&DeviceState::Expired), None);
+        assert_eq!(super::control_unavailable(&DeviceState::NodeRemoved), None);
+        assert_eq!(
+            super::control_unavailable(&DeviceState::Connecting),
+            Some("no nodekey")
+        );
+        assert_eq!(
+            super::control_unavailable(&DeviceState::NeedsLogin(url)),
+            Some("no nodekey")
+        );
+        assert_eq!(
+            super::control_unavailable(&DeviceState::NeedsMachineAuth),
+            Some("not connected")
+        );
+        assert_eq!(
+            super::control_unavailable(&DeviceState::Reauthenticating),
+            Some("not connected")
+        );
     }
 
     /// The engine refuses a send to a peer a received netmap withdrew with `NotFound`, since
