@@ -1695,7 +1695,8 @@ fn apply_exit_node_policy(
     // Stored in the address's canonical form, which is what `resolve_exit_node_arg` and the engine's
     // selector both parse back.
     let want = addr.to_string();
-    if prefs.exit_node.as_deref() != Some(want.as_str()) {
+    let cleared_auto = prefs.auto_exit_node.take().is_some();
+    if cleared_auto || prefs.exit_node.as_deref() != Some(want.as_str()) {
         prefs.exit_node = Some(want.clone());
         out.changed.push(PolicyChange {
             key: PKEY_EXIT_NODE_IP,

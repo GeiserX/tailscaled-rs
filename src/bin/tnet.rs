@@ -95,12 +95,15 @@ enum Command {
         /// TUN interface MTU (Tailscale's overlay MTU is 1280); only meaningful with `--tun`.
         #[arg(long, value_name = "MTU")]
         tun_mtu: Option<u16>,
-        /// Route this node's outbound traffic through a peer exit node, named by its tailnet IP or
-        /// MagicDNS name (e.g. `100.64.0.9` or `exit-1`). Mutually exclusive with
-        /// `--clear-exit-node`; omitting both leaves the persisted exit-node setting unchanged.
-        /// (Automatic selection — Go's `--exit-node auto:any` — is not supported by this build; pass
-        /// a concrete exit node.)
-        #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
+        /// Route this node's outbound traffic through a peer exit node (IP, base name, or
+        /// `auto:any` for automatic selection; Go `cmd/tailscale/cli/up.go:113`). Mutually
+        /// exclusive with `--clear-exit-node`; omitting both leaves the persisted exit-node
+        /// setting unchanged.
+        #[arg(
+            long,
+            value_name = "IP|NAME|auto:any",
+            conflicts_with = "clear_exit_node"
+        )]
         exit_node: Option<String>,
         /// Stop routing through any exit node (clears the exit-node setting). Use this instead of an
         /// empty `--exit-node`, which clap can't tell apart from the flag being unset. Mutually
@@ -381,11 +384,15 @@ enum Command {
         /// `--shields-up`; omitting both leaves the persisted setting unchanged.
         #[arg(long)]
         no_shields_up: bool,
-        /// Route this node's outbound traffic through a peer exit node, named by its tailnet IP or
-        /// MagicDNS name (e.g. `100.64.0.9` or `exit-1`). Applied live on a running node — no
-        /// reconnect. Mutually exclusive with `--clear-exit-node`; omitting both leaves the persisted
-        /// exit-node setting unchanged.
-        #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
+        /// Route this node's outbound traffic through a peer exit node (IP, base name, or
+        /// `auto:any` for automatic selection; Go `cmd/tailscale/cli/set.go:80`). Applied live on
+        /// a running node — no reconnect. Mutually exclusive with `--clear-exit-node`; omitting
+        /// both leaves the persisted exit-node setting unchanged.
+        #[arg(
+            long,
+            value_name = "IP|NAME|auto:any",
+            conflicts_with = "clear_exit_node"
+        )]
         exit_node: Option<String>,
         /// Stop routing through any exit node. Equivalent to `--exit-node=`.
         #[arg(long)]
@@ -10571,11 +10578,11 @@ fn get_settings(
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         ),
-        // An unset exit-node is JSON null (Go uses the empty/zero value); the table renders it empty.
+        // An unset exit-node is JSON null (Go uses the empty/zero value); the table renders it
+        // empty. When `auto_exit_node` is set, Go prints `auto:<expr>` (`cmd/tailscale/cli/get.go:138-140`).
         (
             "exit-node",
-            view.exit_node
-                .clone()
+            view.effective_exit_node()
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         ),
@@ -11419,7 +11426,7 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
     // in effect — the analogue of the config Go's `tailscale status` reflects. Each line is printed
     // only when it carries non-default information, to keep a plain node's status uncluttered.
     let p = &s.prefs;
-    if let Some(en) = p.exit_node.as_deref() {
+    if let Some(en) = p.effective_exit_node() {
         let _ = writeln!(out, "exit-node:    {en}");
     }
     if p.advertise_exit_node {
@@ -18386,6 +18393,68 @@ mod tests {
     }
 
     #[test]
+    fn cli_accepts_auto_exit_node_and_get_status_report_it() {
+        // Go `cmd/tailscale/cli/up.go:113,344-345`, `set.go:80,187-189`, `get.go:138-140`.
+        let Command::Up {
+            exit_node,
+            clear_exit_node,
+            exit_node_allow_lan_access,
+            ..
+        } = Cli::try_parse_from([
+            "tnet",
+            "up",
+            "--exit-node=auto:any",
+            "--exit-node-allow-lan-access",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected up")
+        };
+        assert_eq!(exit_node.as_deref(), Some("auto:any"));
+        assert!(!clear_exit_node);
+        assert!(exit_node_allow_lan_access);
+        assert_eq!(
+            up_usage_refusal(exit_node.as_deref(), clear_exit_node, Some(true)),
+            None,
+            "--exit-node=auto:any satisfies --exit-node-allow-lan-access"
+        );
+
+        let Command::Set { exit_node, .. } =
+            Cli::try_parse_from(["tnet", "set", "--exit-node=auto:any"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected set")
+        };
+        assert_eq!(exit_node.as_deref(), Some("auto:any"));
+
+        let view = tailscaled_rs::localapi::PrefsView {
+            auto_exit_node: Some("any".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_get(&view, Some("exit-node"), false, false).unwrap(),
+            "auto:any\n"
+        );
+        assert_eq!(
+            format_get(&view, Some("exit-node"), false, true).unwrap(),
+            "--exit-node=auto:any\n"
+        );
+        let status = tailscaled_rs::localapi::StatusReport {
+            state: "Running".into(),
+            want_running: true,
+            prefs: view,
+            ..Default::default()
+        };
+        let rendered = format_status(&status, StatusFilter::default());
+        assert!(
+            rendered.contains("exit-node:    auto:any"),
+            "status must show auto:any, got:\n{rendered}"
+        );
+    }
+
+    #[test]
     fn format_get_unknown_setting() {
         let view = tailscaled_rs::localapi::PrefsView::default();
         for (json, flags) in [(false, false), (true, false), (false, true)] {
@@ -18470,6 +18539,7 @@ mod tests {
         let view = PrefsView {
             hostname: Some("node-a".into()),
             exit_node: Some("100.64.0.9".into()),
+            auto_exit_node: None,
             advertise_exit_node: false,
             advertise_routes: vec!["10.0.0.0/8".into(), "192.168.1.0/24".into()],
             advertise_tags: vec![],

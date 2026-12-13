@@ -10,6 +10,36 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 
+/// Prefix used in CLI `--exit-node` values and syspolicy `ExitNodeID` values to indicate an
+/// automatic exit-node expression (Go `ipn.AutoExitNodePrefix`, `ipn/prefs.go:1212`).
+pub const AUTO_EXIT_NODE_PREFIX: &str = "auto:";
+
+/// Default automatic exit-node expression: pick the best permitted exit node automatically
+/// (Go `ipn.AnyExitNode`, `ipn/prefs.go:1192`).
+pub const ANY_EXIT_NODE: &str = "any";
+
+/// Sentinel stable node ID used when `auto_exit_node` is active but no concrete exit node has
+/// been selected yet, so the engine fails closed (blackhole route) until selection completes
+/// (Go `ipn.UnresolvedExitNodeID`, `ipn/prefs.go:1201`).
+pub const UNRESOLVED_EXIT_NODE_ID: &str = "auto:any";
+
+/// Parse an `"auto:<expr>"` exit-node string into its expression part (Go
+/// `ipn.ParseAutoExitNodeString`, `ipn/prefs.go:1224-1229`).
+///
+/// Returns `Some(expr)` when `s` starts with [`AUTO_EXIT_NODE_PREFIX`] (`"auto:"`) and has a
+/// non-empty expression following the prefix (for example `"auto:any"` -> `Some("any")`).
+/// Returns `None` for bare `"auto:"`, `""`, or concrete selectors such as `"100.64.0.9"`.
+pub fn parse_auto_exit_node_string(s: &str) -> Option<&str> {
+    s.strip_prefix(AUTO_EXIT_NODE_PREFIX)
+        .filter(|expr| !expr.is_empty())
+}
+
+/// Format a stored [`Prefs::auto_exit_node`] expression back into its CLI / `get` wire string
+/// (Go `ipn.AutoExitNodePrefix + string(prefs.AutoExitNode)`, `cmd/tailscale/cli/get.go:139`).
+pub fn format_auto_exit_node_string(expr: &str) -> String {
+    format!("{AUTO_EXIT_NODE_PREFIX}{expr}")
+}
+
 /// The node's persisted preferences.
 ///
 /// Container-level `#[serde(default)]`: any field missing from an on-disk `prefs.json` falls back
@@ -61,6 +91,15 @@ pub struct Prefs {
     /// not the host's real resolver, so it is not an OS-level leak (matches Go's behavior for a
     /// non-DNS-proxy exit). In netstack mode the OS resolver is untouched (see `build_config`).
     pub exit_node: Option<String>,
+    /// Automatic exit-node selection expression (Go `ipn.Prefs.AutoExitNode`, `ipn/prefs.go:101-118`).
+    ///
+    /// When `Some(expr)` (e.g. `Some("any")` from `--exit-node=auto:any`), the daemon picks the
+    /// best permitted exit node via `Device::suggest_exit_node_allowed` and re-evaluates on netmap
+    /// and policy changes, failing closed with [`UNRESOLVED_EXIT_NODE_ID`] until an exit node is
+    /// selected. Mutually exclusive with [`exit_node`](Prefs::exit_node). Unknown non-empty
+    /// expressions fall back to [`ANY_EXIT_NODE`] behaviour, matching Go (`ipn/prefs.go:112-117`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_exit_node: Option<String>,
     /// Advertise this node as an exit node so peers can route their traffic out through it (Go
     /// `--advertise-exit-node`). Egress still requires control/admin approval (autoApprovers or a
     /// manual route approval) before peers may use it.
@@ -257,6 +296,7 @@ impl Default for Prefs {
             accept_dns: true,
             shields_up: false,
             exit_node: None,
+            auto_exit_node: None,
             advertise_exit_node: false,
             advertise_routes: Vec::new(),
             advertise_tags: Vec::new(),
@@ -280,6 +320,19 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    /// Return the effective `--exit-node` CLI value represented by these prefs: `"auto:<expr>"`
+    /// when [`auto_exit_node`](Prefs::auto_exit_node) is set (taking precedence over
+    /// [`exit_node`](Prefs::exit_node), matching Go `cmd/tailscale/cli/get.go:137-145`), else the
+    /// concrete [`exit_node`](Prefs::exit_node) selector.
+    pub fn effective_exit_node_arg(&self) -> Option<String> {
+        if let Some(expr) = self.auto_exit_node.as_deref()
+            && !expr.is_empty()
+        {
+            return Some(format_auto_exit_node_string(expr));
+        }
+        self.exit_node.clone()
+    }
+
     /// Load prefs from `path`. A missing file yields [`Prefs::default`]; a malformed file is
     /// treated as default rather than failing the daemon (the node simply starts unconfigured).
     pub async fn load(path: &Path) -> std::io::Result<Self> {
@@ -324,6 +377,7 @@ impl Prefs {
         self.accept_dns = d.accept_dns;
         self.shields_up = d.shields_up;
         self.exit_node = d.exit_node;
+        self.auto_exit_node = d.auto_exit_node;
         self.advertise_exit_node = d.advertise_exit_node;
         self.advertise_routes = d.advertise_routes;
         self.advertise_tags = d.advertise_tags;
@@ -589,5 +643,45 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn parse_auto_exit_node_string_matches_go() {
+        // Go `TestParseAutoExitNodeString` (`ipn/prefs_test.go:1246-1295`):
+        // prefix must be exact `"auto:"` with a non-empty expression after it.
+        assert_eq!(parse_auto_exit_node_string("auto:any"), Some("any"));
+        assert_eq!(parse_auto_exit_node_string("auto:mullvad"), Some("mullvad"));
+        assert_eq!(parse_auto_exit_node_string("auto:geo:us"), Some("geo:us"));
+        assert_eq!(parse_auto_exit_node_string("auto:"), None);
+        assert_eq!(parse_auto_exit_node_string("any"), None);
+        assert_eq!(parse_auto_exit_node_string("AUTO:any"), None);
+        assert_eq!(parse_auto_exit_node_string("100.64.0.9"), None);
+        assert_eq!(parse_auto_exit_node_string(""), None);
+    }
+
+    #[test]
+    fn auto_exit_node_pref_disk_shape_and_reset() {
+        // Default omits `auto_exit_node` on disk (Go `json:",omitempty"`, `ipn/prefs.go:118`).
+        let default_json = serde_json::to_string(&Prefs::default()).unwrap();
+        assert!(
+            !default_json.contains("auto_exit_node"),
+            "unset auto_exit_node must be omitted on disk: {default_json}"
+        );
+
+        // Set round-trips as `"auto_exit_node":"any"` and reports `"auto:any"` via effective helper.
+        let mut p = Prefs {
+            auto_exit_node: Some(ANY_EXIT_NODE.to_string()),
+            ..Prefs::default()
+        };
+        assert_eq!(p.effective_exit_node_arg().as_deref(), Some("auto:any"));
+        let json = serde_json::to_string(&p).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["auto_exit_node"], serde_json::json!("any"));
+        let decoded: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.auto_exit_node.as_deref(), Some("any"));
+
+        // `up --reset` clears `auto_exit_node` (Go `ipn/prefs.go:900`).
+        p.reset_up_managed_to_default();
+        assert_eq!(p.auto_exit_node, None);
     }
 }

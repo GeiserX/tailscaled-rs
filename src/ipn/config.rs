@@ -52,15 +52,29 @@ pub(super) async fn build_config(
     // Shields-up (Go `ShieldsUp`): block inbound peer connections terminating on this node. The
     // engine wraps the live packet filter in its `ShieldsUpFilter` when this is set.
     config.block_incoming = prefs.shields_up;
-    // Exit node: prefs store the raw selector string; parse it into the engine's
-    // `ExitNodeSelector`. `FromStr` is infallible (a bare IP → `Ip`, anything else → `Name`),
-    // so the parse cannot fail — `Err` is `core::convert::Infallible` and `unwrap` here is
-    // unreachable, not a fallible-result-swallow. `None` leaves `config.exit_node` at its
-    // default (no exit node = direct egress).
-    if let Some(s) = &prefs.exit_node {
+    // Exit node: when `auto_exit_node` is set (Go `Prefs.AutoExitNode`, `ipn/prefs.go:101-118`),
+    // seed the engine with the unresolved sentinel `StableId("auto:any")` so the engine fails
+    // closed (blackhole route, `ipn/prefs.go:1194-1201`) until `suggested_exit_node_loop` resolves
+    // the best permitted exit node from the live netmap. Otherwise parse the concrete selector
+    // string (`FromStr` is infallible: bare IP → `Ip`, else `Name`). `None` leaves
+    // `config.exit_node` at its default (no exit node = direct egress).
+    let has_exit_node = if prefs
+        .auto_exit_node
+        .as_deref()
+        .is_some_and(|e| !e.is_empty())
+    {
+        config.exit_node = Some(tailscale::ExitNodeSelector::StableId(
+            tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+        ));
+        true
+    } else if let Some(s) = &prefs.exit_node {
         let sel: tailscale::ExitNodeSelector = s.parse().unwrap();
         config.exit_node = Some(sel);
-
+        true
+    } else {
+        false
+    };
+    if has_exit_node {
         // LEAK-SAFETY POSTURE (tsd-iqq.3). An exit node is leak-free ONLY when the OS-wide
         // traffic + DNS actually traverse it. The two modes differ, and this is the one place
         // both are visible, so surface the posture here rather than let an operator assume:
@@ -444,6 +458,24 @@ mod tests {
         })
         .await;
         assert!(on.exit_node_allow_lan_access);
+    }
+
+    #[tokio::test]
+    async fn auto_exit_node_seeds_unresolved_blackhole_selector_until_resolved() {
+        // Go `ipn/prefs.go:106-108,1194-1201`: when `AutoExitNode` is set, the engine must start
+        // fail-closed (`UnresolvedExitNodeID = "auto:any"`) so traffic cannot leak to the local
+        // network before the suggestion loop picks an actual exit node.
+        let cfg = config_for_prefs(&Prefs {
+            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            ..Prefs::default()
+        })
+        .await;
+        assert_eq!(
+            cfg.exit_node,
+            Some(tailscale::ExitNodeSelector::StableId(
+                tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string())
+            ))
+        );
     }
 
     #[tokio::test]
