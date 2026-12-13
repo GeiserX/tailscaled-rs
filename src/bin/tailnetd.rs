@@ -140,12 +140,13 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     tun: Option<String>,
     /// Fixed UDP port for WireGuard + disco (Go `tailscaled --port`). When omitted, falls back to the
-    /// `PORT` env var (Go's `EnvironmentFile` convention; the explicit flag wins), and if neither is
-    /// set the OS picks an ephemeral port (Go's port `0`, the default) — fine for the common
-    /// NAT-traversal case. Pin it (`--port 41641`, Go's default) when behind a firewall that only
-    /// forwards/pinholes a fixed UDP port, so the node's endpoint is stable across restarts. If the
-    /// chosen port is already taken at startup the engine falls back to an ephemeral port rather than
-    /// failing bring-up (a collision never takes the node down). `0` means "pick any" (= omitting it).
+    /// `PORT` env var (Go's `EnvironmentFile` convention; the explicit flag wins); an empty or
+    /// malformed `PORT` is ignored and falls back to the platform default (`0` = OS-chosen ephemeral
+    /// port on Unix, `41641` on Windows, matching Go `cmd/tailscaled/tailscaled.go:107-122`). Pin it
+    /// (`--port 41641`) when behind a firewall that only forwards/pinholes a fixed UDP port, so the
+    /// node's endpoint is stable across restarts. If the chosen port is already taken at startup the
+    /// engine falls back to an ephemeral port rather than failing bring-up (a collision never takes
+    /// the node down). `0` means "pick any".
     #[arg(long, value_name = "PORT")]
     port: Option<u16>,
     /// Declarative config SOURCE (Go `tailscaled --config`, the `ipn.ConfigVAlpha` JSON). Loaded at
@@ -571,23 +572,20 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
 
     let mut backend = Backend::load(&state_dir).await?;
 
-    // `--port <PORT>` / `PORT=` (Go `tailscaled --port`): pin the WireGuard/disco UDP listen port.
-    // A daemon-startup setting, not a pref — threaded onto the engine config by `build_config`. The
-    // explicit `--port` flag wins; absent that, fall back to the `PORT` env var (Go's `EnvironmentFile`
-    // convention — the packaged systemd unit's `EnvironmentFile=-/etc/default/tailnetd` can set it). A
-    // malformed `PORT` (non-numeric / out of range) fails the daemon HARD rather than silently using an
-    // ephemeral port — a misconfigured fixed-pinhole deploy must not start with the wrong endpoint.
-    // Neither given ⇒ the backend's default `None` ⇒ an OS-chosen ephemeral port (untouched path).
-    let listen_port = match args.port {
-        Some(p) => Some(p),
-        None => match std::env::var("PORT") {
-            Ok(s) => Some(
-                s.parse::<u16>()
-                    .with_context(|| format!("invalid PORT env value {s:?}: expected a u16"))?,
-            ),
-            Err(_) => None,
-        },
-    };
+    // `--port <PORT>` / `PORT=` (Go `cmd/tailscaled/tailscaled.go:107-122,217`): pin the
+    // WireGuard/disco UDP listen port. Explicit `--port` wins; otherwise a valid base-10 `u16` in
+    // `PORT` is used. Empty or malformed `PORT` is ignored like Go's `defaultPort()` and falls back
+    // to the platform default (41641 on Windows, 0/ephemeral elsewhere) rather than failing startup.
+    let env_port = std::env::var_os("PORT");
+    let (listen_port, ignored_malformed_port) =
+        resolve_listen_port(args.port, env_port.as_deref(), cfg!(target_os = "windows"));
+    if ignored_malformed_port {
+        tracing::warn!(
+            port_env = ?env_port,
+            fallback = listen_port.unwrap_or(0),
+            "ignoring malformed PORT env value (falling back to default port, matching Go)"
+        );
+    }
     if let Some(port) = listen_port {
         backend.set_listen_port(port);
         tracing::info!(port, "pinning WireGuard/disco listen port (--port/PORT)");
@@ -1430,6 +1428,41 @@ fn bird_socket_refusal(path: Option<&str>) -> Option<String> {
 /// [`can_encrypt_state`] and [`can_use_hardware_attestation`] are.
 fn can_use_bird() -> Result<(), String> {
     Err("--bird-socket is not supported on this platform or in this build of tailnetd".to_string())
+}
+
+/// Resolve the WireGuard/disco UDP listen port from `--port` and the `PORT` environment variable,
+/// matching Go `cmd/tailscaled/tailscaled.go:107-122,217` (`defaultPort` + `--port`).
+///
+/// Precedence:
+/// 1. Explicit `--port <PORT>` wins (`0` means kernel-chosen ephemeral port → `None`).
+/// 2. Otherwise, if `PORT` is non-empty and parses as a base-10 `u16` (ASCII digits only, matching
+///    Go's `strconv.ParseUint(s, 10, 16)`), use it (`0` → `None`).
+/// 3. Empty or malformed `PORT` is ignored (never fails daemon startup) and falls back to the
+///    platform default: `41641` on Windows, `0` (`None`, ephemeral) elsewhere.
+///
+/// Returns `(resolved_port, ignored_malformed_env)`.
+fn resolve_listen_port(
+    flag_port: Option<u16>,
+    env_port: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> (Option<u16>, bool) {
+    if let Some(p) = flag_port {
+        return (if p == 0 { None } else { Some(p) }, false);
+    }
+    let mut ignored_malformed_env = false;
+    if let Some(raw) = env_port
+        && !raw.is_empty()
+    {
+        if let Some(s) = raw.to_str()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(p) = s.parse::<u16>()
+        {
+            return (if p == 0 { None } else { Some(p) }, false);
+        }
+        ignored_malformed_env = true;
+    }
+    let default = if is_windows { Some(41641) } else { None };
+    (default, ignored_malformed_env)
 }
 
 /// This host's OS in Go's `runtime.GOOS` spelling, so a message ported from Go names the platform
@@ -2471,5 +2504,72 @@ mod tests {
             "cleanup must NEVER delete or alter prefs"
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn resolve_listen_port_matches_go_default_port() {
+        use std::ffi::OsStr;
+
+        // Explicit --port always wins, including over malformed PORT and over Windows default.
+        assert_eq!(
+            resolve_listen_port(Some(41641), Some(OsStr::new("notaport")), false),
+            (Some(41641), false)
+        );
+        assert_eq!(
+            resolve_listen_port(Some(0), Some(OsStr::new("41641")), true),
+            (None, false)
+        );
+
+        // Valid base-10 u16 PORT is accepted; PORT=0 explicitly selects ephemeral even on Windows
+        // (Go `cmd/tailscaled/tailscaled.go:114-116` returns uint16(0) before the Windows branch).
+        assert_eq!(
+            resolve_listen_port(None, Some(OsStr::new("41641")), false),
+            (Some(41641), false)
+        );
+        assert_eq!(
+            resolve_listen_port(None, Some(OsStr::new("65535")), false),
+            (Some(65535), false)
+        );
+        assert_eq!(
+            resolve_listen_port(None, Some(OsStr::new("0")), true),
+            (None, false)
+        );
+
+        // Unset or empty PORT falls back to 0 (None) on Unix and 41641 on Windows, not malformed.
+        assert_eq!(resolve_listen_port(None, None, false), (None, false));
+        assert_eq!(resolve_listen_port(None, None, true), (Some(41641), false));
+        assert_eq!(
+            resolve_listen_port(None, Some(OsStr::new("")), false),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_listen_port(None, Some(OsStr::new("")), true),
+            (Some(41641), false)
+        );
+
+        // Malformed PORT is ignored like Go `strconv.ParseUint(s, 10, 16)` and falls back to
+        // platform default. Note `+41641` is accepted by Rust's `u16::from_str` but rejected by Go.
+        for bad in ["abc", "65536", "-1", "+41641", " 41641", "41641 ", "0x10"] {
+            assert_eq!(
+                resolve_listen_port(None, Some(OsStr::new(bad)), false),
+                (None, true),
+                "unix fallback for malformed PORT={bad:?}"
+            );
+            assert_eq!(
+                resolve_listen_port(None, Some(OsStr::new(bad)), true),
+                (Some(41641), true),
+                "windows fallback for malformed PORT={bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(&[0xff, b'4', b'2']);
+            assert_eq!(
+                resolve_listen_port(None, Some(non_utf8), false),
+                (None, true)
+            );
+        }
     }
 }
