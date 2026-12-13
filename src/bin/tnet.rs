@@ -10436,7 +10436,11 @@ fn format_exit_node_list(
         .iter()
         .map(|p| {
             [
-                format!(" {}", sanitize_for_terminal(&p.ipv4)),
+                // Go prints `peer.TailscaleIPs[0]` (`cmd/tailscale/cli/exitnode.go:144`).
+                format!(
+                    " {}",
+                    sanitize_for_terminal(peer_addrs(p).iter().next().unwrap_or(""))
+                ),
                 // Go prints `strings.Trim(peer.DNSName, ".")`; the daemon's display name is an FQDN
                 // without the root dot, so trimming is a no-op on real data and a safeguard otherwise.
                 sanitize_for_terminal(p.name.trim_matches('.')),
@@ -11502,7 +11506,9 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
                 out,
                 "  - {:<28} {:<16}{}{}",
                 sanitize_for_terminal(&p.name),
-                p.ipv4,
+                // Go `firstIPString(ps.TailscaleIPs)` (`cmd/tailscale/cli/status.go:166,316-321`):
+                // an IPv6-only peer shows its IPv6.
+                peer_addrs(p).iter().next().unwrap_or(""),
                 if p.is_exit_node { "  [exit]" } else { "" },
                 peer_status_cell(p),
             );
@@ -11672,8 +11678,9 @@ fn format_status_json(
         let mut pm = Map::new();
         pm.insert("HostName".into(), json!(p.name));
         pm.insert("DNSName".into(), json!(p.name));
-        // TailscaleIPs: IPv4 then IPv6 (Go's per-peer address slice).
-        let ips: Vec<&String> = std::iter::once(&p.ipv4).chain(p.ipv6.iter()).collect();
+        // TailscaleIPs: IPv4 then IPv6 (Go's per-peer address slice), only the addresses the peer
+        // has: an IPv6-only peer's is `[v6]`, never `["", v6]`.
+        let ips: Vec<&str> = peer_addrs(p).iter().collect();
         pm.insert("TailscaleIPs".into(), json!(ips));
         pm.insert("ExitNodeOption".into(), json!(p.is_exit_node));
         if let Some(online) = p.online {
@@ -13383,10 +13390,14 @@ async fn run_ssh(
         std::process::exit(1);
     }
     // The SSH destination host: prefer the peer's display name (its DNSName — the host-key line keyed
-    // by it then matches), else fall back to its IPv4. Either way the known_hosts carries lines for
+    // by it then matches), else fall back to its first tailnet IP. Either way the known_hosts carries lines for
     // BOTH the name and the IPs, so the match holds regardless.
     let ssh_host = if peer.name.is_empty() {
-        peer.ipv4.clone()
+        peer_addrs(peer)
+            .iter()
+            .next()
+            .unwrap_or_default()
+            .to_string()
     } else {
         peer.name.clone()
     };
@@ -20095,6 +20106,53 @@ mod tests {
         );
         assert!(lines[6].starts_with("# To use an exit node"), "{out:?}");
         assert_eq!(lines.len(), 7, "unexpected extra output: {out:?}");
+    }
+
+    #[test]
+    fn ipv6_only_peer_shows_its_ipv6_wherever_go_prints_tailscale_ips() {
+        // Go `PeerStatus.TailscaleIPs` holds only the addresses a peer has, so an IPv6-only peer's
+        // first IP is its IPv6: `status` prints `firstIPString(ps.TailscaleIPs)`
+        // (`cmd/tailscale/cli/status.go:166`), `exit-node list` prints `peer.TailscaleIPs[0]`
+        // (`cmd/tailscale/cli/exitnode.go:144`), and `status --json` carries the slice as is.
+        let v6_only = tailscaled_rs::localapi::PeerReport {
+            name: "six.tail0123.ts.net".to_string(),
+            ipv4: String::new(),
+            ipv6: Some("fd7a:115c:a1e0::8".to_string()),
+            stable_id: "nSIX".to_string(),
+            is_exit_node: true,
+            ..Default::default()
+        };
+        let report = tailscaled_rs::localapi::StatusReport {
+            state: "Running".to_string(),
+            peers: vec![v6_only.clone()],
+            ..Default::default()
+        };
+
+        let v: serde_json::Value =
+            serde_json::from_str(&format_status_json(&report, StatusFilter::default()).unwrap())
+                .unwrap();
+        assert_eq!(
+            v["Peer"]["nSIX"]["TailscaleIPs"],
+            serde_json::json!(["fd7a:115c:a1e0::8"]),
+            "no empty-string entry for the absent IPv4"
+        );
+
+        let text = format_status(&report, StatusFilter::default());
+        let row = text
+            .lines()
+            .find(|l| l.contains("six.tail0123.ts.net"))
+            .expect("the peer has a row");
+        assert!(
+            row.contains("fd7a:115c:a1e0::8"),
+            "row shows the IPv6: {row:?}"
+        );
+
+        let list = format_exit_node_list(&[v6_only], None, "").unwrap();
+        assert!(
+            list.lines()
+                .any(|l| l.starts_with(" fd7a:115c:a1e0::8 ") && l.contains("six.tail0123.ts.net")),
+            "exit-node list IP column is TailscaleIPs[0]: {list:?}"
+        );
     }
 
     #[test]

@@ -2721,9 +2721,11 @@ pub struct SelfReport {
     /// Display name: the MagicDNS FQDN if the tailnet is known, else the bare hostname. The same
     /// value [`StatusReport::self_name`] reports.
     pub name: String,
-    /// The node's tailnet IPv4 address. The same value [`StatusReport::self_ipv4`] reports.
+    /// The node's tailnet IPv4 address, or "" when it has none. The same value
+    /// [`StatusReport::self_ipv4`] reports.
     pub ipv4: String,
-    /// The node's tailnet IPv6 address. The same value [`StatusReport::self_ipv6`] reports.
+    /// The node's tailnet IPv6 address, or "" when it has none. The same value
+    /// [`StatusReport::self_ipv6`] reports.
     pub ipv6: String,
     /// When the node key expires (Go `Node.KeyExpiry`), strict RFC3339 like every other timestamp on
     /// this wire. `None` means the key never expires (Go's zero `KeyExpiry`), not "unknown".
@@ -2739,7 +2741,8 @@ pub struct SelfReport {
 pub struct PeerReport {
     /// Display name (FQDN if known, else bare hostname).
     pub name: String,
-    /// Tailnet IPv4 address.
+    /// Tailnet IPv4 address, or "" when the peer has none (an IPv6-only peer). Go
+    /// `PeerStatus.TailscaleIPs` never holds a placeholder, so neither does this field.
     pub ipv4: String,
     /// Whether the peer advertises a default route (is an exit-node candidate).
     pub is_exit_node: bool,
