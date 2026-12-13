@@ -247,5 +247,9 @@ acme = ["tailscale/acme"]
 # off by default. Build with `cargo build --features identity-federation`.
 identity-federation = ["tailscale/identity-federation"]
 
+# `start_paused` lets the key-writer tests cross SHUTDOWN_TIMEOUT in virtual time instead of waiting 5 s.
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 strip = true
