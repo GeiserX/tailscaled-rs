@@ -3020,6 +3020,12 @@ pub struct Backend {
     /// and awaits every one before it reclaims the device `Arc`. Spawned only by
     /// [`spawn_taildrop_wait`](Backend::spawn_taildrop_wait).
     taildrop_waits: tokio::task::JoinSet<()>,
+    /// Orders LocalAPI writes against changes of the active profile: a write authorized by the
+    /// active profile's `--operator` grant holds it shared until it is done, and a profile switch
+    /// holds it exclusively, so such a write never lands on a profile its grant did not come from.
+    /// Taken by the server only, never while the backend lock is held. See
+    /// [`profile_gate`](Backend::profile_gate).
+    profile_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// Whether **this process** has attempted a boot-time auto-start (set by
     /// [`mark_boot_attempted_up`](Backend::mark_boot_attempted_up)). Process-local and deliberately
     /// NOT persisted: it lets the SIGHUP reload path distinguish "retry a bring-up we already
@@ -3401,6 +3407,7 @@ impl Backend {
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
+            profile_gate: std::sync::Arc::default(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
             // invariant). `has_persisted_node_key` reads only `key_path`, which is already set above.
@@ -5999,6 +6006,11 @@ impl Backend {
         self.device.clone()
     }
 
+    /// The gate that orders operator-authorized writes against profile switches (see the field).
+    pub fn profile_gate(&self) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        std::sync::Arc::clone(&self.profile_gate)
+    }
+
     /// Start a Taildrop long-poll on the live device (Go `AwaitWaitingFiles`,
     /// `feature/taildrop/ext.go:293-328`) as a task owned by this backend, so that
     /// [`stop_device`](Backend::stop_device) can end it before reclaiming the device. Returns
@@ -8270,6 +8282,7 @@ mod tests {
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
+            profile_gate: std::sync::Arc::default(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
             has_node_key: false,

@@ -924,6 +924,75 @@ impl ConnAuth {
     }
 }
 
+impl ConnAuth {
+    /// Whether this caller's write grant does not depend on the active profile: root and the
+    /// daemon owner. An `--operator` grant comes from the active profile's prefs.
+    fn grant_is_profile_independent(self, peer_uid: Option<u32>) -> bool {
+        match self {
+            #[cfg(test)]
+            ConnAuth::Fixed(_) => false,
+            ConnAuth::Policy(policy) => peer_uid.is_some_and(|uid| policy.is_root_or_owner(uid)),
+        }
+    }
+}
+
+/// Holds the backend's profile gate for one write request (see [`Backend::profile_gate`]).
+/// Only kept alive for its `Drop`.
+enum ProfileHold {
+    /// A write whose grant may come from the active profile's `--operator`.
+    Shared {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
+    /// A request that changes the active profile.
+    Exclusive {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+}
+
+/// Requests that change which profile is active.
+fn changes_active_profile(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::SwitchProfile { .. }
+            | Request::CreateProfile { .. }
+            | Request::SwitchToEmptyProfile
+            | Request::DeleteProfile { .. }
+    )
+}
+
+/// Resolve a write request's [`Access`] so that the grant still holds when the write runs.
+///
+/// Go reads the operator grant once per request and runs the handler later
+/// (`ipn/ipnserver/server.go:217-218`), so a profile switch in between lets the outgoing profile's
+/// operator write the incoming profile. Here a write whose grant may come from `--operator` holds
+/// the profile gate shared from before the grant is read until the caller drops the hold after the
+/// write, and a profile switch holds it exclusively: the switch waits for such writes, and such a
+/// write that arrives during a switch is authorized against the new profile. Root and the daemon
+/// owner hold nothing unless they switch profiles, so their writes never wait on the gate.
+async fn resolve_under_profile_hold(
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    req: &Request,
+) -> (Access, Option<ProfileHold>) {
+    let switches = changes_active_profile(req);
+    if !switches && conn_auth.grant_is_profile_independent(peer_uid) {
+        return (conn_auth.resolve(peer_uid, backend).await, None);
+    }
+    // Taken with the backend lock released (the temporary guard ends with this statement).
+    let gate = backend.lock().await.profile_gate();
+    let hold = if switches {
+        ProfileHold::Exclusive {
+            _guard: gate.write_owned().await,
+        }
+    } else {
+        ProfileHold::Shared {
+            _guard: gate.read_owned().await,
+        }
+    };
+    (conn_auth.resolve(peer_uid, backend).await, Some(hold))
+}
+
 #[cfg(test)]
 async fn handle_conn(
     stream: UnixStream,
@@ -1387,12 +1456,14 @@ async fn handle_conn_with_auth_and_timeout(
                         }
                     }
                     Ok(req) => {
-                        let access = if auth::requires_write(&req) {
-                            conn_auth.resolve(peer_uid, &backend).await
+                        let (access, profile_hold) = if auth::requires_write(&req) {
+                            resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await
                         } else {
-                            Access::ReadOnly
+                            (Access::ReadOnly, None)
                         };
                         let response = dispatch(req, access, peer_uid, &backend).await;
+                        // The write is done: a waiting profile switch may go ahead.
+                        drop(profile_hold);
                         write_response(&mut write_half, &response).await?;
                     }
                     Err(e) => {
@@ -6153,6 +6224,78 @@ mod tests {
             Ok(()),
             "write access AND the policy must together permit the shutdown"
         );
+    }
+
+    /// A write authorized through the active profile's operator grant and a profile switch never
+    /// overlap: the switch waits for in-flight writes, and a write arriving during a switch waits
+    /// for it. Writes do not wait for each other.
+    #[tokio::test]
+    async fn operator_writes_and_profile_switches_do_not_overlap() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-profile-hold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+        let operator = ConnAuth::Fixed(Access::ReadWrite);
+        let down = || Request::Down { reason: None };
+        let switch = || Request::SwitchProfile {
+            target: "work".into(),
+        };
+        let shared = Arc::clone(&backend);
+        let spawn_resolve = move |req: Request| {
+            let backend = Arc::clone(&shared);
+            tokio::spawn(async move {
+                resolve_under_profile_hold(operator, Some(1000), &backend, &req).await
+            })
+        };
+
+        let (_, first) = resolve_under_profile_hold(operator, Some(1000), &backend, &down()).await;
+        let (_, second) = tokio::time::timeout(Duration::from_secs(5), spawn_resolve(down()))
+            .await
+            .expect("a second write must not wait for the first")
+            .expect("join");
+        let switching = spawn_resolve(switch());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !switching.is_finished(),
+            "a profile switch must wait for in-flight operator writes"
+        );
+        drop(first);
+        drop(second);
+        let (_, switch_hold) = tokio::time::timeout(Duration::from_secs(5), switching)
+            .await
+            .expect("the switch must proceed once the writes are done")
+            .expect("join");
+
+        let writing = spawn_resolve(down());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !writing.is_finished(),
+            "an operator write must wait for an in-flight profile switch"
+        );
+        drop(switch_hold);
+        tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("the write must proceed once the switch is done")
+            .expect("join");
+
+        // Root and the daemon owner never take the gate for an ordinary write.
+        let root = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
+        let (_, hold) = resolve_under_profile_hold(root, Some(0), &backend, &down()).await;
+        assert!(
+            hold.is_none(),
+            "a root write must not hold the profile gate"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
