@@ -2683,9 +2683,9 @@ pub struct UpOptions {
     pub ephemeral: Option<bool>,
     /// Set by the LocalAPI server when the caller is not root or the daemon owner: the persisted TUN
     /// settings (`tun_enabled`, `tun_name`, `tun_mtu`) are kept across `reset: true`, skipped by the
-    /// accidental-revert guard, and never written from this request. The server only admits explicit
-    /// TUN values from such a caller when they equal the saved ones, so ignoring them here keeps a
-    /// concurrent owner change from being reverted between that check and this write.
+    /// accidental-revert guard, and never written from this request. Explicit TUN values from such a
+    /// caller are admitted only when they equal the saved ones; [`Backend::begin_up`] checks that
+    /// again under its lock, so an owner change after the server's check refuses the request.
     pub preserve_tun_on_reset: bool,
     /// When `true` alongside `reset: true` and `operator: None`, preserve the current
     /// `operator_user` across the reset (Go `applyImplicitPrefs`, `cmd/tailscale/cli/up.go:1162-1163`),
@@ -2693,6 +2693,11 @@ pub struct UpOptions {
     /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
     pub preserve_operator_on_reset: bool,
 }
+
+/// The refusal for explicit TUN values that differ from the saved ones, from a caller that may not
+/// change them (see [`UpOptions::preserve_tun_on_reset`]).
+const TUN_SETTINGS_REFUSAL: &str = "up --tun: refused: the data path is a daemon launch setting, so \
+                                    only root or the daemon's own user may change it";
 
 impl UpOptions {
     /// Whether this `up` mentions any **pref** flag (anything that would change persisted prefs).
@@ -5114,6 +5119,15 @@ impl Backend {
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
     ) -> Result<PendingUp> {
+        // A caller that may not change the TUN settings may still resubmit the saved values. The
+        // server compares them before this lock is taken; compare again here, where they would be
+        // applied, so an owner change in between refuses the request instead of answering success
+        // while the explicit values are ignored.
+        if opts.preserve_tun_on_reset
+            && self.up_changes_tun_settings(opts.tun, opts.tun_name.as_deref(), opts.tun_mtu)
+        {
+            return Err(anyhow!(TUN_SETTINGS_REFUSAL));
+        }
         // PRE-VALIDATE the advertised route SET FIRST — before tearing down the device, mutating, or
         // persisting prefs. Same persist-before-validate gap as `begin_set`: `build_config` (below,
         // the final authority on the CIDR parse) only rejects a malformed CIDR AFTER `stop_device` +
@@ -16831,7 +16845,7 @@ mod tests {
         be.prefs.tun_name = Some("owner0".into());
         be.prefs.tun_mtu = Some(1400);
 
-        let _ = be
+        let stale = be
             .begin_up(
                 UpOptions {
                     tun: Some(false),
@@ -16842,10 +16856,37 @@ mod tests {
                 },
                 None,
             )
-            .await;
+            .await
+            .err()
+            .expect("stale TUN values from a non-owner must be refused, not reported as applied");
+        assert!(
+            format!("{stale:#}").contains(TUN_SETTINGS_REFUSAL),
+            "expected the TUN settings refusal, got: {stale:#}"
+        );
         assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.tun_name.as_deref(), Some("owner0"));
         assert_eq!(be.prefs.tun_mtu, Some(1400));
+
+        // Resubmitting exactly the saved values is still accepted (any later failure here is the
+        // test environment's, not the TUN check's).
+        let same = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(true),
+                    tun_name: Some("owner0".into()),
+                    tun_mtu: Some(1400),
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        if let Err(e) = same {
+            assert!(
+                !format!("{e:#}").contains(TUN_SETTINGS_REFUSAL),
+                "the saved TUN values must not be refused: {e:#}"
+            );
+        }
 
         // Root or the daemon owner still writes them.
         let _ = be
