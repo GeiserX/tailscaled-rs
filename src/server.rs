@@ -2436,13 +2436,20 @@ async fn emit_suggested_exit_node_front_load(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
     backend: &Arc<Mutex<Backend>>,
-    response: Option<Response>,
+    suggestion: Option<ipn::FrontLoadedSuggestion>,
     suggested_rx: &mut tokio::sync::watch::Receiver<String>,
 ) -> Result<()> {
-    let Some(response) = response else {
+    let Some(suggestion) = suggestion else {
         return Ok(()); // not computed: Go's error arm, no field
     };
-    backend.lock().await.publish_suggested_exit_node(&response);
+    // `None` when a policy reload superseded it: its recompute publishes the current answer.
+    let Some(response) = backend
+        .lock()
+        .await
+        .publish_front_loaded_suggestion(suggestion)
+    else {
+        return Ok(());
+    };
     emit_suggestion_front_load(write_half, session, &response, suggested_rx).await
 }
 
