@@ -1858,9 +1858,9 @@ async fn dispatch(
 
     match req {
         // `status` and `down` are fast under the lock, so take it directly.
-        Request::Status => {
+        Request::Status { peers } => {
             let be = backend.lock().await;
-            Response::Status(be.status().await)
+            Response::Status(be.status_with_peers(peers).await)
         }
         // `Watch` (either path — bare status-stream or masked notify-stream) is intercepted in
         // `handle_conn` (it takes over the connection to stream) and never reaches `dispatch`; this
@@ -2118,10 +2118,12 @@ async fn dispatch(
             advertise_routes,
             ssh,
             auto_update,
+            prefs,
         } => {
             let result = {
                 let be = backend.lock().await;
-                be.check_prefs(
+                be.check_prefs_with_base(
+                    prefs.as_deref(),
                     exit_node,
                     advertise_exit_node,
                     advertise_routes,
@@ -2138,6 +2140,35 @@ async fn dispatch(
                     message: format!("{e:#}"),
                 },
             }
+        }
+        // `set-dns` (Go `serveSetDNS`, `ipn/localapi/localapi.go:1098-1115`, write-gated above):
+        // publish a TXT record via control's `/machine/set-dns` RPC. Off-lock device call.
+        Request::SetDns { name, value } => {
+            let dev = { backend.lock().await.device_handle() };
+            match dev {
+                Some(dev) => Backend::set_dns(&dev, &name, &value).await,
+                None => Response::Error {
+                    message: "node is not up".into(),
+                },
+            }
+        }
+        // `cert-domains` (Go `serveCertDomains`, `ipn/localapi/localapi.go:1128-1143`, read-only):
+        // return the sorted list of DNS.CertDomains from the current netmap, or an empty list if no
+        // netmap has been received yet (including when the node is down).
+        Request::CertDomains => {
+            let dev = { backend.lock().await.device_handle() };
+            match dev {
+                Some(dev) => Backend::cert_domains(&dev).await,
+                None => Response::CertDomains {
+                    domains: Vec::new(),
+                },
+            }
+        }
+        // `debug-optional-features` (Go `serveDebugOptionalFeatures`, `ipn/localapi/debug.go:565-572`,
+        // read-only): report compiled-in optional features and `TS_DISABLE_FEATURE`. Node-up
+        // independent, no lock needed.
+        Request::DebugOptionalFeatures => {
+            Response::OptionalFeatures(crate::featureknob::optional_features())
         }
         // `cert <domain>` (Go `tailscale cert`): issue a TLS cert+key via the tailnet ACME flow.
         // Off-lock device call (issuance is a control round-trip, potentially slow). Needs the node up
@@ -4104,5 +4135,101 @@ mod tests {
             Err(ShutdownRefusal::DeniedByPolicy),
             "an unconfigured daemon must refuse `shutdown` even from its owner"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_cheap_verbs_matches_go_parity() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-cheap-verbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+
+        // Status with `peers: false` succeeds for ReadOnly and returns empty peers.
+        let st = dispatch(
+            Request::Status { peers: false },
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(st, Response::Status(s) if s.peers.is_empty()));
+
+        // `set-dns` is write-gated with Go's exact `"access denied"` message, and reports
+        // `"node is not up"` when authorized while stopped.
+        let denied = dispatch(
+            Request::SetDns {
+                name: "_acme-challenge.node.example.ts.net".into(),
+                value: "tok".into(),
+            },
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(denied, Response::Error { message } if message == "access denied"));
+
+        let down = dispatch(
+            Request::SetDns {
+                name: "_acme-challenge.node.example.ts.net".into(),
+                value: "tok".into(),
+            },
+            Access::ReadWrite,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(down, Response::Error { message } if message == "node is not up"));
+
+        // `cert-domains` is read-only and returns an empty list when no netmap exists yet (Go
+        // `ipn/localapi/localapi.go:1136-1142`).
+        let domains = dispatch(Request::CertDomains, Access::ReadOnly, None, &backend).await;
+        assert!(matches!(domains, Response::CertDomains { domains } if domains.is_empty()));
+
+        // `debug-optional-features` is read-only and works while stopped.
+        let feats = dispatch(
+            Request::DebugOptionalFeatures,
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(feats, Response::OptionalFeatures(_)));
+
+        // `check-prefs` with a full `Prefs` validates Go's `badhostname.tailscale.` sentinel and
+        // exit-node conflicts without mutating the daemon's live prefs.
+        let full = crate::prefs::Prefs {
+            hostname: Some("badhostname.tailscale.".into()),
+            exit_node: Some("100.64.0.2".into()),
+            advertise_exit_node: true,
+            ..Default::default()
+        };
+        let checked = dispatch(
+            Request::CheckPrefs {
+                exit_node: None,
+                advertise_exit_node: None,
+                advertise_routes: None,
+                ssh: None,
+                auto_update: None,
+                prefs: Some(Box::new(full)),
+            },
+            Access::ReadWrite,
+            None,
+            &backend,
+        )
+        .await;
+        match checked {
+            Response::Error { message } => {
+                assert!(message.contains("bad hostname [test]"), "got: {message}");
+                assert!(
+                    message.contains(
+                        "Cannot advertise an exit node and use an exit node at the same time."
+                    ),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected CheckPrefs error, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

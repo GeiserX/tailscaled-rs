@@ -353,6 +353,28 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
     }
 }
 
+/// Publish a `TXT` DNS record via control's `/machine/set-dns` RPC (Go `serveSetDNS`,
+/// `ipn/localapi/localapi.go:1098-1115`).
+pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) -> Response {
+    match dev.set_dns(name, value).await {
+        Ok(()) => Response::Ok {
+            message: "DNS record set".to_string(),
+        },
+        Err(e) => Response::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
+/// Return the sorted list of TLS certificate domains (`DNS.CertDomains`) from the current netmap,
+/// or an empty list if no netmap has been received yet (Go `serveCertDomains`,
+/// `ipn/localapi/localapi.go:1128-1143`).
+pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
+    let mut domains = dev.cert_domains().await.unwrap_or_default();
+    domains.sort();
+    Response::CertDomains { domains }
+}
+
 /// Lowercase-hex-encode a byte slice (for carrying the raw DNS response datagram on the JSON wire).
 /// A tiny local helper so the crate takes no `hex` dependency for this one use.
 fn hex_encode(bytes: &[u8]) -> String {

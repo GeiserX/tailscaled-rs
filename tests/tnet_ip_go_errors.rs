@@ -182,7 +182,10 @@ fn a_named_addressless_peer_gets_gos_node_found_but_lacks_an_ip() {
     assert_eq!(stdout(&out), "");
     let requests = daemon.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(matches!(requests[0], Request::Status), "{requests:?}");
+    assert!(
+        matches!(requests[0], Request::Status { .. }),
+        "{requests:?}"
+    );
 }
 
 /// A node that holds an address prints it and never asks for `Status`: the state is fetched only
@@ -258,7 +261,7 @@ fn a_short_or_miscased_peer_name_resolves_like_go() {
         let requests = daemon.requests();
         assert_eq!(requests.len(), 1, "{arg}: {requests:?}");
         assert!(
-            matches!(requests[0], Request::Status),
+            matches!(requests[0], Request::Status { .. }),
             "{arg}: {requests:?}"
         );
     }
