@@ -2293,6 +2293,17 @@ enum FileCmd {
         /// the fork's compact result lines. Ignored in single-file (`get <name> <dest>`) mode.
         #[arg(long)]
         verbose: bool,
+        /// Directory-drain mode only: wait for a file to arrive if the inbox is empty (Go
+        /// `tailscale file get --wait`, `cmd/tailscale/cli/file.go:620`). Refused with `/dev/null`
+        /// (`file.go:808-810`) and with the two-positional single-file form `get <name> <dest>`.
+        #[arg(long)]
+        wait: bool,
+        /// Directory-drain mode only: run `get` in a loop, receiving files as they arrive (Go
+        /// `tailscale file get --loop`, `cmd/tailscale/cli/file.go:621`). Implies waiting when the
+        /// inbox is empty and backs off 5 s after any failing batch (`file.go:776-796`). Refused
+        /// with the two-positional single-file form `get <name> <dest>`.
+        #[arg(long = "loop")]
+        loop_mode: bool,
     },
 }
 
@@ -9287,6 +9298,145 @@ async fn run_whois(
 /// drain's reply — [`format_files_got_verbose`] (Go's `tailscale file get --verbose` lines) in place
 /// of the compact [`format_files_got`]; the failures and the exit status are the same either way,
 /// which is what [`render_files_got`] assembles.
+/// Per-request server wait chunk for `tnet file get --wait` / `--loop` (Go `time.Hour` in
+/// `cmd/tailscale/cli/file.go:833`).
+const FILE_WAIT_CHUNK_SECS: u64 = 3600;
+
+/// Delay between failing batches under `tnet file get --loop` so persistent conflicts or disk
+/// errors do not busy-loop (Go `5 * time.Second` in `cmd/tailscale/cli/file.go:793`).
+const FILE_LOOP_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait until at least one file is waiting in the Taildrop inbox, looping `wait_sec`-bounded
+/// `FileList` requests across empty deadline-expiry replies (Go `waitForFile`,
+/// `cmd/tailscale/cli/file.go:831-844`).
+async fn wait_for_file_with<F, Fut>(send: &mut F, wait_sec: u64) -> Result<()>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+{
+    loop {
+        match send(Request::FileList {
+            wait_sec: Some(wait_sec),
+        })
+        .await?
+        {
+            Response::Files { files } if !files.is_empty() => return Ok(()),
+            // Empty reply means the server's `wait_sec` deadline elapsed without an arrival; retry.
+            Response::Files { .. } => continue,
+            Response::Error { message } => anyhow::bail!("{message}"),
+            other => anyhow::bail!("unexpected response to file_list wait: {other:?}"),
+        }
+    }
+}
+
+/// Run one `tnet file get <dir>` batch (Go `runFileGetOneBatch`, `cmd/tailscale/cli/file.go:710-760`):
+/// when `wait_or_loop` is true, check the inbox, wait for a file if empty, and recheck before
+/// draining so a file consumed by another caller sends us back to waiting.
+async fn run_file_get_one_batch_with<F, Fut, W>(
+    send: &mut F,
+    out: &mut W,
+    dir: &str,
+    conflict: tailscaled_rs::localapi::ConflictPolicy,
+    wait_or_loop: bool,
+    verbose: bool,
+) -> Vec<String>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+    W: std::io::Write,
+{
+    if wait_or_loop {
+        loop {
+            match send(Request::FileList { wait_sec: None }).await {
+                Ok(Response::Files { files }) if !files.is_empty() => break,
+                Ok(Response::Files { .. }) => {
+                    if verbose {
+                        let _ = writeln!(out, "waiting for file...");
+                        let _ = out.flush();
+                    }
+                    if let Err(e) = wait_for_file_with(send, FILE_WAIT_CHUNK_SECS).await {
+                        return vec![format!("{e:#}")];
+                    }
+                }
+                Ok(Response::Error { message }) => {
+                    return vec![format!("getting WaitingFiles: {message}")];
+                }
+                Ok(other) => {
+                    return vec![format!(
+                        "getting WaitingFiles: unexpected response: {other:?}"
+                    )];
+                }
+                Err(e) => {
+                    return vec![format!("getting WaitingFiles: {e:#}")];
+                }
+            }
+        }
+    }
+
+    match send(Request::FileGetDir {
+        dir: dir.to_string(),
+        conflict,
+    })
+    .await
+    {
+        Ok(Response::FilesGot { results }) => {
+            let progress = if verbose {
+                format_files_got_verbose(&results)
+            } else {
+                format_files_got(&results)
+            };
+            let _ = write!(out, "{progress}");
+            let _ = out.flush();
+            file_get_errors(&results)
+        }
+        Ok(Response::Error { message }) => vec![format!("error: {message}")],
+        Ok(other) => vec![format!("unexpected response to file_get_dir: {other:?}")],
+        Err(e) => vec![format!("{e:#}")],
+    }
+}
+
+/// Run `tnet file get --loop <dir>` until `cancel` resolves (Go `runFileGet` loop,
+/// `cmd/tailscale/cli/file.go:776-796`), calling `sleep_fn(backoff)` after any failing batch.
+#[allow(clippy::too_many_arguments)]
+async fn run_file_get_loop_with<F, Fut, W, S, SFut, C>(
+    send: &mut F,
+    out: &mut W,
+    dir: &str,
+    conflict: tailscaled_rs::localapi::ConflictPolicy,
+    verbose: bool,
+    backoff: std::time::Duration,
+    mut sleep_fn: S,
+    cancel: C,
+) where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response>>,
+    W: std::io::Write,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+    C: std::future::Future<Output = ()>,
+{
+    tokio::pin!(cancel);
+    loop {
+        let errs = tokio::select! {
+            biased;
+            () = &mut cancel => return,
+            errs = run_file_get_one_batch_with(send, out, dir, conflict, true, verbose) => errs,
+        };
+        let had_errors = !errs.is_empty();
+        for err in errs {
+            let _ = writeln!(out, "{err}");
+        }
+        let _ = out.flush();
+        if had_errors {
+            tokio::select! {
+                biased;
+                () = &mut cancel => return,
+                () = sleep_fn(backoff) => {}
+            }
+        }
+    }
+}
+
 async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
     // `--verbose` changes nothing about the request — it only picks a different renderer for the
     // drain's `FilesGot` reply — so read it off the subcommand here, before `cmd` is consumed below.
@@ -9299,14 +9449,23 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
             name,
             targets,
         } => return run_file_cp(socket, args, name, targets).await,
-        FileCmd::List => Request::FileList,
+        FileCmd::List => Request::FileList { wait_sec: None },
         FileCmd::Get {
             target,
             dest,
             conflict,
             delete_after,
             verbose: _,
+            wait,
+            loop_mode,
         } => match dest {
+            Some(_) if wait || loop_mode => {
+                eprintln!(
+                    "file get: --wait and --loop cannot be used with single-file mode \
+                     (`tnet file get <name> <dest>`)"
+                );
+                std::process::exit(1);
+            }
             // A literal `-` dest means "stream to stdout" in the CLI convention (Go's `file get` uses
             // it; `tnet cert -` does too). The single-file fetch is a daemon-writes-the-path operation
             // (the daemon, not the CLI, has the Taildrop store), so `-` cannot mean the CLI's stdout
@@ -9329,6 +9488,74 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                 dest,
                 delete_after,
             },
+            // `/dev/null` wipes the inbox once; Go refuses `--wait` here before contacting the
+            // daemon (`cmd/tailscale/cli/file.go:769-771,808-810`).
+            None if target == "/dev/null" => {
+                if wait {
+                    eprintln!("can't use --wait with /dev/null target");
+                    std::process::exit(1);
+                }
+                Request::FileGetDir {
+                    dir: target,
+                    conflict: conflict.into(),
+                }
+            }
+            // Directory drain with `--wait` and/or `--loop` (Go `cmd/tailscale/cli/file.go:773-805`).
+            None if wait || loop_mode => {
+                match std::fs::metadata(&target) {
+                    Ok(meta) if meta.is_dir() => {}
+                    _ => {
+                        eprintln!("{target:?} is not a directory");
+                        std::process::exit(1);
+                    }
+                }
+                let conflict: tailscaled_rs::localapi::ConflictPolicy = conflict.into();
+                let mut send = |req: Request| async move {
+                    round_trip(socket, &req)
+                        .await
+                        .with_context(|| format!("talking to daemon at {}", socket.display()))
+                };
+                let mut stdout = std::io::stdout();
+                let ctrl_c = async {
+                    let _ = tokio::signal::ctrl_c().await;
+                };
+                if loop_mode {
+                    run_file_get_loop_with(
+                        &mut send,
+                        &mut stdout,
+                        &target,
+                        conflict,
+                        verbose,
+                        FILE_LOOP_ERROR_BACKOFF,
+                        tokio::time::sleep,
+                        ctrl_c,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                let errs = tokio::select! {
+                    biased;
+                    () = ctrl_c => return Ok(()),
+                    errs = run_file_get_one_batch_with(
+                        &mut send,
+                        &mut stdout,
+                        &target,
+                        conflict,
+                        true,
+                        verbose,
+                    ) => errs,
+                };
+                if !errs.is_empty() {
+                    let mut errs = errs;
+                    let last = errs.pop().expect("non-empty errs");
+                    for e in errs {
+                        println!("{e}");
+                    }
+                    eprintln!("{last}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             // One positional (`get <dir>`) → the Go-faithful inbox drain into a directory.
             None => Request::FileGetDir {
                 dir: target,
@@ -17240,12 +17467,12 @@ mod tests {
         // `--targets`-list, and sends 1..N files via `run_file_cp`), so its logic is covered by the
         // `parse_cp_target` / `basename` / `format_file_targets` unit tests instead.
         let list = match FileCmd::List {
-            FileCmd::List => Request::FileList,
+            FileCmd::List => Request::FileList { wait_sec: None },
             _ => unreachable!(),
         };
         match list {
-            Request::FileList => {}
-            other => panic!("expected Request::FileList, got {other:?}"),
+            Request::FileList { wait_sec: None } => {}
+            other => panic!("expected Request::FileList {{ wait_sec: None }}, got {other:?}"),
         }
 
         // `get` has two shapes, decided by whether a second positional (DEST) is present — this is the
@@ -17258,6 +17485,8 @@ mod tests {
                 conflict,
                 delete_after: da,
                 verbose: false,
+                wait: false,
+                loop_mode: false,
             }) {
                 FileCmd::Get {
                     target,
@@ -17265,6 +17494,8 @@ mod tests {
                     conflict,
                     delete_after,
                     verbose: _,
+                    wait: _,
+                    loop_mode: _,
                 } => match dest {
                     Some(dest) => Request::FileGet {
                         name: target,
@@ -17316,6 +17547,124 @@ mod tests {
             }
             other => panic!("expected Request::FileGetDir, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_get_parses_wait_and_loop_flags() {
+        let cli = Cli::try_parse_from(["tnet", "file", "get", "--wait", "/tmp/inbox"]).unwrap();
+        match cli.command {
+            Command::File {
+                cmd:
+                    FileCmd::Get {
+                        target,
+                        dest,
+                        wait,
+                        loop_mode,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "/tmp/inbox");
+                assert!(dest.is_none());
+                assert!(wait);
+                assert!(!loop_mode);
+            }
+            _ => panic!("expected FileCmd::Get"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tnet",
+            "file",
+            "get",
+            "--loop",
+            "--verbose",
+            "--conflict=rename",
+            "/tmp/inbox",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::File {
+                cmd:
+                    FileCmd::Get {
+                        target,
+                        dest,
+                        verbose,
+                        wait,
+                        loop_mode,
+                        conflict,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "/tmp/inbox");
+                assert!(dest.is_none());
+                assert!(verbose);
+                assert!(!wait);
+                assert!(loop_mode);
+                assert!(matches!(conflict, ConflictArg::Rename));
+            }
+            _ => panic!("expected FileCmd::Get"),
+        }
+    }
+
+    #[tokio::test]
+    async fn file_get_loop_backs_off_five_seconds_on_error_and_stops_on_cancel() {
+        // Go `cmd/tailscale/cli/file.go:782-794`: a failing batch under `--loop` prints the error
+        // and sleeps 5 s before retrying, rather than busy-looping.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Duration>::new()));
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_wait = cancel.clone();
+        let calls_in = calls.clone();
+        let sleeps_in = sleeps.clone();
+
+        let mut out = Vec::<u8>::new();
+        let mut send = move |req: Request| {
+            let calls_in = calls_in.clone();
+            let cancel = cancel.clone();
+            async move {
+                let n = calls_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(matches!(req, Request::FileList { wait_sec: None }));
+                if n == 1 {
+                    // Cancel after the second failing batch so the loop exits cleanly.
+                    cancel.notify_one();
+                }
+                Ok(Response::Error {
+                    message: "disk full".into(),
+                })
+            }
+        };
+
+        run_file_get_loop_with(
+            &mut send,
+            &mut out,
+            "/tmp/inbox",
+            tailscaled_rs::localapi::ConflictPolicy::Skip,
+            false,
+            FILE_LOOP_ERROR_BACKOFF,
+            move |d| {
+                let sleeps_in = sleeps_in.clone();
+                async move {
+                    sleeps_in.lock().unwrap().push(d);
+                }
+            },
+            async move { cancel_wait.notified().await },
+        )
+        .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "expected exactly two batches before cancel"
+        );
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![std::time::Duration::from_secs(5)],
+            "expected one 5 s backoff between the two failing batches"
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("getting WaitingFiles: disk full"),
+            "expected batch error printed, got: {printed:?}"
+        );
     }
 
     #[test]

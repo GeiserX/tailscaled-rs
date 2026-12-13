@@ -862,13 +862,26 @@ pub enum Request {
         #[serde(default)]
         name: Option<String>,
     },
-    /// List Taildrop files waiting in this node's receive directory. Read-only.
+    /// List Taildrop files waiting in this node's receive directory, optionally waiting up to
+    /// `wait_sec` seconds for a file to arrive (Go `GET /localapi/v0/files/?waitsec=N`,
+    /// `feature/taildrop/localapi.go:419-446`). A WRITE (reveals inbox filenames; gated like
+    /// `FileGet`/`FileGetDir` with `"file access denied"`, matching Go's `h.PermitWrite` check at
+    /// `feature/taildrop/localapi.go:397-401`).
     ///
-    /// Fork-specific verb: Go v1.100.0 has no `file list` — its `tailscale file get <dir>` drains the
-    /// whole inbox into a directory, and bare `file get` errors. This build instead splits discovery
-    /// (`list`) from a per-file `get <name> <dest>` (see [`FileGet`](Request::FileGet)); the
-    /// directory-draining Go model is tracked as a follow-up.
-    FileList,
+    /// When `wait_sec` is `None` or `Some(0)`, returns the current waiting list immediately without
+    /// blocking (`feature/taildrop/localapi.go:421`). When `wait_sec` is `Some(n)` with `n > 0`,
+    /// blocks on the stream pool until at least one file is waiting, `n` seconds elapse (returning
+    /// an empty [`Response::Files`], never an error — `feature/taildrop/localapi.go:432-435`), or
+    /// the client disconnects.
+    ///
+    /// `#[serde(default, skip_serializing_if = "Option::is_none")]` preserves exact wire
+    /// compatibility: `Request::FileList { wait_sec: None }` serializes to `{"cmd":"file_list"}`,
+    /// and `{"cmd":"file_list"}` deserializes with `wait_sec: None`.
+    FileList {
+        /// Optional maximum wait duration in seconds (`None` or `Some(0)` = non-blocking).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_sec: Option<u64>,
+    },
     /// Fetch a waiting Taildrop file by name, writing it to `dest`. A WRITE (it consumes/deletes the
     /// inbound file after copying) — gated like `up`/`down`.
     ///
@@ -5571,5 +5584,38 @@ mod tests {
         let sentinel = "SENSITIVE-VALUE-SHOULD-NOT-APPEAR";
         let s = secrecy::SecretString::from(sentinel.to_string());
         assert!(!format!("{s:?}").contains(sentinel));
+    }
+
+    #[test]
+    fn request_file_list_wire_compat_and_wait_sec() {
+        // Bare `FileList { wait_sec: None }` must serialize byte-identically to the old unit
+        // variant so older clients/daemons stay wire-compatible.
+        let bare = serde_json::to_string(&Request::FileList { wait_sec: None }).unwrap();
+        assert_eq!(bare, r#"{"cmd":"file_list"}"#);
+
+        // And the bare JSON deserializes with `wait_sec: None`.
+        let decoded: Request = serde_json::from_str(r#"{"cmd":"file_list"}"#).unwrap();
+        assert!(matches!(decoded, Request::FileList { wait_sec: None }));
+
+        // Positive `wait_sec` round-trips cleanly (Go `GET /localapi/v0/files/?waitsec=3600`).
+        let waiting = serde_json::to_string(&Request::FileList {
+            wait_sec: Some(3600),
+        })
+        .unwrap();
+        assert_eq!(waiting, r#"{"cmd":"file_list","wait_sec":3600}"#);
+        let decoded: Request = serde_json::from_str(&waiting).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::FileList {
+                wait_sec: Some(3600)
+            }
+        ));
+
+        // Explicit `wait_sec: 0` deserializes as `Some(0)` (non-blocking, matching Go `s != "0"`).
+        let zero: Request = serde_json::from_str(r#"{"cmd":"file_list","wait_sec":0}"#).unwrap();
+        assert!(matches!(zero, Request::FileList { wait_sec: Some(0) }));
+
+        // Negative `wait_sec` is rejected at deserialization.
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"file_list","wait_sec":-1}"#).is_err());
     }
 }
