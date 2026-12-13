@@ -2127,6 +2127,12 @@ dropping it is invisible to a client that never saw it set). Consumed via a pin 
 
 ## 45. A lag signal on `IpnBusWatcher` — so a watcher that falls behind is told and disconnected, not silently starved
 
+> **Marked closed on 2026-12-13.** Engine #817 shipped `IpnBusWatcher::recv` and `WatchError::Lagged`
+> (`"IPN bus consumer fell behind; closing watch"`) in v0.65.0 (pinned at v0.66.0). `stream_notify` in
+> `src/server.rs` now reads the bus through `recv()` + `is_lagged()`, drops the watcher (and any
+> strong device handle during initial status) on lag, writes one terminal `NotifyView { error: Some(..), .. }`
+> frame, closes the stream, and probes the retiring watcher once on lifecycle turnover.
+
 **Why:** Go used to drop notifications for a slow watcher and no longer does. In
 `ipn/ipnlocal/local.go` @ `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`, `sendToLocked` does a
 non-blocking send into the session's 128-deep channel, and a full channel is a disconnect:
