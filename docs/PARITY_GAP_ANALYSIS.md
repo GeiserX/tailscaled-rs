@@ -843,7 +843,8 @@ not silently weaker than Go. They are surfaced to the user where relevant.
   would need an XML + SOAP stack this tree does not have, so it says so rather than reporting absence.
 - **`whois`** never carries the owner login/email (`WhoisReport.user` is always `None` — the engine
   doesn't retain it), and `--proto` is parsed but not yet honoured as a flow distinction (ask #35).
-- **`dns query`** returns the raw response datagram as hex; answer records are not decoded.
+- **`dns query`** decodes the answer records into Go's table (A, AAAA, NS, CNAME, PTR, MX, SRV, TXT
+  as Go prints them); any other record type prints its RDATA as hex where Go prints a `GoString()` dump.
 - **`dns status`** omits the "Use Tailscale DNS" accept-dns line + the system-DNS section.
 - **Notify stream (`watch`)** carries eleven fields (`src/localapi.rs:2510-2664`): `version`,
   `session_id`, `state`, `error`, `browse_to_url`, `net_map`, `self_change`, `prefs`, `policy`,
