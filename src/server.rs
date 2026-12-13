@@ -37,6 +37,50 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 /// tasks/fds. The CLI opens one short-lived connection per command, so 128 is far above normal use.
 const MAX_CONNECTIONS: usize = 128;
 
+/// Connection permits reserved exclusively for trusted management callers (root or the daemon's
+/// own effective uid) out of [`MAX_CONNECTIONS`], so a flood of unprivileged peers on a `0666`
+/// socket cannot starve management operations (`down`, `logout`, `set`).
+const RESERVED_PRIVILEGED_CONNECTIONS: usize = 16;
+
+/// Deadline for a client to send a complete request line before an idle connection is closed and
+/// its permit released. Bounds idle peers on a `0666` shared socket without affecting long-lived
+/// `Watch`/`Nc` streams (which leave the request-line loop once their request line is received).
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Two-tier connection permit pool: unprivileged peers draw only from `general`
+/// (`MAX_CONNECTIONS - RESERVED_PRIVILEGED_CONNECTIONS`), while privileged callers (root or daemon
+/// owner) draw from `general` and fall back to `privileged` when `general` is full.
+struct ConnPool {
+    general: Arc<Semaphore>,
+    privileged: Arc<Semaphore>,
+}
+
+impl ConnPool {
+    fn new(max_total: usize, reserved_privileged: usize) -> Self {
+        let reserved = reserved_privileged.min(max_total);
+        Self {
+            general: Arc::new(Semaphore::new(max_total - reserved)),
+            privileged: Arc::new(Semaphore::new(reserved)),
+        }
+    }
+
+    fn try_acquire(&self, is_privileged: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if let Ok(permit) = Arc::clone(&self.general).try_acquire_owned() {
+            return Some(permit);
+        }
+        if is_privileged {
+            return Arc::clone(&self.privileged).try_acquire_owned().ok();
+        }
+        None
+    }
+}
+
+/// Reports whether `peer_uid` is a trusted management caller (root or the daemon's own effective
+/// uid) eligible for the reserved connection permits in [`ConnPool`].
+fn is_privileged_peer(peer_uid: Option<u32>) -> bool {
+    peer_uid.is_some_and(|uid| uid == 0 || uid == auth::current_euid())
+}
+
 /// Separate, smaller cap on concurrent **long-lived** connections (`Watch` streams + `Nc` splices),
 /// which hold their slot for the client's whole (possibly hours-long) lifetime — unlike a one-shot
 /// `status`/`up`/`down` that returns immediately. Without a separate budget, a local user could open
@@ -204,16 +248,21 @@ pub async fn serve(
         .with_context(|| format!("binding LocalAPI socket {}", socket_path.display()))?;
     #[cfg(unix)]
     {
+        let bound_id = bound_socket_id(socket_path).await;
         // Set the socket inode mode as Go `safesocket/unixsocket.go:69,85-91` does: `0666` when
         // peer credentials authenticate callers (`SO_PEERCRED`/`LOCAL_PEERCRED`), `0600` otherwise.
-        chmod_socket_inode(socket_path, socket_perm).await?;
+        if let Err(err) = chmod_socket_inode(socket_path, socket_perm, bound_id).await {
+            drop(listener);
+            cleanup_bound_socket(socket_path, bound_id).await;
+            return Err(err);
+        }
     }
     tracing::info!(socket = %socket_path.display(), "LocalAPI listening");
 
     // Build the auth policy ONCE (it captures the daemon's effective uid); reused for every peer.
     let policy = AuthPolicy::from_current_process();
-    // Cap concurrent connections; the permit is held for a connection's whole lifetime.
-    let conn_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // Cap concurrent connections while reserving slots for root and the daemon owner.
+    let conn_pool = ConnPool::new(MAX_CONNECTIONS, RESERVED_PRIVILEGED_CONNECTIONS);
     // A SEPARATE, smaller budget for long-lived streams (`Watch`/`Nc`) so they cannot exhaust the
     // general pool above and starve short-lived control commands. Acquired inside `handle_conn` only
     // when a connection turns into a stream.
@@ -265,7 +314,7 @@ pub async fn serve(
                         let backend = Arc::clone(&backend);
                         // Acquire a connection permit; if the cap is exhausted, drop the connection
                         // (closing it) rather than queueing unboundedly. Held for the handler's life.
-                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                        let Some(permit) = conn_pool.try_acquire(is_privileged_peer(peer_uid)) else {
                             tracing::warn!("LocalAPI: connection cap reached; dropping connection");
                             continue;
                         };
@@ -341,11 +390,12 @@ fn socket_permissions(uses_peer_creds: bool) -> u32 {
 /// Ensure the socket's parent directory exists with Go's reach semantics
 /// (`safesocket/unixsocket.go:47-64`).
 ///
-/// - If `dir` already exists, its permissions are left untouched: a `0700` state directory holding
-///   unencrypted keys stays `0700`, and a pre-created `0755` run directory (such as
-///   `/run/tailnetd`) stays `0755`.
-/// - If `dir` does not exist yet, it is created; when `socket_perm == 0o666` and a restrictive
-///   umask stripped all group/other bits (`mode & 0o077 == 0`), it is `chmod`ed to `0755`.
+/// - Any directory component that already exists (or is created concurrently by another process) has
+///   its permissions left untouched: a `0700` state directory holding unencrypted keys stays `0700`,
+///   and a pre-created `0755` run directory (such as `/run/tailnetd`) stays `0755`.
+/// - Each component this invocation actually creates is created with mode `0755`; when
+///   `socket_perm == 0o666` and a restrictive umask stripped all group/other bits
+///   (`mode & 0o077 == 0`), that newly created component is `chmod`ed to `0755`.
 async fn prepare_socket_dir(
     dir: &Path,
     #[cfg_attr(not(unix), allow(unused_variables))] socket_perm: u32,
@@ -360,73 +410,319 @@ async fn prepare_socket_dir(
             return Err(e).with_context(|| format!("stat socket dir {}", dir.display()));
         }
     }
-    // Go creates the directory with `os.MkdirAll(sockDir, 0755)` (`safesocket/unixsocket.go:49`).
-    // `create_dir_all` would use `0777 & !umask`, which under a permissive umask (`0` or `002`)
-    // leaves a group/world-writable directory in which another user could replace the socket.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(dir)
-            .with_context(|| format!("creating socket dir {}", dir.display()))?;
-    }
+    create_socket_dir_unix(dir, socket_perm)?;
     #[cfg(not(unix))]
     tokio::fs::create_dir_all(dir)
         .await
         .with_context(|| format!("creating socket dir {}", dir.display()))?;
-    #[cfg(unix)]
-    open_new_socket_dir_if_restricted(dir, socket_perm).await;
     Ok(())
 }
 
-/// Set the bound socket's mode, as Go's `os.Chmod(path, perm)` does (`safesocket/unixsocket.go:69`),
-/// but only after checking that `path` is still the socket this process just bound.
-///
-/// `chmod` follows symlinks. If whoever can write to the socket directory swapped the socket for a
-/// symlink between `bind` and `chmod`, a root daemon would make the link's target `0666`. So the
-/// path is checked with `lstat` first: it must be a socket owned by our effective uid. A swap that
-/// races between this check and the `chmod` is still possible, but only for someone who can already
-/// write the socket directory, which the directory's own mode keeps to root (`0755` for a directory
-/// `serve` creates, and the operator's choice for one that already exists).
+/// Create missing components of `dir` one by one with mode `0755` (Go `os.MkdirAll(sockDir, 0755)`,
+/// `safesocket/unixsocket.go:49`), tracking which components this call actually created:
+/// - Newly created components that had all group/other bits stripped by a restrictive umask
+///   (e.g. `0077`) are opened to `0755` when `socket_perm == 0o666` (`safesocket/unixsocket.go:57-63`).
+/// - Pre-existing components — including any created concurrently by another process
+///   (`ErrorKind::AlreadyExists`) — are left with their existing permissions untouched.
 #[cfg(unix)]
-async fn chmod_socket_inode(socket_path: &Path, socket_perm: u32) -> Result<()> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    let meta = tokio::fs::symlink_metadata(socket_path)
-        .await
-        .with_context(|| format!("lstat LocalAPI socket {}", socket_path.display()))?;
-    if !meta.file_type().is_socket() || meta.uid() != auth::current_euid() {
-        anyhow::bail!(
-            "LocalAPI socket {} is no longer the socket this daemon bound; refusing to chmod it",
-            socket_path.display()
-        );
+fn create_socket_dir_unix(dir: &Path, socket_perm: u32) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Component, PathBuf};
+
+    let mut current = PathBuf::new();
+    for comp in dir.components() {
+        current.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::DirBuilder::new().mode(0o755).create(&current) {
+            Ok(()) => open_new_socket_dir_if_restricted(&current, socket_perm),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::metadata(&current)
+                    .with_context(|| format!("stat socket dir {}", current.display()))?;
+                if !meta.is_dir() {
+                    anyhow::bail!(
+                        "socket dir component {} exists and is not a directory",
+                        current.display()
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating socket dir {}", current.display()));
+            }
+        }
     }
-    tokio::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(socket_perm))
-        .await
-        .with_context(|| {
-            format!(
-                "chmod {socket_perm:04o} LocalAPI socket {}",
+    Ok(())
+}
+
+/// Record the `(dev, ino)` identity of the Unix socket just bound at `socket_path`, so both
+/// `chmod_socket_inode` and error-path cleanup act only on the socket this invocation bound.
+#[cfg(unix)]
+async fn bound_socket_id(socket_path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = tokio::fs::symlink_metadata(socket_path).await.ok()?;
+    if meta.file_type().is_socket() && meta.uid() == auth::current_euid() {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+/// Remove `socket_path` on a post-bind setup failure, but ONLY if the pathname still refers to the
+/// exact socket inode this invocation bound (never unlink a replacement pathname).
+#[cfg(unix)]
+async fn cleanup_bound_socket(socket_path: &Path, expected_id: Option<(u64, u64)>) {
+    let Some((dev, ino)) = expected_id else {
+        return;
+    };
+    if bound_socket_id(socket_path).await == Some((dev, ino)) {
+        let _ = tokio::fs::remove_file(socket_path).await;
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_is_socket(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+/// Reports whether a parent directory cannot have our socket unlinked/replaced by an untrusted
+/// user: owned by root or `current_euid()` and either not group/world-writable (`mode & 0o022 == 0`)
+/// or carrying the sticky bit (`S_ISVTX`, e.g. `/tmp` at `1777`).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn parent_dir_is_trusted(st: &libc::stat, euid: u32) -> bool {
+    let trusted_owner = st.st_uid == 0 || st.st_uid == euid;
+    let mode = st.st_mode as u32;
+    let no_untrusted_write = (mode & 0o022) == 0;
+    let sticky = (mode & (libc::S_ISVTX as u32)) != 0;
+    trusted_owner && (no_untrusted_write || sticky)
+}
+
+/// Set the bound socket's mode, as Go's `os.Chmod(path, perm)` does (`safesocket/unixsocket.go:69`),
+/// applying the permission change to the verified socket inode without following symlinks.
+///
+/// - On Linux: opens the socket entry with `openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)`,
+///   verifies `fstat(fd)` (`S_ISSOCK`, `uid == current_euid()`, and matching `(dev, ino)` if given),
+///   and applies `chmod` via `/proc/self/fd/{fd}` so the permission change is bound to that exact
+///   inode. If `/proc` is unavailable (`ENOENT`), requires a trusted parent directory before
+///   falling back to `fchmodat`.
+/// - On macOS/FreeBSD: opens the parent directory, verifies `fstat(dirfd)` is not modifiable by
+///   untrusted users and `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` matches the bound socket, then
+///   calls `fchmodat(dirfd, name, mode, AT_SYMLINK_NOFOLLOW)`.
+#[cfg(unix)]
+async fn chmod_socket_inode(
+    socket_path: &Path,
+    socket_perm: u32,
+    expected_id: Option<(u64, u64)>,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = socket_path.file_name().ok_or_else(|| {
+        anyhow::anyhow!("LocalAPI socket {} has no file name", socket_path.display())
+    })?;
+    let c_parent = CString::new(parent.as_os_str().as_bytes())
+        .with_context(|| format!("invalid socket parent path {}", parent.display()))?;
+    let c_name = CString::new(file_name.as_bytes())
+        .with_context(|| format!("invalid socket file name {}", socket_path.display()))?;
+
+    // SAFETY: `c_parent` is NUL-terminated; `dir_fd` is wrapped in `OwnedFd` immediately on success.
+    let dir_raw = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_raw < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening socket dir {}", parent.display()));
+    }
+    // SAFETY: `dir_raw >= 0` is a freshly opened owned file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+    let euid = auth::current_euid();
+
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid and `dir_st` is a valid out-pointer.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fstat socket dir {}", parent.display()));
+    }
+
+    let verify_stat = |st: &libc::stat| -> Result<()> {
+        if !stat_is_socket(st) || st.st_uid != euid {
+            anyhow::bail!(
+                "LocalAPI socket {} is no longer the socket this daemon bound; refusing to chmod it",
                 socket_path.display()
+            );
+        }
+        if let Some(expected) = expected_id
+            && stat_dev_ino(st) != expected
+        {
+            anyhow::bail!(
+                "LocalAPI socket {} inode changed after bind; refusing to chmod it",
+                socket_path.display()
+            );
+        }
+        Ok(())
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated. `O_PATH | O_NOFOLLOW` opens the
+        // socket inode itself without connecting or following symlinks.
+        let sock_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
-        })
+        };
+        if sock_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                anyhow::bail!(
+                    "LocalAPI socket {} is a symlink; refusing to chmod it",
+                    socket_path.display()
+                );
+            }
+            return Err(err).with_context(|| {
+                format!("opening LocalAPI socket inode {}", socket_path.display())
+            });
+        }
+        // SAFETY: `sock_raw >= 0` is a freshly opened owned file descriptor.
+        let sock_fd = unsafe { OwnedFd::from_raw_fd(sock_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `sock_fd` is valid and `st` is a valid out-pointer.
+        if unsafe { libc::fstat(sock_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("fstat LocalAPI socket {}", socket_path.display()));
+        }
+        verify_stat(&st)?;
+
+        let proc_fd_path = CString::new(format!("/proc/self/fd/{}", sock_fd.as_raw_fd()))
+            .expect("numeric fd path has no NUL");
+        #[allow(clippy::unnecessary_cast)]
+        let rc = unsafe { libc::chmod(proc_fd_path.as_ptr(), socket_perm as libc::mode_t) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err).with_context(|| {
+                format!(
+                    "chmod {socket_perm:04o} LocalAPI socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+        // `/proc` unavailable: fall back to `fchmodat` only if the parent directory cannot be
+        // modified by untrusted users.
+        if !parent_dir_is_trusted(&dir_st, euid) {
+            anyhow::bail!(
+                "socket dir {} is writable by untrusted users and /proc is unavailable; refusing to chmod {}",
+                parent.display(),
+                socket_path.display()
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if unsafe {
+            libc::fchmodat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                socket_perm as libc::mode_t,
+                0,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "chmod {socket_perm:04o} LocalAPI socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, `st` is a valid out-pointer.
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("lstat LocalAPI socket {}", socket_path.display()));
+        }
+        verify_stat(&st)?;
+        if !parent_dir_is_trusted(&dir_st, euid) {
+            anyhow::bail!(
+                "socket dir {} is writable by untrusted users; refusing to chmod {}",
+                parent.display(),
+                socket_path.display()
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        let flags = 0;
+        #[allow(clippy::unnecessary_cast)]
+        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated.
+        if unsafe {
+            libc::fchmodat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                socket_perm as libc::mode_t,
+                flags,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "chmod {socket_perm:04o} LocalAPI socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Mirrors Go `safesocket/unixsocket.go:57-63`: if a freshly-created socket directory for a `0666`
 /// socket had all group/other bits stripped by a restrictive umask (e.g. `0077`), open it to `0755`
 /// so non-root callers can reach the socket.
 #[cfg(unix)]
-async fn open_new_socket_dir_if_restricted(dir: &Path, socket_perm: u32) {
+fn open_new_socket_dir_if_restricted(dir: &Path, socket_perm: u32) {
     use std::os::unix::fs::PermissionsExt;
     if socket_perm != 0o666 {
         return;
     }
-    if let Ok(meta) = tokio::fs::metadata(dir).await
+    if let Ok(meta) = std::fs::metadata(dir)
         && (meta.permissions().mode() & 0o077) == 0
     {
         let mut perms = meta.permissions();
         perms.set_mode(0o755);
-        if let Err(e) = tokio::fs::set_permissions(dir, perms).await {
+        if let Err(e) = std::fs::set_permissions(dir, perms) {
             tracing::warn!(
                 path = %dir.display(),
                 error = %e,
@@ -444,12 +740,48 @@ async fn handle_conn(
     stream_limit: Arc<Semaphore>,
     stop_requested: Arc<Notify>,
 ) -> Result<()> {
+    handle_conn_with_timeout(
+        stream,
+        access,
+        peer_uid,
+        backend,
+        stream_limit,
+        stop_requested,
+        REQUEST_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn handle_conn_with_timeout(
+    stream: UnixStream,
+    access: Access,
+    peer_uid: Option<u32>,
+    backend: Arc<Mutex<Backend>>,
+    stream_limit: Arc<Semaphore>,
+    stop_requested: Arc<Notify>,
+    read_timeout: std::time::Duration,
+) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = Vec::new();
 
     loop {
-        match read_capped_line(&mut reader, &mut line).await? {
+        let read_result = match tokio::time::timeout(
+            read_timeout,
+            read_capped_line(&mut reader, &mut line),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                tracing::debug!(
+                    peer_uid = ?peer_uid,
+                    "LocalAPI: idle connection timed out waiting for request line"
+                );
+                break;
+            }
+        };
+        match read_result {
             LineResult::Eof => break,
             LineResult::TooLong => {
                 // A line exceeded the cap: refuse it and close the connection (the framing is now
@@ -4153,7 +4485,7 @@ mod tests {
         std::fs::set_permissions(&dir_666, std::fs::Permissions::from_mode(0o700))
             .expect("chmod 0700");
 
-        open_new_socket_dir_if_restricted(&dir_666, 0o666).await;
+        open_new_socket_dir_if_restricted(&dir_666, 0o666);
         let mode_666 = std::fs::metadata(&dir_666)
             .expect("stat dir")
             .permissions()
@@ -4171,7 +4503,7 @@ mod tests {
         std::fs::set_permissions(&dir_600, std::fs::Permissions::from_mode(0o700))
             .expect("chmod 0700");
 
-        open_new_socket_dir_if_restricted(&dir_600, 0o600).await;
+        open_new_socket_dir_if_restricted(&dir_600, 0o600);
         let mode_600 = std::fs::metadata(&dir_600)
             .expect("stat dir")
             .permissions()
@@ -4209,7 +4541,7 @@ mod tests {
         let sock = dir.join("tailnetd.sock");
         std::os::unix::fs::symlink(&target, &sock).expect("symlink");
 
-        let err = chmod_socket_inode(&sock, 0o666).await.unwrap_err();
+        let err = chmod_socket_inode(&sock, 0o666, None).await.unwrap_err();
         let target_mode = std::fs::metadata(&target)
             .expect("stat target")
             .permissions()
@@ -4219,7 +4551,8 @@ mod tests {
         // A real socket at the same path is chmodded.
         std::fs::remove_file(&sock).expect("remove symlink");
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
-        chmod_socket_inode(&sock, 0o666)
+        let bound_id = bound_socket_id(&sock).await;
+        chmod_socket_inode(&sock, 0o666, bound_id)
             .await
             .expect("chmod own socket");
         let sock_mode = std::fs::metadata(&sock)
@@ -4325,12 +4658,30 @@ mod tests {
             .await
         });
 
+        // Wait until `serve` answers a `Version` request (guaranteeing `chmod_socket_inode`
+        // completed and the accept loop is live) before sampling the socket and directory modes.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !sock_path.exists() {
+        loop {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "socket did not appear"
+                "server did not answer Version before deadline"
             );
+            if let Ok(mut client) = UnixStream::connect(&sock_path).await {
+                let mut req = serde_json::to_vec(&Request::Version).expect("encode Version");
+                req.push(b'\n');
+                if client.write_all(&req).await.is_ok() {
+                    let mut reader = BufReader::new(client);
+                    let mut resp_line = String::new();
+                    if reader.read_line(&mut resp_line).await.is_ok()
+                        && matches!(
+                            serde_json::from_str::<Response>(resp_line.trim()),
+                            Ok(Response::Version { .. })
+                        )
+                    {
+                        break;
+                    }
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
@@ -4361,6 +4712,192 @@ mod tests {
                 "newly created run dir for 0666 socket must be traversable by group/other"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_socket_dir_umask077_child() {
+        let Some(dir) = std::env::var_os("TAILNETD_TEST_UMASK077_DIR") else {
+            return;
+        };
+        // SAFETY: umask has no preconditions; this process exists only for this test.
+        unsafe { libc::umask(0o077) };
+        prepare_socket_dir(std::path::Path::new(&dir), 0o666)
+            .await
+            .expect("prepare_socket_dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_socket_dir_ancestors_are_0755_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_socket_test_dir("umask077");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("parent").join("leaf");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::tests::new_socket_dir_umask077_child",
+                "--test-threads=1",
+            ])
+            .env("TAILNETD_TEST_UMASK077_DIR", &dir)
+            .status()
+            .expect("run child test");
+        let modes: Vec<u32> = [base.join("parent"), dir.clone()]
+            .iter()
+            .map(|d| {
+                std::fs::metadata(d)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(status.success(), "child test failed");
+        assert_eq!(
+            modes,
+            vec![0o755, 0o755],
+            "every newly created ancestor and leaf must be 0755 under umask 0077"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_socket_dir_unix_preserves_concurrently_created_0700_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_socket_test_dir("race0700");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create base");
+        let dir = base.join("existing");
+        std::fs::create_dir(&dir).expect("create existing dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        // Simulates another process creating `dir` as 0700 after `prepare_socket_dir`'s initial
+        // `NotFound` check: `AlreadyExists` must preserve the 0700 mode.
+        create_socket_dir_unix(&dir, 0o666).expect("create_socket_dir_unix");
+        let mode = std::fs::metadata(&dir)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(mode, 0o700, "pre-existing 0700 dir must not be chmodded");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_bound_socket_removes_bound_inode_and_spares_replacement() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-cl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("tailnetd.sock");
+
+        // Case 1: pathname still points to the bound socket -> removed.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let bound_id = bound_socket_id(&sock).await;
+        drop(listener);
+        cleanup_bound_socket(&sock, bound_id).await;
+        assert!(!sock.exists(), "bound socket must be unlinked on failure");
+
+        // Case 2: pathname was replaced by another file -> NOT removed.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind 2");
+        let bound_id = bound_socket_id(&sock).await;
+        drop(listener);
+        std::fs::remove_file(&sock).expect("remove original");
+        std::fs::write(&sock, b"replacement").expect("write replacement");
+        cleanup_bound_socket(&sock, bound_id).await;
+        assert!(sock.exists(), "replacement pathname must NOT be unlinked");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_refuses_mismatched_inode_id() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-im-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("tailnetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let (dev, ino) = bound_socket_id(&sock).await.expect("bound id");
+        let err = chmod_socket_inode(&sock, 0o666, Some((dev, ino.wrapping_add(1))))
+            .await
+            .unwrap_err();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.to_string().contains("refusing to chmod"),
+            "mismatched inode must be refused, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn conn_pool_reserves_capacity_for_privileged_callers() {
+        let pool = ConnPool::new(10, 3);
+        let mut unpriv = Vec::new();
+        for _ in 0..7 {
+            unpriv.push(pool.try_acquire(false).expect("unprivileged slot"));
+        }
+        assert!(
+            pool.try_acquire(false).is_none(),
+            "unprivileged peers must not consume reserved slots"
+        );
+        let mut priv_permits = Vec::new();
+        for _ in 0..3 {
+            priv_permits.push(pool.try_acquire(true).expect("privileged reserved slot"));
+        }
+        assert!(
+            pool.try_acquire(true).is_none(),
+            "total pool cap must still be enforced"
+        );
+        drop(unpriv);
+        drop(priv_permits);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_connection_closes_after_read_timeout() {
+        let dir = unique_socket_test_dir("idle-to");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+        let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+        let stop_requested = Arc::new(Notify::new());
+
+        let (server_stream, _client_stream) = UnixStream::pair().expect("unix stream pair");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_conn_with_timeout(
+                server_stream,
+                Access::ReadOnly,
+                Some(1000),
+                backend,
+                stream_limit,
+                stop_requested,
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "idle connection must exit cleanly after read timeout, got: {result:?}"
+        );
     }
 
     // ---------------------------------------------------------------------------------------
