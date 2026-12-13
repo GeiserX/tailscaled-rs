@@ -512,6 +512,36 @@ async fn cleanup_bound_socket(socket_path: &Path, expected_id: Option<(u64, u64)
     }
 }
 
+/// Open a directory only to look names up in it (`fstat`, `*at` calls), so it needs search
+/// permission and not read permission: a daemon-owned `0300` socket dir must still work, as it does
+/// for Go, which binds and chmods by path. Linux uses `O_PATH`, macOS and FreeBSD `O_SEARCH`; where
+/// the search-only open is refused (a kernel without `O_SEARCH`), a plain read open is tried.
+#[cfg(unix)]
+fn open_dir_for_lookup(c_dir: &std::ffi::CStr) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    let search = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let search = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    let search = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let read = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let open = |flags: libc::c_int| {
+        // SAFETY: `c_dir` is NUL-terminated; the fd is wrapped in `OwnedFd` immediately on success.
+        let raw = unsafe { libc::open(c_dir.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw >= 0` is a freshly opened owned file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    };
+    match open(search) {
+        Ok(fd) => Ok(fd),
+        Err(e) if search == read => Err(e),
+        Err(e) => open(read).map_err(|_| e),
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
@@ -579,7 +609,9 @@ async fn chmod_socket_inode(
     expected_id: Option<(u64, u64)>,
 ) -> Result<()> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
     let parent = socket_path
@@ -594,19 +626,8 @@ async fn chmod_socket_inode(
     let c_name = CString::new(file_name.as_bytes())
         .with_context(|| format!("invalid socket file name {}", socket_path.display()))?;
 
-    // SAFETY: `c_parent` is NUL-terminated; `dir_fd` is wrapped in `OwnedFd` immediately on success.
-    let dir_raw = unsafe {
-        libc::open(
-            c_parent.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if dir_raw < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("opening socket dir {}", parent.display()));
-    }
-    // SAFETY: `dir_raw >= 0` is a freshly opened owned file descriptor.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+    let dir_fd = open_dir_for_lookup(&c_parent)
+        .with_context(|| format!("opening socket dir {}", parent.display()))?;
     let euid = auth::current_euid();
 
     let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
@@ -5812,6 +5833,45 @@ mod tests {
                 "0600 socket in an untrusted dir must be refused"
             );
         }
+    }
+
+    /// A daemon-owned socket dir without read permission (`0300`) still lets the daemon set the
+    /// socket mode: looking names up in a directory needs search permission only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_needs_no_read_permission_on_the_socket_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if auth::current_euid() == 0 {
+            eprintln!("skipping: root bypasses directory permissions");
+            return;
+        }
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-nr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("tailnetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let bound_id = bound_socket_id(&sock).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).expect("chmod 0300");
+
+        let result = chmod_socket_inode(&sock, 0o666, bound_id).await;
+        let mode = std::fs::metadata(&sock).map(|m| m.permissions().mode() & 0o777);
+        drop(listener);
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            result.is_ok(),
+            "a 0300 socket dir must not stop the daemon: {result:?}"
+        );
+        assert_eq!(mode.expect("stat socket"), 0o666);
     }
 
     #[cfg(unix)]
