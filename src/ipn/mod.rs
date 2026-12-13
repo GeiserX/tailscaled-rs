@@ -206,6 +206,23 @@ fn publish_suggested_exit_node(
     published
 }
 
+/// Like [`publish_suggested_exit_node`], but refuses to publish a suggestion computed under a
+/// superseded policy generation.
+fn publish_suggested_exit_node_if_current(
+    cell: &tokio::sync::watch::Sender<String>,
+    computed: &diag::ComputedSuggestion,
+    read_generation: impl Fn() -> u64,
+) -> bool {
+    if read_generation() != computed.policy_generation {
+        tracing::debug!(
+            computed_generation = computed.policy_generation,
+            "exit-node suggestion superseded by policy reload; discarding"
+        );
+        return false;
+    }
+    publish_suggested_exit_node(cell, &computed.response)
+}
+
 /// Why [`suggested_exit_node_loop`] recomputes the suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SuggestionTrigger {
@@ -597,9 +614,9 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) {
-        let response = diag::recompute_exit_node_suggestion(&self.device).await;
+        let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
-        publish_suggested_exit_node(&self.cell, &response);
+        publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
     }
 }
 
@@ -1798,9 +1815,9 @@ const STATUS_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 /// [`STATUS_QUERY_TIMEOUT`]; `None` when it was not run or did not answer in time. Split out of
 /// [`Backend::front_load_suggested_exit_node`] so the gate and the bound are testable without a
 /// live engine. `compute` is a lazy future, so outside `Running` the engine is never asked at all.
-async fn bounded_front_load<F>(state: State, compute: F) -> Option<crate::localapi::Response>
+async fn bounded_front_load<T, F>(state: State, compute: F) -> Option<T>
 where
-    F: std::future::Future<Output = crate::localapi::Response>,
+    F: std::future::Future<Output = T>,
 {
     if state != State::Running {
         return None;
@@ -2639,6 +2656,16 @@ pub struct UpOptions {
     /// accidental-revert guard / `--reset` lockstep (changing it on an already-registered node is a
     /// no-op until a fresh register). Default for a fresh node is `false` (persistent).
     pub ephemeral: Option<bool>,
+    /// When `true` alongside `reset: true`, preserve the persisted TUN settings (`tun_enabled`,
+    /// `tun_name`, `tun_mtu`) across the reset. Set by the LocalAPI server when the caller is not
+    /// root or the daemon owner, so a non-owner operator running `up --reset` cannot clear or alter
+    /// host data-path settings.
+    pub preserve_tun_on_reset: bool,
+    /// When `true` alongside `reset: true` and `operator: None`, preserve the current
+    /// `operator_user` across the reset (Go `applyImplicitPrefs`, `cmd/tailscale/cli/up.go:1162-1163`),
+    /// so an invoking operator running `up --reset` does not lock themselves out of subsequent
+    /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
+    pub preserve_operator_on_reset: bool,
 }
 
 impl UpOptions {
@@ -3923,19 +3950,28 @@ impl Backend {
         &mut self,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
-        if !self.prefs.has_logged_in {
-            return self.reset_to_empty_profile().await;
+        // Carry the active profile's operator grant across the empty-profile switch so a
+        // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
+        // requests that follow (and can switch back if login is cancelled).
+        let prev_operator = self.prefs.operator_user.clone();
+        let outcome = if !self.prefs.has_logged_in {
+            self.reset_to_empty_profile().await?
+        } else {
+            let mut meta = profile::load_profiles_file(&self.state_dir).await;
+            // The current profile is taken even when it is not listed, so its files are never cleared.
+            meta.profiles
+                .entry(self.current_profile.clone())
+                .or_default();
+            let id = profile::unused_profile_id(&meta, draw)
+                .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
+                .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
+            self.remove_profile_files(&id).await?;
+            self.activate_profile(&id, false).await?
+        };
+        if matches!(outcome, SwitchOutcome::Switched { .. }) && self.prefs.operator_user.is_none() {
+            self.prefs.operator_user = prev_operator;
         }
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
-        // The current profile is taken even when it is not listed, so its files are never cleared.
-        meta.profiles
-            .entry(self.current_profile.clone())
-            .or_default();
-        let id = profile::unused_profile_id(&meta, draw)
-            .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
-            .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
-        self.remove_profile_files(&id).await?;
-        self.activate_profile(&id, false).await
+        Ok(outcome)
     }
 
     /// Reset the current profile, which has never logged in, to an empty one: the branch of Go's
@@ -5145,7 +5181,29 @@ impl Backend {
         // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
         // Placed AFTER the force-reauth wipe (above) so a wipe failure can't leave prefs half-reset.
         if opts.reset {
+            let saved_tun = if opts.preserve_tun_on_reset {
+                Some((
+                    self.prefs.tun_enabled,
+                    self.prefs.tun_name.clone(),
+                    self.prefs.tun_mtu,
+                ))
+            } else {
+                None
+            };
+            let saved_operator = if opts.preserve_operator_on_reset {
+                self.prefs.operator_user.clone()
+            } else {
+                None
+            };
             self.prefs.reset_up_managed_to_default();
+            if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
+                self.prefs.tun_enabled = tun_enabled;
+                self.prefs.tun_name = tun_name;
+                self.prefs.tun_mtu = tun_mtu;
+            }
+            if let Some(op) = saved_operator {
+                self.prefs.operator_user = Some(op);
+            }
         }
 
         if let Some(h) = opts.hostname {
@@ -5216,14 +5274,11 @@ impl Backend {
         // "unchanged unless named" sentinel; `operator` is the double `Option` (`Some(None)` clears,
         // mirroring Go's `--operator=`).
         //
-        // OPERATOR, vs Go's `applyImplicitPrefs`: Go re-carries an `OperatorUser` that equals the
-        // invoking `$USER` across an `up` that did not mention `--operator`, so its REPLACE semantics
-        // cannot lock you out of your own daemon. This PATCH merge needs no such carve-out on the
-        // ordinary path — an unmentioned pref is simply never touched — and on `--reset` (the one
-        // genuine replace) we deliberately DO clear it, because the daemon has no notion of the
-        // invoking user at this layer and, today, `operator_user` gates nothing: the LocalAPI write
-        // policy is still root/same-euid. Whoever wires the operator authorization matrix must
-        // revisit this together with Go's carve-out.
+        // OPERATOR, matching Go's `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`):
+        // an `up --reset` that did not mention `--operator` preserves `operator_user` when the
+        // invoking peer IS that operator (`preserve_operator_on_reset`), so the operator cannot
+        // lock themselves out of their own daemon. An explicit `--operator=` (`Some(None)`) always
+        // clears it below.
         if let Some(op) = opts.operator {
             self.prefs.operator_user = op;
         }
@@ -6526,9 +6581,24 @@ impl Backend {
         backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
         dev: &tailscale::Device,
     ) -> crate::localapi::Response {
-        let response = diag::suggest_exit_node(dev).await;
-        backend.lock().await.publish_suggested_exit_node(&response);
-        response
+        let computed = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == computed.policy_generation {
+            guard.publish_suggested_exit_node(&computed.response);
+            return computed.response;
+        }
+        drop(guard);
+        // Policy reloaded after `compute_suggestion` returned and before we took the lock;
+        // recompute once more under the current policy so neither caller nor watchers see a
+        // superseded suggestion.
+        let fresh = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == fresh.policy_generation {
+            guard.publish_suggested_exit_node(&fresh.response);
+            fresh.response
+        } else {
+            crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
+        }
     }
 
     /// The computing half of the `suggested_exit_node` watch bit's front-load (Go
@@ -6559,7 +6629,11 @@ impl Backend {
         dev: &tailscale::Device,
     ) -> Option<crate::localapi::Response> {
         let state = state_from_device(dev.device_state()).0;
-        bounded_front_load(state, diag::suggest_exit_node(dev)).await
+        let computed = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
+        if syspolicy::policy_generation() != computed.policy_generation {
+            return None;
+        }
+        Some(computed.response)
     }
 
     /// Publish a freshly-computed exit-node suggestion to every notify watcher, if it differs from
@@ -8438,7 +8512,7 @@ mod tests {
         ] {
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
-                bounded_front_load(state, std::future::pending()),
+                bounded_front_load(state, std::future::pending::<crate::localapi::Response>()),
             )
             .await
             .unwrap_or_else(|_| panic!("the front-load waited on the engine in {state:?}"));
@@ -8450,7 +8524,10 @@ mod tests {
     async fn the_front_load_gives_up_on_a_running_engine_that_does_not_answer() {
         let answer = tokio::time::timeout(
             STATUS_QUERY_TIMEOUT * 10,
-            bounded_front_load(State::Running, std::future::pending()),
+            bounded_front_load(
+                State::Running,
+                std::future::pending::<crate::localapi::Response>(),
+            ),
         )
         .await
         .expect("the front-load must be bounded even in Running");
@@ -16632,5 +16709,146 @@ mod tests {
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
         assert!(be.unsaved_keys.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_tun_settings_for_non_owner_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-preserve-tun-reset-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("tailscale0".into());
+        be.prefs.tun_mtu = Some(1420);
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Non-owner operator reset: `hostname` resets, but TUN settings stay intact even if
+        // `build_config` fails (e.g. non-root without TUN permissions or unconfigured control).
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1420));
+
+        // Verify persisted prefs on disk kept the TUN settings.
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert!(reloaded.prefs.tun_enabled);
+        assert_eq!(reloaded.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(reloaded.prefs.tun_mtu, Some(1420));
+
+        // Root / daemon owner reset (`preserve_tun_on_reset: false`) still resets TUN settings.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name, None);
+        assert_eq!(be.prefs.tun_mtu, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_preserves_operator_across_login_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-login-preserves-op-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+
+        // Case 1: unfinished profile (never logged in) with operator set.
+        be.prefs.operator_user = Some("alice".into());
+        be.prefs.hostname = Some("unfinished".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let outcome = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+        assert_eq!(be.prefs.hostname, None);
+        assert_eq!(
+            be.operator_user(),
+            Some("alice"),
+            "unfinished-profile reset must preserve operator grant for login"
+        );
+
+        // Case 2: logged-in profile with operator set switches to a new empty profile.
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let outcome = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+        assert_eq!(
+            be.operator_user(),
+            Some("alice"),
+            "new empty profile must preserve operator grant for login"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_invoking_operator_unless_explicitly_cleared() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-preserve-op-reset-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.operator_user = Some("alice".into());
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Implicit reset by the invoking operator preserves `operator_user`.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_operator_on_reset: true,
+                    operator: None,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert_eq!(be.operator_user(), Some("alice"));
+
+        // Explicit `--operator=` (`Some(None)`) clears `operator_user`.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_operator_on_reset: true,
+                    operator: Some(None),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.operator_user(), None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -350,6 +350,17 @@ static REGISTERED: RwLock<Vec<PolicySource>> = RwLock::new(Vec::new());
 static POLICY_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 
+/// Monotonic generation bumped on every effective policy change (in lockstep with
+/// [`POLICY_CHANGED`]). Callers that run an async computation against a policy snapshot (such as
+/// `Device::suggest_exit_node_allowed`) compare the generation before and after so a result
+/// computed under a superseded policy is discarded rather than returned or published.
+static POLICY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current effective policy generation.
+pub(super) fn policy_generation() -> u64 {
+    POLICY_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Subscribe to policy-change ticks (a masked `Watch` with the `policy` bit). The receiver re-reads
 /// [`effective_policy`] on each tick. `subscribe()` starts synced (no spurious initial tick), so a
 /// watcher emits its first policy frame from its own initial snapshot, not from this channel —
@@ -375,6 +386,7 @@ static LAST_PUBLISHED: Mutex<Vec<PolicySetting>> = Mutex::new(Vec::new());
 /// Called from exactly one place, [`reload_and_publish`], so the "only on an actual change" rule
 /// cannot be bypassed by a future send site.
 fn notify_policy_changed() {
+    POLICY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let _ = POLICY_CHANGED.send(());
 }
 
