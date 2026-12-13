@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `1eb09309` (engine 0.66.0, tag `v0.66.0`, since 2026-12-12) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `4fe08baa` (engine 0.67.0, tag `v0.67.0`, since 2026-12-13) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -24,6 +24,15 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump 1eb09309 (v0.66.0) → 4fe08baa (v0.67.0), 2026-12-13.** No ask and no daemon code
+> change. While the node key is expired or control has removed the node, the engine now withdraws
+> the tunnel, routes and TUN host DNS, and restores them when a valid map returns (#864). Host DNS
+> is reconciled on map updates, key expiry and link changes (#869). An unknown control ping type no
+> longer ends the map poll, and c2n pings are answered only when c2n is the sole type (#870;
+> `PingType` gained `Unknown` and is `#[non_exhaustive]`, which the daemon does not match on).
+> Dials honor the address family and reject placeholder IPs (#868), and never use a service or VIP
+> address as the source (#874). Capability version stays at 125.
 
 > **Pin bump d62eb94a (v0.65.0) → 1eb09309 (v0.66.0), 2026-12-12.** No ask and no daemon code
 > change. The link monitor now recovers from link changes when it is on (#833), and direct paths
