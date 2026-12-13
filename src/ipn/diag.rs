@@ -761,41 +761,102 @@ pub(super) async fn whois(
 /// direct path vs `via DERP` for a relayed one, and `--until-direct` knows when to stop);
 /// `Err(e)` → a clear [`Response::Error`] (e.g. an unreachable peer, an IPv6 destination in this
 /// v4-only fork, or TUN mode where there is no application netstack to ping from).
-pub(super) async fn ping(dev: &tailscale::Device, ip: &str, timeout_ms: Option<u64>) -> Response {
-    // Parse first so a bad IP fails closed before the engine round-trip — naming the value. (The
-    // device-absent "node is not up" branch now lives at the LocalAPI caller, which only reaches
-    // here holding a device handle cloned off-lock; see `Backend::device_handle`.)
-    let Ok(dst) = ip.parse::<std::net::IpAddr>() else {
-        return Response::Error {
-            message: format!("invalid IP {ip:?}"),
-        };
+/// Validated ping probe kind parsed from the LocalAPI `type` parameter
+/// (`ipn/localapi/localapi.go:1292-1314`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PingKind {
+    /// Disco underlay probe (`"disco"`, default when omitted). Uses `Device::ping_disco` for a
+    /// fresh direct-path RTT and falls back to ICMP when the peer is relay-only so DERP/peer-relay
+    /// peers still succeed.
+    Disco,
+    /// Overlay ICMP echo (`"icmp"`).
+    Icmp,
+}
+
+/// Validate LocalAPI `ping` parameters with Go's exact checks and error text
+/// (`ipn/localapi/localapi.go:1282-1313`). Pure so it can be unit-tested and run before touching
+/// the device.
+pub(crate) fn validate_ping_params(
+    ip: &str,
+    ping_type: Option<&str>,
+    size: u32,
+) -> Result<(std::net::IpAddr, PingKind), String> {
+    if ip.is_empty() {
+        return Err("missing 'ip' parameter".to_string());
+    }
+    let dst = ip
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "invalid IP".to_string())?;
+
+    let ty = match ping_type {
+        Some("") => return Err("missing 'type' parameter".to_string()),
+        Some(s) => s,
+        None => "disco",
+    };
+
+    if size != 0 && ty != "disco" {
+        return Err("'size' parameter is only supported with disco pings".to_string());
+    }
+    if size > crate::localapi::MAX_DISCO_PING_SIZE {
+        return Err(format!(
+            "maximum value for 'size' is {}",
+            crate::localapi::MAX_DISCO_PING_SIZE
+        ));
+    }
+
+    match ty {
+        "disco" => {
+            if size > 0 {
+                return Err("disco ping 'size' > 0 is not yet supported by the engine".to_string());
+            }
+            Ok((dst, PingKind::Disco))
+        }
+        "icmp" => Ok((dst, PingKind::Icmp)),
+        "TSMP" | "peerapi" => Err(format!(
+            "ping type {ty:?} is not yet supported by the engine"
+        )),
+        other => Err(format!("unknown ping type {other:?}")),
+    }
+}
+
+/// Ping a tailnet peer over the overlay and report the round-trip time (Go `servePing`,
+/// `ipn/localapi/localapi.go:1276-1321`).
+///
+/// For `disco` probes, calls `dev.ping_disco(dst, timeout)` first so a direct peer reports a
+/// single fresh on-demand disco RTT + endpoint. If `ping_disco` returns `Ok(None)` (peer is
+/// relay-only over DERP or peer relay) or fails, falls back to `dev.ping(dst, timeout)` (ICMP) so
+/// relay-only peers still succeed and report their DERP/peer-relay path. For `icmp` probes, calls
+/// `dev.ping(dst, timeout)` directly.
+pub(super) async fn ping(
+    dev: &tailscale::Device,
+    ip: &str,
+    timeout_ms: Option<u64>,
+    ping_type: Option<&str>,
+    size: u32,
+) -> Response {
+    let (dst, kind) = match validate_ping_params(ip, ping_type, size) {
+        Ok(v) => v,
+        Err(message) => return Response::Error { message },
     };
     let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(5000));
+
+    if kind == PingKind::Disco
+        && let Ok(Some((addr, rtt))) = dev.ping_disco(dst, timeout).await
+    {
+        return Response::Ping {
+            rtt_ms: rtt.as_secs_f64() * 1000.0,
+            ip: ip.to_string(),
+            endpoint: Some(addr.to_string()),
+            peer_relay: None,
+        };
+    }
+
     match dev.ping(dst, timeout).await {
         Ok(rtt) => {
-            // Classify the path WITHOUT a second network round-trip. The ICMP ping above already
-            // traversed the overlay, which is what nudges magicsock to attempt a direct disco
-            // upgrade; `direct_path` then reports whether one is currently established as a cached
-            // snapshot of the last disco probe (up to one probe interval stale — not a fresh ping).
-            // `Some((endpoint, _rtt))` ⇒ direct (render `via endpoint`); `None`/`Err` ⇒ no direct
-            // path ⇒ the overlay is DERP-relayed (Go prints `via DERP`). A classification failure is
-            // non-fatal: the ping itself succeeded, so degrade to `None` (treated as relayed) rather
-            // than turn a good pong into an error.
-            //
-            // FIDELITY NOTE: the returned `rtt_ms` is the netstack-ICMP RTT, but `endpoint` is the
-            // cached disco snapshot — two different measurements. On a peer mid-upgrade the cached
-            // snapshot can still read `None` for up to a probe interval after the ICMP pong arrives,
-            // so `--until-direct` may overshoot Go (which sources both from one disco round-trip) by
-            // a ping or two before it sees the direct path. It still converges. The exact-parity
-            // alternative is to drive `dev.ping_disco(dst, timeout)` for both the RTT and the
-            // endpoint from a single fresh disco probe (a ping backlog item).
             let endpoint = match dev.direct_path(dst).await {
                 Ok(Some((addr, _rtt))) => Some(addr.to_string()),
                 Ok(None) | Err(_) => None,
             };
-            // Without a direct path the peer may still send over a confirmed peer relay. The engine
-            // reports that path only on its status snapshot, so read it there; a status failure
-            // degrades to "no peer relay" (rendered `via DERP`) for the same reason as above.
             let peer_relay = match endpoint {
                 Some(_) => None,
                 None => match dev.status().await {
@@ -810,9 +871,6 @@ pub(super) async fn ping(dev: &tailscale::Device, ip: &str, timeout_ms: Option<u
                 peer_relay,
             }
         }
-        // Bare cause only (no `ping <ip> failed:` prefix): the `tnet ping` CLI wraps this with its own
-        // per-attempt `ping <seq>/<count> failed:` label, so prefixing here too would double it. A
-        // non-CLI LocalAPI caller still gets the IP for context via the request it sent.
         Err(e) => Response::Error {
             message: format!("{e:?}"),
         },
@@ -2974,6 +3032,82 @@ mod tests {
                 assert_eq!(view.name, "exit-1.example.ts.net");
             }
             other => panic!("a permitted node must be suggested, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_ping_params_matches_go_serve_ping() {
+        use crate::ipn::diag::{PingKind, validate_ping_params};
+        // Missing/invalid IP (Go ipn/localapi/localapi.go:1283-1291).
+        assert_eq!(
+            validate_ping_params("", Some("disco"), 0).unwrap_err(),
+            "missing 'ip' parameter"
+        );
+        assert_eq!(
+            validate_ping_params("not-an-ip", Some("disco"), 0).unwrap_err(),
+            "invalid IP"
+        );
+
+        // Missing/unknown type (Go ipn/localapi/localapi.go:1292-1296).
+        assert_eq!(
+            validate_ping_params("100.64.0.1", Some(""), 0).unwrap_err(),
+            "missing 'type' parameter"
+        );
+        assert!(
+            validate_ping_params("100.64.0.1", Some("bogus"), 0)
+                .unwrap_err()
+                .contains("unknown ping type")
+        );
+
+        // Default (omitted) type is disco; explicit disco and icmp succeed.
+        assert_eq!(
+            validate_ping_params("100.64.0.1", None, 0).unwrap().1,
+            PingKind::Disco
+        );
+        assert_eq!(
+            validate_ping_params("100.64.0.1", Some("disco"), 0)
+                .unwrap()
+                .1,
+            PingKind::Disco
+        );
+        assert_eq!(
+            validate_ping_params("100.64.0.1", Some("icmp"), 0)
+                .unwrap()
+                .1,
+            PingKind::Icmp
+        );
+
+        // Size validation (Go ipn/localapi/localapi.go:1305-1312).
+        assert_eq!(
+            validate_ping_params("100.64.0.1", Some("icmp"), 64).unwrap_err(),
+            "'size' parameter is only supported with disco pings"
+        );
+        assert_eq!(
+            validate_ping_params(
+                "100.64.0.1",
+                Some("disco"),
+                crate::localapi::MAX_DISCO_PING_SIZE + 1
+            )
+            .unwrap_err(),
+            format!(
+                "maximum value for 'size' is {}",
+                crate::localapi::MAX_DISCO_PING_SIZE
+            )
+        );
+        assert!(
+            validate_ping_params("100.64.0.1", Some("disco"), 64)
+                .unwrap_err()
+                .contains("not yet supported by the engine")
+        );
+
+        // Engine-gated probe types are refused explicitly.
+        for ty in ["TSMP", "peerapi"] {
+            assert!(
+                validate_ping_params("100.64.0.1", Some(ty), 0)
+                    .unwrap_err()
+                    .contains("not yet supported by the engine"),
+                "expected engine-gated error for {ty}"
+            );
         }
     }
 }

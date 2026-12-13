@@ -504,6 +504,8 @@ mod tests {
         assert!(!requires_write(&Request::Ping {
             ip: "100.64.0.1".into(),
             timeout_ms: None,
+            ping_type: None,
+            size: 0,
         }));
         assert!(
             !requires_write(&Request::Version),
@@ -601,6 +603,8 @@ mod tests {
                 &Request::Ping {
                     ip: "100.64.0.1".into(),
                     timeout_ms: Some(5000),
+                    ping_type: None,
+                    size: 0,
                 },
                 Access::ReadOnly
             ),
@@ -839,6 +843,8 @@ mod tests {
                 Request::Ping {
                     ip: "100.64.0.1".into(),
                     timeout_ms: None,
+                    ping_type: None,
+                    size: 0,
                 },
                 None,
             ),

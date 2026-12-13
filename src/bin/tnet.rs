@@ -6576,6 +6576,8 @@ async fn run_ping(
             &Request::Ping {
                 ip: ip.clone(),
                 timeout_ms: timeout,
+                ping_type: Some(if probe.icmp { "icmp" } else { "disco" }.to_string()),
+                size: probe.size,
             },
         )
         .await

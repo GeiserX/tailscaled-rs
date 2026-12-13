@@ -9,6 +9,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum disco ping payload size in bytes — Go `magicsock.MaxDiscoPingSize`
+/// (`wgengine/magicsock/endpoint.go:1034`: `tstun.MaxPacketSize - 20 - 8`, where
+/// `tstun.MaxPacketSize = device.MaxContentSize = 65535 - 32 - 8 = 65495`).
+pub const MAX_DISCO_PING_SIZE: u32 = 65_467;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// What [`Request::FileGetDir`] does when a same-named file already exists in the target directory —
 /// the faithful analogue of Go's `--conflict=(skip|overwrite|rename)` (`onConflict` in
 /// `cmd/tailscale/cli/file.go`). The default is [`Skip`](ConflictPolicy::Skip), matching Go: never
@@ -839,14 +848,25 @@ pub enum Request {
         /// The OIDC audience (`aud` claim) the token is minted for.
         audience: String,
     },
-    /// Ping a peer over the tailnet overlay and report the round-trip time (Go `tailscale ping`).
-    /// Read-only (it sends overlay traffic but changes no state) — gated like [`Status`](Request::Status).
+    /// Ping a peer over the tailnet overlay and report the round-trip time (Go `tailscale ping`,
+    /// `ipn/localapi/localapi.go:1276-1321`). Read-only (it sends overlay traffic but changes no
+    /// state) — gated like [`Status`](Request::Status).
     Ping {
         /// The tailnet IP to ping.
         ip: String,
         /// Per-attempt timeout in milliseconds (`None` → a sensible default).
         #[serde(default)]
         timeout_ms: Option<u64>,
+        /// Ping probe type (Go `type` query param: `"disco"`, `"icmp"`, `"TSMP"`, `"peerapi"`).
+        /// Omitted (`None`) defaults to `"disco"` for wire compatibility with older clients; an
+        /// explicit empty string `Some("")` is rejected with Go's `"missing 'type' parameter"`.
+        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        ping_type: Option<String>,
+        /// Optional disco ping payload size in bytes (Go `size` query param, max
+        /// [`MAX_DISCO_PING_SIZE`], `wgengine/magicsock/endpoint.go:1034`). Non-zero values are
+        /// rejected for non-disco pings with Go's exact error text.
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        size: u32,
     },
     /// Send a local file to a peer via Taildrop (Go `tailscale file cp`). The daemon opens `path`
     /// itself (tnet + tailnetd are same-host/same-user), resolves `peer` against the netmap, and
@@ -5571,5 +5591,44 @@ mod tests {
         let sentinel = "SENSITIVE-VALUE-SHOULD-NOT-APPEAR";
         let s = secrecy::SecretString::from(sentinel.to_string());
         assert!(!format!("{s:?}").contains(sentinel));
+    }
+
+    #[test]
+    fn ping_request_type_and_size_wire_round_trip() {
+        // Legacy shape without `type` or `size` decodes with defaults and omits them on write.
+        let legacy: Request = serde_json::from_str(r#"{"cmd":"ping","ip":"100.64.0.1"}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            Request::Ping {
+                ref ip,
+                timeout_ms: None,
+                ping_type: None,
+                size: 0,
+            } if ip == "100.64.0.1"
+        ));
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains(r#""type""#));
+        assert!(!serialized.contains(r#""size""#));
+
+        // Explicit `type` and `size` round-trip under Go's `"type"`/`"size"` keys.
+        let typed = Request::Ping {
+            ip: "100.64.0.2".into(),
+            timeout_ms: Some(1000),
+            ping_type: Some("disco".into()),
+            size: 128,
+        };
+        let json = serde_json::to_string(&typed).unwrap();
+        assert!(json.contains(r#""type":"disco""#));
+        assert!(json.contains(r#""size":128"#));
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            Request::Ping {
+                ref ip,
+                timeout_ms: Some(1000),
+                ping_type: Some(ref ty),
+                size: 128,
+            } if ip == "100.64.0.2" && ty == "disco"
+        ));
     }
 }

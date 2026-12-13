@@ -2384,10 +2384,20 @@ async fn dispatch(
                 },
             }
         }
-        Request::Ping { ip, timeout_ms } => {
+        Request::Ping {
+            ip,
+            timeout_ms,
+            ping_type,
+            size,
+        } => {
+            if let Err(message) = Backend::validate_ping_params(&ip, ping_type.as_deref(), size) {
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
-                Some(dev) => Backend::ping(&dev, &ip, timeout_ms).await,
+                Some(dev) => {
+                    Backend::ping_with_opts(&dev, &ip, timeout_ms, ping_type.as_deref(), size).await
+                }
                 None => Response::Error {
                     message: "node is not up".into(),
                 },
@@ -4104,5 +4114,49 @@ mod tests {
             Err(ShutdownRefusal::DeniedByPolicy),
             "an unconfigured daemon must refuse `shutdown` even from its owner"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_ping_validates_params_before_device_check() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ping-params-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+
+        // Invalid size on icmp returns Go's exact error even while stopped.
+        let bad_size = dispatch(
+            Request::Ping {
+                ip: "100.64.0.1".into(),
+                timeout_ms: None,
+                ping_type: Some("icmp".into()),
+                size: 64,
+            },
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(
+            bad_size,
+            Response::Error { message }
+                if message == "'size' parameter is only supported with disco pings"
+        ));
+
+        // Valid disco ping reaches the device-absent check.
+        let valid = dispatch(
+            Request::Ping {
+                ip: "100.64.0.1".into(),
+                timeout_ms: Some(500),
+                ping_type: Some("disco".into()),
+                size: 0,
+            },
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(valid, Response::Error { message } if message == "node is not up"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
