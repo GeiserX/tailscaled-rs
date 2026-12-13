@@ -154,6 +154,12 @@ fn state_dir_from(
     (base.join("tailnetd"), source)
 }
 
+/// The socket a root process resolves with no `TAILNETD_*` variable set: the one a `sudo tnet`
+/// reaches once sudo's default environment reset has dropped them.
+pub fn system_socket_path() -> PathBuf {
+    PathBuf::from(SYSTEM_STATE_DIR).join("tailnetd.sock")
+}
+
 /// Path to the LocalAPI Unix domain socket.
 ///
 /// Resolved from `TAILNETD_SOCKET`, else `<state_dir>/tailnetd.sock`.

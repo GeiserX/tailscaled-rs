@@ -2928,23 +2928,40 @@ fn args_contain_secret(args: &[String]) -> bool {
 ///
 /// Returns `Some(hint)` when `err_msg` is a LocalAPI access-denied refusal, the caller is not
 /// root (`uid != 0`), and the OS is not Windows. Shell-quotes arguments that need quoting, and
-/// omits the argv-bearing retry line for secret-bearing commands.
-fn format_sudo_hint(err_msg: &str, args: &[String], uid: u32, is_windows: bool) -> Option<String> {
+/// omits the argv-bearing retry line for secret-bearing commands and when `args` is `None` (an
+/// argument that is not UTF-8).
+///
+/// `socket` is the socket both commands must name so they reach the daemon that refused (see
+/// [`hint_socket`]); `None` keeps Go's text. The retry command already carries a `--socket` given
+/// on the command line, so it only gets one added when the socket came from elsewhere.
+fn format_sudo_hint(
+    err_msg: &str,
+    args: Option<&[String]>,
+    socket: Option<&str>,
+    uid: u32,
+    is_windows: bool,
+) -> Option<String> {
     if !is_access_denied_message(err_msg) || uid == 0 || is_windows {
         return None;
     }
-    // The operator setup must reach the same daemon as the refused command, so a custom
-    // `--socket` is carried into it. With the default socket the line is Go's text unchanged.
-    let socket = explicit_socket_arg(args)
+    let socket_flag = socket
         .map(|s| format!(" --socket {}", shell_quote_arg(s)))
         .unwrap_or_default();
     let operator =
-        format!("To not require root, use 'sudo tnet{socket} set --operator=$USER' once.");
-    if args_contain_secret(args) {
+        format!("To not require root, use 'sudo tnet{socket_flag} set --operator=$USER' once.");
+    let Some(args) = args.filter(|args| !args_contain_secret(args)) else {
         return Some(format!("Re-run this command with 'sudo'.\n{operator}"));
-    }
+    };
+    let retry_socket = if explicit_socket_arg(args).is_some() {
+        ""
+    } else {
+        socket_flag.as_str()
+    };
     let quoted: Vec<String> = args.iter().map(|a| shell_quote_arg(a)).collect();
-    Some(format!("Use 'sudo tnet {}'.\n{operator}", quoted.join(" ")))
+    Some(format!(
+        "Use 'sudo tnet{retry_socket} {}'.\n{operator}",
+        quoted.join(" ")
+    ))
 }
 
 /// The `--socket` value given on the command line (`--socket X` or `--socket=X`, last one wins,
@@ -2965,14 +2982,51 @@ fn explicit_socket_arg(args: &[String]) -> Option<&str> {
     found
 }
 
+/// The socket the sudo hint names, given the command's UTF-8 argv (`None` when an argument is
+/// not UTF-8), the socket it used, and the socket a `sudo tnet` resolves.
+///
+/// A `--socket` on the command line is always named, as before. A socket chosen another way
+/// (`TAILNETD_SOCKET`, `TAILNETD_STATE_DIR`, the per-user default) is named only when it differs
+/// from what `sudo tnet` resolves, since sudo's environment reset drops those variables. `Err`
+/// when the socket must be named but is not UTF-8, so no command can carry it.
+fn hint_socket<'a>(
+    args: Option<&'a [String]>,
+    used: &'a std::path::Path,
+    sudo_default: &std::path::Path,
+) -> std::result::Result<Option<&'a str>, ()> {
+    if let Some(explicit) = args.and_then(explicit_socket_arg) {
+        return Ok(Some(explicit));
+    }
+    if used == sudo_default {
+        return Ok(None);
+    }
+    used.to_str().map(Some).ok_or(())
+}
+
+/// The socket this run talks to, recorded by `main` for the sudo hint.
+static HINT_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, current argv).
 fn current_sudo_hint(err_msg: &str) -> Option<String> {
     #[cfg(unix)]
     let uid = unsafe { libc::getuid() };
     #[cfg(not(unix))]
     let uid = 0u32;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    format_sudo_hint(err_msg, &args, uid, cfg!(windows))
+    // `args_os`, not `args`: `std::env::args` panics on an argument that is not UTF-8.
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
+    let used = HINT_SOCKET
+        .get()
+        .cloned()
+        .unwrap_or_else(tailscaled_rs::socket_path);
+    match hint_socket(args.as_deref(), &used, &tailscaled_rs::system_socket_path()) {
+        Ok(socket) => format_sudo_hint(err_msg, args.as_deref(), socket, uid, cfg!(windows)),
+        // No command can name this socket, and one without it would reach another daemon.
+        Err(()) => format_sudo_hint(err_msg, None, None, uid, cfg!(windows))
+            .map(|_| "Re-run this command with 'sudo'.".to_string()),
+    }
 }
 
 #[tokio::main]
@@ -2987,6 +3041,7 @@ async fn main() -> Result<()> {
     // ⇒ no `--socket` needed on the ProxyCommand.
     let explicit_socket = cli.socket.clone();
     let socket = cli.socket.unwrap_or_else(tailscaled_rs::socket_path);
+    let _ = HINT_SOCKET.set(socket.clone());
 
     let result = match cli.command {
         Command::Up {
@@ -30136,12 +30191,91 @@ users:
         }
     }
 
+    /// [`format_sudo_hint`] for an argv given as UTF-8 with the default socket otherwise: the
+    /// command line's own `--socket`, if any, is the one named.
+    fn sudo_hint_for_args(
+        err_msg: &str,
+        args: &[String],
+        uid: u32,
+        is_windows: bool,
+    ) -> Option<String> {
+        format_sudo_hint(
+            err_msg,
+            Some(args),
+            explicit_socket_arg(args),
+            uid,
+            is_windows,
+        )
+    }
+
+    #[test]
+    fn sudo_hint_names_a_socket_sudo_would_not_resolve() {
+        let deny = "prefs write access denied";
+        let args = vec!["set".to_string(), "--hostname=x".to_string()];
+        let sudo_default = std::path::Path::new("/var/lib/tailnetd/tailnetd.sock");
+        // `TAILNETD_SOCKET=/tmp/other dir.sock tnet set --hostname=x`: sudo drops the variable, so
+        // both commands carry the socket.
+        let used = std::path::Path::new("/tmp/other dir.sock");
+        let socket = hint_socket(Some(&args), used, sudo_default).unwrap();
+        assert_eq!(socket, Some("/tmp/other dir.sock"));
+        assert_eq!(
+            format_sudo_hint(deny, Some(&args), socket, 1000, false),
+            Some(
+                "Use 'sudo tnet --socket \"/tmp/other dir.sock\" set --hostname=x'.\n\
+                 To not require root, use 'sudo tnet --socket \"/tmp/other dir.sock\" set \
+                 --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // The socket `sudo tnet` resolves anyway: Go's text, unchanged.
+        assert_eq!(
+            hint_socket(Some(&args), sudo_default, sudo_default),
+            Ok(None)
+        );
+        // A `--socket` on the command line is named once in the retry, as given.
+        let explicit: Vec<String> = ["--socket", "/run/t.sock", "up"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let socket = hint_socket(Some(&explicit), used, sudo_default).unwrap();
+        assert_eq!(socket, Some("/run/t.sock"));
+        assert_eq!(
+            format_sudo_hint(deny, Some(&explicit), socket, 1000, false),
+            Some(
+                "Use 'sudo tnet --socket /run/t.sock up'.\n\
+                 To not require root, use 'sudo tnet --socket /run/t.sock set --operator=$USER' \
+                 once."
+                    .to_string()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_hint_survives_arguments_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let deny = "prefs write access denied";
+        let sudo_default = std::path::Path::new("/var/lib/tailnetd/tailnetd.sock");
+        // An argument that is not UTF-8: no retry command, the operator line stays.
+        assert_eq!(
+            format_sudo_hint(deny, None, None, 1000, false),
+            Some(
+                "Re-run this command with 'sudo'.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // A socket that is not UTF-8 cannot be named in any command.
+        let used = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.sock"));
+        assert_eq!(hint_socket(None, used, sudo_default), Err(()));
+    }
+
     #[test]
     fn sudo_hint_matches_go_on_access_denied() {
         let args = vec!["up".to_string(), "--accept-routes".to_string()];
         // Non-root on Unix gets Go's exact two-line hint (`cmd/tailscale/cli/cli.go:168-170`).
         assert_eq!(
-            format_sudo_hint("prefs write access denied", &args, 1000, false),
+            sudo_hint_for_args("prefs write access denied", &args, 1000, false),
             Some(
                 "Use 'sudo tnet up --accept-routes'.\n\
                  To not require root, use 'sudo tnet set --operator=$USER' once."
@@ -30149,17 +30283,20 @@ users:
             )
         );
         // Go's `serve config denied` wording also triggers the hint.
-        assert!(format_sudo_hint("serve config denied", &args, 1000, false).is_some());
+        assert!(sudo_hint_for_args("serve config denied", &args, 1000, false).is_some());
         // Root (uid 0), Windows, and non-access-denied errors get no hint.
         assert_eq!(
-            format_sudo_hint("prefs write access denied", &args, 0, false),
+            sudo_hint_for_args("prefs write access denied", &args, 0, false),
             None
         );
         assert_eq!(
-            format_sudo_hint("prefs write access denied", &args, 1000, true),
+            sudo_hint_for_args("prefs write access denied", &args, 1000, true),
             None
         );
-        assert_eq!(format_sudo_hint("node is not up", &args, 1000, false), None);
+        assert_eq!(
+            sudo_hint_for_args("node is not up", &args, 1000, false),
+            None
+        );
         // Refusals that sudo-or-operator would not fix get no hint: the path verbs and TUN settings
         // (root or the daemon's own user), and Go's 401 for serving a path or a unix: socket.
         for msg in [
@@ -30169,7 +30306,7 @@ users:
              daemon's own user may change it (caller uid 1000)",
             "must be root to serve a path or Unix socket",
         ] {
-            assert_eq!(format_sudo_hint(msg, &args, 1000, false), None, "{msg}");
+            assert_eq!(sudo_hint_for_args(msg, &args, 1000, false), None, "{msg}");
         }
     }
 
@@ -30181,7 +30318,7 @@ users:
             .map(|s| s.to_string())
             .collect();
         assert_eq!(
-            format_sudo_hint(deny, &args, 1000, false),
+            sudo_hint_for_args(deny, &args, 1000, false),
             Some(
                 "Use 'sudo tnet --socket \"/tmp/my dir/t.sock\" up'.\n\
                  To not require root, use 'sudo tnet --socket \"/tmp/my dir/t.sock\" set \
@@ -30195,7 +30332,7 @@ users:
             .map(|s| s.to_string())
             .collect();
         assert_eq!(
-            format_sudo_hint(deny, &args, 1000, false),
+            sudo_hint_for_args(deny, &args, 1000, false),
             Some(
                 "Re-run this command with 'sudo'.\n\
                  To not require root, use 'sudo tnet --socket /run/t.sock set --operator=$USER' \
@@ -30213,7 +30350,7 @@ users:
             "Work laptop".to_string(),
         ];
         assert_eq!(
-            format_sudo_hint("prefs write access denied", &args, 1000, false),
+            sudo_hint_for_args("prefs write access denied", &args, 1000, false),
             Some(
                 "Use 'sudo tnet set --nickname \"Work laptop\"'.\n\
                  To not require root, use 'sudo tnet set --operator=$USER' once."
@@ -30227,7 +30364,7 @@ users:
             "$HOME's box".to_string(),
         ];
         assert_eq!(
-            format_sudo_hint("prefs write access denied", &dollar_args, 1000, false),
+            sudo_hint_for_args("prefs write access denied", &dollar_args, 1000, false),
             Some(
                 "Use 'sudo tnet set --nickname '$HOME'\\''s box''.\n\
                  To not require root, use 'sudo tnet set --operator=$USER' once."
@@ -30257,7 +30394,7 @@ users:
         ];
         for argv in cases {
             let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
-            let hint = format_sudo_hint("access denied", &args, 1000, false);
+            let hint = sudo_hint_for_args("access denied", &args, 1000, false);
             assert_eq!(hint, expected, "argv={argv:?}");
             let text = hint.unwrap();
             assert!(!text.contains("deadbeef"), "leaked secret for {argv:?}");
