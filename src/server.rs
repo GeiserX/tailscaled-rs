@@ -4065,17 +4065,13 @@ mod tests {
                 id: "nodeid-a".to_string(),
                 name: "berlin".to_string(),
             }),
-            withheld_by_policy: false,
         };
         assert!(backend.lock().await.publish_suggested_exit_node(&pick));
         let frame = next_notify_frame(&mut reader).await;
         assert_eq!(frame.suggested_exit_node.as_deref(), Some("nodeid-a"));
 
         // No eligible candidate any more: Go sends `SuggestedExitNode: ""`, and so does this.
-        let none = Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        };
+        let none = Response::ExitNodeSuggestion { suggestion: None };
         assert!(backend.lock().await.publish_suggested_exit_node(&none));
         let frame = next_notify_frame(&mut reader).await;
         assert_eq!(
@@ -4107,7 +4103,6 @@ mod tests {
                 id: id.to_string(),
                 name: "berlin".to_string(),
             }),
-            withheld_by_policy: false,
         }
     }
 
@@ -4226,10 +4221,7 @@ mod tests {
         );
 
         // No eligible candidate is a nil error in Go: the front-load carries the empty id.
-        let empty = Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        };
+        let empty = Response::ExitNodeSuggestion { suggestion: None };
         assert!(be.publish_suggested_exit_node(&empty));
         assert_eq!(run_front_load(&empty, &mut rx).await, [Some(String::new())]);
         assert!(!rx.has_changed().unwrap());

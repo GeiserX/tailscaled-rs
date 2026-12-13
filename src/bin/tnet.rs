@@ -9114,41 +9114,16 @@ fn check_exit_node_suggest_flags(force_probe: bool) -> Result<()> {
     Ok(())
 }
 
-/// The notice `exit-node suggest` prints when the daemon has no node to suggest — one string per
-/// reason, because the two reasons are not the same news.
-///
-/// `withheld_by_policy: false` is the ordinary empty answer (Go's empty `SuggestExitNode` response):
-/// nothing on this tailnet is an eligible exit-node candidate right now, and there is nothing the
-/// operator can do about it here.
-///
-/// `withheld_by_policy: true` is this build's own outcome and must not borrow the other's wording.
-/// The engine did pick a node; `AllowedSuggestedExitNodes` excludes it; and, unlike upstream, this
-/// build cannot re-rank the candidates to answer with the best *permitted* one — it is handed a
-/// single already-chosen node (engine ask #44). Printing "no eligible exit-node peer right now"
-/// there would be a plain falsehood, and it would hide the two things that DO work: list that node
-/// in the policy, or choose a permitted exit node by hand. The reply deliberately carries no id for
-/// the withheld node (keeping that node away from the caller is what the policy is for), so the
-/// notice says where the id is instead: the daemon logs it as `suggested_id` when it withholds.
-///
-/// Pure (a `bool` in, a `&'static str` out) so both notices are pinned by unit tests rather than by
-/// reading the terminal.
-fn exit_node_suggest_empty_notice(withheld_by_policy: bool) -> &'static str {
-    if withheld_by_policy {
-        "No exit node suggestion available: the AllowedSuggestedExitNodes policy does not list the \
-         node this build picked.\nThis build cannot re-rank to the best permitted node, so it \
-         suggests none. List that node in the policy (the daemon log names it as suggested_id), \
-         or choose a permitted one with `tnet exit-node list` and `tnet set --exit-node=<id>`."
-    } else {
-        "No exit node suggestion available (no eligible exit-node peer right now)."
-    }
+/// The notice `exit-node suggest` prints when the daemon has no node to suggest — Go's empty
+/// `SuggestExitNode` response (`cmd/tailscale/cli/exitnode.go:169-172`).
+fn exit_node_suggest_empty_notice() -> &'static str {
+    "No exit node suggestion is available."
 }
 
 /// `exit-node suggest` (Go `tailscale exit-node suggest`): ask the daemon for the best available exit
 /// node and print it with the `tnet set --exit-node=<id>` command to engage it. A `None` suggestion
-/// prints a clear notice and exits 0 (not an error — there was simply nothing to suggest, matching
-/// Go's empty response); *which* notice depends on why the answer is empty — see
-/// [`exit_node_suggest_empty_notice`], which keeps the policy refusal from being read as an empty
-/// tailnet. The suggested name is control-supplied text, so it is run through
+/// prints Go's notice and exits 0 (not an error — there was simply nothing to suggest, matching
+/// Go's empty response). The suggested name is control-supplied text, so it is run through
 /// `sanitize_for_terminal` before printing.
 ///
 /// `--force-probe` is refused first, before the socket is touched — the flag asks for a measurement
@@ -9162,7 +9137,6 @@ async fn run_exit_node_suggest(socket: &std::path::Path, force_probe: bool) -> R
     match response {
         Response::ExitNodeSuggestion {
             suggestion: Some(s),
-            ..
         } => {
             // Name is control-supplied — sanitize before printing. The id is a stable node id
             // (`[A-Za-z0-9]`-ish), echoed verbatim as the selector for `set --exit-node`.
@@ -9170,13 +9144,9 @@ async fn run_exit_node_suggest(socket: &std::path::Path, force_probe: bool) -> R
             println!("To use it, run: tnet set --exit-node={}", s.id);
             Ok(())
         }
-        Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy,
-        } => {
-            // Empty — an honest empty result, not an error. Exit 0 either way; the notice names
-            // which of the two empties this is.
-            println!("{}", exit_node_suggest_empty_notice(withheld_by_policy));
+        Response::ExitNodeSuggestion { suggestion: None } => {
+            // Empty — an honest empty result, not an error.
+            println!("{}", exit_node_suggest_empty_notice());
             Ok(())
         }
         Response::Error { message } => {
@@ -20186,43 +20156,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_suggestion_says_which_empty_it_is() {
-        // Upstream filters the candidates before ranking them, so its empty answer means "nothing
-        // passed the filter" and it otherwise suggests the best PERMITTED node. This build is handed
-        // one already-chosen node and can only refuse it, so its empty answer has a second cause the
-        // operator can act on. Printing one notice for both would tell an administrator whose policy
-        // excluded the top pick that the tailnet has no exit node, which is false and points nowhere.
-        let withheld = exit_node_suggest_empty_notice(true);
-        assert!(
-            withheld.contains("AllowedSuggestedExitNodes"),
-            "the policy refusal must name the policy: {withheld}"
-        );
-        assert!(
-            withheld.contains("cannot re-rank"),
-            "it must admit why it has no permitted node to offer instead: {withheld}"
-        );
-        assert!(
-            withheld.contains("tnet set --exit-node=<id>"),
-            "it must point at the way out: {withheld}"
-        );
-        assert!(
-            withheld.contains("daemon log") && withheld.contains("suggested_id"),
-            "the reply carries no id, so it must say where the withheld node is named: {withheld}"
-        );
-        assert!(
-            !withheld.contains("no eligible exit-node peer"),
-            "the policy refusal must not borrow the empty-tailnet wording: {withheld}"
-        );
-
-        // The ordinary empty answer is unchanged — Go's empty response, nothing to act on.
-        let no_candidate = exit_node_suggest_empty_notice(false);
+    fn empty_suggestion_notice_matches_go() {
+        // Go `cmd/tailscale/cli/exitnode.go:169-172` prints this exact line when no exit node
+        // suggestion is available (whether no peer is eligible or AllowedSuggestedExitNodes
+        // filters them all out before ranking).
         assert_eq!(
-            no_candidate,
-            "No exit node suggestion available (no eligible exit-node peer right now)."
-        );
-        assert_ne!(
-            withheld, no_candidate,
-            "the two empties must not read the same"
+            exit_node_suggest_empty_notice(),
+            "No exit node suggestion is available."
         );
     }
 

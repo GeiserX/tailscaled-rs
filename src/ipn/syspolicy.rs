@@ -137,14 +137,9 @@
 //!
 //! A further key acts on an *answer* rather than on a pref: `AllowedSuggestedExitNodes` is the
 //! administrator's allow-list for exit-node suggestions, resolved as a set by
-//! [`allowed_suggested_exit_nodes`] and applied by [`diag::suggest_exit_node`](super::diag), which
-//! withholds a suggestion the list excludes rather than recommending a node the administrator ruled
-//! out. Go filters *candidates* before the latency ranking and so answers with the best permitted
-//! node; this daemon is handed the engine's already-chosen one, so it can refuse but not re-rank.
-//! The missing half — an allow-list that excludes only the engine's top pick, where Go would answer
-//! with the runner-up — is engine ask #44 in `docs/ENGINE_ASKS.md`; until it lands, the refusal is
-//! reported as a refusal (`withheld_by_policy` on the reply, its own `tnet` notice) rather than as
-//! Go's "no candidate" empty, which it only matches when the permitted set is empty.
+//! [`allowed_suggested_exit_nodes`] and passed by [`diag::suggest_exit_node`](super::diag) straight
+//! into `Device::suggest_exit_node_allowed`, so the engine filters *candidates* before latency
+//! ranking and answers with the best permitted node (matching Go `ipn/ipnlocal/local.go:9286-9299,9353-9364`).
 //!
 //! Two consequences worth stating. The applied values are **persisted** into `prefs.json` by
 //! whichever write follows (a profile load applies in memory only and writes nothing, so merely
@@ -1136,8 +1131,9 @@ fn read_string_lists(store: &Map<String, Value>) -> BTreeMap<&'static str, Vec<S
 /// Collapsing the two would make every node with no policy file one that can never be suggested an
 /// exit node.
 ///
-/// Read by [`diag::suggest_exit_node`](super::diag), which refuses to hand back a suggestion outside
-/// the set. Side-effect-free, like every other read of the registered stores — see the invariant on
+/// Read by [`diag::suggest_exit_node`](super::diag), which passes it into
+/// `Device::suggest_exit_node_allowed` so the engine filters candidates before ranking.
+/// Side-effect-free, like every other read of the registered stores — see the invariant on
 /// [`registered_store_settings`].
 pub(super) fn allowed_suggested_exit_nodes() -> Option<BTreeSet<String>> {
     allowed_suggestions_in(

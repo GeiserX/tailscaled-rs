@@ -134,16 +134,9 @@ async fn link_monitor_loop(device: std::sync::Arc<tailscale::Device>) {
 /// &en.ID }`).
 ///
 /// Go's split is by `err`, not by whether a node was found. A computation that succeeds with no
-/// eligible candidate returns an empty response and a nil error, so its id is the empty string, and
-/// that empty id is sent: it is how a watcher learns the suggestion went away. This fork's empty
-/// [`Response::ExitNodeSuggestion`](crate::localapi::Response) covers that case and a pick
-/// `AllowedSuggestedExitNodes` withholds (`withheld_by_policy`). The flag is for the `exit-node
-/// suggest` reply; the bus carries only an id, so both put "" there. For a withheld pick that is
-/// not always Go's answer: Go filters the candidates before ranking and would send the best
-/// permitted node, where this build cannot re-rank (engine ask #44). But "" is the only bus value
-/// that never steers a watcher onto a node the administrator excluded, and keeping the old id
-/// would leave exactly that on screen. Only an error (Go's `ErrNoPreferredDERP`, before any
-/// netcheck) carries nothing.
+/// eligible permitted candidate returns an empty response and a nil error, so its id is the empty
+/// string, and that empty id is sent: it is how a watcher learns the suggestion went away. Only an
+/// error (Go's `ErrNoPreferredDERP`, before any netcheck) carries nothing.
 pub fn suggested_exit_node_id(response: &crate::localapi::Response) -> Option<&str> {
     match response {
         crate::localapi::Response::ExitNodeSuggestion { suggestion, .. } => {
@@ -5995,12 +5988,9 @@ impl Backend {
     /// Suggest the best available exit node (the `tnet exit-node suggest` path; the
     /// `suggested_exit_node` watch bit's front-load is the bounded
     /// [`front_load_suggested_exit_node`](Backend::front_load_suggested_exit_node)) **and put the
-    /// answer on the notify bus if it moved**. See [`diag::suggest_exit_node`] for the `suggest_exit_node()` →
-    /// [`Response::ExitNodeSuggestion`](crate::localapi::Response) mapping (`Ok(None)` = no eligible
-    /// candidate, an honest empty result, not an error) and for the `AllowedSuggestedExitNodes`
-    /// allow-list the engine's answer is filtered through — a suggestion that list excludes comes
-    /// back empty *and flagged* (`withheld_by_policy`), because unlike Go this build cannot re-rank to
-    /// the best permitted node and must not pass its refusal off as an empty tailnet.
+    /// answer on the notify bus if it moved**. See [`diag::suggest_exit_node`] for the
+    /// `suggest_exit_node_allowed()` → [`Response::ExitNodeSuggestion`](crate::localapi::Response)
+    /// mapping (`Ok(None)` = no eligible permitted candidate, an honest empty result, not an error).
     ///
     /// This is the port of Go's `LocalBackend.suggestExitNodeLocked`, which computes the suggestion
     /// and, in the same function, notifies every client when the pick differs from the last one.
@@ -7375,26 +7365,13 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
             }),
-            withheld_by_policy: false,
         }
     }
 
-    /// An `ExitNodeSuggestion` reply for a computation that found no eligible candidate — Go's empty
-    /// response with a nil error.
+    /// An `ExitNodeSuggestion` reply for a computation that found no eligible permitted candidate —
+    /// Go's empty response with a nil error.
     fn empty_suggestion() -> crate::localapi::Response {
-        crate::localapi::Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        }
-    }
-
-    /// An `ExitNodeSuggestion` reply whose engine pick `AllowedSuggestedExitNodes` excluded: empty,
-    /// and flagged so the `exit-node suggest` reply does not read as an empty tailnet.
-    fn withheld_suggestion() -> crate::localapi::Response {
-        crate::localapi::Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: true,
-        }
+        crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
     }
 
     /// An engine failure, the shape `diag::suggest_exit_node` returns for Go's `ErrNoPreferredDERP`.
@@ -7525,11 +7502,6 @@ mod tests {
             "no candidate is a nil error in Go, so its empty id is sent"
         );
         assert_eq!(
-            suggested_exit_node_id(&withheld_suggestion()),
-            Some(""),
-            "a pick the allow-list withholds is no suggestion on the bus, never the excluded id"
-        );
-        assert_eq!(
             suggested_exit_node_id(&failed_suggestion()),
             None,
             "an error carries no SuggestedExitNode at all"
@@ -7537,21 +7509,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pick_withheld_by_policy_clears_the_suggestion_for_every_watcher() {
+    async fn an_empty_suggestion_clears_the_suggestion_for_every_watcher() {
         let be = suggestion_backend();
         let mut rx = be.watch_suggested_exit_node();
 
         assert!(be.publish_suggested_exit_node(&suggestion_response("nodeid-a", "berlin")));
         rx.borrow_and_update();
 
-        // The allow-list now excludes the engine's pick. The bus has no withheld flag, and keeping
-        // "nodeid-a" would keep advertising a node the administrator excluded, so it clears.
+        // No eligible permitted candidate remains: clearing must reach watchers as "".
         assert!(
-            be.publish_suggested_exit_node(&withheld_suggestion()),
-            "a withheld pick must not leave the excluded id on watchers"
+            be.publish_suggested_exit_node(&empty_suggestion()),
+            "an empty pick must clear the previous id on watchers"
         );
         assert_eq!(*rx.borrow_and_update(), "");
-        // Remembered as "", the same value a plain empty answer leaves: no second frame.
+        // Remembered as "": a second empty answer produces no second frame.
         assert!(!be.publish_suggested_exit_node(&empty_suggestion()));
         assert!(!rx.has_changed().unwrap());
     }
@@ -7690,7 +7661,6 @@ mod tests {
             answer,
             Some(crate::localapi::Response::ExitNodeSuggestion {
                 suggestion: Some(s),
-                withheld_by_policy: false,
             }) if s.id == "nodeid-a"
         ));
     }
