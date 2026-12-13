@@ -6366,6 +6366,12 @@ impl Backend {
     /// change and on logout: Go clears the whole serve config there (`ipn/ipnlocal/local.go:8883`,
     /// `resetForProfileChangeLocked`), so a foreground serve never carries over to another login or
     /// comes back on a later `up`. The device is already down on those paths, so nothing is re-armed.
+    ///
+    /// Ending the watch session (so the foreground CLI exits) is deliberately stricter than Go for
+    /// security: Go's `reloadServeConfigLocked` (`ipn/ipnlocal/serve.go:1843-1846`) keeps stored
+    /// `Foreground` entries whose watcher is still alive, which lets a still-running foreground CLI
+    /// re-arm on a switch back. Ending the watch here guarantees the old foreground serve can never
+    /// silently come back.
     fn end_profile_foreground_serves(&mut self, profile: &str) {
         let ended: Vec<String> = self
             .serve_foreground
