@@ -74,7 +74,7 @@ free to use, study, and build on.
 If you want to run the daemon as an always-on node, at home or on a VPS, these tools and discounts can help:
 
 - **[Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn)** — reComputer mini PCs and single-board computers to run the daemon as a node at home.
-- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux VPS to try the daemon as an always-on node; **up to 20% off** your first 12+ month plan (code `ZETQINFOOMAB`).
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux VPS to try the daemon as an always-on node; **up to 20% off** your first 12+ month plan (new customers, code `ZETQINFOOMAB`).
 - **[AdGuard DNS](https://adguard-dns.io?aid=138805)** — encrypted DNS filtering for every device and router on your network.
 - **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
 - More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
