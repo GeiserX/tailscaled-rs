@@ -773,7 +773,7 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
         let (read_half, mut write_half) =
             stream.ok_or("LocalAPI socket never came up")?.into_split();
         write_half
-            .write_all(b"{\"cmd\":\"watch\",\"initial_netmap\":true}\n")
+            .write_all(b"{\"cmd\":\"watch\",\"initial_status\":true,\"peer_changes\":true}\n")
             .await
             .map_err(|e| format!("write watch request: {e}"))?;
         let mut watch = SelfWatcher::new(tokio::io::BufReader::new(read_half));

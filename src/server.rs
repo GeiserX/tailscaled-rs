@@ -399,15 +399,16 @@ async fn handle_conn(
                         policy,
                         suggested_exit_node,
                         initial_status,
+                        peer_changes,
+                        peer_patches,
+                        suspend_when_behind,
                     }) => {
                         // Judge the SUBSCRIPTION before subscribing it to anything: Go's
                         // `serveWatchIPNBus` runs all of its refusals ahead of `WatchNotifications`,
                         // so a refused watcher never takes a resource and never emits a frame. A
                         // refusal is a request-level error like a denied `nc` — write the error line
                         // and keep the request loop alive, because this connection was never
-                        // hijacked. Nothing on today's wire can trigger it (see
-                        // `watch_usage_refusal`); the call sits here so that the day a mask field
-                        // carrying one of Go's refusals lands, the refusal is already wired.
+                        // hijacked.
                         if let Some(message) = watch_usage_refusal(&Request::Watch {
                             initial_state,
                             initial_netmap,
@@ -415,6 +416,9 @@ async fn handle_conn(
                             policy,
                             suggested_exit_node,
                             initial_status,
+                            peer_changes,
+                            peer_patches,
+                            suspend_when_behind,
                         }) {
                             write_response(&mut write_half, &Response::Error { message }).await?;
                             continue;
@@ -446,7 +450,10 @@ async fn handle_conn(
                             || prefs
                             || policy
                             || suggested_exit_node
-                            || initial_status;
+                            || initial_status
+                            || peer_changes
+                            || peer_patches
+                            || suspend_when_behind;
                         let session = if masked {
                             match NotifySession::new(initial_state) {
                                 Ok(session) => Some(session),
@@ -464,11 +471,15 @@ async fn handle_conn(
                         } else {
                             None
                         };
-                        let registration =
+                        let (registration, resume_notify) =
                             match session.as_ref().and_then(NotifySession::pending_id) {
                                 Some(id) => {
-                                    let ended =
-                                        backend.lock().await.register_watch_session(id.clone());
+                                    let (ended, resume) = {
+                                        let mut be = backend.lock().await;
+                                        let ended = be.register_watch_session(id.clone());
+                                        let resume = be.register_watch_resume(id.clone());
+                                        (ended, resume)
+                                    };
                                     // Dropping the sender also starts cleanup on handler cancellation
                                     // (including JoinSet::abort_all). Run it independently so cancellation
                                     // cannot interrupt it while it waits for the backend lock or re-arms.
@@ -478,9 +489,9 @@ async fn handle_conn(
                                         let _ = closed.await;
                                         backend.lock().await.end_watch_session(&id).await;
                                     });
-                                    Some((ended, done, cleanup))
+                                    (Some((ended, done, cleanup)), Some(resume))
                                 }
-                                None => None,
+                                None => (None, None),
                             };
                         // Watch takes over this connection. A quiet backend may never write
                         // again after the snapshot, so wait for client EOF alongside either
@@ -499,6 +510,10 @@ async fn handle_conn(
                                         policy,
                                         suggested_exit_node,
                                         initial_status,
+                                        peer_changes,
+                                        peer_patches,
+                                        suspend_when_behind,
+                                        resume_notify,
                                     )
                                     .await
                                 }
@@ -1041,8 +1056,16 @@ async fn stream_notify(
     policy: bool,
     suggested_exit_node: bool,
     initial_status: bool,
+    peer_changes: bool,
+    peer_patches: bool,
+    suspend_when_behind: bool,
+    resume_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     use tailscale::NotifyWatchOpt;
+
+    // Go ipn/ipnlocal/local.go:4077-4088: initial status populates per-peer entries only when the
+    // watcher subscribed to peer deltas (`NotifyPeerChanges | NotifyPeerPatches`).
+    let want_initial_peers = peer_changes || peer_patches;
 
     // Translate the request's ENGINE mask bools into the engine's `NotifyWatchOpt` once (the same mask
     // is re-applied to every epoch's fresh subscription so a replacement device front-loads its
@@ -1116,9 +1139,17 @@ async fn stream_notify(
             // No bus to order an owed status snapshot against, so it goes out now. An `up` landing
             // after it still wakes `life`, which was subscribed before the snapshot was taken.
             if std::mem::take(&mut status_pending)
-                && emit_status_front_loads(write_half, &mut session, backend, None, prefs, policy)
-                    .await
-                    .is_err()
+                && emit_status_front_loads(
+                    write_half,
+                    &mut session,
+                    backend,
+                    None,
+                    prefs,
+                    policy,
+                    want_initial_peers,
+                )
+                .await
+                .is_err()
             {
                 return Ok(()); // client hung up
             }
@@ -1233,6 +1264,7 @@ async fn stream_notify(
                         None,
                         prefs,
                         policy,
+                        want_initial_peers,
                     )
                     .await
                     .is_err()
@@ -1276,18 +1308,47 @@ async fn stream_notify(
         let (watcher, dev) = if std::mem::take(&mut status_pending) {
             // Prompt by construction: the bus task pushes its initial frame into a fresh channel as
             // soon as it runs, or ends (closing the channel) if the runtime is already shutting down.
-            // If the watcher already lagged before the baseline could be read, the watch ends there
-            // with one terminal error frame rather than a success-looking snapshot.
-            let Some((watcher, dev, first)) =
-                recv_first_frame(watcher, dev, write_half, &mut session).await
-            else {
-                return Ok(());
-            };
+            // If the watcher already lagged before the baseline could be read, either suspend (when
+            // `suspend_when_behind` is set) or end the watch with one terminal error frame.
+            let (watcher, dev, first) =
+                match recv_first_frame(watcher, dev, write_half, &mut session, suspend_when_behind)
+                    .await
+                {
+                    FirstFrameOutcome::Ready(w, d, f) => (w, d, f),
+                    FirstFrameOutcome::Suspended => {
+                        let Some(resume) = resume_notify.as_ref() else {
+                            return Ok(());
+                        };
+                        resume.notified().await;
+                        life.borrow_and_update();
+                        prefs_rx.borrow_and_update();
+                        policy_rx.borrow_and_update();
+                        suggested_rx.borrow_and_update();
+                        status_pending = initial_status;
+                        suggestion_pending = suggested_exit_node;
+                        if prefs
+                            && !status_pending
+                            && emit_prefs_frame(write_half, &mut session, backend)
+                                .await
+                                .is_err()
+                        {
+                            return Ok(());
+                        }
+                        if policy
+                            && !status_pending
+                            && emit_policy_frame(write_half, &mut session).await.is_err()
+                        {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    FirstFrameOutcome::Done => return Ok(()),
+                };
             let bus_closed = first.is_none();
             // Forward only the parts of the engine's front-load this client asked for.
             let engine_initial = match first {
                 Some(notify) => {
-                    let notify = retain_requested_initial(notify, initial_state, initial_netmap);
+                    let notify = retain_requested_initial(*notify, initial_state, initial_netmap);
                     let self_change = if notify.net_map.is_some() {
                         ipn::fetch_self_report(&dev, had_self).await
                     } else {
@@ -1305,6 +1366,7 @@ async fn stream_notify(
                 engine_initial,
                 prefs,
                 policy,
+                want_initial_peers,
             )
             .await
             .is_err()
@@ -1334,7 +1396,7 @@ async fn stream_notify(
         drop(dev);
 
         // Stream this epoch's notifications until the bus closes or a lifecycle change supersedes
-        // it (re-derive at the top), or the watch is over.
+        // it (re-derive at the top), the watcher suspends, or the watch is over.
         let end = stream_epoch(
             watcher,
             &epoch_dev,
@@ -1349,11 +1411,41 @@ async fn stream_notify(
                 suggested_rx: &mut suggested_rx,
                 prefs,
                 policy,
+                suspend_when_behind,
             },
         )
         .await;
-        if let EpochEnd::Done = end {
-            return Ok(());
+        match end {
+            EpochEnd::Reattach => {}
+            EpochEnd::Suspended => {
+                // Go ipn/ipnlocal/local.go:4183-4210,4462-4475: stay open and drop all updates
+                // until `resume_ipn_bus` wakes this session, then replay initial front-loads.
+                let Some(resume) = resume_notify.as_ref() else {
+                    return Ok(());
+                };
+                resume.notified().await;
+                life.borrow_and_update();
+                prefs_rx.borrow_and_update();
+                policy_rx.borrow_and_update();
+                suggested_rx.borrow_and_update();
+                status_pending = initial_status;
+                suggestion_pending = suggested_exit_node;
+                if prefs
+                    && !status_pending
+                    && emit_prefs_frame(write_half, &mut session, backend)
+                        .await
+                        .is_err()
+                {
+                    return Ok(());
+                }
+                if policy
+                    && !status_pending
+                    && emit_policy_frame(write_half, &mut session).await.is_err()
+                {
+                    return Ok(());
+                }
+            }
+            EpochEnd::Done => return Ok(()),
         }
     }
 }
@@ -1363,8 +1455,18 @@ enum EpochEnd {
     /// The device's bus closed normally, or a lifecycle tick superseded this epoch without lag:
     /// re-derive the device and attach a fresh watcher.
     Reattach,
+    /// The watcher fell behind with `suspend_when_behind` set and emitted a `suspended: true`
+    /// frame; wait for `resume_ipn_bus` before replaying initial snapshots and reattaching.
+    Suspended,
     /// The watch is over: the client hung up, the daemon is shutting down, or the watcher lagged
     /// and its terminal frame went out.
+    Done,
+}
+
+/// Outcome of reading the first engine frame while `initial_status` is owed.
+enum FirstFrameOutcome<W, D> {
+    Ready(W, D, Option<Box<tailscale::Notify>>),
+    Suspended,
     Done,
 }
 
@@ -1376,28 +1478,38 @@ struct EpochFeeds<'a> {
     suggested_rx: &'a mut tokio::sync::watch::Receiver<String>,
     prefs: bool,
     policy: bool,
+    suspend_when_behind: bool,
 }
 
 /// Receive a device epoch's first engine frame while the `initial_status` snapshot is owed.
 ///
 /// Returns the watcher and the device handle back with the frame (`None` when the bus closed). If
-/// the watcher lagged instead, the watch ends: both are dropped before the socket write, so the
-/// queued notifications and the engine are released, one terminal error frame goes out, and the
-/// result is `None` (Go `ipn/ipnlocal/local.go:4451-4459`). No snapshot is written first, so the
-/// client never sees a success-looking baseline from a watch that already failed.
+/// the watcher lagged instead, both are dropped before the socket write: when `suspend_when_behind`
+/// is set, a single `suspended: true` frame goes out and `FirstFrameOutcome::Suspended` is returned
+/// (`ipn/ipnlocal/local.go:4462-4475`); otherwise one terminal error frame goes out and
+/// `FirstFrameOutcome::Done` is returned (`ipn/ipnlocal/local.go:4451-4459`).
 async fn recv_first_frame<W: BusWatcher, D>(
     mut watcher: W,
     dev: D,
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
-) -> Option<(W, D, Option<tailscale::Notify>)> {
+    suspend_when_behind: bool,
+) -> FirstFrameOutcome<W, D> {
     match watcher.recv_bus().await {
-        Ok(first) => Some((watcher, dev, first)),
+        Ok(first) => FirstFrameOutcome::Ready(watcher, dev, first.map(Box::new)),
         Err(message) => {
             drop(watcher);
             drop(dev);
-            let _ = finish_lagged(write_half, session, message).await;
-            None
+            if suspend_when_behind {
+                if finish_suspended(write_half, session).await.is_ok() {
+                    FirstFrameOutcome::Suspended
+                } else {
+                    FirstFrameOutcome::Done
+                }
+            } else {
+                let _ = finish_lagged(write_half, session, message).await;
+                FirstFrameOutcome::Done
+            }
         }
     }
 }
@@ -1425,6 +1537,7 @@ async fn stream_epoch<W: BusWatcher>(
         suggested_rx,
         prefs,
         policy,
+        suspend_when_behind,
     } = feeds;
     loop {
         match next_notify_loop_event(
@@ -1444,10 +1557,19 @@ async fn stream_epoch<W: BusWatcher>(
             NotifyLoopEvent::Reattach => return EpochEnd::Reattach,
             // A daemon watch sender dropped (daemon shutting down).
             NotifyLoopEvent::Shutdown => return EpochEnd::Done,
-            // Queue overflow (Go ipn/ipnlocal/local.go:4451-4459): drop the watcher before
-            // awaiting the socket write, send one terminal error frame, and close the stream.
+            // Queue overflow: drop the watcher before awaiting the socket write. When
+            // `suspend_when_behind` is set, emit one `suspended: true` frame and pause until
+            // `resume_ipn_bus` (Go ipn/ipnlocal/local.go:4462-4475); otherwise send one terminal
+            // error frame and close (Go ipn/ipnlocal/local.go:4451-4459).
             NotifyLoopEvent::Lagged(message) => {
                 drop(watcher);
+                if suspend_when_behind {
+                    return if finish_suspended(write_half, session).await.is_ok() {
+                        EpochEnd::Suspended
+                    } else {
+                        EpochEnd::Done
+                    };
+                }
                 let _ = finish_lagged(write_half, session, message).await;
                 return EpochEnd::Done;
             }
@@ -1715,6 +1837,23 @@ async fn finish_lagged(
     Ok(())
 }
 
+/// Write one `suspended: true` frame when a `suspend_when_behind` watcher falls behind
+/// (Go `ipn/ipnlocal/local.go:4462-4475`). Returns `Err` if the client hung up.
+async fn finish_suspended(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    session: &mut NotifySession,
+) -> Result<()> {
+    write_notify(
+        write_half,
+        session,
+        crate::localapi::NotifyView {
+            suspended: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// Write one notify frame, stamped with the session's identity fields. Returns `Err` if the client
 /// hung up.
 async fn write_notify(
@@ -1872,8 +2011,9 @@ async fn emit_status_front_loads(
     engine_initial: Option<crate::localapi::NotifyView>,
     prefs: bool,
     policy: bool,
+    include_peers: bool,
 ) -> Result<()> {
-    let report = { backend.lock().await.status().await };
+    let report = { backend.lock().await.status_with_peers(include_peers).await };
     write_notify(
         write_half,
         session,
@@ -1963,6 +2103,7 @@ fn project_notify(
         version: None,
         session_id: None,
         state,
+        suspended: false,
         error,
         browse_to_url,
         net_map,
@@ -2295,6 +2436,19 @@ async fn dispatch(
         Request::Watch { .. } => {
             let be = backend.lock().await;
             Response::Status(be.status().await)
+        }
+        // Resume a suspended IPN-bus watch session (Go `serveResumeIPNBus`,
+        // `ipn/localapi/localapi.go:931-947`, `ipn/ipnlocal/local.go:4183-4210`).
+        Request::ResumeIpnBus { session } => {
+            let be = backend.lock().await;
+            match be.resume_watch_session(&session) {
+                Ok(()) => Response::Ok {
+                    message: "resumed".into(),
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            }
         }
         // `nc` is intercepted in `handle_conn` (it hijacks the connection to splice) and never reaches
         // `dispatch`; this arm exists only for match exhaustiveness.
@@ -4265,6 +4419,10 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
+                false,
+                false,
+                None,
             )
             .await
         });
@@ -4356,6 +4514,10 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
+                false,
+                false,
+                None,
             )
             .await
         });
@@ -4899,6 +5061,7 @@ mod tests {
                 suggested_rx: &mut self.suggested_rx,
                 prefs: false,
                 policy: false,
+                suspend_when_behind: false,
             }
         }
     }
@@ -5144,9 +5307,13 @@ mod tests {
             dev_probe,
             &mut write_half,
             &mut session,
+            false,
         )
         .await;
-        assert!(first.is_none(), "a lagged first frame ends the watch");
+        assert!(
+            matches!(first, FirstFrameOutcome::Done),
+            "a lagged first frame ends the watch"
+        );
         assert!(
             !session.is_pending(),
             "the unsent id is never handed out later"
@@ -5638,6 +5805,60 @@ mod tests {
         )
         .await;
         assert!(matches!(checked, Response::Ok { .. }), "{checked:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `suspend_when_behind` set, lag drops the lagged watcher, emits a single
+    /// `suspended: true` frame (no `error`), and returns `EpochEnd::Suspended` instead of closing
+    /// the watch (Go `ipn/ipnlocal/local.go:4462-4475`).
+    #[tokio::test]
+    async fn lag_with_suspend_when_behind_emits_suspended_and_returns_suspended() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsd-suspend-when-behind-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (mut write_half, mut reader, peer) = probed_socket_pair();
+        let (watcher_probe, watcher_unread) = DropProbe::new(&peer);
+        let (tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+        tx.send(Err(LAG_MESSAGE.to_string())).unwrap();
+
+        let mut feeds = QuietFeeds::new();
+        let mut session = NotifySession::new(true).expect("session");
+        let mut epoch_feeds = feeds.feeds();
+        epoch_feeds.suspend_when_behind = true;
+        let end = stream_epoch(
+            watcher.with_probe(watcher_probe),
+            &std::sync::Weak::new(),
+            false,
+            &mut write_half,
+            &mut session,
+            &backend,
+            epoch_feeds,
+        )
+        .await;
+        assert!(
+            matches!(end, EpochEnd::Suspended),
+            "suspend_when_behind lag must return EpochEnd::Suspended"
+        );
+        assert_eq!(
+            *watcher_unread.lock().unwrap(),
+            Some(0),
+            "lagged watcher must be dropped before writing suspended frame"
+        );
+        drop(write_half);
+        let line = read_notify_line_or_eof(&mut reader)
+            .await
+            .expect("suspended frame");
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["kind"], "notify");
+        assert_eq!(parsed["suspended"], true);
+        assert!(parsed.get("error").is_none(), "got: {parsed}");
+        assert!(parsed.get("session_id").is_some(), "got: {parsed}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

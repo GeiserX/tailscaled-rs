@@ -64,8 +64,9 @@ async fn zero_and_omitted_count_keep_streaming_until_daemon_error() {
         assert_eq!(
             request,
             json!({
-                "cmd":"watch", "initial_state":true, "initial_netmap":true,
-                "prefs":true, "policy":true, "suggested_exit_node":true
+                "cmd":"watch", "initial_state":true,
+                "prefs":true, "policy":true, "suggested_exit_node":true,
+                "peer_changes":true, "peer_patches":true
             })
         );
         assert_eq!(out.stdout, format!("{UPDATE}\n{UPDATE}\n").as_bytes());

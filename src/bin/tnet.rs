@@ -12454,6 +12454,9 @@ async fn watch_status(socket: &std::path::Path, json: bool, filter: StatusFilter
         policy: false,
         suggested_exit_node: false,
         initial_status: false,
+        peer_changes: false,
+        peer_patches: false,
+        suspend_when_behind: false,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;
@@ -12511,11 +12514,14 @@ async fn run_debug_watch_ipn(
 
     let mut line = serde_json::to_vec(&Request::Watch {
         initial_state: true,
-        initial_netmap: true,
+        initial_netmap: false,
         prefs: true,
         policy: true,
         suggested_exit_node: true,
         initial_status,
+        peer_changes: true,
+        peer_patches: true,
+        suspend_when_behind: false,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;
@@ -15047,6 +15053,9 @@ async fn open_foreground_session(socket: &std::path::Path) -> Result<ForegroundS
         policy: false,
         suggested_exit_node: false,
         initial_status: false,
+        peer_changes: false,
+        peer_patches: false,
+        suspend_when_behind: false,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;
