@@ -12712,7 +12712,7 @@ enum WaitStep {
 /// waiting.
 fn wait_decision(s: &tailscaled_rs::localapi::StatusReport) -> WaitStep {
     if s.state == "Running"
-        && let Some(ip) = s.self_ipv4.as_deref()
+        && let Some(ip) = first_tailnet_ip(s.self_ipv4.as_deref(), s.self_ipv6.as_deref())
     {
         // TUN mode: not done until the OS interface carries the IP (Go's `checkForInterfaceIP`); the
         // impure caller does the interface check. Netstack mode (the default, no kernel iface to
@@ -25944,6 +25944,44 @@ mod tests {
             wait_decision(&running_tun),
             WaitStep::AwaitInterfaceIp("100.64.0.1".to_string()),
             "a TUN-mode Running node must await the kernel interface IP (Go checkForInterfaceIP)"
+        );
+
+        // (a'') IPv6-only Running node: netstack completes immediately, TUN awaits the IPv6 address,
+        // and dual-stack still prioritizes IPv4.
+        let running_ipv6_only = StatusReport {
+            state: "Running".to_string(),
+            self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(wait_decision(&running_ipv6_only), WaitStep::Done);
+
+        let running_ipv6_only_tun = StatusReport {
+            state: "Running".to_string(),
+            self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
+            prefs: tailscaled_rs::localapi::PrefsView {
+                tun: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            wait_decision(&running_ipv6_only_tun),
+            WaitStep::AwaitInterfaceIp("fd7a:115c:a1e0::1".to_string())
+        );
+
+        let running_dual_stack_tun = StatusReport {
+            state: "Running".to_string(),
+            self_ipv4: Some("100.64.0.1".to_string()),
+            self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
+            prefs: tailscaled_rs::localapi::PrefsView {
+                tun: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            wait_decision(&running_dual_stack_tun),
+            WaitStep::AwaitInterfaceIp("100.64.0.1".to_string())
         );
 
         // Running short-circuits even if (impossibly) an error were also set — Running wins.
