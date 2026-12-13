@@ -365,12 +365,30 @@ pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) ->
     if let Err(message) = set_dns_precheck(name, value) {
         return Response::Error { message };
     }
-    match dev.set_dns(name, value).await {
-        Ok(()) => Response::Ok {
+    set_dns_reply(SET_DNS_TIMEOUT, dev.set_dns(name, value)).await
+}
+
+/// How long `set-dns` waits for the control runner and control's answer. Go bounds the call only
+/// by the LocalAPI request's context (`ipn/localapi/localapi.go:1107-1108`), which ends when the
+/// caller goes away. The daemon does not cancel a request whose caller left, so a runner that stops
+/// answering after the state check would hold the request forever; this bound ends it instead. It
+/// is long enough for a slow control round trip.
+const SET_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The `set-dns` reply for `call`, or an error once `timeout` passes without an answer.
+async fn set_dns_reply<E: std::fmt::Display>(
+    timeout: std::time::Duration,
+    call: impl std::future::Future<Output = Result<(), E>>,
+) -> Response {
+    match tokio::time::timeout(timeout, call).await {
+        Ok(Ok(())) => Response::Ok {
             message: "DNS record set".to_string(),
         },
-        Err(e) => Response::Error {
+        Ok(Err(e)) => Response::Error {
             message: e.to_string(),
+        },
+        Err(_) => Response::Error {
+            message: format!("set-dns: control did not answer within {timeout:?}"),
         },
     }
 }
@@ -2096,6 +2114,45 @@ mod tests {
             "missing 'value'"
         );
         assert!(super::set_dns_precheck("_acme-challenge.a.ts.net", "v").is_ok());
+    }
+
+    /// A control runner that stops answering after the state check must not hold `set-dns`
+    /// forever: the daemon does not cancel a request whose caller left, so the wait is bounded.
+    #[tokio::test(start_paused = true)]
+    async fn set_dns_gives_up_on_a_runner_that_never_answers() {
+        let started = tokio::time::Instant::now();
+        // The outer bound only turns an unbounded wait into a test failure instead of a hang.
+        let reply = tokio::time::timeout(
+            super::SET_DNS_TIMEOUT * 2,
+            super::set_dns_reply(
+                super::SET_DNS_TIMEOUT,
+                std::future::pending::<Result<(), String>>(),
+            ),
+        )
+        .await
+        .expect("set-dns waited past its bound");
+        assert_eq!(started.elapsed(), super::SET_DNS_TIMEOUT);
+        match reply {
+            crate::localapi::Response::Error { message } => {
+                assert!(message.contains("did not answer"), "{message}");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        // An answer in time is passed through.
+        match super::set_dns_reply(super::SET_DNS_TIMEOUT, async { Ok::<(), String>(()) }).await {
+            crate::localapi::Response::Ok { message } => assert_eq!(message, "DNS record set"),
+            other => panic!("expected ok, got {other:?}"),
+        }
+        match super::set_dns_reply(super::SET_DNS_TIMEOUT, async {
+            Err::<(), String>("set-dns response: 403".into())
+        })
+        .await
+        {
+            crate::localapi::Response::Error { message } => {
+                assert_eq!(message, "set-dns response: 403");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 
     /// `cert-domains` and `set-dns` must not ask the control runner while it is stuck in
