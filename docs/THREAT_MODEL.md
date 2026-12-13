@@ -103,52 +103,87 @@ Each item maps to code. These are the protections the daemon actually ships toda
 
 ### 4.1 Peer-credential authorization denies cross-user writes — adversary (a)
 
-Every LocalAPI connection is authorized by its peer process credentials (`SO_PEERCRED` on Linux,
-`LOCAL_PEERCRED`/`getpeereid` on macOS), read once at accept time:
+Every LocalAPI connection has its peer process credentials (`SO_PEERCRED` on Linux,
+`LOCAL_PEERCRED`/`getpeereid` on macOS) read once at accept time (`auth::peer_uid`, `src/auth.rs`),
+and each write request is authorized against the live policy (`ConnAuth::resolve`, `src/server.rs`),
+matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go:218-219,336-401`,
+`ipn/localapi/cert.go:48-52`):
 
-- The policy is built once at startup from the daemon's effective UID (`src/server.rs:69`,
-  `AuthPolicy::from_current_process` at `src/auth.rs:60`).
-- A peer's access is decided purely from its UID: **root (uid 0) or the owner UID → `ReadWrite`;
-  everyone else → `ReadOnly`** (`AuthPolicy::access_for_uid`, `src/auth.rs:75`).
-- Mutating verbs (`up`/`down`) are gated; reads (`status`) are not. The classification is an
-  exhaustive `match` over `Request`, so a new command **forces** an explicit authorization decision
-  at compile time (`requires_write`, `src/auth.rs:122`).
-- The deny decision is enforced *before* the backend lock is taken, so a denied caller never
-  touches lifecycle state (`dispatch`, `src/server.rs:268`).
+- **Read verbs** (`status`, `whois`, `watch`, `ip`, `ping`, `version`, `get`, `lock status`,
+  `dns status`, `netcheck`, etc.) are permitted to any caller that can reach the socket.
+- **Write verbs** (`up`, `down`, `set`, `logout`, `serve`, `shutdown`, and privacy-sensitive reads
+  that Go gates on write: `switch --list`, `file list`, `dns query`) are granted only to:
+  1. `root` (uid 0),
+  2. the daemon's own non-root effective UID,
+  3. the user named by the active profile's `--operator` pref (`Prefs.operator_user`, looked up
+     by username only, as Go's `OperatorUserID` does, so `--operator=1000` names a user called
+     `1000`, not uid 1000; re-read per request so setting/clearing `--operator` or switching
+     profiles takes effect immediately even on an open connection), or
+  4. on macOS (`darwin`), members of the local `admin` group.
+- **Cert-only access (`Access::ReadAndCert`):** the user named or numbered by
+  `TS_PERMIT_CERT_UID` (re-read per request) may call `cert` (and read verbs) without gaining
+  general write access — intended for non-root web servers (`caddy`, `nginx`, `www-data`).
+- The classification is an exhaustive `match` over `Request`, so a new command **forces** an
+  explicit authorization decision and refusal text at compile time (`write_gate`, `src/auth.rs`).
+- The deny decision is enforced *before* mutating lifecycle state (`dispatch`, `src/server.rs`).
+- **Path-taking verbs stay restricted to root and the daemon owner:** `FileCp`, `FileGet`,
+  `FileGetDir` (for host paths; `/dev/null` only wipes the Taildrop inbox), and `DebugCapture`
+  open caller-supplied host paths inside the daemon process. `ipn::check_path_caller`
+  (`src/ipn/diag.rs`, enforced in `dispatch`) refuses these verbs unless `peer_uid` is root (`0`)
+  or the daemon's own effective UID, so a non-root `--operator` or macOS `admin` user cannot use
+  them to make a root daemon read or write arbitrary host files. The refusal is not worded as
+  "access denied", so `tnet` does not suggest `--operator`, which would not help.
+- **`tnet up --tun/--tun-name/--tun-mtu` follow the same rule** (`ipn::check_host_setting_caller`).
+  In Go the data path is a `tailscaled --tun` launch flag that no LocalAPI caller can change; here
+  it reaches the daemon as a request, so write access alone must not let a caller make a root
+  daemon create a kernel interface it names.
+- **Serving a path or a `unix:` socket needs root (uid 0)**, exactly as in Go
+  (`authorizeServeConfigForGOOSAndUserContext`, `ipn/localapi/serve.go:80-108`;
+  `connIsLocalAdmin`, `ipn/ipnserver/actor.go:238-248`). Neither the operator nor the daemon's own
+  non-root user qualifies (`ipn::serve::serve_config_root_refusal`). The engine refuses both
+  handler kinds today; the gate is there for the day it serves them.
 
-A different unprivileged user therefore cannot bring the node up/down or repoint its control plane,
-even if they reach the socket.
+A different unprivileged user who is neither an authorized operator nor a macOS `admin` therefore
+cannot bring the node up/down, repoint its control plane, or read private profile/Taildrop/DNS
+data even when they can reach the socket.
 
-**`--operator` does NOT widen this.** `tnet up/set --operator <user>` (Go
-`ipn.Prefs.OperatorUser`) is persisted and reported, and threaded to the engine `Config`, but the
-authorization policy above does not consult it: access is still decided purely from the peer UID.
-Naming an operator therefore grants that user **nothing** today — it records the intent. Consuming it
-(Go's "the operator may drive tailscaled without sudo") widens the write surface to a second UID and
-is deliberately a separate change with its own review, not a side effect of the flag existing.
+### 4.2 Socket and state-directory permissions — adversary (a)
 
-### 4.2 The `0700` state/socket directory gates socket reach — adversary (a)
+The state directory and the LocalAPI socket directory have distinct roles, matching Go
+`safesocket/unixsocket.go:45-91` and `safesocket/safesocket.go:146-160`:
 
-Peer-cred is the *second* layer; the directory is the *first*. A different user typically cannot
-even traverse to the socket:
-
-- The state dir (which also holds the unencrypted keys) is created and `chmod`ed to `0700` on
-  startup; a pre-existing group/world-accessible dir is **tightened and logged**, not trusted
-  (`ensure_state_dir_secure`, `src/lib.rs:60`, the `0o700` enforcement at `src/lib.rs:67`).
-- The socket's parent dir is independently re-tightened to `0700` inside `serve` itself — the
-  daemon does **not** trust the launcher to have done it, which matters when `TAILNETD_SOCKET`
-  points outside the state dir (`ensure_dir_0700`, `src/server.rs:132`, called at
-  `src/server.rs:59`).
-- The socket **inode** is deliberately left broadly connectable (no `0600` chmod): the
-  "anyone-who-can-reach-it may read" contract relies on the directory, and a `0600` socket would
-  also lock out root, breaking read-for-all (rationale at `src/server.rs:55-58`).
-- The daemon enforces `0700` only on the *directory*; the node **key file itself**
+- The **state dir** (which holds unencrypted node/machine keys) is created and `chmod`ed to `0700`
+  on startup; a pre-existing group/world-accessible state dir is **tightened and logged**, not
+  trusted (`ensure_state_dir_secure`, `src/lib.rs`).
+- The **socket's parent dir** is prepared by `prepare_socket_dir` (`src/server.rs`). A missing
+  directory is created `0755` (Go `os.MkdirAll(sockDir, 0755)`), never `0777 & ~umask`, so a
+  permissive umask cannot leave a directory in which another user could replace the socket:
+  - A pre-existing directory's mode is **left untouched** — so when the socket lives inside the
+    `0700` state dir (`<state_dir>/tailnetd.sock`), the state dir is never loosened, and when
+    `--socket` / `TAILNETD_SOCKET` points to a pre-created `0755` run dir (such as
+    `/run/tailnetd`), it is never tightened back to `0700`.
+  - When `serve` creates a missing socket directory for a `0666` peer-cred socket under a
+    restrictive umask (`mode & 0077 == 0`), it `chmod`s the newly created directory to `0755` so
+    non-root callers can traverse to the socket.
+- The **socket inode** is `chmod`ed after `bind` to `0666` on platforms with kernel peer
+  credentials (`linux`, `macos`, `freebsd`, `solaris`, `illumos`) and `0600` otherwise
+  (`socket_permissions`, `src/server.rs`). `chmod` follows symlinks, so `chmod_socket_inode` first
+  checks with `lstat` that the path is still a socket owned by the daemon's uid; a symlink swapped
+  in after `bind` is refused, not followed.
+- With the default socket path (`<state_dir>/tailnetd.sock`) the `0700` state directory still keeps
+  every other user away from the `0666` socket, so nothing about reach changes until a deployment
+  moves the socket.
+- Deployments that want non-root local users (`tnet status`, `--operator`, `TS_PERMIT_CERT_UID`)
+  to reach the socket should place it in a separate `0755` run directory (via `--socket` or
+  `TAILNETD_SOCKET`) while keeping the state directory `0700`.
+- The daemon enforces `0700` only on the state *directory*; the node **key file itself**
   (`node.key.json`, written by the engine) inherits the process umask, so the `0700` dir is the
   only at-rest gate on it. Deployments should therefore run with a restrictive umask
-  (`UMask=0077`, now set in the systemd unit) so the key file is not group/world-readable even if
-  the directory gate is ever loosened.
+  (`UMask=0077`, set in the systemd unit) so the key file is not group/world-readable even if the
+  directory gate is ever loosened.
 - Note this `UMask` plus the systemd unit's process sandboxing (`NoNewPrivileges`, `ProtectSystem`,
   the `SystemCallFilter`) is **Linux/systemd-only**: the macOS (launchd) deployment gets none of it
-  and relies on running as root behind the `0700` directory alone.
+  and relies on running as root behind the `0700` state directory.
 
 ### 4.3 `SecretString` reduces accidental key leakage — defense-in-depth for (e)
 
