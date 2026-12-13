@@ -211,7 +211,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // send; `FileGet`/`FileGetDir` write files as the daemon's uid and delete them from the
         // receive store.
         Request::FileCp { .. }
-        | Request::FileList
+        | Request::FileList { .. }
         | Request::FileGet { .. }
         | Request::FileGetDir { .. } => Some("file access denied"),
         // `IdToken` MINTS a bearer credential: control signs an OIDC JWT whose subject is this node's
@@ -461,7 +461,10 @@ mod tests {
         // (feature/taildrop/localapi.go:397-401), so it is a write too.
         assert!(requires_write(&file_cp()));
         assert!(requires_write(&file_get()));
-        assert!(requires_write(&Request::FileList));
+        assert!(requires_write(&Request::FileList { wait_sec: None }));
+        assert!(requires_write(&Request::FileList {
+            wait_sec: Some(3600)
+        }));
         // `file cp --targets` only enumerates eligible peers — a read, like `status`.
         assert!(!requires_write(&Request::FileTargets));
         assert_eq!(authorize(&Request::FileTargets, Access::ReadOnly), Ok(()));
@@ -641,7 +644,19 @@ mod tests {
         assert_eq!(authorize(&up(), Access::ReadWrite), Ok(()));
         assert_eq!(authorize(&set(), Access::ReadWrite), Ok(()));
         assert_eq!(authorize(&file_cp(), Access::ReadWrite), Ok(()));
-        assert_eq!(authorize(&Request::FileList, Access::ReadWrite), Ok(()));
+        assert_eq!(
+            authorize(&Request::FileList { wait_sec: None }, Access::ReadWrite),
+            Ok(())
+        );
+        assert_eq!(
+            authorize(
+                &Request::FileList {
+                    wait_sec: Some(3600)
+                },
+                Access::ReadWrite
+            ),
+            Ok(())
+        );
         assert_eq!(authorize(&file_get(), Access::ReadWrite), Ok(()));
     }
 
@@ -656,9 +671,18 @@ mod tests {
 
     #[test]
     fn file_list_requires_write_like_go() {
-        // `serveFiles` checks `PermitWrite` for the whole `files/` tree, the GET list included
-        // (feature/taildrop/localapi.go:397-401).
-        assert!(authorize(&Request::FileList, Access::ReadOnly).is_err());
+        // `serveFiles` checks `PermitWrite` for the whole `files/` tree, the GET list and wait
+        // included (feature/taildrop/localapi.go:397-401).
+        assert!(authorize(&Request::FileList { wait_sec: None }, Access::ReadOnly).is_err());
+        assert!(
+            authorize(
+                &Request::FileList {
+                    wait_sec: Some(3600)
+                },
+                Access::ReadOnly
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -844,7 +868,16 @@ mod tests {
             ),
             // taildrop/localapi.go:67-70 (`file-put`) and 397-401 (`files/`).
             (file_cp(), Some("file access denied")),
-            (Request::FileList, Some("file access denied")),
+            (
+                Request::FileList { wait_sec: None },
+                Some("file access denied"),
+            ),
+            (
+                Request::FileList {
+                    wait_sec: Some(3600),
+                },
+                Some("file access denied"),
+            ),
             (file_get(), Some("file access denied")),
             (
                 Request::FileGetDir {
