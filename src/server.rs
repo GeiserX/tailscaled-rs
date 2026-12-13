@@ -846,7 +846,7 @@ async fn stream_watch(
 ///
 /// The backend guard is held only for the brief `watch_lifecycle()` subscribe and the brief
 /// `device_handle()` clone — **never** across `dev.watch_ipn_bus(mask).await` (which is async and
-/// constructs the per-watcher channel) nor across `watcher.next()`/`life.changed()`. We clone the
+/// constructs the per-watcher channel) nor across the bus reads or `life.changed()`. We clone the
 /// device `Arc` out under the lock, drop the lock, then subscribe + stream off-lock — exactly the
 /// "clone the work out, drop the lock" discipline [`stream_nc`] and the other slow engine calls use —
 /// so a notify watcher never head-of-line blocks a concurrent `up`/`down`/`status`.

@@ -52,8 +52,9 @@ this crate's `src/bin/{tailnetd,tnet}.rs`, `src/localapi.rs`, `src/ipn/`, `Cargo
   build largely does not have (the engine's peer feed is a coalescing `watch` channel, so netmap churn
   collapses at the source instead of queueing), and `NotifyInProcessNoDisconnect` is the one bit a
   LocalAPI caller is forbidden to set. Four of the six were daemon-buildable; one was a
-  decision; one waits wholly on engine ask #45, because the daemon cannot see a dropped frame
-  (`src/server.rs:769-778`). Five of the six had closed by 2026-10-14.
+  decision; one waited wholly on engine ask #45, because the daemon could not see a dropped frame.
+  Five of the six had closed by 2026-10-14. The sixth, the lag disconnect, closed on 2026-12-13
+  once the engine reported lag (ask #45).
 - **This crate:** `tailscaled-rs` v0.67.3 at the 2026-10-14 audit (v0.62.2 at this refresh): daemon `tailnetd` + CLI `tnet`, over the
   `geiserx_tailscale` engine. All six gaps the last refresh handed over have merged (§1).
 - **Engine pin:** `eabd2cf2` (engine 0.57.4), set on 2026-10-07 by #611 to follow the engine to
@@ -96,7 +97,7 @@ are at the pin, readable with `git show eabd2cf2:<path>` in the engine repo.
   flags, so `login --hostname=x --advertise-tags=...` is refused. No CLI-flag row in §4.5 closed since
   2026-09-13.
 - **IPN state, prefs, the notify bus and LocalAPI.** The notify bus moved the most. Five of the six
-  bus rows filed on 2026-09-13 closed. The sixth, the lag disconnect, waits on engine ask #45. Prefs,
+  bus rows filed on 2026-09-13 closed. The sixth, the lag disconnect, closed on 2026-12-13 (ask #45). Prefs,
   profiles, the config file and system policy are complete for a single-owner Unix host. All 44 Go
   policy keys are registered in `src/ipn/syspolicy.rs`. The config file honours 17 of Go's 27 settable
   keys and warns on the other 10 (`src/conffile.rs:34-45`). The LocalAPI is the thinnest part: it
