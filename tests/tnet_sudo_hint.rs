@@ -48,6 +48,7 @@ impl StubDaemon {
         Command::new(env!("CARGO_BIN_EXE_tnet"))
             .env_remove("SSH_CONNECTION")
             .env_remove("SSH_CLIENT")
+            .env_remove("SUDO_USER")
             .arg("--socket")
             .arg(&self.socket)
             .args(args)
