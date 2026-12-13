@@ -34,6 +34,14 @@ v0.40.0 header below, each clippy+test-verified.
 > Dials honor the address family and reject placeholder IPs (#868), and never use a service or VIP
 > address as the source (#874). Capability version stays at 125.
 
+> **No exit node in TUN mode at this pin (2026-12-13).** At this pin a TUN-mode exit node can route
+> the node's own WireGuard, DERP and control traffic into the tunnel (the node goes offline), lets
+> traffic the split default route does not match go around the exit node, and does not route IPv6.
+> The daemon therefore refuses every exit-node selection in TUN mode (`src/ipn/tun_exit.rs`, one
+> switch). The engine work that fixes this (underlay and control socket bypass, Linux table 52
+> rules, the TUN default route, IPv6 and LAN access) is in review as one chain. The pin bump to the
+> engine release that carries all of it sets `TUN_EXIT_NODE_BLOCKED` to `false` or deletes the module.
+
 > **Pin bump d62eb94a (v0.65.0) → 1eb09309 (v0.66.0), 2026-12-12.** No ask and no daemon code
 > change. The link monitor now recovers from link changes when it is on (#833), and direct paths
 > come back sooner after a network change (#853). Closing a Funnel listener withdraws the Funnel
