@@ -502,14 +502,71 @@ async fn bound_socket_id(socket_path: &Path) -> Option<(u64, u64)> {
 
 /// Remove `socket_path` on a post-bind setup failure, but ONLY if the pathname still refers to the
 /// exact socket inode this invocation bound (never unlink a replacement pathname).
+///
+/// The check and the unlink go through one descriptor of the socket dir, and only in a dir that
+/// other users cannot change ([`parent_dir_is_trusted`]): there nobody but root and the daemon can
+/// replace the checked entry before it is unlinked. In any other dir the path is left alone; the
+/// next start removes a stale socket before it binds.
 #[cfg(unix)]
 async fn cleanup_bound_socket(socket_path: &Path, expected_id: Option<(u64, u64)>) {
-    let Some((dev, ino)) = expected_id else {
+    let Some(expected) = expected_id else {
         return;
     };
-    if bound_socket_id(socket_path).await == Some((dev, ino)) {
-        let _ = tokio::fs::remove_file(socket_path).await;
+    if let Err(e) = unlink_bound_socket(socket_path, expected) {
+        tracing::warn!(
+            socket = %socket_path.display(),
+            error = %format!("{e:#}"),
+            "LocalAPI: left the socket in place after a failed setup"
+        );
     }
+}
+
+#[cfg(unix)]
+fn unlink_bound_socket(socket_path: &Path, expected: (u64, u64)) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = socket_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("socket path has no file name"))?;
+    let c_parent = CString::new(parent.as_os_str().as_bytes())?;
+    let c_name = CString::new(file_name.as_bytes())?;
+    let dir_fd = open_dir_for_lookup(&c_parent).context("opening the socket dir")?;
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid and `dir_st` is a valid out-pointer.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat the socket dir");
+    }
+    let euid = auth::current_euid();
+    if !parent_dir_is_trusted(&dir_st, euid) {
+        anyhow::bail!("the socket dir is writable by other users");
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, `st` is a valid out-pointer.
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error()).context("lstat the socket");
+    }
+    if !stat_is_socket(&st) || st.st_uid != euid || stat_dev_ino(&st) != expected {
+        anyhow::bail!("the path no longer names the socket this daemon bound");
+    }
+    // SAFETY: `dir_fd` is valid and `c_name` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("unlink the socket");
+    }
+    Ok(())
 }
 
 /// Open a directory only to look names up in it (`fstat`, `*at` calls), so it needs search
@@ -5770,6 +5827,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        {
+            // A dir only the daemon can change, whatever the umask made of it.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
         let sock = dir.join("tailnetd.sock");
 
         // Case 1: pathname still points to the bound socket -> removed.
@@ -5787,6 +5850,23 @@ mod tests {
         std::fs::write(&sock, b"replacement").expect("write replacement");
         cleanup_bound_socket(&sock, bound_id).await;
         assert!(sock.exists(), "replacement pathname must NOT be unlinked");
+
+        // Case 3: the socket is still ours, but the dir lets other users swap entries between the
+        // check and the unlink -> left in place.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(&sock).expect("remove replacement");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod 0777");
+            let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind 3");
+            let bound_id = bound_socket_id(&sock).await;
+            drop(listener);
+            cleanup_bound_socket(&sock, bound_id).await;
+            assert!(
+                std::fs::symlink_metadata(&sock).is_ok(),
+                "a socket in a dir other users can write must be left in place"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
