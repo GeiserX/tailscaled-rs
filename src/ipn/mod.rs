@@ -223,6 +223,31 @@ fn publish_suggested_exit_node_if_current(
     publish_suggested_exit_node(cell, &computed.response)
 }
 
+/// An exit-node suggestion a watch computed for its front-load, with the policy generation it was
+/// computed under. The watch publishes it later, after it released its device handle, through
+/// [`Backend::publish_front_loaded_suggestion`], which drops it if the policy reloaded in between.
+pub struct FrontLoadedSuggestion(diag::ComputedSuggestion);
+
+/// The body of [`Backend::publish_front_loaded_suggestion`], over an explicit generation reader so
+/// it is testable without touching the process-wide policy. Returns the answer to send the watcher,
+/// or `None` (send nothing, publish nothing) when a policy reload superseded it.
+fn accept_front_loaded_suggestion(
+    cell: &tokio::sync::watch::Sender<String>,
+    suggestion: FrontLoadedSuggestion,
+    read_generation: impl Fn() -> u64,
+) -> Option<crate::localapi::Response> {
+    let computed = suggestion.0;
+    if read_generation() != computed.policy_generation {
+        tracing::debug!(
+            computed_generation = computed.policy_generation,
+            "front-loaded exit-node suggestion superseded by policy reload; discarding"
+        );
+        return None;
+    }
+    publish_suggested_exit_node(cell, &computed.response);
+    Some(computed.response)
+}
+
 /// Why [`suggested_exit_node_loop`] recomputes the suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SuggestionTrigger {
@@ -6641,18 +6666,34 @@ impl Backend {
     /// bounded by [`STATUS_QUERY_TIMEOUT`]. Either way out publishes nothing and returns `None`, the
     /// analogue of Go's error arm.
     ///
-    /// This only computes. The caller publishes ([`publish_suggested_exit_node`](Backend::publish_suggested_exit_node))
-    /// after releasing its device handle: the publish waits for the backend lock, and a handle held
-    /// across that wait would keep the engine from being reclaimed by a teardown holding the lock.
+    /// This only computes. The caller publishes
+    /// ([`publish_front_loaded_suggestion`](Backend::publish_front_loaded_suggestion)) after
+    /// releasing its device handle: the publish waits for the backend lock, and a handle held across
+    /// that wait would keep the engine from being reclaimed by a teardown holding the lock.
     pub async fn front_load_suggested_exit_node(
         dev: &tailscale::Device,
-    ) -> Option<crate::localapi::Response> {
+    ) -> Option<FrontLoadedSuggestion> {
         let state = state_from_device(dev.device_state()).0;
         let computed = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
         if syspolicy::policy_generation() != computed.policy_generation {
             return None;
         }
-        Some(computed.response)
+        Some(FrontLoadedSuggestion(computed))
+    }
+
+    /// Publish a watch's front-loaded suggestion to every notify watcher, unless a policy reload
+    /// happened since it was computed: the reload's own recompute publishes the current answer, and
+    /// a stale one published after it would stay in the cell. Returns the answer to send the
+    /// watcher, or `None` when it was superseded.
+    pub fn publish_front_loaded_suggestion(
+        &self,
+        suggestion: FrontLoadedSuggestion,
+    ) -> Option<crate::localapi::Response> {
+        accept_front_loaded_suggestion(
+            &self.suggested_exit_node_tx,
+            suggestion,
+            syspolicy::policy_generation,
+        )
     }
 
     /// Publish a freshly-computed exit-node suggestion to every notify watcher, if it differs from
@@ -16947,5 +16988,28 @@ mod tests {
         assert!(be.up_changes_tun_settings(None, None, Some(1400)));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A front-load computed before a policy reload is published after the reload's own recompute,
+    /// so it must be dropped, not published over the fresh answer.
+    #[test]
+    fn a_front_loaded_suggestion_superseded_by_a_reload_is_not_published() {
+        let (cell, rx) = tokio::sync::watch::channel("fresh-id".to_string());
+        let stale = FrontLoadedSuggestion(diag::ComputedSuggestion {
+            response: crate::localapi::Response::ExitNodeSuggestion { suggestion: None },
+            policy_generation: 1,
+        });
+        assert!(accept_front_loaded_suggestion(&cell, stale, || 2).is_none());
+        assert_eq!(*rx.borrow(), "fresh-id");
+
+        let current = FrontLoadedSuggestion(diag::ComputedSuggestion {
+            response: crate::localapi::Response::ExitNodeSuggestion { suggestion: None },
+            policy_generation: 2,
+        });
+        assert!(matches!(
+            accept_front_loaded_suggestion(&cell, current, || 2),
+            Some(crate::localapi::Response::ExitNodeSuggestion { suggestion: None })
+        ));
+        assert_eq!(*rx.borrow(), "");
     }
 }
