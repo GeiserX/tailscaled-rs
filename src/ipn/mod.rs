@@ -2406,6 +2406,12 @@ impl SetOptions {
     }
 }
 
+/// The reply of a [`Backend::spawn_taildrop_wait`] task: the engine's result, or a `RecvError`
+/// when `stop_device` ended the wait first.
+pub type TaildropWaitReply = tokio::sync::oneshot::Receiver<
+    std::result::Result<Vec<tailscale::WaitingFile>, tailscale::Error>,
+>;
+
 /// The daemon backend: owns prefs, the key file, and the live engine handle.
 pub struct Backend {
     prefs: Prefs,
@@ -2533,6 +2539,13 @@ pub struct Backend {
     /// **aborted + awaited** in [`stop_device`](Backend::stop_device) before the device `Arc` is
     /// reclaimed. `None` when down.
     suggestion_task: Option<tokio::task::JoinHandle<()>>,
+    /// Parked Taildrop long-polls (`file_list` with `wait_sec > 0`, Go `AwaitWaitingFiles`,
+    /// `feature/taildrop/ext.go:293-328`). Each holds an [`Arc`](std::sync::Arc) clone of the
+    /// device for as long as no file arrives (up to an hour per request), so unlike a bounded
+    /// off-lock call it must not outlive the device: [`stop_device`](Backend::stop_device) aborts
+    /// and awaits every one before it reclaims the device `Arc`. Spawned only by
+    /// [`spawn_taildrop_wait`](Backend::spawn_taildrop_wait).
+    taildrop_waits: tokio::task::JoinSet<()>,
     /// Whether **this process** has attempted a boot-time auto-start (set by
     /// [`mark_boot_attempted_up`](Backend::mark_boot_attempted_up)). Process-local and deliberately
     /// NOT persisted: it lets the SIGHUP reload path distinguish "retry a bring-up we already
@@ -2911,6 +2924,7 @@ impl Backend {
             prefs_tx,
             suggested_exit_node_tx,
             suggestion_task: None,
+            taildrop_waits: tokio::task::JoinSet::new(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
             // invariant). `has_persisted_node_key` reads only `key_path`, which is already set above.
@@ -5392,6 +5406,23 @@ impl Backend {
         self.device.clone()
     }
 
+    /// Start a Taildrop long-poll on the live device (Go `AwaitWaitingFiles`,
+    /// `feature/taildrop/ext.go:293-328`) as a task owned by this backend, so that
+    /// [`stop_device`](Backend::stop_device) can end it before reclaiming the device. Returns
+    /// `None` when no device is up. The receiver yields the engine's result, or a `RecvError` when
+    /// the device was stopped first; the [`AbortHandle`](tokio::task::AbortHandle) lets the caller
+    /// end the wait early (deadline, client gone).
+    pub fn spawn_taildrop_wait(&mut self) -> Option<(TaildropWaitReply, tokio::task::AbortHandle)> {
+        let dev = self.device.clone()?;
+        // Reap finished waits so the set does not grow with every request.
+        while self.taildrop_waits.try_join_next().is_some() {}
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let abort = self.taildrop_waits.spawn(async move {
+            let _ = tx.send(dev.taildrop_await_waiting_files().await);
+        });
+        Some((rx, abort))
+    }
+
     /// Produce a [`StatusReport`] reflecting the live engine + netmap.
     ///
     /// State comes from the engine's **cheap, non-blocking** [`device_state`](tailscale::Device::device_state)
@@ -6737,6 +6768,9 @@ impl Backend {
         // Step 1c: likewise stop every `serve` accept-loop task — they also hold device `Arc` clones,
         // so they must be gone before `into_inner` can reclaim the sole `Device`.
         self.stop_serve_tasks().await;
+        // Step 1d: and every parked Taildrop long-poll, which holds a device `Arc` clone while it
+        // waits for a file. Their clients get an empty list and re-query.
+        self.taildrop_waits.shutdown().await;
         // Step 2: reclaim and gracefully shut down the engine. After the abort+await above, the
         // backend holds the only `Arc`, so `into_inner` yields the owned `Device` for `shutdown`.
         if let Some(dev) = self.device.take() {
@@ -7241,6 +7275,29 @@ mod tests {
     // with NO side effect (checking must never create a key file). These tests roll their own temp
     // dir via `process::id()` + the test name (the prefs-module idiom) so no `tempfile` dep is added.
 
+    #[tokio::test]
+    async fn stop_device_ends_parked_taildrop_waits_before_reclaiming_the_device() {
+        // A parked `file_list` wait holds a device `Arc` clone (see `spawn_taildrop_wait`). If it
+        // survived `stop_device`, `Arc::into_inner` would find the clone and skip the graceful
+        // engine shutdown. The sentinel stands in for that clone.
+        let dir =
+            std::env::temp_dir().join(format!("tsd-taildrop-wait-stop-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        let held = std::sync::Arc::new(());
+        let clone = std::sync::Arc::clone(&held);
+        be.taildrop_waits.spawn(async move {
+            let _clone = clone;
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(std::sync::Arc::strong_count(&held), 2);
+        be.stop_device().await;
+        assert_eq!(
+            std::sync::Arc::strong_count(&held),
+            1,
+            "stop_device must end every parked taildrop wait"
+        );
+    }
+
     /// A throwaway `Backend` pointed at `dir`, used only to exercise `has_persisted_node_key`. We
     /// construct it directly rather than via `Backend::load` so the test is independent of prefs I/O.
     fn backend_for(dir: &std::path::Path) -> Backend {
@@ -7267,6 +7324,7 @@ mod tests {
             // No suggestion computed yet, exactly as a freshly-loaded backend starts.
             suggested_exit_node_tx: tokio::sync::watch::channel(String::new()).0,
             suggestion_task: None,
+            taildrop_waits: tokio::task::JoinSet::new(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
             has_node_key: false,

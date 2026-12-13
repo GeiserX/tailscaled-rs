@@ -9289,15 +9289,6 @@ async fn run_whois(
     }
 }
 
-/// Taildrop (`tnet file`). The nested subcommand picks the wire `Request`: `cp` and `get` are writes
-/// (the daemon reads/consumes a file) and reply `Ok`; `list` is read-only and replies `Files`. The
-/// file name in a `list` reply is engine/peer-supplied, so it is run through `sanitize_for_terminal`
-/// inside `format_files` before printing (a sender could craft a hostile name).
-///
-/// `get <dir> --verbose` sends the same request and only swaps the progress renderer for the
-/// drain's reply — [`format_files_got_verbose`] (Go's `tailscale file get --verbose` lines) in place
-/// of the compact [`format_files_got`]; the failures and the exit status are the same either way,
-/// which is what [`render_files_got`] assembles.
 /// Per-request server wait chunk for `tnet file get --wait` / `--loop` (Go `time.Hour` in
 /// `cmd/tailscale/cli/file.go:833`).
 const FILE_WAIT_CHUNK_SECS: u64 = 3600;
@@ -9437,6 +9428,15 @@ async fn run_file_get_loop_with<F, Fut, W, S, SFut, C>(
     }
 }
 
+/// Taildrop (`tnet file`). The nested subcommand picks the wire `Request`: `cp` and `get` are writes
+/// (the daemon reads/consumes a file) and reply `Ok`; `list` is read-only and replies `Files`. The
+/// file name in a `list` reply is engine/peer-supplied, so it is run through `sanitize_for_terminal`
+/// inside `format_files` before printing (a sender could craft a hostile name).
+///
+/// `get <dir> --verbose` sends the same request and only swaps the progress renderer for the
+/// drain's reply — [`format_files_got_verbose`] (Go's `tailscale file get --verbose` lines) in place
+/// of the compact [`format_files_got`]; the failures and the exit status are the same either way,
+/// which is what [`render_files_got`] assembles.
 async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
     // `--verbose` changes nothing about the request — it only picks a different renderer for the
     // drain's `FilesGot` reply — so read it off the subcommand here, before `cmd` is consumed below.

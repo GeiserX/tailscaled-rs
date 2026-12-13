@@ -699,11 +699,11 @@ async fn handle_conn(
                             .await?;
                             continue;
                         };
-                        let (dev, lifecycle) = {
-                            let be = backend.lock().await;
-                            (be.device_handle(), be.watch_lifecycle())
-                        };
-                        let Some(dev) = dev else {
+                        // The wait runs as a backend-owned task (not here), so `down`, a profile
+                        // switch or daemon shutdown ends it before reclaiming the device `Arc`
+                        // instead of finding it still held by this connection.
+                        let wait = backend.lock().await.spawn_taildrop_wait();
+                        let Some((rx, abort)) = wait else {
                             write_response(
                                 &mut write_half,
                                 &Response::Error {
@@ -713,20 +713,8 @@ async fn handle_conn(
                             .await?;
                             continue;
                         };
-                        let wait_fut = async move {
-                            let waiting = dev.taildrop_await_waiting_files().await?;
-                            Ok::<_, tailscale::Error>(
-                                waiting
-                                    .into_iter()
-                                    .map(|w| crate::localapi::WaitingFileReport {
-                                        name: w.name,
-                                        size: w.size,
-                                    })
-                                    .collect(),
-                            )
-                        };
-                        match await_file_list_response(&mut reader, wait_fut, secs, lifecycle).await
-                        {
+                        let wait_fut = backend_taildrop_wait(rx, abort);
+                        match await_file_list_response(&mut reader, wait_fut, secs).await {
                             FileWaitOutcome::Reply(response) => {
                                 write_response(&mut write_half, &response).await?;
                             }
@@ -758,8 +746,39 @@ enum FileWaitOutcome {
     ClientDisconnected,
 }
 
-/// Race a Taildrop wait future against `wait_sec`, a backend lifecycle change (`down` or profile
-/// switch), and client disconnect (EOF on `reader`).
+/// The reply side of a [`Backend::spawn_taildrop_wait`] task. Dropping the returned future
+/// (deadline, client gone) aborts the task. When the device stops first (`down`, profile switch,
+/// daemon shutdown), `stop_device` ends the task and this yields an empty list, so `--wait` and
+/// `--loop` re-query and see the new profile or "node is not up".
+async fn backend_taildrop_wait<E>(
+    rx: tokio::sync::oneshot::Receiver<std::result::Result<Vec<tailscale::WaitingFile>, E>>,
+    abort: tokio::task::AbortHandle,
+) -> std::result::Result<Vec<crate::localapi::WaitingFileReport>, E> {
+    let _abort = AbortOnDrop(abort);
+    match rx.await {
+        Ok(Ok(waiting)) => Ok(waiting
+            .into_iter()
+            .map(|w| crate::localapi::WaitingFileReport {
+                name: w.name,
+                size: w.size,
+            })
+            .collect()),
+        Ok(Err(e)) => Err(e),
+        Err(_stopped) => Ok(Vec::new()),
+    }
+}
+
+/// Aborts a backend-owned task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Race a Taildrop wait future against `wait_sec` and client disconnect (EOF on `reader`). A
+/// stopped device ends the wait from inside `wait_fut` (see `Backend::spawn_taildrop_wait`).
 ///
 /// Mirrors Go `feature/taildrop/localapi.go:419-435`:
 /// - Arrival before deadline -> `Response::Files { files }`.
@@ -770,7 +789,6 @@ async fn await_file_list_response<F, R, E>(
     reader: &mut R,
     wait_fut: F,
     wait_sec: u64,
-    lifecycle: tokio::sync::watch::Receiver<u64>,
 ) -> FileWaitOutcome
 where
     F: std::future::Future<
@@ -780,14 +798,13 @@ where
     E: std::fmt::Debug,
 {
     let timeout = std::time::Duration::from_secs(wait_sec.min(MAX_FILE_WAIT_SECS));
-    await_file_list_response_with_timeout(reader, wait_fut, timeout, lifecycle).await
+    await_file_list_response_with_timeout(reader, wait_fut, timeout).await
 }
 
 async fn await_file_list_response_with_timeout<F, R, E>(
     reader: &mut R,
     wait_fut: F,
     timeout: std::time::Duration,
-    mut lifecycle: tokio::sync::watch::Receiver<u64>,
 ) -> FileWaitOutcome
 where
     F: std::future::Future<
@@ -806,12 +823,6 @@ where
                 })),
                 Err(_elapsed) => FileWaitOutcome::Reply(Box::new(Response::Files { files: Vec::new() })),
             }
-        }
-        // Device stopped (`down`) or replaced (profile switch): release the old device handle.
-        // Returning an empty list lets `--wait`/`--loop` re-query (observing either the new
-        // profile or "node is not up").
-        _ = lifecycle.changed() => {
-            FileWaitOutcome::Reply(Box::new(Response::Files { files: Vec::new() }))
         }
         // Client closed the socket (e.g. Ctrl-C): drop `wait_fut` immediately so the engine
         // waiter unregisters and `handle_conn` releases its `stream_limit` permit.
@@ -4330,7 +4341,6 @@ mod tests {
     async fn file_list_wait_returns_files_on_arrival() {
         let (_client, server) = UnixStream::pair().unwrap();
         let (mut reader, _writer) = server.into_split();
-        let (_life_tx, life_rx) = tokio::sync::watch::channel(0u64);
         let outcome = await_file_list_response(
             &mut reader,
             async {
@@ -4340,7 +4350,6 @@ mod tests {
                 }])
             },
             60,
-            life_rx,
         )
         .await;
         match outcome {
@@ -4364,14 +4373,12 @@ mod tests {
         // file list, NOT an error.
         let (_client, server) = UnixStream::pair().unwrap();
         let (mut reader, _writer) = server.into_split();
-        let (_life_tx, life_rx) = tokio::sync::watch::channel(0u64);
         let outcome = await_file_list_response_with_timeout(
             &mut reader,
             std::future::pending::<
                 std::result::Result<Vec<crate::localapi::WaitingFileReport>, &str>,
             >(),
             std::time::Duration::ZERO,
-            life_rx,
         )
         .await;
         match outcome {
@@ -4392,12 +4399,10 @@ mod tests {
         // Go `feature/taildrop/localapi.go:432-434`: non-timeout store error returns an error.
         let (_client, server) = UnixStream::pair().unwrap();
         let (mut reader, _writer) = server.into_split();
-        let (_life_tx, life_rx) = tokio::sync::watch::channel(0u64);
         let outcome = await_file_list_response(
             &mut reader,
             async { Err::<Vec<crate::localapi::WaitingFileReport>, _>("taildrop disabled") },
             60,
-            life_rx,
         )
         .await;
         match outcome {
@@ -4420,7 +4425,6 @@ mod tests {
     async fn file_list_wait_cancels_on_client_disconnect_and_drops_waiter() {
         let (client, server) = UnixStream::pair().unwrap();
         let (mut reader, _writer) = server.into_split();
-        let (_life_tx, life_rx) = tokio::sync::watch::channel(0u64);
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
 
         struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
@@ -4440,9 +4444,10 @@ mod tests {
             .await
         };
 
-        let task = tokio::spawn(async move {
-            await_file_list_response(&mut reader, wait_fut, 3600, life_rx).await
-        });
+        let task =
+            tokio::spawn(
+                async move { await_file_list_response(&mut reader, wait_fut, 3600).await },
+            );
 
         // Closing the client socket must cancel the wait and drop `wait_fut` promptly.
         drop(client);
@@ -4458,40 +4463,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_list_wait_ends_on_lifecycle_change() {
-        let (_client, server) = UnixStream::pair().unwrap();
-        let (mut reader, _writer) = server.into_split();
-        let (life_tx, life_rx) = tokio::sync::watch::channel(0u64);
-
-        let task = tokio::spawn(async move {
-            await_file_list_response(
-                &mut reader,
-                std::future::pending::<
-                    std::result::Result<Vec<crate::localapi::WaitingFileReport>, &str>,
-                >(),
-                3600,
-                life_rx,
-            )
-            .await
+    async fn file_list_wait_ends_empty_when_backend_stops_the_wait() {
+        // `stop_device` shuts down the backend-owned wait task before reclaiming the device, which
+        // drops its reply sender: the client gets an empty list and re-queries, like a deadline.
+        let mut tasks = tokio::task::JoinSet::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            std::result::Result<Vec<tailscale::WaitingFile>, &str>,
+        >();
+        let abort = tasks.spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
         });
-
-        life_tx.send(1).unwrap();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        let wait = tokio::spawn(backend_taildrop_wait(rx, abort));
+        tasks.shutdown().await;
+        let files = tokio::time::timeout(std::time::Duration::from_secs(5), wait)
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
-        match outcome {
-            FileWaitOutcome::Reply(resp) => match *resp {
-                Response::Files { files } => {
-                    assert!(files.is_empty());
-                }
-                other => {
-                    panic!("expected empty Response::Files on lifecycle change, got {other:?}")
-                }
-            },
-            FileWaitOutcome::ClientDisconnected => {
-                panic!("expected empty Response::Files on lifecycle change")
-            }
-        }
+        assert!(files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_file_list_wait_aborts_the_backend_task() {
+        // A deadline or a client disconnect drops the reply future; the backend task (and its
+        // device `Arc`) must go with it rather than park until a file arrives.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<
+            std::result::Result<Vec<tailscale::WaitingFile>, &str>,
+        >();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let wait = backend_taildrop_wait(rx, task.abort_handle());
+        let outcome = tokio::time::timeout(std::time::Duration::ZERO, wait).await;
+        assert!(outcome.is_err(), "the wait must still be pending");
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap();
+        assert!(joined.unwrap_err().is_cancelled());
     }
 }

@@ -782,7 +782,18 @@ Linux TUN e2e (this repro) then passes A4 (peer connectivity). Filed with full l
 daemon's Phase-3 "transparent OS-wide connectivity" claim is blocked on this for the peer-reachability
 half (the device/self-addr/MagicDNS half already works). — daemon lane
 
-## 20. A Taildrop **file-arrival** signal on the IPN bus (for `tnet file get --wait` / `--loop`)
+## 20. ✅ SHIPPED — A Taildrop **file-arrival** wait (for `tnet file get --wait` / `--loop`)
+
+> ✅ **SHIPPED in engine v0.66.0** (`Device::taildrop_await_waiting_files`, the port of Go
+> `AwaitWaitingFiles`, `feature/taildrop/ext.go:293-328`), and the daemon wired it in PR #732:
+> LocalAPI `file_list` takes an optional `wait_sec` (Go `GET /localapi/v0/files/?waitsec=N`,
+> `feature/taildrop/localapi.go:419-438`, behind the same write gate as the list at 397-401), and
+> `tnet file get` has `--wait` and `--loop` (Go `cmd/tailscale/cli/file.go:620-621` and 710-844).
+> The ask below assumed Go's `waitForFile` watches the IPN bus for `IncomingFiles`. It does not: it
+> loops `localClient.AwaitWaitingFiles(ctx, time.Hour)` (`file.go:831-844`,
+> `client/local/local.go:835-842`), the LocalAPI long-poll above, so no bus field was needed. Each
+> parked wait runs as a backend-owned task that `stop_device` ends before it reclaims the device.
+> The text below is kept as history.
 
 **Why:** Go's `tailscale file get` has `--wait` (block until ≥1 file arrives if the inbox is empty)
 and `--loop` (drain forever, receiving files as they come in). Both rest on Go's `waitForFile`, which
