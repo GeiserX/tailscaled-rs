@@ -2030,9 +2030,18 @@ enum LockCmd {
     },
     /// Show Tailnet Lock status (read-only).
     Status {
-        /// Output as JSON.
-        #[arg(long)]
-        json: bool,
+        /// Output as JSON, in a versioned schema (Go `--json`, a `jsonoutput.SchemaVersion`, NOT a
+        /// bool): bare `--json`, `--json=true` and `--json=1` all select schema version 1,
+        /// `--json=false` selects the human form, and any other version is refused by number.
+        #[arg(
+            long,
+            value_name = "VERSION",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            overrides_with = "json"
+        )]
+        json: Option<String>,
     },
     /// List the changes applied to Tailnet Lock — the update (AUM) chain, newest first (Go
     /// `tailscale lock log`). Read-only, and read *locally*: the entries come from the AUM chain this
@@ -3374,7 +3383,12 @@ async fn main() -> Result<()> {
         }
         Command::Lock {
             cmd: LockCmd::Status { json },
-        } => run_lock_status(&socket, json).await,
+        } => {
+            // Go's `flag` package parses `-json` before `Exec` ever runs, so a bad value fails
+            // without touching the daemon (Go cmd/tailscale/cli/tailnet-lock.go:210).
+            let json = json_schema_flag(json.as_deref())?;
+            run_lock_status(&socket, json).await
+        }
         // `lock log` (Go `tailscale lock log`): fetch + render the TKA update-chain history.
         Command::Lock {
             cmd: LockCmd::Log { limit, json },
@@ -7165,7 +7179,7 @@ async fn run_metrics(socket: &std::path::Path, cmd: Option<MetricsCmd>) -> Resul
 }
 
 /// `lock status` (Go `tailscale lock status`): fetch + render the TKA status.
-async fn run_lock_status(socket: &std::path::Path, json: bool) -> Result<()> {
+async fn run_lock_status(socket: &std::path::Path, json: JsonSchemaVersion) -> Result<()> {
     let report = match round_trip(socket, &Request::LockStatus).await {
         Ok(Response::Lock(r)) => r,
         Ok(Response::Error { message }) => {
@@ -7177,7 +7191,7 @@ async fn run_lock_status(socket: &std::path::Path, json: bool) -> Result<()> {
             return Err(e).with_context(|| format!("querying lock status at {}", socket.display()));
         }
     };
-    print!("{}", format_lock_status(&report, json));
+    print!("{}", format_lock_status(&report, json)?);
     Ok(())
 }
 
@@ -9484,23 +9498,31 @@ fn basename(path: &str) -> &str {
 
 /// Render `tnet lock status` from a [`LockReport`](tailscaled_rs::localapi::LockReport). Human form
 /// states whether Tailnet Lock is in use and, if so, the authority head + any pending disablement;
-/// `json` emits a small serde object. Pure → unit-testable.
-fn format_lock_status(r: &tailscaled_rs::localapi::LockReport, json: bool) -> String {
-    if json {
+/// `json` accepts Go's versioned `--json` flag (`cmd/tailscale/cli/tailnet-lock.go:227-236`),
+/// emitting JSON for schema version 1 and refusing any other version with `unrecognised version: N`.
+/// Pure → unit-testable.
+fn format_lock_status(
+    r: &tailscaled_rs::localapi::LockReport,
+    json: JsonSchemaVersion,
+) -> Result<String> {
+    if json.is_set {
+        if json.version != 1 {
+            anyhow::bail!("unrecognised version: {}", json.version);
+        }
         let mut m = serde_json::Map::new();
         m.insert("enabled".into(), serde_json::json!(r.enabled));
         m.insert("head".into(), serde_json::json!(r.head));
         m.insert("disabled".into(), serde_json::json!(r.disabled));
-        return format!(
+        return Ok(format!(
             "{}\n",
             serde_json::to_string_pretty(&m).unwrap_or_else(|_| "{}".to_string())
-        );
+        ));
     }
     // Status line + a blank line, matching Go `runTailnetLockStatus` (tailnet-lock.go: prints
     // `Tailnet Lock is {ENABLED.|NOT enabled.}` then an unconditional `fmt.Println()`). The wording is
     // byte-for-byte Go's — no "on this tailnet" suffix.
     if !r.enabled {
-        return "Tailnet Lock is NOT enabled.\n\n".to_string();
+        return Ok("Tailnet Lock is NOT enabled.\n\n".to_string());
     }
     let mut out = String::from("Tailnet Lock is ENABLED.\n\n");
     // The rich Go sections (this-node key, trusted-keys table, filtered peers) are engine-gated — the
@@ -9517,7 +9539,7 @@ fn format_lock_status(r: &tailscaled_rs::localapi::LockReport, json: bool) -> St
     if r.disabled {
         out.push_str("  status: a disablement is pending (control signalled disable).\n");
     }
-    out
+    Ok(out)
 }
 
 /// Render `tnet lock log` from a [`LockLogReport`](tailscaled_rs::localapi::LockLogReport), mirroring
@@ -11482,6 +11504,12 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
     }
     if !filter.hide_peers && filter.peers != Some(false) {
         let _ = writeln!(out, "peers:        {}", s.peers.len());
+        if filter.header == Some(true) {
+            // Go cmd/tailscale/cli/status.go:159-162 emits column names + dash underlines above
+            // the table when `--header` is set. Align to the `  - {:<28} {:<16}` peer row columns.
+            let _ = writeln!(out, "    {:<28} {:<16}  Status", "Hostname", "IP");
+            let _ = writeln!(out, "    {:<28} {:<16}  ------", "--------", "--");
+        }
         for p in &s.peers {
             // `p.name` is the peer's control-supplied hostname: sanitize before display so it cannot
             // smuggle terminal escapes or, via an embedded `\t`/`\n`, forge a fake peer row or break the
@@ -11581,6 +11609,18 @@ struct StatusFilter {
     /// Hide this node's row and clear its name and addresses in JSON.
     #[arg(long = "no-self")]
     hide_self: bool,
+    /// Show column headers in table format (Go `tailscale status --header`,
+    /// `cmd/tailscale/cli/status.go:58,159-162`). Ignored with `--json` and `--web`.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "header"
+    )]
+    header: Option<bool>,
 }
 
 impl StatusFilter {
@@ -18979,8 +19019,13 @@ mod tests {
         // Not enabled: Go's exact wording (no "on this tailnet" suffix) + the trailing blank line Go
         // prints unconditionally after the status line.
         let off = LockReport::default();
+        let human = JsonSchemaVersion::default();
+        let json_v1 = JsonSchemaVersion {
+            is_set: true,
+            version: 1,
+        };
         assert_eq!(
-            format_lock_status(&off, false),
+            format_lock_status(&off, human).unwrap(),
             "Tailnet Lock is NOT enabled.\n\n",
             "must byte-match Go's `Tailnet Lock is NOT enabled.` + blank line"
         );
@@ -18990,17 +19035,29 @@ mod tests {
             head: "tka-aumhash-abc".into(),
             disabled: true,
         };
-        let h = format_lock_status(&on, false);
+        let h = format_lock_status(&on, human).unwrap();
         // Status line is byte-exact Go wording, followed by the blank line.
         assert!(h.starts_with("Tailnet Lock is ENABLED.\n\n"), "{h}");
         assert!(h.contains("tka-aumhash-abc"), "{h}");
         assert!(h.contains("disablement is pending"), "{h}");
-        // JSON shape (typed bools).
-        let j = format_lock_status(&on, true);
+        // JSON shape (typed bools) for schema version 1.
+        let j = format_lock_status(&on, json_v1).unwrap();
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v["enabled"], serde_json::json!(true));
         assert_eq!(v["head"], serde_json::json!("tka-aumhash-abc"));
         assert_eq!(v["disabled"], serde_json::json!(true));
+        // Unrecognised schema versions (0, 2, -1) are refused with Go's exact text.
+        for bad in [0, 2, -1] {
+            let err = format_lock_status(
+                &on,
+                JsonSchemaVersion {
+                    is_set: true,
+                    version: bad,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), format!("unrecognised version: {bad}"));
+        }
     }
 
     /// `lock log` (Go `tailscale lock log`) over a synthesised daemon report: the stanza shape,
