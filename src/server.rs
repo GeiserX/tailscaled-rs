@@ -883,20 +883,24 @@ async fn stream_watch(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     backend: &Arc<Mutex<Backend>>,
 ) -> Result<()> {
-    // Subscribe to lifecycle BEFORE the first snapshot so an up/down landing between the snapshot
-    // and the subscribe is never lost. `subscribe()` starts synced to the current generation.
-    let mut life = {
+    // Subscribe to lifecycle and prefs BEFORE the first snapshot so an up/down or prefs edit
+    // (such as clearing a saved exit node on a stopped TUN profile) landing between the snapshot
+    // and the subscribe is never lost. Both start synced to the current generation.
+    let (mut life, mut prefs) = {
         let be = backend.lock().await;
-        be.watch_lifecycle()
+        (be.watch_lifecycle(), be.watch_prefs())
     };
 
     // Outer loop: one "device epoch" per iteration. Re-entered whenever the device is replaced
     // (down+up) or torn down (down) — re-deriving the current receiver each time.
     loop {
-        // BRIEF LOCK: snapshot status + grab the current device receiver together, so the emitted
-        // snapshot and the receiver we then watch describe the same device.
+        // BRIEF LOCK: mark current lifecycle & prefs versions seen, then snapshot status + grab
+        // the current device receiver together, so the emitted snapshot and the receivers we then
+        // watch describe the same state.
         let (report, mut dev_rx) = {
             let be = backend.lock().await;
+            let _ = life.borrow_and_update();
+            let _ = prefs.borrow_and_update();
             (be.status().await, be.watch_state_receiver())
         };
         // Emit the snapshot FIRST (never rely on changed() to deliver the value). Write error =
@@ -909,16 +913,26 @@ async fn stream_watch(
         }
 
         match dev_rx.as_mut() {
-            // No device this epoch: nothing transitions. Wait only for the next lifecycle change,
-            // then re-derive at the top (an `up` may now have installed a device).
+            // No device this epoch: nothing transitions in the engine, so wait for either a
+            // lifecycle change (an `up` installing a device) or a prefs change (e.g. clearing a
+            // saved exit node that drops a health warning), then re-derive at the top.
             None => {
-                if life.changed().await.is_err() {
-                    return Ok(()); // lifecycle sender dropped (daemon gone)
+                tokio::select! {
+                    res = life.changed() => {
+                        if res.is_err() {
+                            return Ok(()); // lifecycle sender dropped (daemon gone)
+                        }
+                    }
+                    res = prefs.changed() => {
+                        if res.is_err() {
+                            return Ok(()); // prefs sender dropped (daemon gone)
+                        }
+                    }
                 }
                 continue;
             }
-            // A device exists: stream its transitions, but also break out on a lifecycle change so a
-            // replacement device is re-derived by the outer loop.
+            // A device exists: stream its transitions and prefs updates, and break out on a
+            // lifecycle change so a replacement device is re-derived by the outer loop.
             Some(rx) => loop {
                 tokio::select! {
                     res = rx.changed() => {
@@ -929,6 +943,22 @@ async fn stream_watch(
                         }
                         let report = {
                             let be = backend.lock().await;
+                            be.status().await
+                        };
+                        if write_response(write_half, &Response::Status(report))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(()); // client hung up
+                        }
+                    }
+                    res = prefs.changed() => {
+                        if res.is_err() {
+                            return Ok(()); // prefs sender dropped (daemon gone)
+                        }
+                        let report = {
+                            let be = backend.lock().await;
+                            let _ = prefs.borrow_and_update();
                             be.status().await
                         };
                         if write_response(write_half, &Response::Status(report))
@@ -5742,6 +5772,87 @@ mod tests {
         .await;
         assert!(matches!(checked, Response::Ok { .. }), "{checked:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_watch_refreshes_when_saved_exit_node_is_cleared_while_stopped() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-watch-clear-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = crate::prefs::Prefs {
+            tun_enabled: true,
+            exit_node: Some("100.64.0.9".into()),
+            ..Default::default()
+        };
+        saved.save(&dir.join("prefs.json")).await.unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+
+        let (server_sock, client_sock) = tokio::net::UnixStream::pair().unwrap();
+        let (_server_read, mut server_write) = server_sock.into_split();
+        let (client_read, _client_write) = client_sock.into_split();
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+
+        let watch_backend = backend.clone();
+        let watch_task = tokio::spawn(async move {
+            let _ = stream_watch(&mut server_write, &watch_backend).await;
+        });
+
+        // Frame 1: stopped TUN profile with a saved exit node carries the health warning.
+        let first_line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first: Response = serde_json::from_str(&first_line).unwrap();
+        match first {
+            Response::Status(s) => {
+                assert!(
+                    s.health.iter().any(|w| w.contains("TUN mode")),
+                    "expected TUN exit-node health warning, got {:?}",
+                    s.health
+                );
+                assert_eq!(s.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+            }
+            other => panic!("expected Status frame, got {other:?}"),
+        }
+
+        // Clear the saved exit node via `set --exit-node=` while the node stays stopped.
+        {
+            let mut be = backend.lock().await;
+            be.set(crate::ipn::SetOptions {
+                exit_node: Some(None),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Frame 2: the open watch stream refreshes promptly without a lifecycle change,
+        // and the health warning is gone.
+        let second_line =
+            tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        let second: Response = serde_json::from_str(&second_line).unwrap();
+        match second {
+            Response::Status(s) => {
+                assert!(
+                    !s.health.iter().any(|w| w.contains("TUN mode")),
+                    "expected TUN exit-node health warning to clear, got {:?}",
+                    s.health
+                );
+                assert_eq!(s.prefs.exit_node, None);
+            }
+            other => panic!("expected refreshed Status frame, got {other:?}"),
+        }
+
+        drop(lines);
+        watch_task.abort();
+        let _ = watch_task.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
