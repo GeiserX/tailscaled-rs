@@ -103,26 +103,40 @@ impl AuthPolicy {
     }
 
     /// Decide a peer's [`Access`] from its uid under this policy with live OS lookups for
+    /// `operator_user`, the macOS `admin` group, and `TS_PERMIT_CERT_UID`, also reporting whether
+    /// the peer matched the active profile's `--operator` grant.
+    ///
+    /// Re-reads `operator_user` and `TS_PERMIT_CERT_UID` on every call, matching Go
+    /// `ipn/ipnserver/server.go:218-219`.
+    pub(crate) fn resolve_uid_live(
+        &self,
+        peer_uid: u32,
+        operator_user: Option<&str>,
+    ) -> (Access, bool) {
+        if self.is_root_or_owner(peer_uid) {
+            return (Access::ReadWrite, false);
+        }
+        let operator_uid = operator_user.and_then(operator_uid_from_name);
+        if operator_uid == Some(peer_uid) {
+            return (Access::ReadWrite, true);
+        }
+        if is_local_admin(peer_uid) {
+            return (Access::ReadWrite, false);
+        }
+        let permit_cert_uid = permit_cert_uid_from_env();
+        if permit_cert_uid == Some(peer_uid) {
+            return (Access::ReadAndCert, false);
+        }
+        (Access::ReadOnly, false)
+    }
+
+    /// Decide a peer's [`Access`] from its uid under this policy with live OS lookups for
     /// `operator_user`, the macOS `admin` group, and `TS_PERMIT_CERT_UID`.
     ///
     /// Re-reads `operator_user` and `TS_PERMIT_CERT_UID` on every call, matching Go
     /// `ipn/ipnserver/server.go:218-219`.
     pub(crate) fn access_for_uid_live(&self, peer_uid: u32, operator_user: Option<&str>) -> Access {
-        if self.is_root_or_owner(peer_uid) {
-            return Access::ReadWrite;
-        }
-        let operator_uid = operator_user.and_then(operator_uid_from_name);
-        if operator_uid == Some(peer_uid) {
-            return Access::ReadWrite;
-        }
-        if is_local_admin(peer_uid) {
-            return Access::ReadWrite;
-        }
-        let permit_cert_uid = permit_cert_uid_from_env();
-        if permit_cert_uid == Some(peer_uid) {
-            return Access::ReadAndCert;
-        }
-        Access::ReadOnly
+        self.resolve_uid_live(peer_uid, operator_user).0
     }
 
     /// Decide a peer's [`Access`] from its uid alone (no operator, no cert uid, no admin group).
