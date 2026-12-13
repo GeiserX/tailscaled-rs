@@ -9928,6 +9928,12 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                         println!("{e}");
                     }
                     eprintln!("{last}");
+                    // Go returns the last error from `runFileGet`, and `main` adds the sudo hint to
+                    // an access denial (`cmd/tailscale/cli/file.go:795-804`, `cli.go:167-170`).
+                    // `--loop` never returns, so it prints no hint, as in Go (`file.go:776-793`).
+                    if let Some(hint) = current_sudo_hint(&last) {
+                        eprintln!("\n{hint}");
+                    }
                     std::process::exit(1);
                 }
                 return Ok(());
