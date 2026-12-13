@@ -8,7 +8,8 @@
 //! - `--wait` re-enters wait if the post-wait `file_list` recheck finds the inbox empty again
 //!   (`file.go:714-729`)
 //! - `--wait` goes back to waiting when its drain finds the inbox already emptied by another client
-//! - a relative target directory reaches the daemon as an absolute path (`file.go:773-775,694`)
+//! - a relative target directory reaches the daemon as an absolute path (`file.go:773-775,694`),
+//!   and is refused when that path is not UTF-8
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -488,6 +489,39 @@ async fn file_get_sends_the_daemon_the_target_dir_relative_to_the_cli() {
             assert!(exited, "mode={mode:?}: tnet did not exit: {out:?}");
             assert_eq!(out.status.code(), Some(0), "mode={mode:?}: {out:?}");
         }
+    }
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+/// A CLI whose working directory is not UTF-8 cannot send the absolute target, and sending the
+/// relative one would let the daemon write into its own working directory. `tnet` refuses in plain,
+/// `--wait` and `--loop` drains alike, before it talks to the daemon. Linux only: macOS file
+/// systems refuse a name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn file_get_refuses_a_relative_target_under_a_non_utf8_working_dir() {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = unique_temp_path("filewait-nonutf8", "");
+    let cwd = parent.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir_all(cwd.join("inbox")).unwrap();
+    for mode in [None, Some("--wait"), Some("--loop")] {
+        // No daemon listens here: a request would fail with a socket error, not the refusal.
+        let missing_sock = unique_temp_path("filewait-nonutf8", ".sock");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tnet"));
+        cmd.current_dir(&cwd)
+            .arg("--socket")
+            .arg(&missing_sock)
+            .args(["file", "get"]);
+        if let Some(flag) = mode {
+            cmd.arg(flag);
+        }
+        let out = cmd.arg("inbox").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "mode={mode:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not valid UTF-8") && !stderr.contains("talking to daemon"),
+            "mode={mode:?}: expected the UTF-8 refusal before any daemon call, got: {stderr:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&parent);
 }
