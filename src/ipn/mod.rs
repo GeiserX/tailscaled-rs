@@ -6429,6 +6429,12 @@ impl Backend {
         }
     }
 
+    /// [`set_serve_config_if_match`](Backend::set_serve_config_if_match) without an ETag: an
+    /// unconditional write.
+    pub async fn set_serve_config(&mut self, cfg: &serve::ServeConfig) -> Result<()> {
+        self.set_serve_config_if_match(cfg, None).await
+    }
+
     /// Persist a new serve config for the current profile (the SetServeConfig path), then re-arm the
     /// serve runtime to match if the node is up. `&mut self` because re-arming mutates the task list.
     /// If the node is down, persisting is the whole job — the config applies on the next `up` (via
@@ -6447,13 +6453,20 @@ impl Backend {
     ///    whenever the node has been up since the daemon started on this profile, including while
     ///    it is Stopped. This daemon keeps the name from that netmap in
     ///    [`netmap_name`](Backend::netmap_name) for the same span;
-    /// 3. an incoming config that would change the serve type of a port the current config already
+    /// 3. a write whose `if_match` ETag is not the current config's — Go's optimistic concurrency
+    ///    check, which comes after the two above; an empty or absent ETag writes unconditionally
+    ///    (`ipn/ipnlocal/serve.go:343-344,374-383`);
+    /// 4. an incoming config that would change the serve type of a port the current config already
     ///    serves — Go `validateServeConfigUpdate`; see [`serve::validate_serve_config_update`];
-    /// 4. an incoming config holding a port the engine refuses to serve (see
+    /// 5. an incoming config holding a port the engine refuses to serve (see
     ///    [`serve::build_web_serve_state`]), judged with the netmap name, so also while the node is
     ///    down: the message names each port and the engine's
     ///    [`ServeConfigError`](tailscale::ServeConfigError), so what is stored is what runs.
-    pub async fn set_serve_config(&mut self, cfg: &serve::ServeConfig) -> Result<()> {
+    pub async fn set_serve_config_if_match(
+        &mut self,
+        cfg: &serve::ServeConfig,
+        if_match: Option<&str>,
+    ) -> Result<()> {
         // Funnel publishes a port to the PUBLIC internet; shields-up blocks every inbound connection
         // (it is `Config.block_incoming`). A node with both accepts nothing on the endpoint it just
         // advertised, and neither `tnet serve status` nor `tnet status` shows the contradiction — so
@@ -6484,6 +6497,16 @@ impl Backend {
         // gone, operator told nothing. Go validates the submitted document against the current
         // config before dropping inactive sessions on reload (ipn/ipnlocal/serve.go:385,1843-1846).
         let existing = self.serve_config().await;
+        // Go compares the ETag only now, after the shields-up and netmap checks, and an empty one
+        // means an unconditional write (`ipn/ipnlocal/serve.go:343-344,374-383`). Under the same
+        // lock as the write, so nothing can change the config between the comparison and the store.
+        if let Some(tag) = if_match.filter(|t| !t.is_empty())
+            && serve::serve_config_etag(&existing) != tag
+        {
+            anyhow::bail!(
+                "etag mismatch: another client changed the serve config; please try again"
+            );
+        }
         if let Err(conflict) = serve::validate_serve_config_update(&existing, cfg) {
             anyhow::bail!(conflict);
         }
