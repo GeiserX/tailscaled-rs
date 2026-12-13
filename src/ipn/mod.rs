@@ -3970,17 +3970,27 @@ impl Backend {
     /// ([`register_current_profile`](Backend::register_current_profile)). Files an abandoned login
     /// left under a drawn id are cleared before the id is used, so a new profile starts empty.
     pub async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
-        self.switch_to_empty_profile_drawing(|| {
+        self.switch_to_empty_profile_as(false).await
+    }
+
+    /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile) for a caller that may or may
+    /// not change the host TUN settings. With `keep_tun` (a caller that is not root or the daemon
+    /// owner, see `check_host_setting_caller`), resetting the current unfinished profile in place
+    /// keeps its TUN settings, as `up --reset` does for that caller
+    /// ([`UpOptions::preserve_tun_on_reset`]). A switch to a new profile is unchanged.
+    pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+        self.switch_to_empty_profile_drawing(keep_tun, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
         })
         .await
     }
 
-    /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile) with the id's random bytes
-    /// drawn from `draw`, so a test can pick the id.
+    /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) with the id's random
+    /// bytes drawn from `draw`, so a test can pick the id.
     async fn switch_to_empty_profile_drawing<E: std::fmt::Display>(
         &mut self,
+        keep_tun: bool,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
         // Carry the active profile's operator grant across the empty-profile switch so a
@@ -3988,7 +3998,22 @@ impl Backend {
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
         let outcome = if !self.prefs.has_logged_in {
-            self.reset_to_empty_profile().await?
+            let saved_tun = keep_tun.then(|| {
+                (
+                    self.prefs.tun_enabled,
+                    self.prefs.tun_name.clone(),
+                    self.prefs.tun_mtu,
+                )
+            });
+            let outcome = self.reset_to_empty_profile().await?;
+            if let (SwitchOutcome::Switched { .. }, Some((tun_enabled, tun_name, tun_mtu))) =
+                (&outcome, saved_tun)
+            {
+                self.prefs.tun_enabled = tun_enabled;
+                self.prefs.tun_name = tun_name;
+                self.prefs.tun_mtu = tun_mtu;
+            }
+            outcome
         } else {
             let mut meta = profile::load_profiles_file(&self.state_dir).await;
             // The current profile is taken even when it is not listed, so its files are never cleared.
@@ -11549,7 +11574,9 @@ mod tests {
             .unwrap();
 
         let outcome = be
-            .switch_to_empty_profile_drawing(|| Ok::<_, std::convert::Infallible>([0x0a, 0x0b]))
+            .switch_to_empty_profile_drawing(false, || {
+                Ok::<_, std::convert::Infallible>([0x0a, 0x0b])
+            })
             .await
             .unwrap();
         assert!(matches!(outcome, SwitchOutcome::Switched { ref id, .. } if id == "0a0b"));
@@ -11575,9 +11602,11 @@ mod tests {
         assert_eq!(be.list_profiles().await.len(), 1);
 
         // A login that finishes is listed, under the nickname it was given.
-        be.switch_to_empty_profile_drawing(|| Ok::<_, std::convert::Infallible>([0x0c, 0x0d]))
-            .await
-            .unwrap();
+        be.switch_to_empty_profile_drawing(false, || {
+            Ok::<_, std::convert::Infallible>([0x0c, 0x0d])
+        })
+        .await
+        .unwrap();
         be.prefs.node_nickname = Some("work".into());
         be.prefs.has_logged_in = true;
         be.persist_prefs().await.unwrap();
@@ -11809,7 +11838,7 @@ mod tests {
 
         let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(|| {
+            .switch_to_empty_profile_drawing(false, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -16926,6 +16955,49 @@ mod tests {
         assert_eq!(be.prefs.tun_name, None);
         assert_eq!(be.prefs.tun_mtu, None);
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn operator_reset_of_an_unfinished_profile_keeps_host_tun_settings() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-login-keeps-tun-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        for keep_tun in [true, false] {
+            be.prefs.tun_enabled = true;
+            be.prefs.tun_name = Some("tn0".into());
+            be.prefs.tun_mtu = Some(1280);
+            be.prefs.hostname = Some("unfinished".into());
+            be.ever_configured = true;
+            be.persist_prefs().await.unwrap();
+
+            let outcome = be.switch_to_empty_profile_as(keep_tun).await.unwrap();
+            assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+            assert_eq!(
+                be.prefs.hostname, None,
+                "the reset still clears the profile"
+            );
+            let tun = (
+                be.prefs.tun_enabled,
+                be.prefs.tun_name.clone(),
+                be.prefs.tun_mtu,
+            );
+            if keep_tun {
+                assert_eq!(
+                    tun,
+                    (true, Some("tn0".into()), Some(1280)),
+                    "an operator's in-place reset must keep the host TUN settings"
+                );
+            } else {
+                assert_eq!(
+                    tun,
+                    (false, None, None),
+                    "root's reset clears them, as before"
+                );
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
