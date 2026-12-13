@@ -30,8 +30,9 @@ pub(crate) const TUN_EXIT_NODE_BLOCKED: bool = true;
 pub(crate) const REFUSAL: &str = "an exit node cannot be used in TUN mode yet: this daemon's \
      engine does not yet keep its own connections out of the tunnel or route IPv6 through the exit \
      node, so the node could go offline or leak traffic. This is temporary. Use an exit node in \
-     netstack mode (`tnet up --no-tun --exit-node=<tailnet-IP>`, restating any other non-default \
-     `up` settings), or keep TUN mode without an exit node (`tnet set --exit-node=` for an \
+     netstack mode (`tnet up --no-tun --exit-node=<tailnet-IP>` for an unmanaged node, or `tnet \
+     up --no-tun` if policy manages the exit node; restate any other non-default `up` settings), \
+     or keep TUN mode without an exit node (`tnet set --exit-node=` for an \
      unmanaged node, or ask an administrator to change the policy or switch to netstack mode if \
      managed by policy)";
 
@@ -41,8 +42,8 @@ pub(crate) const HEALTH_WARNING: &str = "An exit node is configured, but it is n
      this node runs in TUN mode, where exit nodes are temporarily unsupported. Traffic leaves \
      directly from this device. Clear the exit node (`tnet set --exit-node=` for an unmanaged \
      node, or ask an administrator to change the policy if managed by policy) or switch to \
-     netstack mode (`tnet up --no-tun --exit-node=<tailnet-IP>`, restating any other non-default \
-     `up` settings).";
+     netstack mode (`tnet up --no-tun --exit-node=<tailnet-IP>` for an unmanaged node, or `tnet \
+     up --no-tun` if policy manages the exit node; restate any other non-default `up` settings).";
 
 /// Refuse a request whose RESULT would use an exit node in TUN mode.
 ///
@@ -158,6 +159,29 @@ mod tests {
         check_up(&saved, false, Some(true), None, false).unwrap_err();
         // `--reset` clears an unmanaged saved exit node, so `up --reset --tun` passes.
         check_up(&saved, true, Some(true), None, false).unwrap();
+    }
+
+    /// A policy pin refuses every explicit `--exit-node`, even one naming the pinned IP, so the
+    /// netstack command shown for a managed node must not carry one; `up --no-tun` alone passes
+    /// and keeps the pinned selector.
+    #[test]
+    fn managed_node_guidance_switches_to_netstack_without_an_exit_node_edit() {
+        let managed = "`tnet up --no-tun` if policy manages the exit node";
+        let unmanaged = "`tnet up --no-tun --exit-node=<tailnet-IP>` for an unmanaged node";
+        for (name, text) in [("refusal", REFUSAL), ("health warning", HEALTH_WARNING)] {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains(managed),
+                "{name} lacks the managed command: {text}"
+            );
+            assert!(
+                text.contains(unmanaged),
+                "{name} lacks the unmanaged command: {text}"
+            );
+            assert!(text.contains("non-default"), "{name}: {text}");
+        }
+        let pinned_in_tun = prefs(true, Some("100.64.0.9"));
+        check_up(&pinned_in_tun, false, Some(false), None, true).unwrap();
     }
 
     #[test]
