@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -1069,6 +1069,13 @@ enum Command {
     /// Print open-source license information (Go `tailscale licenses`). Local-only — contacts no
     /// daemon. This fork's own license + where to find the dependency licenses.
     Licenses,
+    /// Generate shell tab-completion scripts (Go `tailscale completion <shell>`,
+    /// `cmd/tailscale/cli/ffcomplete/complete.go:98` and `scripts.go:31-85`). Local-only — contacts
+    /// no daemon.
+    Completion {
+        #[command(subcommand)]
+        shell: CompletionCmd,
+    },
     /// Serve a local web UI showing this node's status (Go `tailscale web`). Runs an HTTP server
     /// until interrupted (Ctrl-C); each page load reflects the live status. Bound to localhost by
     /// default (`--listen localhost:8088`, matching Go), so it is not reachable from the network.
@@ -1964,6 +1971,44 @@ struct ServeFlags {
 
 /// `tnet metrics` subcommands. Bare `tnet metrics` prints to stdout; `print` is the explicit
 /// stdout form (Go `tailscale metrics print`); `write <path>` writes a file.
+#[derive(Subcommand)]
+enum CompletionCmd {
+    /// Generate bash shell completion script.
+    Bash(CompletionOpts),
+    /// Generate zsh shell completion script.
+    Zsh(CompletionOpts),
+    /// Generate fish shell completion script.
+    Fish(CompletionOpts),
+    /// Generate PowerShell completion script.
+    Powershell(CompletionOpts),
+}
+
+#[derive(clap::Args, Debug, Clone, Copy, Default)]
+struct CompletionOpts {
+    /// Suggest flag completions with subcommands (default true, Go `ffcomplete/complete.go:37`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "flags"
+    )]
+    flags: Option<bool>,
+    /// Include flag and subcommand descriptions in completions (default true, Go `ffcomplete/complete.go:38`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "descs"
+    )]
+    descs: Option<bool>,
+}
+
 #[derive(Subcommand)]
 enum MetricsCmd {
     /// Print the metrics to stdout (Go `tailscale metrics print`) — the explicit form of bare
@@ -3313,6 +3358,11 @@ async fn main() -> Result<()> {
         // `licenses` is purely local (Go contacts no daemon either) — print + return.
         Command::Licenses => {
             print!("{}", format_licenses());
+            Ok(())
+        }
+        // `completion` (Go `tailscale completion <shell>`): purely local script generation.
+        Command::Completion { shell } => {
+            print!("{}", generate_completion_script(&shell));
             Ok(())
         }
         // `update` (Go `tailscale update`): version-check against GitHub Releases; report by default,
@@ -5411,6 +5461,303 @@ async fn run_switch(
             std::process::exit(1);
         }
     }
+}
+
+/// Single-line first-sentence description from a `clap::Command` or `clap::Arg` help string.
+fn completion_desc(help: Option<&clap::builder::StyledStr>) -> String {
+    let raw = help.map(|s| s.to_string()).unwrap_or_default();
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    first_line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Collect visible `(name, desc)` flag entries for a `clap::Command`.
+fn completion_flags(cmd: &clap::Command) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for arg in cmd.get_arguments() {
+        if arg.is_hide_set() {
+            continue;
+        }
+        let desc = completion_desc(arg.get_help());
+        if let Some(long) = arg.get_long() {
+            out.push((format!("--{long}"), desc.clone()));
+        }
+        if let Some(short) = arg.get_short() {
+            out.push((format!("-{short}"), desc));
+        }
+    }
+    out
+}
+
+/// Generate a shell tab-completion script for `tnet` by introspecting `Cli::command()`
+/// (Go `cmd/tailscale/cli/ffcomplete/complete.go:35-40,98-131` and `scripts.go:31-85`).
+fn generate_completion_script(shell: &CompletionCmd) -> String {
+    let cmd = Cli::command();
+    let bin = cmd.get_name();
+    match shell {
+        CompletionCmd::Bash(opts) => {
+            generate_bash_completion(&cmd, bin, opts.flags.unwrap_or(true))
+        }
+        CompletionCmd::Zsh(opts) => generate_zsh_completion(
+            &cmd,
+            bin,
+            opts.flags.unwrap_or(true),
+            opts.descs.unwrap_or(true),
+        ),
+        CompletionCmd::Fish(opts) => generate_fish_completion(
+            &cmd,
+            bin,
+            opts.flags.unwrap_or(true),
+            opts.descs.unwrap_or(true),
+        ),
+        CompletionCmd::Powershell(opts) => generate_powershell_completion(
+            &cmd,
+            bin,
+            opts.flags.unwrap_or(true),
+            opts.descs.unwrap_or(true),
+        ),
+    }
+}
+
+fn generate_bash_completion(root: &clap::Command, bin: &str, include_flags: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut top_words: Vec<String> = root
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+        .map(|s| s.get_name().to_string())
+        .collect();
+    if include_flags {
+        top_words.extend(completion_flags(root).into_iter().map(|(f, _)| f));
+    }
+
+    let _ = writeln!(out, "# bash completion for {bin}");
+    let _ = writeln!(out, "_{bin}_completions() {{");
+    let _ = writeln!(out, "    local cur prev words cword");
+    let _ = writeln!(out, "    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"");
+    let _ = writeln!(out, "    if [[ $COMP_CWORD -eq 1 ]]; then");
+    let _ = writeln!(
+        out,
+        "        COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") )",
+        top_words.join(" ")
+    );
+    let _ = writeln!(out, "        return 0");
+    let _ = writeln!(out, "    fi");
+    let _ = writeln!(out, "    case \"${{COMP_WORDS[1]}}\" in");
+    for sub in root.get_subcommands().filter(|s| !s.is_hide_set()) {
+        let mut words: Vec<String> = sub
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set())
+            .map(|s| s.get_name().to_string())
+            .collect();
+        if include_flags {
+            words.extend(completion_flags(sub).into_iter().map(|(f, _)| f));
+        }
+        let _ = writeln!(out, "        {})", sub.get_name());
+        let _ = writeln!(
+            out,
+            "            COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") )",
+            words.join(" ")
+        );
+        let _ = writeln!(out, "            return 0");
+        let _ = writeln!(out, "            ;;");
+    }
+    let _ = writeln!(out, "    esac");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "complete -F _{bin}_completions {bin}");
+    out
+}
+
+fn zsh_escape(s: &str) -> String {
+    s.replace('\'', "'\\''").replace(':', "\\:")
+}
+
+fn generate_zsh_completion(
+    root: &clap::Command,
+    bin: &str,
+    include_flags: bool,
+    include_descs: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "#compdef {bin}");
+    let _ = writeln!(out, "_{bin}() {{");
+    let _ = writeln!(out, "    local -a commands");
+    let _ = writeln!(out, "    commands=(");
+    for sub in root.get_subcommands().filter(|s| !s.is_hide_set()) {
+        let name = sub.get_name();
+        if include_descs {
+            let desc = zsh_escape(&completion_desc(sub.get_about()));
+            let _ = writeln!(out, "        '{name}:{desc}'");
+        } else {
+            let _ = writeln!(out, "        '{name}'");
+        }
+    }
+    let _ = writeln!(out, "    )");
+    let _ = writeln!(out, "    if (( CURRENT == 2 )); then");
+    let _ = writeln!(out, "        _describe 'command' commands");
+    let _ = writeln!(out, "        return");
+    let _ = writeln!(out, "    fi");
+    let _ = writeln!(out, "    case \"$words[2]\" in");
+    for sub in root.get_subcommands().filter(|s| !s.is_hide_set()) {
+        let _ = writeln!(out, "        {})", sub.get_name());
+        let _ = writeln!(out, "            local -a opts");
+        let _ = writeln!(out, "            opts=(");
+        for nested in sub.get_subcommands().filter(|s| !s.is_hide_set()) {
+            let name = nested.get_name();
+            if include_descs {
+                let desc = zsh_escape(&completion_desc(nested.get_about()));
+                let _ = writeln!(out, "                '{name}:{desc}'");
+            } else {
+                let _ = writeln!(out, "                '{name}'");
+            }
+        }
+        if include_flags {
+            for (flag, desc) in completion_flags(sub) {
+                if include_descs {
+                    let desc = zsh_escape(&desc);
+                    let _ = writeln!(out, "                '{flag}:{desc}'");
+                } else {
+                    let _ = writeln!(out, "                '{flag}'");
+                }
+            }
+        }
+        let _ = writeln!(out, "            )");
+        let _ = writeln!(out, "            _describe 'option' opts");
+        let _ = writeln!(out, "            ;;");
+    }
+    let _ = writeln!(out, "    esac");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "compdef _{bin} {bin}");
+    out
+}
+
+fn fish_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn generate_fish_completion(
+    root: &clap::Command,
+    bin: &str,
+    include_flags: bool,
+    include_descs: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "# fish completion for {bin}");
+    for sub in root.get_subcommands().filter(|s| !s.is_hide_set()) {
+        let name = sub.get_name();
+        if include_descs {
+            let desc = fish_escape(&completion_desc(sub.get_about()));
+            let _ = writeln!(
+                out,
+                "complete -c {bin} -f -n '__fish_use_subcommand' -a '{name}' -d '{desc}'"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "complete -c {bin} -f -n '__fish_use_subcommand' -a '{name}'"
+            );
+        }
+        for nested in sub.get_subcommands().filter(|s| !s.is_hide_set()) {
+            let nname = nested.get_name();
+            if include_descs {
+                let desc = fish_escape(&completion_desc(nested.get_about()));
+                let _ = writeln!(
+                    out,
+                    "complete -c {bin} -f -n '__fish_seen_subcommand_from {name}' -a '{nname}' -d '{desc}'"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "complete -c {bin} -f -n '__fish_seen_subcommand_from {name}' -a '{nname}'"
+                );
+            }
+        }
+        if include_flags {
+            for arg in sub.get_arguments().filter(|a| !a.is_hide_set()) {
+                let mut flag_spec = String::new();
+                if let Some(short) = arg.get_short() {
+                    let _ = write!(flag_spec, " -s {short}");
+                }
+                if let Some(long) = arg.get_long() {
+                    let _ = write!(flag_spec, " -l {long}");
+                }
+                if flag_spec.is_empty() {
+                    continue;
+                }
+                if include_descs {
+                    let desc = fish_escape(&completion_desc(arg.get_help()));
+                    let _ = writeln!(
+                        out,
+                        "complete -c {bin} -f -n '__fish_seen_subcommand_from {name}'{flag_spec} -d '{desc}'"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "complete -c {bin} -f -n '__fish_seen_subcommand_from {name}'{flag_spec}"
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ps_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn generate_powershell_completion(
+    root: &clap::Command,
+    bin: &str,
+    include_flags: bool,
+    include_descs: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "# PowerShell completion for {bin}");
+    let _ = writeln!(
+        out,
+        "Register-ArgumentCompleter -Native -CommandName '{bin}' -ScriptBlock {{"
+    );
+    let _ = writeln!(
+        out,
+        "    param($wordToComplete, $commandAst, $cursorPosition)"
+    );
+    let _ = writeln!(out, "    $items = @(");
+    for sub in root.get_subcommands().filter(|s| !s.is_hide_set()) {
+        let name = ps_escape(sub.get_name());
+        let tip = if include_descs {
+            ps_escape(&completion_desc(sub.get_about()))
+        } else {
+            name.clone()
+        };
+        let _ = writeln!(
+            out,
+            "        [System.Management.Automation.CompletionResult]::new('{name}', '{name}', 'ParameterValue', '{tip}')"
+        );
+    }
+    if include_flags {
+        for (flag, desc) in completion_flags(root) {
+            let f = ps_escape(&flag);
+            let tip = if include_descs {
+                ps_escape(&desc)
+            } else {
+                f.clone()
+            };
+            let _ = writeln!(
+                out,
+                "        [System.Management.Automation.CompletionResult]::new('{f}', '{f}', 'ParameterName', '{tip}')"
+            );
+        }
+    }
+    let _ = writeln!(out, "    )");
+    let _ = writeln!(
+        out,
+        "    $items | Where-Object {{ $_.CompletionText -like \"$wordToComplete*\" }}"
+    );
+    let _ = writeln!(out, "}}");
+    out
 }
 
 /// Render the `tnet licenses` notice (Go `tailscale licenses`). Local-only, pure → unit-testable.
