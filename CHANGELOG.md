@@ -27,6 +27,35 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.70.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.69.0...v0.70.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** parse up, wait, and ping --timeout with Go duration grammar ([#731](https://github.com/GeiserX/tailscaled-rs/issues/731))
+
+### Features
+
+* **cli:** decode RFC 1035 answer records in tnet dns query ([#739](https://github.com/GeiserX/tailscaled-rs/issues/739)) ([872809d](https://github.com/GeiserX/tailscaled-rs/commit/872809d413775ae1d22e5ce9d351355b6d91254f))
+* **file:** support tnet file get --wait/--loop and LocalAPI wait_sec ([#732](https://github.com/GeiserX/tailscaled-rs/issues/732)) ([c54c053](https://github.com/GeiserX/tailscaled-rs/commit/c54c05363b16226b2d0c6f16d2ea4f9004158bc7))
+* **ipn:** run PeerAPI in netstack mode so Go clients keep DNS through a tailscaled-rs exit node ([#734](https://github.com/GeiserX/tailscaled-rs/issues/734)) ([8b0d1ac](https://github.com/GeiserX/tailscaled-rs/commit/8b0d1ac0a5779397a1fe3699419f9fb54096317f))
+* **localapi:** support peers-free status, set-dns, cert-domains, optional features and full check-prefs ([#737](https://github.com/GeiserX/tailscaled-rs/issues/737)) ([26b7aef](https://github.com/GeiserX/tailscaled-rs/commit/26b7aef7327435f40932fab53ef6eae0d3cccd25))
+
+
+### Bug Fixes
+
+* **cli:** parse up, wait, and ping --timeout with Go duration grammar ([#731](https://github.com/GeiserX/tailscaled-rs/issues/731)) ([89ee7b6](https://github.com/GeiserX/tailscaled-rs/commit/89ee7b663ff094a74798cc730329b803578ea853))
+* **deps:** move to engine v0.67.0 ([#754](https://github.com/GeiserX/tailscaled-rs/issues/754)) ([9408361](https://github.com/GeiserX/tailscaled-rs/commit/9408361ca40851e73253d30dc50d0a0be0621b92))
+* **file:** drain tnet file get into the directory the caller named, not one under the daemon's cwd ([bbb7f73](https://github.com/GeiserX/tailscaled-rs/commit/bbb7f735161155f4383fbd0cbeb44ee4c5f22ad1))
+* **file:** keep tnet file get --wait waiting after a raced drain, and report a drain Ctrl-C interrupted ([839670d](https://github.com/GeiserX/tailscaled-rs/commit/839670d22bb729a450eb315cea071f90a34e42c0))
+* **localapi:** answer cert-domains and set-dns while the node waits for login instead of hanging ([3ecf610](https://github.com/GeiserX/tailscaled-rs/commit/3ecf6106b8cc1f069317282bf5b32edb3b9c36e1))
+* **localapi:** end a slow IPN watch before it can silently miss updates ([#728](https://github.com/GeiserX/tailscaled-rs/issues/728)) ([8b3c1f4](https://github.com/GeiserX/tailscaled-rs/commit/8b3c1f4535af86673f8535fbd840e67859a7865e))
+* **localapi:** keep requests sent behind a file_list wait, and abort a wait the client left before it started ([e4f6de1](https://github.com/GeiserX/tailscaled-rs/commit/e4f6de1a71fdf5922b6e193ed8ff1481a82c8145))
+* **profile:** compare profile ids ignoring ASCII case to prevent directory collisions ([#727](https://github.com/GeiserX/tailscaled-rs/issues/727)) ([a54f49d](https://github.com/GeiserX/tailscaled-rs/commit/a54f49dda553d4f4a0a4248b56351dd07c6b4a4d))
+* **serve:** accept an empty serve ETag and report shields-up or a missing netmap before a stale one ([#730](https://github.com/GeiserX/tailscaled-rs/issues/730)) ([f53e67f](https://github.com/GeiserX/tailscaled-rs/commit/f53e67f47e09b01f993328903b35ae4d81a12f54))
+* **serve:** end foreground serves on profile switch and logout so they never re-arm on another login ([#729](https://github.com/GeiserX/tailscaled-rs/issues/729)) ([d3f4acf](https://github.com/GeiserX/tailscaled-rs/commit/d3f4acf6034f1e302c6c32099b87327d1a3b406a))
+* **serve:** keep a foreground serve through a failed profile switch and say when a watch fell behind ([bf785fa](https://github.com/GeiserX/tailscaled-rs/commit/bf785fae8b40f9df540b7914c13ab368fdd0d518))
+
 ## [0.69.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.68.9...v0.69.0) (2026-12-12)
 
 
