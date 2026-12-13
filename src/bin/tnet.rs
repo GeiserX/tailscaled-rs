@@ -2831,17 +2831,83 @@ fn is_access_denied_message(msg: &str) -> bool {
     msg.contains("access denied") || msg.contains("serve config denied")
 }
 
+/// Shell-quote a single CLI argument for display in a copy-pasteable retry command, leaving simple
+/// shell-safe tokens unchanged.
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+    {
+        return arg.to_string();
+    }
+    if !arg.bytes().any(|b| b"\"$`\\!\n\r".contains(&b)) {
+        return format!("\"{arg}\"");
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Reports whether `args` may carry a credential or secret (e.g. `lock disable <secret>`,
+/// `--disablement-secret`, `--authkey`, `--client-secret`, `--id-token`). When true, the
+/// access-denied hint omits the argv-bearing retry command so secrets are not copied to stderr.
+fn args_contain_secret(args: &[String]) -> bool {
+    // Check flag-carried secrets anywhere in argv.
+    for arg in args {
+        if matches!(
+            arg.as_str(),
+            "--disablement-secret" | "--authkey" | "--auth-key" | "--client-secret" | "--id-token"
+        ) || arg.starts_with("--disablement-secret=")
+            || arg.starts_with("--authkey=")
+            || arg.starts_with("--auth-key=")
+            || arg.starts_with("--client-secret=")
+            || arg.starts_with("--id-token=")
+        {
+            return true;
+        }
+    }
+    // Check positional-secret subcommands (`tnet [--socket ...] lock disable <secret>`).
+    let mut positional = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--socket" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        positional.push(arg.as_str());
+        if positional.len() >= 2 {
+            break;
+        }
+    }
+    matches!(positional.as_slice(), ["lock", "disable"])
+}
+
 /// Format Go's non-root access-denied hint (`cmd/tailscale/cli/cli.go:167-170`).
 ///
 /// Returns `Some(hint)` when `err_msg` is a LocalAPI access-denied refusal, the caller is not
-/// root (`uid != 0`), and the OS is not Windows.
+/// root (`uid != 0`), and the OS is not Windows. Shell-quotes arguments that need quoting, and
+/// omits the argv-bearing retry line for secret-bearing commands.
 fn format_sudo_hint(err_msg: &str, args: &[String], uid: u32, is_windows: bool) -> Option<String> {
     if !is_access_denied_message(err_msg) || uid == 0 || is_windows {
         return None;
     }
+    if args_contain_secret(args) {
+        return Some(
+            "Re-run this command with 'sudo'.\n\
+             To not require root, use 'sudo tnet set --operator=$USER' once."
+                .to_string(),
+        );
+    }
+    let quoted: Vec<String> = args.iter().map(|a| shell_quote_arg(a)).collect();
     Some(format!(
         "Use 'sudo tnet {}'.\nTo not require root, use 'sudo tnet set --operator=$USER' once.",
-        args.join(" ")
+        quoted.join(" ")
     ))
 }
 
@@ -4134,6 +4200,9 @@ async fn run_up(
             } else {
                 eprintln!("error: {message}");
             }
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to up: {other:?}"),
@@ -4246,6 +4315,9 @@ async fn run_login(
             Response::Ok { .. } => {}
             Response::Error { message } => {
                 eprintln!("error: {message}");
+                if let Some(hint) = current_sudo_hint(&message) {
+                    eprintln!("\n{hint}");
+                }
                 std::process::exit(1);
             }
             // Neither step can draw another reply: the switch answers `Ok` or `Error` only, and
@@ -28809,6 +28881,82 @@ users:
             "must be root to serve a path or Unix socket",
         ] {
             assert_eq!(format_sudo_hint(msg, &args, 1000, false), None, "{msg}");
+        }
+    }
+
+    #[test]
+    fn sudo_hint_quotes_arguments_that_need_quoting() {
+        let args = vec![
+            "set".to_string(),
+            "--nickname".to_string(),
+            "Work laptop".to_string(),
+        ];
+        assert_eq!(
+            format_sudo_hint("prefs write access denied", &args, 1000, false),
+            Some(
+                "Use 'sudo tnet set --nickname \"Work laptop\"'.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+
+        let dollar_args = vec![
+            "set".to_string(),
+            "--nickname".to_string(),
+            "$HOME's box".to_string(),
+        ];
+        assert_eq!(
+            format_sudo_hint("prefs write access denied", &dollar_args, 1000, false),
+            Some(
+                "Use 'sudo tnet set --nickname '$HOME'\\''s box''.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sudo_hint_omits_argv_for_secret_bearing_commands() {
+        let expected = Some(
+            "Re-run this command with 'sudo'.\n\
+             To not require root, use 'sudo tnet set --operator=$USER' once."
+                .to_string(),
+        );
+        let cases: &[&[&str]] = &[
+            &["lock", "disable", "deadbeef0123456789"],
+            &[
+                "--socket",
+                "/tmp/tnet.sock",
+                "lock",
+                "disable",
+                "deadbeef0123456789",
+            ],
+            &["lock", "init", "--disablement-secret", "deadbeef"],
+            &["lock", "init", "--disablement-secret=deadbeef"],
+            &["up", "--authkey", "tskey-auth-secret"],
+            &["up", "--authkey=tskey-auth-secret"],
+            &["login", "--auth-key=tskey-auth-secret"],
+            &["up", "--client-secret", "super-secret"],
+            &["up", "--id-token=eyJ.secret.jwt"],
+        ];
+        for argv in cases {
+            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let hint = format_sudo_hint("access denied", &args, 1000, false);
+            assert_eq!(hint, expected, "argv={argv:?}");
+            let text = hint.unwrap();
+            assert!(!text.contains("deadbeef"), "leaked secret for {argv:?}");
+            assert!(
+                !text.contains("tskey-auth-secret"),
+                "leaked authkey for {argv:?}"
+            );
+            assert!(
+                !text.contains("super-secret"),
+                "leaked client secret for {argv:?}"
+            );
+            assert!(
+                !text.contains("eyJ.secret.jwt"),
+                "leaked token for {argv:?}"
+            );
         }
     }
 }
