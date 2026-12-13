@@ -2185,18 +2185,11 @@ async fn dispatch(
         // when the node is up; see `Backend::set_serve_config`.
         Request::SetServeConfig { config, if_match } => {
             let mut be = backend.lock().await;
-            // Go's ETag check (`ipn/ipnlocal/serve.go:372-383`), under the same lock as the write
-            // so nothing can change the config between the comparison and the store.
-            if let Some(tag) = if_match
-                && crate::ipn::serve::serve_config_etag(&be.serve_config().await) != tag
+            // The ETag is checked inside, in Go's order (`ipn/ipnlocal/serve.go:355-383`).
+            match be
+                .set_serve_config_if_match(&config, if_match.as_deref())
+                .await
             {
-                return Response::Error {
-                    message: "etag mismatch: another client changed the serve config; please try \
-                              again"
-                        .to_string(),
-                };
-            }
-            match be.set_serve_config(&config).await {
                 Ok(()) => Response::Ok {
                     message: "serve config updated".to_string(),
                 },
@@ -3279,6 +3272,72 @@ mod tests {
         assert_eq!(get_cfg(&backend).await.foreground.len(), 2);
         a.hang_up().await;
         b.hang_up().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn tagged_set(
+        backend: &Arc<Mutex<Backend>>,
+        config: crate::localapi::ServeConfig,
+        tag: &str,
+    ) -> Result<(), String> {
+        let mut conn = fg_connect(backend);
+        let reply = conn
+            .send(&Request::SetServeConfig {
+                config,
+                if_match: Some(tag.to_string()),
+            })
+            .await;
+        conn.hang_up().await;
+        match reply {
+            Response::Ok { .. } => Ok(()),
+            Response::Error { message } => Err(message),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_etag_writes_unconditionally() {
+        // Go: "If it is an empty string, then the config will be overwritten"
+        // (`ipn/ipnlocal/serve.go:343-344`, checked as `etag != ""` at line 375).
+        let (dir, backend) = fg_backend("etag-empty").await;
+        set_cfg(&backend, tcp_cfg(8443, "127.0.0.1:5000"))
+            .await
+            .unwrap();
+        tagged_set(&backend, tcp_cfg(9000, "127.0.0.1:6000"), "")
+            .await
+            .unwrap();
+        assert_eq!(get_cfg(&backend).await, tcp_cfg(9000, "127.0.0.1:6000"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn shields_up_and_a_nil_netmap_are_refused_before_the_etag_is_checked() {
+        // Go refuses Funnel under shields-up and a write without a netmap before it compares the
+        // ETag (`ipn/ipnlocal/serve.go:355-383`), so a stale tag does not hide either reason.
+        let (dir, backend) = fg_backend("etag-order").await;
+        let mut funnel = tcp_cfg(443, "127.0.0.1:3000");
+        funnel.tcp.get_mut("443").unwrap().https = true;
+        crate::ipn::serve::set_funnel(&mut funnel, "host.tail1.ts.net", 443, true);
+        backend
+            .lock()
+            .await
+            .set(crate::ipn::SetOptions {
+                shields_up: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tagged_set(&backend, funnel, "stale").await,
+            Err("Unable to turn on Funnel while shields-up is enabled".to_string())
+        );
+
+        let no_netmap = Backend::load(&dir).await.unwrap();
+        *backend.lock().await = no_netmap;
+        assert_eq!(
+            tagged_set(&backend, tcp_cfg(9000, "127.0.0.1:6000"), "stale").await,
+            Err("netMap is nil".to_string())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
