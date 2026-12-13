@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 fn unique_temp_path(prefix: &str, suffix: &str) -> std::path::PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -32,6 +32,25 @@ async fn read_request(listener: &UnixListener) -> (Value, tokio::net::UnixStream
         .unwrap();
     let req: Value = serde_json::from_str(line.trim()).unwrap();
     (req, stream)
+}
+
+/// Wait for `child` until `deadline`, the same deadline the mock daemon's script runs under, so a
+/// CLI that hangs after the last scripted reply fails the test instead of blocking it. On expiry the
+/// child is killed and reaped. Returns its output and whether it exited by itself in time.
+async fn finish_child(
+    mut child: std::process::Child,
+    deadline: Instant,
+) -> (std::process::Output, bool) {
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return (child.wait_with_output().unwrap(), true);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return (child.wait_with_output().unwrap(), false);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[test]
@@ -95,7 +114,7 @@ async fn file_get_wait_retries_across_empty_timeout_and_drains() {
     std::fs::create_dir_all(&target_dir).unwrap();
     let listener = UnixListener::bind(&sock_path).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+    let child = Command::new(env!("CARGO_BIN_EXE_tnet"))
         .arg("--socket")
         .arg(&sock_path)
         .args([
@@ -113,7 +132,8 @@ async fn file_get_wait_retries_across_empty_timeout_and_drains() {
     let target_str = target_dir.to_str().unwrap().to_string();
     let written_path = target_dir.join("note.txt").to_string_lossy().into_owned();
 
-    let script = timeout(Duration::from_secs(5), async {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let script = timeout_at(deadline, async {
         // 1. Initial non-blocking FileList -> empty.
         let (req, mut stream) = read_request(&listener).await;
         assert_eq!(req["cmd"], "file_list");
@@ -173,10 +193,7 @@ async fn file_get_wait_retries_across_empty_timeout_and_drains() {
     })
     .await;
 
-    if script.is_err() {
-        let _ = child.kill();
-    }
-    let out = child.wait_with_output().unwrap();
+    let (out, exited) = finish_child(child, deadline).await;
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_dir_all(&target_dir);
 
@@ -184,6 +201,7 @@ async fn file_get_wait_retries_across_empty_timeout_and_drains() {
         script.is_ok(),
         "timed out waiting for expected requests: {out:?}"
     );
+    assert!(exited, "tnet did not exit before the deadline: {out:?}");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -207,7 +225,7 @@ async fn file_get_wait_reenters_wait_when_recheck_finds_inbox_empty() {
     std::fs::create_dir_all(&target_dir).unwrap();
     let listener = UnixListener::bind(&sock_path).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+    let child = Command::new(env!("CARGO_BIN_EXE_tnet"))
         .arg("--socket")
         .arg(&sock_path)
         .args(["file", "get", "--wait", target_dir.to_str().unwrap()])
@@ -218,7 +236,8 @@ async fn file_get_wait_reenters_wait_when_recheck_finds_inbox_empty() {
 
     let written_path = target_dir.join("b.txt").to_string_lossy().into_owned();
 
-    let script = timeout(Duration::from_secs(5), async {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let script = timeout_at(deadline, async {
         // 1. Initial list -> empty.
         let (req, mut stream) = read_request(&listener).await;
         assert_eq!(req["cmd"], "file_list");
@@ -281,10 +300,7 @@ async fn file_get_wait_reenters_wait_when_recheck_finds_inbox_empty() {
     })
     .await;
 
-    if script.is_err() {
-        let _ = child.kill();
-    }
-    let out = child.wait_with_output().unwrap();
+    let (out, exited) = finish_child(child, deadline).await;
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_dir_all(&target_dir);
 
@@ -292,6 +308,7 @@ async fn file_get_wait_reenters_wait_when_recheck_finds_inbox_empty() {
         script.is_ok(),
         "timed out waiting for expected requests: {out:?}"
     );
+    assert!(exited, "tnet did not exit before the deadline: {out:?}");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
