@@ -10017,15 +10017,13 @@ fn format_dns_status(
 
 /// Render `tnet dns query` from a [`DnsQueryReport`](tailscaled_rs::localapi::DnsQueryReport). Human
 /// form shows the queried name/type, the RCODE (mnemonic + number), the upstream resolver(s)
-/// consulted (or "answered locally" when none egressed), the decoded fixed DNS header (id, flags,
-/// section counts) and the raw response as hex; `json` emits a small serde object. The answer RECORDS
-/// are deliberately NOT decoded — the engine returns raw bytes and this fork has no answer-record
-/// decoder (the honest-omission boundary; surfaced as an explicit note rather than faked). Pure →
-/// unit-testable.
+/// consulted (or "answered locally" when none egressed), the decoded fixed DNS header, and the
+/// decoded RFC 1035 answer records in Go's table layout (`cmd/tailscale/cli/dns-query.go:124-194`);
+/// `json` emits a serde object including `"Answers"` when decoded. Pure → unit-testable.
 fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> String {
-    // Decode the fixed 12-byte DNS header from the raw response hex (RFC 1035 §4.1.1): id (2),
-    // flags (2), then QD/AN/NS/AR counts (2 each). `None` if the response is shorter than a header.
+    // Decode the fixed 12-byte DNS header and RFC 1035 answer records from the raw response hex.
     let header = decode_dns_header(&r.response_hex);
+    let answers = decode_dns_answers(&r.response_hex);
 
     if json {
         use serde_json::{Map, json};
@@ -10044,6 +10042,21 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
                     "NSCount": h.ns, "ARCount": h.ar,
                 }),
             );
+        }
+        if let Some(ans) = &answers {
+            let items: Vec<serde_json::Value> = ans
+                .iter()
+                .map(|a| {
+                    json!({
+                        "Name": a.name,
+                        "TTL": a.ttl,
+                        "Class": a.class,
+                        "Type": a.rtype,
+                        "Body": a.body,
+                    })
+                })
+                .collect();
+            root.insert("Answers".into(), json!(items));
         }
         root.insert("ResponseHex".into(), json!(r.response_hex));
         return format!(
@@ -10075,8 +10088,6 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
             out.push_str(&format!("  - {}\n", sanitize_for_terminal(res)));
         }
     }
-    // The decoded fixed header: section counts tell the operator at a glance whether there were any
-    // answers, without us decoding the (undecodable, this build) records themselves.
     match &header {
         Some(h) => {
             out.push_str(&format!(
@@ -10086,12 +10097,267 @@ fn format_dns_query(r: &tailscaled_rs::localapi::DnsQueryReport, json: bool) -> 
         }
         None => out.push_str("header:   (response too short to decode a DNS header)\n"),
     }
-    out.push_str(&format!("response: {} (hex)\n", r.response_hex));
-    out.push_str(
-        "(note: this build returns the raw DNS response; individual answer records are not decoded \
-         — use the hex above, or `dig`, for the full record set)\n",
-    );
+    match &answers {
+        None => {
+            out.push_str("No answers were returned.\n");
+        }
+        Some(ans) if ans.is_empty() => {
+            out.push_str("  (no answers found)\n");
+        }
+        Some(ans) => {
+            // Aligned table matching Go `cmd/tailscale/cli/dns-query.go:150-156`.
+            let rows: Vec<[String; 5]> = ans
+                .iter()
+                .map(|a| {
+                    [
+                        sanitize_for_terminal(&a.name),
+                        a.ttl.to_string(),
+                        sanitize_for_terminal(&a.class),
+                        sanitize_for_terminal(&a.rtype),
+                        sanitize_for_terminal(&a.body),
+                    ]
+                })
+                .collect();
+            let headers = ["Name", "TTL", "Class", "Type", "Body"];
+            let mut widths = [4usize, 3, 5, 4, 4];
+            for row in &rows {
+                for i in 0..4 {
+                    widths[i] = widths[i].max(row[i].len());
+                }
+            }
+            out.push_str(&format!(
+                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}\n",
+                headers[0],
+                headers[1],
+                headers[2],
+                headers[3],
+                headers[4],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+            ));
+            out.push_str(&format!(
+                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  ----\n",
+                "----",
+                "---",
+                "-----",
+                "----",
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+            ));
+            for row in &rows {
+                out.push_str(&format!(
+                    "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}\n",
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    w0 = widths[0],
+                    w1 = widths[1],
+                    w2 = widths[2],
+                    w3 = widths[3],
+                ));
+            }
+        }
+    }
     out
+}
+
+/// One decoded RFC 1035 answer resource record (Go `tsdnsjsonv0.Answer`,
+/// `cmd/tailscale/cli/dns-query.go:102-108`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DnsAnswerRecord {
+    name: String,
+    ttl: u32,
+    class: String,
+    rtype: String,
+    body: String,
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        out.push(u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?);
+    }
+    Some(out)
+}
+
+fn read_be16(msg: &[u8], off: usize) -> Option<u16> {
+    let b = msg.get(off..off + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn read_be32(msg: &[u8], off: usize) -> Option<u32> {
+    let b = msg.get(off..off + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Decode an RFC 1035 domain name with compression-pointer support (RFC 1035 §4.1.4).
+/// Returns `(fqdn_with_trailing_dot, next_offset_in_stream)` or `None` on malformed/cyclic input.
+fn read_dns_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
+    const MAX_JUMPS: usize = 32;
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start;
+    let mut end_pos: Option<usize> = None;
+    let mut jumps = 0usize;
+    let mut total_len = 0usize;
+
+    loop {
+        let len_byte = *msg.get(pos)?;
+        match len_byte & 0xC0 {
+            0x00 => {
+                let len = len_byte as usize;
+                if len == 0 {
+                    let next = end_pos.unwrap_or(pos + 1);
+                    let fqdn = if labels.is_empty() {
+                        ".".to_string()
+                    } else {
+                        format!("{}.", labels.join("."))
+                    };
+                    return Some((fqdn, next));
+                }
+                let label_bytes = msg.get(pos + 1..pos + 1 + len)?;
+                total_len += len + 1;
+                if total_len > 255 {
+                    return None;
+                }
+                labels.push(String::from_utf8_lossy(label_bytes).into_owned());
+                pos += 1 + len;
+            }
+            0xC0 => {
+                jumps += 1;
+                if jumps > MAX_JUMPS {
+                    return None;
+                }
+                let b2 = *msg.get(pos + 1)?;
+                let ptr = (((len_byte & 0x3F) as usize) << 8) | (b2 as usize);
+                if ptr >= msg.len() {
+                    return None;
+                }
+                if end_pos.is_none() {
+                    end_pos = Some(pos + 2);
+                }
+                pos = ptr;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn dns_class_name(class: u16) -> String {
+    match class {
+        1 => "IN".to_string(),
+        3 => "CH".to_string(),
+        4 => "HS".to_string(),
+        other => format!("CLASS{other}"),
+    }
+}
+
+/// Format an RFC 1035 resource record RDATA body matching Go's `makeAnswerBody`
+/// (`cmd/tailscale/cli/dns-query.go:171-249`).
+fn format_dns_rdata(msg: &[u8], rtype: u16, rdata_start: usize, rdata: &[u8]) -> Option<String> {
+    match rtype {
+        // A (RFC 1035 §3.4.1)
+        1 if rdata.len() == 4 => {
+            let ip = std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]);
+            Some(ip.to_string())
+        }
+        // AAAA (RFC 3596 §2.2)
+        28 if rdata.len() == 16 => {
+            let octets: [u8; 16] = rdata.try_into().ok()?;
+            Some(std::net::Ipv6Addr::from(octets).to_string())
+        }
+        // NS (2), CNAME (5), PTR (12)
+        2 | 5 | 12 => {
+            let (name, _) = read_dns_name(msg, rdata_start)?;
+            Some(name)
+        }
+        // MX (15): Go `fmt.Sprintf("%s (Priority=%d)", m.MX, m.Pref)`
+        15 if rdata.len() >= 3 => {
+            let pref = read_be16(msg, rdata_start)?;
+            let (exchange, _) = read_dns_name(msg, rdata_start + 2)?;
+            Some(format!("{exchange} (Priority={pref})"))
+        }
+        // SRV (33): Go `fmt.Sprintf("Target=%s, Port=%d, Priority=%d, Weight=%d", ...)`
+        33 if rdata.len() >= 7 => {
+            let prio = read_be16(msg, rdata_start)?;
+            let weight = read_be16(msg, rdata_start + 2)?;
+            let port = read_be16(msg, rdata_start + 4)?;
+            let (target, _) = read_dns_name(msg, rdata_start + 6)?;
+            Some(format!(
+                "Target={target}, Port={port}, Priority={prio}, Weight={weight}"
+            ))
+        }
+        // TXT (16): Go `fmt.Sprintf("%q", t.TXT)` → `["str1" "str2"]`
+        16 => {
+            let mut parts = Vec::new();
+            let mut i = 0usize;
+            while i < rdata.len() {
+                let len = rdata[i] as usize;
+                let s = rdata.get(i + 1..i + 1 + len)?;
+                parts.push(format!("{:?}", String::from_utf8_lossy(s)));
+                i += 1 + len;
+            }
+            Some(format!("[{}]", parts.join(" ")))
+        }
+        _ => {
+            use std::fmt::Write as _;
+            let mut hex = String::with_capacity(rdata.len() * 2);
+            for b in rdata {
+                let _ = write!(hex, "{b:02x}");
+            }
+            Some(hex)
+        }
+    }
+}
+
+/// Decode all answer-section resource records from a lowercase-hex DNS response datagram.
+/// Returns `None` if the hex is malformed or truncated before the end of the answer section.
+fn decode_dns_answers(response_hex: &str) -> Option<Vec<DnsAnswerRecord>> {
+    let msg = decode_hex_bytes(response_hex)?;
+    if msg.len() < 12 {
+        return None;
+    }
+    let qd_count = read_be16(&msg, 4)? as usize;
+    let an_count = read_be16(&msg, 6)? as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qd_count {
+        let (_, next) = read_dns_name(&msg, pos)?;
+        pos = next.checked_add(4)?;
+        if pos > msg.len() {
+            return None;
+        }
+    }
+
+    let mut answers = Vec::with_capacity(an_count);
+    for _ in 0..an_count {
+        let (name, next) = read_dns_name(&msg, pos)?;
+        let rtype = read_be16(&msg, next)?;
+        let rclass = read_be16(&msg, next + 2)?;
+        let ttl = read_be32(&msg, next + 4)?;
+        let rdlen = read_be16(&msg, next + 8)? as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        let rdata = msg.get(rdata_start..rdata_end)?;
+        let body = format_dns_rdata(&msg, rtype, rdata_start, rdata)?;
+        answers.push(DnsAnswerRecord {
+            name,
+            ttl,
+            class: dns_class_name(rclass),
+            rtype: qtype_name(rtype),
+            body,
+        });
+        pos = rdata_end;
+    }
+    Some(answers)
 }
 
 /// The fixed 12-byte DNS message header (RFC 1035 §4.1.1) decoded from a response, for display.
@@ -19620,20 +19886,32 @@ mod tests {
     #[test]
     fn format_dns_query_human_and_json() {
         use tailscaled_rs::localapi::DnsQueryReport;
-        // A forwarded NoError answer: id=0x1234 flags=0x8180 QD=1 AN=1, one resolver consulted.
+        // A valid forwarded NoError answer: id=0x1234 flags=0x8180 QD=1 AN=1,
+        // question: example.com A IN, answer: pointer to question -> A 93.184.216.34 TTL=300.
+        let a_packet_hex = concat!(
+            "123481800001000100000000",   // header
+            "076578616d706c6503636f6d00", // example.com.
+            "00010001",                   // QTYPE=A QCLASS=IN
+            "c00c",                       // NAME pointer to offset 12 (example.com.)
+            "000100010000012c0004",       // TYPE=A CLASS=IN TTL=300 RDLEN=4
+            "5db8d822"                    // 93.184.216.34
+        );
         let r = DnsQueryReport {
             name: "example.com".into(),
             qtype: 1,
             rcode: 0,
             resolvers_consulted: vec!["8.8.8.8:53".into()],
-            response_hex: "12348180000100010000000000".into(),
+            response_hex: a_packet_hex.into(),
         };
         let h = format_dns_query(&r, false);
         assert!(h.contains("query:    example.com A"), "{h}");
         assert!(h.contains("rcode:    NoError (0)"), "{h}");
         assert!(h.contains("- 8.8.8.8:53"), "{h}");
         assert!(h.contains("questions=1 answers=1"), "{h}");
-        assert!(h.contains("answer records are not decoded"), "{h}");
+        assert!(h.contains("Name"), "{h}");
+        assert!(h.contains("example.com."), "{h}");
+        assert!(h.contains("300"), "{h}");
+        assert!(h.contains("93.184.216.34"), "{h}");
 
         // A locally-answered query (no resolver egressed) → the explicit local note.
         let local = DnsQueryReport {
@@ -19641,20 +19919,78 @@ mod tests {
             qtype: 1,
             rcode: 0,
             resolvers_consulted: vec![],
-            response_hex: "abcd8180000100010000000000".into(),
+            response_hex: a_packet_hex.into(),
         };
         assert!(
             format_dns_query(&local, false).contains("answered locally"),
             "local query must say so"
         );
 
-        // JSON shape: mnemonic + numeric for both qtype and rcode, plus the decoded header.
+        // JSON shape: mnemonic + numeric for both qtype and rcode, decoded header, and Answers.
         let v: serde_json::Value = serde_json::from_str(&format_dns_query(&r, true)).unwrap();
         assert_eq!(v["Name"], serde_json::json!("example.com"));
         assert_eq!(v["QType"], serde_json::json!("A"));
         assert_eq!(v["RCode"], serde_json::json!("NoError"));
         assert_eq!(v["Header"]["ANCount"], serde_json::json!(1));
         assert_eq!(v["ResolversConsulted"], serde_json::json!(["8.8.8.8:53"]));
+        assert_eq!(v["Answers"][0]["Name"], serde_json::json!("example.com."));
+        assert_eq!(v["Answers"][0]["TTL"], serde_json::json!(300));
+        assert_eq!(v["Answers"][0]["Class"], serde_json::json!("IN"));
+        assert_eq!(v["Answers"][0]["Type"], serde_json::json!("A"));
+        assert_eq!(v["Answers"][0]["Body"], serde_json::json!("93.184.216.34"));
+    }
+
+    #[test]
+    fn decode_dns_answers_supports_common_record_types_and_rejects_loops() {
+        // Build a synthetic response with 0 questions and 5 answers:
+        // AAAA (::1), CNAME (b.example.), MX (10 mail.example.), SRV (1 2 443 svc.example.), TXT ("hi" "there").
+        let mut msg: Vec<u8> = Vec::new();
+        msg.extend_from_slice(&[0xab, 0xcd, 0x81, 0x80, 0, 0, 0, 5, 0, 0, 0, 0]);
+
+        let push_rr = |buf: &mut Vec<u8>, name: &[u8], rtype: u16, ttl: u32, rdata: &[u8]| {
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&rtype.to_be_bytes());
+            buf.extend_from_slice(&1u16.to_be_bytes()); // IN
+            buf.extend_from_slice(&ttl.to_be_bytes());
+            buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            buf.extend_from_slice(rdata);
+        };
+
+        let a_name = b"\x01a\x07example\x00";
+        let mut aaaa = [0u8; 16];
+        aaaa[15] = 1;
+        push_rr(&mut msg, a_name, 28, 60, &aaaa);
+        push_rr(&mut msg, a_name, 5, 120, b"\x01b\x07example\x00");
+
+        let mut mx = Vec::new();
+        mx.extend_from_slice(&10u16.to_be_bytes());
+        mx.extend_from_slice(b"\x04mail\x07example\x00");
+        push_rr(&mut msg, a_name, 15, 300, &mx);
+
+        let mut srv = Vec::new();
+        srv.extend_from_slice(&1u16.to_be_bytes());
+        srv.extend_from_slice(&2u16.to_be_bytes());
+        srv.extend_from_slice(&443u16.to_be_bytes());
+        srv.extend_from_slice(b"\x03svc\x07example\x00");
+        push_rr(&mut msg, a_name, 33, 60, &srv);
+
+        push_rr(&mut msg, a_name, 16, 30, b"\x02hi\x05there");
+
+        let hex: String = msg.iter().map(|b| format!("{b:02x}")).collect();
+        let answers = decode_dns_answers(&hex).expect("valid packet must decode");
+        assert_eq!(answers.len(), 5);
+        assert_eq!(answers[0].body, "::1");
+        assert_eq!(answers[1].body, "b.example.");
+        assert_eq!(answers[2].body, "mail.example. (Priority=10)");
+        assert_eq!(
+            answers[3].body,
+            "Target=svc.example., Port=443, Priority=1, Weight=2"
+        );
+        assert_eq!(answers[4].body, r#"["hi" "there"]"#);
+
+        // Self-pointing compression pointer loop must return None, never hang.
+        let loop_hex = "123481800001000000000000c00c00010001";
+        assert!(decode_dns_answers(loop_hex).is_none());
     }
 
     #[test]
