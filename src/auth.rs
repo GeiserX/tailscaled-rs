@@ -413,8 +413,9 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         Request::Status { .. }
         // Both watch paths (bare status-stream and masked notify-stream) are reads — the mask fields
         // only select which feed streams, never whether it mutates — so match the struct variant
-        // ignoring them.
+        // ignoring them. `resume_ipn_bus` is likewise read-gated (Go `ipn/localapi/localapi.go:934`).
         | Request::Watch { .. }
+        | Request::ResumeIpnBus { .. }
         | Request::Ip
         | Request::Whois { .. }
         | Request::Ping { .. }
@@ -764,6 +765,9 @@ mod tests {
                 policy: false,
                 suggested_exit_node: false,
                 initial_status: false,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             }),
             "bare watch only streams status snapshots — a read, gated exactly like status"
         );
@@ -772,13 +776,22 @@ mod tests {
         assert!(
             !requires_write(&Request::Watch {
                 initial_state: true,
-                initial_netmap: true,
+                initial_netmap: false,
                 prefs: true,
                 policy: true,
                 suggested_exit_node: true,
                 initial_status: true,
+                peer_changes: true,
+                peer_patches: true,
+                suspend_when_behind: true,
             }),
             "masked watch only streams notifications — still a read"
+        );
+        assert!(
+            !requires_write(&Request::ResumeIpnBus {
+                session: "sess-1".into(),
+            }),
+            "resume_ipn_bus is read-gated like watch (Go ipn/localapi/localapi.go:934)"
         );
         assert!(!requires_write(&Request::Ip));
         assert!(!requires_write(&Request::Whois {
@@ -1001,6 +1014,16 @@ mod tests {
                     policy: true,
                     suggested_exit_node: true,
                     initial_status: true,
+                    peer_changes: true,
+                    peer_patches: true,
+                    suspend_when_behind: true,
+                },
+                None,
+            ),
+            // localapi.go:933-937 `serveResumeIPNBus`.
+            (
+                Request::ResumeIpnBus {
+                    session: "s".into(),
                 },
                 None,
             ),
