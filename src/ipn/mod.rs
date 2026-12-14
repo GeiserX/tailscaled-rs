@@ -7779,15 +7779,35 @@ impl Backend {
         }
     }
 
-    /// Ping a tailnet peer over the overlay and report the round-trip time (the `tnet ping` / Go
-    /// `tailscale ping` path). A thin `pub` shim over [`diag::ping`], kept on `Backend` so the
-    /// `server.rs` dispatch call site (`Backend::ping(&dev, ..)`) is unchanged. See [`diag::ping`].
+    /// Validate LocalAPI `ping` parameters (Go `ipn/localapi/localapi.go:1282-1313`) before
+    /// touching the device.
+    pub fn validate_ping_params(
+        ip: &str,
+        ping_type: Option<&str>,
+        size: u32,
+    ) -> Result<(), String> {
+        diag::validate_ping_params(ip, ping_type, size).map(|_| ())
+    }
+
+    /// Ping a tailnet peer over the overlay with default probe options (`disco`, size 0).
     pub async fn ping(
         dev: &tailscale::Device,
         ip: &str,
         timeout_ms: Option<u64>,
     ) -> crate::localapi::Response {
-        diag::ping(dev, ip, timeout_ms).await
+        diag::ping(dev, ip, timeout_ms, None, 0).await
+    }
+
+    /// Ping a tailnet peer over the overlay with explicit probe `type` and `size` (Go `servePing`,
+    /// `ipn/localapi/localapi.go:1276-1321`).
+    pub async fn ping_with_opts(
+        dev: &tailscale::Device,
+        ip: &str,
+        timeout_ms: Option<u64>,
+        ping_type: Option<&str>,
+        size: u32,
+    ) -> crate::localapi::Response {
+        diag::ping(dev, ip, timeout_ms, ping_type, size).await
     }
 
     /// Capture the dataplane to a pcap file for `seconds` (the `tnet debug capture` / Go `tailscale
