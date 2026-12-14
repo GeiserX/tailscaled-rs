@@ -3611,6 +3611,9 @@ pub struct Backend {
     /// id reaches the client and removed by [`end_watch_session`](Backend::end_watch_session) when
     /// the watch ends. In memory only: no session outlives the process.
     watch_sessions: std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>,
+    /// Per-session resume signals for live IPN-bus watches (`Request::ResumeIpnBus`, Go
+    /// `LocalBackend.ResumeWatchNotifications`, `ipn/ipnlocal/local.go:4183-4210`).
+    watch_session_resumes: std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>,
     /// Foreground serves (Go `ServeConfig.Foreground`): session id → (profile it was set on, its
     /// config). Never persisted; see [`crate::localapi::ServeConfig::foreground`].
     serve_foreground: std::collections::BTreeMap<String, (String, serve::ServeConfig)>,
@@ -3886,6 +3889,7 @@ impl Backend {
             exit_node_keys: syspolicy::exit_node_keys(),
             netmap_name: None,
             watch_sessions: Default::default(),
+            watch_session_resumes: Default::default(),
             serve_foreground: Default::default(),
             #[cfg(test)]
             test_sys_policy: None,
@@ -7971,6 +7975,29 @@ impl Backend {
         end
     }
 
+    /// Register a resume handle for a live watch session `id` (Go `ResumeWatchNotifications`,
+    /// `ipn/ipnlocal/local.go:4183-4210`). Cleaned up by [`end_watch_session`](Backend::end_watch_session).
+    pub(crate) fn register_watch_resume(
+        &mut self,
+        id: String,
+    ) -> std::sync::Arc<tokio::sync::Notify> {
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        self.watch_session_resumes.insert(id, resume.clone());
+        resume
+    }
+
+    /// Wake a live watch session so it replays its initial snapshot and resumes delivery
+    /// (Go `LocalBackend.ResumeWatchNotifications`, `ipn/ipnlocal/local.go:4183-4210`).
+    pub(crate) fn resume_watch_session(&self, id: &str) -> Result<()> {
+        if !self.watch_sessions.contains_key(id) {
+            anyhow::bail!("no IPN bus watch session {id:?}");
+        }
+        if let Some(resume) = self.watch_session_resumes.get(id) {
+            resume.notify_one();
+        }
+        Ok(())
+    }
+
     /// A watch session ended, for any reason (the client closed or lost its socket, crashed, or
     /// was killed; or the session was ended by a write). Forget it and remove its foreground serve,
     /// if it has one, leaving every other session's serve and the background config alone — Go
@@ -7978,6 +8005,7 @@ impl Backend {
     /// `serve.go:445-456`). Re-arms the serve runtime when the removed serve was live.
     pub(crate) async fn end_watch_session(&mut self, id: &str) {
         self.watch_sessions.remove(id);
+        self.watch_session_resumes.remove(id);
         let Some((profile, _)) = self.serve_foreground.remove(id) else {
             return;
         };
@@ -9153,6 +9181,7 @@ mod tests {
             exit_node_keys: syspolicy::ExitNodeKeys::default(),
             netmap_name: None,
             watch_sessions: Default::default(),
+            watch_session_resumes: Default::default(),
             serve_foreground: Default::default(),
             #[cfg(test)]
             test_sys_policy: None,

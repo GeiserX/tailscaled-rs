@@ -773,16 +773,16 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
         let (read_half, mut write_half) =
             stream.ok_or("LocalAPI socket never came up")?.into_split();
         write_half
-            .write_all(b"{\"cmd\":\"watch\",\"initial_netmap\":true}\n")
+            .write_all(b"{\"cmd\":\"watch\",\"initial_status\":true,\"peer_changes\":true}\n")
             .await
             .map_err(|e| format!("write watch request: {e}"))?;
         let mut watch = SelfWatcher::new(tokio::io::BufReader::new(read_half));
 
-        // The initial netmap names the node as it registered. Bound the drain even on a busy stream.
+        // The initial status names the node as it registered. Bound the drain even on a busy stream.
         let first_name = watch
             .drain_initial_self_name(INITIAL_QUIET, INITIAL_DRAIN_BUDGET)
             .await?
-            .ok_or("the initial netmap frame carried no self node")?;
+            .ok_or("the initial status frame carried no self node")?;
         if !matches_registration(&first_name, &hostname, &assigned) {
             return Err(format!(
                 "unexpected initial self name {first_name:?} (requested {hostname:?}, assigned {assigned:?})"
@@ -930,9 +930,12 @@ where
             .map_err(|e| format!("read watch frame: {e}"))?
             .ok_or("the watch stream closed")?;
         match serde_json::from_str::<Response>(&line) {
+            // Go seeds a watcher from InitialStatus.Self and sends no initial SelfChange
+            // (ipn/backend.go:363-385), so the first frame names the node in initial_status.
             Ok(Response::Notify(view)) => Ok(Some(
                 view.self_change
                     .map(|s| s.name)
+                    .or_else(|| view.initial_status.and_then(|s| s.self_name))
                     .filter(|name| !name.is_empty()),
             )),
             Ok(_) => Ok(Some(None)),

@@ -1746,3 +1746,71 @@ async fn an_initial_state_watch_is_given_a_session_id_once_and_a_version_always(
 
     harness.shutdown_and_verify().await;
 }
+
+/// Go v1.106.0 watch mask refusals and `resume_ipn_bus` over the real LocalAPI socket
+/// (`ipn/backend.go:309-325`, `ipn/localapi/localapi.go:888-947`).
+#[tokio::test]
+async fn watch_v106_refusals_and_resume_ipn_bus_over_socket() {
+    let harness = Harness::start().await;
+
+    // 1. Obsolete `initial_netmap` is refused with Go's exact error message.
+    match harness
+        .round_trip(r#"{"cmd":"watch","initial_netmap":true}"#)
+        .await
+    {
+        Response::Error { message } => assert_eq!(
+            message,
+            "the NotifyInitialNetMap IPN bus subscription bit is no longer supported; \
+             seed from NotifyInitialStatus instead"
+        ),
+        other => panic!("expected Error for obsolete initial_netmap, got {other:?}"),
+    }
+
+    // 2. `suspend_when_behind` without `initial_state` is refused with Go's exact error message.
+    match harness
+        .round_trip(r#"{"cmd":"watch","suspend_when_behind":true}"#)
+        .await
+    {
+        Response::Error { message } => {
+            assert_eq!(
+                message,
+                "NotifySuspendWhenBehind requires NotifyInitialState"
+            );
+        }
+        other => {
+            panic!("expected Error for suspend_when_behind without initial_state, got {other:?}")
+        }
+    }
+
+    // 3. `resume_ipn_bus` for an unknown session returns an error.
+    match harness
+        .round_trip(r#"{"cmd":"resume_ipn_bus","session":"no-such-session"}"#)
+        .await
+    {
+        Response::Error { message } => {
+            assert!(
+                message.contains("no-such-session"),
+                "expected unknown session error, got {message:?}"
+            );
+        }
+        other => panic!("expected Error for unknown session, got {other:?}"),
+    }
+
+    // 4. `resume_ipn_bus` for a live `initial_state + suspend_when_behind` session succeeds.
+    let (_w, mut r) = open_masked_watch(
+        &harness,
+        b"{\"cmd\":\"watch\",\"initial_state\":true,\"suspend_when_behind\":true}\n",
+    )
+    .await;
+    let first = read_notify(&mut r, "session id frame").await;
+    let sid = first
+        .session_id
+        .expect("initial_state + suspend_when_behind watch must deliver session_id");
+    let resume_req = format!(r#"{{"cmd":"resume_ipn_bus","session":"{sid}"}}"#);
+    match harness.round_trip(&resume_req).await {
+        Response::Ok { .. } => {}
+        other => panic!("expected Ok for live session resume, got {other:?}"),
+    }
+
+    harness.shutdown_and_verify().await;
+}

@@ -190,11 +190,9 @@ pub enum Request {
         /// `ipn/ipnlocal/serve.go:410-425`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         initial_state: bool,
-        /// Front-load the current peer set as the first [`Response::Notify`] frame's
-        /// [`NotifyView::net_map`]. The faithful analogue of Go's `ipn.NotifyInitialNetMap` (`1 << 3`),
-        /// threaded through to the engine's [`NotifyWatchOpt::INITIAL_NETMAP`](tailscale::NotifyWatchOpt::INITIAL_NETMAP).
-        /// Same `#[serde(default)]` + `skip_serializing_if` back-compat discipline as
-        /// [`initial_state`](Request::Watch::initial_state).
+        /// Obsolete bit (`1 << 3`, Go `ObsoleteNotifyInitialNetMap`, `ipn/backend.go:91-100`).
+        /// Kept as a deserializable field so clients sending it receive Go v1.106.0's explicit
+        /// refusal (`watch_usage_refusal`) instead of silently falling back to a bare watch.
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         initial_netmap: bool,
         /// Stream the node's prefs as [`NotifyView::prefs`]: a front-loaded snapshot on subscribe,
@@ -272,20 +270,41 @@ pub enum Request {
         /// another.
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         suggested_exit_node: bool,
-        /// Front-load a whole [`StatusReport`] as the session's first [`Response::Notify`] frame, in
-        /// [`NotifyView::initial_status`]. The analogue of Go's `ipn.NotifyInitialStatus` (`1 << 14`),
-        /// which upstream recommends over fetching the netmap: a watcher that wants a snapshot AND a
-        /// stream asks for both on one connection instead of racing a `status` request on a second.
+        /// Front-load a [`StatusReport`] as the session's first [`Response::Notify`] frame, in
+        /// [`NotifyView::initial_status`]. The analogue of Go's `ipn.NotifyInitialStatus` (`1 << 14`,
+        /// `ipn/backend.go:151-163`).
         ///
-        /// It is the same report [`Request::Status`] answers with, peers included (Go builds it with
-        /// `WantPeers: true`). Sent once per session, not once per device epoch — Go's
-        /// `InitialStatus` is carried by the first `Notify` only (unless the engine bus overflows
-        /// before its widened baseline can be read, in which case the first and only frame is the
-        /// terminal lag error). Daemon-built like `prefs`/`policy`.
-        /// See [`NotifyView::initial_status`] for the ordering guarantee this build can and cannot
-        /// give. Same `#[serde(default)]` + `skip_serializing_if` back-compat discipline.
+        /// Per-peer entries (`StatusReport::peers`) are populated only when the watcher also sets
+        /// [`peer_changes`](Request::Watch::peer_changes) or
+        /// [`peer_patches`](Request::Watch::peer_patches), matching Go v1.106.0
+        /// (`ipn/ipnlocal/local.go:4077-4088`). Sent once per session (and replayed on
+        /// [`Request::ResumeIpnBus`]).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         initial_status: bool,
+        /// Opt into peer-set delta notifications (`ipn.NotifyPeerChanges`, `1 << 12`,
+        /// `ipn/backend.go:123-142`) and populate peers in [`NotifyView::initial_status`]
+        /// (`ipn/ipnlocal/local.go:4077-4088`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        peer_changes: bool,
+        /// Opt into narrow per-field peer patches (`ipn.NotifyPeerPatches`, `1 << 15`,
+        /// `ipn/backend.go:165-178`). Implies [`peer_changes`](Request::Watch::peer_changes) and
+        /// populates peers in [`NotifyView::initial_status`] (`ipn/ipnlocal/local.go:4077-4088`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        peer_patches: bool,
+        /// Suspend the watcher instead of closing it when it falls behind (`ipn.NotifySuspendWhenBehind`,
+        /// `1 << 19`, `ipn/backend.go:214-227`). On lag the daemon emits one [`NotifyView`] with
+        /// [`NotifyView::suspended`] set and holds the stream open until [`Request::ResumeIpnBus`]
+        /// replays the initial snapshot. Requires [`initial_state`](Request::Watch::initial_state)
+        /// (`ipn/backend.go:316-319`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        suspend_when_behind: bool,
+    },
+    /// Resume a watch-ipn-bus session suspended for falling behind (Go `serveResumeIPNBus`,
+    /// `ipn/localapi/localapi.go:931-947`, `ipn/ipnlocal/local.go:4183-4210`). Read-gated like
+    /// `watch`. Returns `Response::Error` if the session does not exist.
+    ResumeIpnBus {
+        /// The `session_id` delivered on the watch's first `Notify` frame.
+        session: String,
     },
     /// Bring the node up (`WantRunning = true`), optionally (re)setting login/config fields.
     Up {
@@ -1132,66 +1151,14 @@ impl Request {
     }
 }
 
-/// Go's `ipn.NotifyRateLimitIncompatibleBits` (`ipn/backend.go` @
-/// `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`, v1.102.4): `NotifyPeerChanges | NotifyNoNetMap |
-/// NotifyInitialStatus | NotifyPeerPatches` — the bits `ipn.ValidateNotifyWatchOpt` refuses to see
-/// alongside `NotifyRateLimit`, because each names a stateful delta stream that a rate limiter
-/// would silently make incoherent.
-///
-/// ## Where the four numbers come from
-///
-/// Upstream's `NotifyWatchOpt` `const` block is written as explicit `1 << N` literals rather than
-/// with `iota`, in one dense ascending run from `NotifyWatchEngineUpdates` (`1 << 0`) to
-/// `NotifyPeerWireGuardState` (`1 << 18`). These four are the contiguous `1 << 12` … `1 << 15`
-/// stretch of it, in declaration order:
-///
-/// | bit | Go constant |
-/// |---|---|
-/// | `1 << 12` | `NotifyPeerChanges` |
-/// | `1 << 13` | `NotifyNoNetMap` |
-/// | `1 << 14` | `NotifyInitialStatus` |
-/// | `1 << 15` | `NotifyPeerPatches` |
-///
-/// Each was read out of that block at the ref above rather than inferred from the run being
-/// contiguous. Its immediate neighbours are `NotifyInitialClientVersion` (`1 << 11`) below and
-/// `NotifyInProcessNoDisconnect` (`1 << 16`) above — named here because they are what makes a
-/// transcription slip in the middle visible instead of silent. `1 << 14` is the only one of the
-/// four this repo already pinned anywhere before now.
-///
-/// ## Why it is a value and not a sentence
-///
-/// It is load-bearing: [`watch_upstream_mask`] overlaps it in exactly one bit, `initial_status`'s
-/// `NotifyInitialStatus`, and that overlap is why a `rate_limit` field could not be added without
-/// porting Go's refusal alongside it. Written out that way the claim can be checked by a test
-/// rather than believed, and the test stops passing the day a second mask field spells one of
-/// these bits.
-pub const NOTIFY_RATE_LIMIT_INCOMPATIBLE_BITS: u64 = (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
-
 /// The upstream `ipn.NotifyWatchOpt` mask a [`Request::Watch`] spells — the integer a Go client
 /// would have put in `?mask=` for the same *masked* subscription — or `None` for any other verb.
 ///
-/// Each mask field of [`Request::Watch`] is this fork's named-boolean spelling of exactly one bit
-/// from Go's `ipn/backend.go` (@ `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`), and its per-field
-/// rustdoc says which. This is that same mapping in a form a rule can read, so that a rule about
-/// Go's bits — [`watch_usage_refusal`] — evaluates the mapping instead of restating it in prose,
-/// where prose can drift away from the fields it describes. (It already did: the sentence this
-/// function replaces claimed `prefs` and `policy` had no upstream bit at all.)
+/// Each mask field of [`Request::Watch`] maps to one bit from Go v1.106.0 `ipn/backend.go:82-228`.
+/// `Some(0)` is a bare watch (legacy [`Response::Status`] stream).
 ///
-/// `Some(0)`, a BARE watch, is the one answer that corresponds to no Go subscription. A Go client
-/// sending `?mask=0` still gets the notify bus; a bare watch here is answered on the legacy
-/// [`Response::Status`] stream instead, a different feed entirely — see the dual-path contract on
-/// [`Request::Watch`]. The mapping is about which bits a MASKED watch spells; `Some(0)` says only
-/// that no bit was asked for, and which feed that selects is the dispatch arm's business.
-///
-/// Note what "daemon-built" does and does not mean. `prefs`, `policy`, `suggested_exit_node` and
-/// `initial_status` are served from the daemon rather than from an engine `NotifyWatchOpt` bit,
-/// because what they carry lives in the daemon; that is a fact about how the frame is BUILT here.
-/// Upstream has a bit for all six, and it is those bits — not the plumbing — that decide whether
-/// one of Go's subscribe-time refusals applies.
-///
-/// The destructuring below names every field instead of using `..` ON PURPOSE: adding a seventh
-/// mask field stops compiling here until its author has said which of Go's bits it is, and so
-/// decided whether that field carries one of Go's refusals.
+/// The destructuring below names every field instead of using `..` on purpose: adding a mask field
+/// stops compiling here until its Go bit and any refusal in [`watch_usage_refusal`] are declared.
 pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
     let Request::Watch {
         initial_state,
@@ -1200,6 +1167,9 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
         policy,
         suggested_exit_node,
         initial_status,
+        peer_changes,
+        peer_patches,
+        suspend_when_behind,
     } = req
     else {
         // Every other verb is a one-shot; only a subscription has a mask.
@@ -1207,103 +1177,68 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
     };
     let mut mask = 0;
     if *initial_state {
-        // ipn.NotifyInitialState, pinned engine-side as `NotifyWatchOpt::INITIAL_STATE`.
+        // ipn.NotifyInitialState (ipn/backend.go:88).
         mask |= 1 << 1;
     }
     if *prefs {
-        // ipn.NotifyInitialPrefs.
+        // ipn.NotifyInitialPrefs (ipn/backend.go:89).
         mask |= 1 << 2;
     }
     if *initial_netmap {
-        // ipn.NotifyInitialNetMap, pinned engine-side as `NotifyWatchOpt::INITIAL_NETMAP`.
+        // ipn.ObsoleteNotifyInitialNetMap (ipn/backend.go:100), refused in v1.106.
         mask |= 1 << 3;
     }
     if *suggested_exit_node {
-        // ipn.NotifyInitialSuggestedExitNode.
+        // ipn.NotifyInitialSuggestedExitNode (ipn/backend.go:119).
         mask |= 1 << 10;
     }
+    if *peer_changes {
+        // ipn.NotifyPeerChanges (ipn/backend.go:142).
+        mask |= 1 << 12;
+    }
     if *initial_status {
-        // ipn.NotifyInitialStatus — a member of `NOTIFY_RATE_LIMIT_INCOMPATIBLE_BITS`, so this is
-        // the operand Go's rate-limit refusal would judge the day a `rate_limit` field lands.
+        // ipn.NotifyInitialStatus (ipn/backend.go:163).
         mask |= 1 << 14;
     }
+    if *peer_patches {
+        // ipn.NotifyPeerPatches (ipn/backend.go:178).
+        mask |= 1 << 15;
+    }
     if *policy {
-        // ipn.NotifySysPolicyChanges.
+        // ipn.NotifySysPolicyChanges (ipn/backend.go:205).
         mask |= 1 << 17;
+    }
+    if *suspend_when_behind {
+        // ipn.NotifySuspendWhenBehind (ipn/backend.go:227).
+        mask |= 1 << 19;
     }
     Some(mask)
 }
 
 /// The refusal a [`Request::Watch`] subscription owes *before* the daemon subscribes it to anything,
-/// or `None` when the subscription is usable. Ported from Go's `serveWatchIPNBus`
-/// (`ipn/localapi/localapi.go`) and `ipn.ValidateNotifyWatchOpt` (`ipn/backend.go`) @
-/// `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`.
+/// or `None` when the subscription is usable. Ported from Go v1.106.0 `serveWatchIPNBus`
+/// (`ipn/localapi/localapi.go:888-913`) and `ipn.ValidateNotifyWatchOpt` (`ipn/backend.go:309-325`).
 ///
-/// Go judges the whole subscription up front — all five of its refusals, enumerated in the order
-/// it runs them on [`Request::Watch`], come before `WatchNotifications` is called, so a refused
-/// watcher never subscribes and never emits a frame — and this runs at the same point on the
-/// daemon's side: first thing in the `watch` dispatch arm, before the stream permit and before
-/// either stream.
-///
-/// This is the home for the two of those five that judge the subscription's CONTENT. Of the other
-/// three, Go's `bad mask` is answered one layer earlier here (by the server's parse arm) and Go's
-/// first two are deliberate non-ports — [`Request::Watch`] gives each its own reason. So *inside
-/// the watch dispatch arm* nothing refuses ahead of this call; the only thing that can refuse a
-/// watch earlier at all is the serde decode that produced the request, which is `bad mask` one
-/// layer up. A refusal is answered as an ordinary error line (Go's 400), not as a terminal stream
-/// frame; Go's second, in-process call site delivers the same failure as an `ErrMessage` frame
-/// precisely because an in-process caller has no status code to receive, and this fork has no
-/// in-process caller (also [`Request::Watch`]).
-///
-/// ## Why it accepts everything today
-///
-/// Neither of Go's two *content* refusals can fire on anything this fork's wire format can spell:
-///
-/// - `NotifyInProcessNoDisconnect is only valid for in-process IPN bus subscribers` — the bit is
-///   deliberately not a field at all, for the reasons recorded on [`Request::Watch`].
-/// - `NotifyRateLimit is incompatible with new-style IPN bus subscription bits %v` — Go's rule
-///   needs BOTH operands, and only one is reachable. ONE of the six fields this fork offers spells a
-///   bit in [`NOTIFY_RATE_LIMIT_INCOMPATIBLE_BITS`]: `initial_status` is `NotifyInitialStatus`.
-///   The other five stand for bits outside that set. But there is no `rate_limit` field, so
-///   `NotifyRateLimit` itself is unspellable, and a subscription carrying `initial_status` is still
-///   usable. The missing `rate_limit` field is the fact that actually makes the answer `None`.
-///
-///   None of the six is bitless upstream. Every one of them has a bit, as their own field docs
-///   say: `initial_state` is `NotifyInitialState` (`1 << 1`), `prefs` is `NotifyInitialPrefs`
-///   (`1 << 2`), `initial_netmap` is `NotifyInitialNetMap` (`1 << 3`), `suggested_exit_node` is
-///   `NotifyInitialSuggestedExitNode` (`1 << 10`), `initial_status` is `NotifyInitialStatus`
-///   (`1 << 14`) and `policy` is `NotifySysPolicyChanges` (`1 << 17`). What the daemon-built ones
-///   lack is an *engine* `NotifyWatchOpt` bit, which says nothing about which of Go's bits they
-///   stand for.
-///
-///   Nobody has to take that on trust. The mapping is [`watch_upstream_mask`], and
-///   `watch_usage_refusal_accepts_every_subscription_this_fork_can_spell` evaluates it against
-///   [`NOTIFY_RATE_LIMIT_INCOMPATIBLE_BITS`] for all sixty-four subscriptions a client can ask
-///   for. A seventh mask field cannot be added without editing [`watch_upstream_mask`]'s
-///   exhaustive destructuring, so its author is told where the question lives before that test
-///   ever runs.
-///
-/// (Go's `bad mask`, for a value that will not parse, is structurally impossible here: a mis-typed
-/// field is a serde decode error answered as `bad request` by the server's parse arm, which is the
-/// same outcome one layer earlier.)
-///
-/// So this is the *place* those refusals go rather than the refusals themselves — which is why it
-/// exists now, while the surface is still small enough that the ruling is cheap to record. Go's
-/// message goes in next to the check, verbatim; the return type is owned because one of the two
-/// messages interpolates the offending bits.
+/// Go v1.106.0's content refusals in handler order:
+/// 1. `NotifyInProcessNoDisconnect` (`1 << 16`) — not spellable on this wire.
+/// 2. `ObsoleteNotifyRateLimit` (`1 << 8`) — not spellable on this wire.
+/// 3. `ObsoleteNotifyInitialNetMap` (`1 << 3`, `initial_netmap`) — refused verbatim.
+/// 4. `NotifySuspendWhenBehind` (`1 << 19`, `suspend_when_behind`) without `NotifyInitialState`
+///    (`1 << 1`, `initial_state`) — refused verbatim.
 pub fn watch_usage_refusal(req: &Request) -> Option<String> {
-    // Not a subscription — every other verb is a one-shot, and this judges subscriptions only.
-    // Deriving the mask rather than discarding the fields keeps this function reasoning in Go's
-    // own terms, and makes `watch_upstream_mask` the single place a seventh mask field must declare
-    // which of Go's bits it is.
-    watch_upstream_mask(req)?;
-
-    // `initial_status` spells `NotifyInitialStatus`, a member of `NotifyRateLimitIncompatibleBits`,
-    // but it is refusable only together with `NotifyRateLimit`, which has no field here. When one
-    // is added, the refusal is `rate_limit && initial_status`, answered with Go's message verbatim.
-    // `NotifyInProcessNoDisconnect` has no field at all, so every subscription a client can spell
-    // is usable. See the doc above for why that is a fact about the bits and not about the
-    // plumbing.
+    let mask = watch_upstream_mask(req)?;
+    // Go ipn/backend.go:313-315: ObsoleteNotifyInitialNetMap.
+    if mask & (1 << 3) != 0 {
+        return Some(
+            "the NotifyInitialNetMap IPN bus subscription bit is no longer supported; \
+             seed from NotifyInitialStatus instead"
+                .into(),
+        );
+    }
+    // Go ipn/backend.go:316-319: NotifySuspendWhenBehind requires NotifyInitialState.
+    if mask & (1 << 19) != 0 && mask & (1 << 1) == 0 {
+        return Some("NotifySuspendWhenBehind requires NotifyInitialState".into());
+    }
     None
 }
 
@@ -2683,6 +2618,11 @@ pub struct NotifyView {
     /// `None` when this frame did not carry a state change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// True when the watcher fell behind with [`Request::Watch::suspend_when_behind`] set and the
+    /// daemon stopped sending updates until [`Request::ResumeIpnBus`] resumes the session
+    /// (Go `Notify.Suspended`, `ipn/backend.go:354-357`, `ipn/ipnlocal/local.go:4462-4475`).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub suspended: bool,
     /// Either a permanent registration-failure reason accompanying [`state`](NotifyView::state), or
     /// a terminal watch-overflow notice with `state == None` — matching Go's `ipn.Notify.ErrMessage`
     /// (`ipn/ipnlocal/local.go:3960,4451-4459`).
@@ -3142,6 +3082,9 @@ mod tests {
                 policy: false,
                 suggested_exit_node: false,
                 initial_status: false,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             })
             .unwrap(),
             r#"{"cmd":"watch"}"#
@@ -3155,11 +3098,11 @@ mod tests {
                 policy: false,
                 suggested_exit_node: false,
                 initial_status: false,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             }
         ));
-        // A masked watch round-trips its bits (the Notify-path selector): each `true` field appears on
-        // the wire, and the masked request decodes back to the same flags. (`prefs` is the Phase-2
-        // daemon-built bit; it serializes/parses identically to the engine bits.)
         assert_eq!(
             serde_json::to_string(&Request::Watch {
                 initial_state: true,
@@ -3168,12 +3111,15 @@ mod tests {
                 policy: true,
                 suggested_exit_node: true,
                 initial_status: true,
+                peer_changes: true,
+                peer_patches: true,
+                suspend_when_behind: true,
             })
             .unwrap(),
-            r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true,"policy":true,"suggested_exit_node":true,"initial_status":true}"#
+            r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true,"policy":true,"suggested_exit_node":true,"initial_status":true,"peer_changes":true,"peer_patches":true,"suspend_when_behind":true}"#
         );
         match serde_json::from_str::<Request>(
-            r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true,"policy":true,"suggested_exit_node":true,"initial_status":true}"#,
+            r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true,"policy":true,"suggested_exit_node":true,"initial_status":true,"peer_changes":true,"peer_patches":true,"suspend_when_behind":true}"#,
         )
         .unwrap()
         {
@@ -3184,6 +3130,9 @@ mod tests {
                 policy,
                 suggested_exit_node,
                 initial_status,
+                peer_changes,
+                peer_patches,
+                suspend_when_behind,
             } => {
                 assert!(
                     initial_state
@@ -3192,6 +3141,9 @@ mod tests {
                         && policy
                         && suggested_exit_node
                         && initial_status
+                        && peer_changes
+                        && peer_patches
+                        && suspend_when_behind
                 );
             }
             other => panic!("expected masked Watch, got {other:?}"),
@@ -3219,6 +3171,9 @@ mod tests {
                 policy: false,
                 suggested_exit_node: false,
                 initial_status: true,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","initial_status":true}"#
@@ -3231,21 +3186,30 @@ mod tests {
                 policy,
                 suggested_exit_node,
                 initial_status,
+                peer_changes,
+                peer_patches,
+                suspend_when_behind,
             } => {
                 assert!(
                     initial_status,
                     "the initial_status bit must survive the round trip"
                 );
                 assert!(
-                    !initial_state && !initial_netmap && !prefs && !policy && !suggested_exit_node,
+                    !initial_state
+                        && !initial_netmap
+                        && !prefs
+                        && !policy
+                        && !suggested_exit_node
+                        && !peer_changes
+                        && !peer_patches
+                        && !suspend_when_behind,
                     "a status-only watch must not imply any other mask bit"
                 );
             }
             other => panic!("expected masked Watch, got {other:?}"),
         }
         // A client that predates the `policy` bit sends the three-field masked line. It must still
-        // parse, with `policy` defaulting OFF — a watcher never gets a feed it did not ask for. The
-        // same back-compat discipline every earlier mask bit got.
+        // parse, with `policy` defaulting OFF — a watcher never gets a feed it did not ask for.
         match serde_json::from_str::<Request>(
             r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true}"#,
         )
@@ -3257,10 +3221,6 @@ mod tests {
             ),
             other => panic!("expected masked Watch, got {other:?}"),
         }
-        // Same discipline for the newest bit: a client written before `suggested_exit_node` existed
-        // sends the four-field masked line, which must parse with the suggestion feed OFF. Turning it
-        // on by default would make every older watcher start triggering engine computations it never
-        // asked for.
         match serde_json::from_str::<Request>(
             r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true,"policy":true}"#,
         )
@@ -3275,7 +3235,6 @@ mod tests {
             ),
             other => panic!("expected masked Watch, got {other:?}"),
         }
-        // A `prefs`-only watch (the Phase-2 daemon-built path) is also masked — only `prefs` on the wire.
         assert_eq!(
             serde_json::to_string(&Request::Watch {
                 initial_state: false,
@@ -3284,12 +3243,13 @@ mod tests {
                 policy: false,
                 suggested_exit_node: false,
                 initial_status: false,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","prefs":true}"#
         );
-        // A `policy`-only watch (Go's `NotifySysPolicyChanges` alone) is masked too: a management agent
-        // that only wants to know when the administrator changed something asks for nothing else.
         assert_eq!(
             serde_json::to_string(&Request::Watch {
                 initial_state: false,
@@ -3298,6 +3258,9 @@ mod tests {
                 policy: true,
                 suggested_exit_node: false,
                 initial_status: false,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","policy":true}"#
@@ -3310,6 +3273,9 @@ mod tests {
                 policy,
                 suggested_exit_node,
                 initial_status,
+                peer_changes,
+                peer_patches,
+                suspend_when_behind,
             } => {
                 assert!(policy, "the policy bit must survive the round trip");
                 assert!(
@@ -3317,14 +3283,15 @@ mod tests {
                         && !initial_netmap
                         && !prefs
                         && !suggested_exit_node
-                        && !initial_status,
+                        && !initial_status
+                        && !peer_changes
+                        && !peer_patches
+                        && !suspend_when_behind,
                     "a policy-only watch must not imply any other mask bit"
                 );
             }
             other => panic!("expected masked Watch, got {other:?}"),
         }
-        // A `suggested_exit_node`-only watch (Go's `NotifyInitialSuggestedExitNode` alone): a client
-        // that only wants to be told which exit node to recommend asks for nothing else.
         assert_eq!(
             serde_json::to_string(&Request::Watch {
                 initial_state: false,
@@ -3333,6 +3300,9 @@ mod tests {
                 policy: false,
                 suggested_exit_node: true,
                 initial_status: false,
+                peer_changes: false,
+                peer_patches: false,
+                suspend_when_behind: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","suggested_exit_node":true}"#
@@ -3347,13 +3317,23 @@ mod tests {
                 policy,
                 suggested_exit_node,
                 initial_status,
+                peer_changes,
+                peer_patches,
+                suspend_when_behind,
             } => {
                 assert!(
                     suggested_exit_node,
                     "the suggested_exit_node bit must survive the round trip"
                 );
                 assert!(
-                    !initial_state && !initial_netmap && !prefs && !policy && !initial_status,
+                    !initial_state
+                        && !initial_netmap
+                        && !prefs
+                        && !policy
+                        && !initial_status
+                        && !peer_changes
+                        && !peer_patches
+                        && !suspend_when_behind,
                     "a suggestion-only watch must not imply any other mask bit"
                 );
             }
@@ -3415,10 +3395,7 @@ mod tests {
         }
     }
 
-    /// One `Request::Watch` from the six mask booleans, in the order they are declared. Adding a
-    /// seventh mask field stops this helper compiling, which is the same compile-time gate
-    /// `watch_upstream_mask` puts on production code — so a new field cannot arrive with these
-    /// tests silently still passing about six of seven.
+    #[allow(clippy::too_many_arguments)]
     fn watch(
         initial_state: bool,
         initial_netmap: bool,
@@ -3426,6 +3403,9 @@ mod tests {
         policy: bool,
         suggested_exit_node: bool,
         initial_status: bool,
+        peer_changes: bool,
+        peer_patches: bool,
+        suspend_when_behind: bool,
     ) -> Request {
         Request::Watch {
             initial_state,
@@ -3434,112 +3414,168 @@ mod tests {
             policy,
             suggested_exit_node,
             initial_status,
+            peer_changes,
+            peer_patches,
+            suspend_when_behind,
         }
     }
 
     #[test]
     fn watch_mask_fields_spell_the_go_bits_their_own_docs_name() {
-        // Each mask field is this fork's spelling of exactly one `ipn.NotifyWatchOpt` bit from Go's
-        // `ipn/backend.go` @ bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8. ALL SIX have one — including
-        // `prefs`, `policy`, `suggested_exit_node` and `initial_status`, which are merely BUILT by
-        // the daemon rather than by an engine `NotifyWatchOpt` bit. Pinned because every argument about which of Go's refusals can apply
-        // is only as good as this mapping, and "that field has no upstream bit" is the easy way to
-        // get it wrong. The expected values are Go's literals, not a recomputation of what the
-        // function does.
         assert_eq!(
-            watch_upstream_mask(&watch(true, false, false, false, false, false)),
+            watch_upstream_mask(&watch(
+                true, false, false, false, false, false, false, false, false
+            )),
             Some(1 << 1),
             "initial_state is Go's NotifyInitialState"
         );
         assert_eq!(
-            watch_upstream_mask(&watch(false, true, false, false, false, false)),
+            watch_upstream_mask(&watch(
+                false, true, false, false, false, false, false, false, false
+            )),
             Some(1 << 3),
-            "initial_netmap is Go's NotifyInitialNetMap"
+            "initial_netmap is Go's ObsoleteNotifyInitialNetMap"
         );
         assert_eq!(
-            watch_upstream_mask(&watch(false, false, true, false, false, false)),
+            watch_upstream_mask(&watch(
+                false, false, true, false, false, false, false, false, false
+            )),
             Some(1 << 2),
-            "prefs is Go's NotifyInitialPrefs — a real bit, not a field upstream lacks"
+            "prefs is Go's NotifyInitialPrefs"
         );
         assert_eq!(
-            watch_upstream_mask(&watch(false, false, false, true, false, false)),
+            watch_upstream_mask(&watch(
+                false, false, false, true, false, false, false, false, false
+            )),
             Some(1 << 17),
-            "policy is Go's NotifySysPolicyChanges — a real bit, not a field upstream lacks"
+            "policy is Go's NotifySysPolicyChanges"
         );
         assert_eq!(
-            watch_upstream_mask(&watch(false, false, false, false, true, false)),
+            watch_upstream_mask(&watch(
+                false, false, false, false, true, false, false, false, false
+            )),
             Some(1 << 10),
             "suggested_exit_node is Go's NotifyInitialSuggestedExitNode"
         );
         assert_eq!(
-            watch_upstream_mask(&watch(false, false, false, false, false, true)),
+            watch_upstream_mask(&watch(
+                false, false, false, false, false, true, false, false, false
+            )),
             Some(1 << 14),
             "initial_status is Go's NotifyInitialStatus"
         );
-        // A full subscription is the OR of the six, exactly as Go's single integer would carry it.
         assert_eq!(
-            watch_upstream_mask(&watch(true, true, true, true, true, true)),
-            Some((1 << 1) | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 14) | (1 << 17)),
+            watch_upstream_mask(&watch(
+                false, false, false, false, false, false, true, false, false
+            )),
+            Some(1 << 12),
+            "peer_changes is Go's NotifyPeerChanges"
         );
-        // A bare watch asks for no bit. Unlike the six above this is NOT a Go subscription: Go
-        // answers `?mask=0` on the notify bus, while a bare watch here is answered on the legacy
-        // status stream (`Request::Watch`'s dual-path contract). `Some(0)` says only "no bit was
-        // requested"; which feed that selects is the dispatch arm's decision, not this mapping's.
         assert_eq!(
-            watch_upstream_mask(&watch(false, false, false, false, false, false)),
+            watch_upstream_mask(&watch(
+                false, false, false, false, false, false, false, true, false
+            )),
+            Some(1 << 15),
+            "peer_patches is Go's NotifyPeerPatches"
+        );
+        assert_eq!(
+            watch_upstream_mask(&watch(
+                false, false, false, false, false, false, false, false, true
+            )),
+            Some(1 << 19),
+            "suspend_when_behind is Go's NotifySuspendWhenBehind"
+        );
+        assert_eq!(
+            watch_upstream_mask(&watch(true, true, true, true, true, true, true, true, true)),
+            Some(
+                (1 << 1)
+                    | (1 << 2)
+                    | (1 << 3)
+                    | (1 << 10)
+                    | (1 << 12)
+                    | (1 << 14)
+                    | (1 << 15)
+                    | (1 << 17)
+                    | (1 << 19)
+            ),
+        );
+        assert_eq!(
+            watch_upstream_mask(&watch(
+                false, false, false, false, false, false, false, false, false
+            )),
             Some(0)
         );
-        // A one-shot verb has no mask at all — a different answer from "a mask with no bits set".
         assert_eq!(watch_upstream_mask(&Request::status()), None);
     }
 
     #[test]
-    fn watch_usage_refusal_accepts_every_subscription_this_fork_can_spell() {
-        // The ruling recorded on `Request::Watch`, in code: Go refuses two subscriptions on their
-        // CONTENT before it subscribes (`NotifyInProcessNoDisconnect` from a LocalAPI client, and
-        // `NotifyRateLimit` combined with any of `NotifyRateLimitIncompatibleBits`), and NEITHER is
-        // expressible in this fork's named-boolean spelling. `initial_status` is
-        // `NotifyInitialStatus`, a member of that incompatible set, but the refusal needs
-        // `NotifyRateLimit` too and there is no rate-limit field. So every one of the sixty-four
-        // subscriptions a client can ask for is usable, including the all-bits-on one that would
-        // be the richest combination to refuse if any rule applied to it.
-        //
-        // Positive control, so the overlap assertion below is checking a real member of the set:
-        // Go's `NotifyInitialStatus` (1 << 14) IS in the constant.
-        assert_ne!(
-            NOTIFY_RATE_LIMIT_INCOMPATIBLE_BITS & (1 << 14),
-            0,
-            "NotifyInitialStatus must be in Go's NotifyRateLimitIncompatibleBits"
-        );
-        for bits in 0u8..64 {
+    fn watch_usage_refusal_matches_go_v106_rules() {
+        // Go ipn/backend.go:309-325:
+        // - ObsoleteNotifyInitialNetMap -> refused
+        // - NotifySuspendWhenBehind without NotifyInitialState -> refused
+        // - All other combinations of offered bits -> accepted
+        for bits in 0u16..512 {
+            let initial_state = bits & (1 << 0) != 0;
+            let initial_netmap = bits & (1 << 1) != 0;
+            let prefs = bits & (1 << 2) != 0;
+            let policy = bits & (1 << 3) != 0;
+            let suggested_exit_node = bits & (1 << 4) != 0;
+            let initial_status = bits & (1 << 5) != 0;
+            let peer_changes = bits & (1 << 6) != 0;
+            let peer_patches = bits & (1 << 7) != 0;
+            let suspend_when_behind = bits & (1 << 8) != 0;
             let req = watch(
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-                bits & 16 != 0,
-                bits & 32 != 0,
+                initial_state,
+                initial_netmap,
+                prefs,
+                policy,
+                suggested_exit_node,
+                initial_status,
+                peer_changes,
+                peer_patches,
+                suspend_when_behind,
             );
-            // The two production items evaluated against each other. This is the fact the rustdoc
-            // claims, so it is the fact under test — not the conclusion it supports: the only
-            // incompatible bit a client can spell is `initial_status`'s own.
-            let expected_overlap = if bits & 32 != 0 { 1 << 14 } else { 0 };
+            let expected = if initial_netmap {
+                Some(
+                    "the NotifyInitialNetMap IPN bus subscription bit is no longer supported; \
+                     seed from NotifyInitialStatus instead",
+                )
+            } else if suspend_when_behind && !initial_state {
+                Some("NotifySuspendWhenBehind requires NotifyInitialState")
+            } else {
+                None
+            };
             assert_eq!(
-                watch_upstream_mask(&req).expect("a watch always spells a mask")
-                    & NOTIFY_RATE_LIMIT_INCOMPATIBLE_BITS,
-                expected_overlap,
-                "{req:?} must reach Go's NotifyRateLimitIncompatibleBits only through \
-                 initial_status (NotifyInitialStatus)"
-            );
-            assert_eq!(
-                watch_usage_refusal(&req),
-                None,
-                "no combination of today's mask fields is refusable, but {req:?} was refused"
+                watch_usage_refusal(&req).as_deref(),
+                expected,
+                "mismatch for {req:?}"
             );
         }
-        // It judges subscriptions only: a one-shot verb is not its business (Go's check lives in the
-        // watch handler, not in the LocalAPI mux).
         assert_eq!(watch_usage_refusal(&Request::status()), None);
+    }
+
+    #[test]
+    fn resume_ipn_bus_and_suspended_notify_round_trip() {
+        let req = Request::ResumeIpnBus {
+            session: "sess-123".into(),
+        };
+        let wire = serde_json::to_string(&req).unwrap();
+        assert_eq!(wire, r#"{"cmd":"resume_ipn_bus","session":"sess-123"}"#);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&wire).unwrap(),
+            Request::ResumeIpnBus { session } if session == "sess-123"
+        ));
+
+        let susp = NotifyView {
+            suspended: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&Response::Notify(susp.clone())).unwrap();
+        assert_eq!(wire, r#"{"kind":"notify","suspended":true}"#);
+        assert!(matches!(
+            serde_json::from_str::<Response>(&wire).unwrap(),
+            Response::Notify(v) if v == susp
+        ));
     }
 
     #[test]
@@ -3556,14 +3592,17 @@ mod tests {
         // `auth::authorize` at all, so a read-only caller reaches the handler because nothing on
         // that arm authorizes, not because of the answer below. Restoring an access refusal means
         // editing that arm; this test would keep passing.
-        for bits in 0u8..64 {
+        for bits in 0u16..512 {
             let req = watch(
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-                bits & 16 != 0,
-                bits & 32 != 0,
+                bits & (1 << 0) != 0,
+                bits & (1 << 1) != 0,
+                bits & (1 << 2) != 0,
+                bits & (1 << 3) != 0,
+                bits & (1 << 4) != 0,
+                bits & (1 << 5) != 0,
+                bits & (1 << 6) != 0,
+                bits & (1 << 7) != 0,
+                bits & (1 << 8) != 0,
             );
             assert_eq!(
                 crate::auth::authorize(&req, crate::auth::Access::ReadOnly),
@@ -3574,14 +3613,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_cannot_spell_the_bits_go_refuses() {
-        // The evidence behind that ruling. Go's refusals operate on bits of one integer, so a client
-        // can always SEND a forbidden mask and be told no. Here the same words are field names, and
-        // a name this fork does not offer is not a value the daemon looks at — serde drops it. A
-        // line naming every bit Go has a refusal for therefore decodes to a watch carrying only the
-        // one of them this fork offers, `initial_status` (`NotifyInitialStatus`, a member of
-        // `NotifyRateLimitIncompatibleBits`). Its partner in Go's refusal, `rate_limit`, is dropped,
-        // so the pair Go refuses never reaches the daemon and the watch is accepted.
+    fn watch_cannot_spell_in_process_or_rate_limit_bits() {
         let line = r#"{"cmd":"watch","in_process_no_disconnect":true,"rate_limit":true,"peer_changes":true,"no_net_map":true,"initial_status":true,"peer_patches":true}"#;
         let req = serde_json::from_str::<Request>(line).unwrap();
         match &req {
@@ -3592,27 +3624,27 @@ mod tests {
                 policy,
                 suggested_exit_node,
                 initial_status,
+                peer_changes,
+                peer_patches,
+                suspend_when_behind,
             } => {
                 assert!(
-                    *initial_status,
-                    "initial_status is an offered field and must survive, got {req:?}"
+                    *initial_status && *peer_changes && *peer_patches,
+                    "offered v1.106 fields must survive, got {req:?}"
                 );
                 assert!(
-                    !initial_state && !initial_netmap && !prefs && !policy && !suggested_exit_node,
-                    "the unoffered bits must not turn on any other field, got {req:?}"
+                    !initial_state
+                        && !initial_netmap
+                        && !prefs
+                        && !policy
+                        && !suggested_exit_node
+                        && !suspend_when_behind,
+                    "unoffered bits must not turn on any other field, got {req:?}"
                 );
             }
             other => panic!("expected Watch, got {other:?}"),
         }
-        assert_eq!(
-            watch_usage_refusal(&req),
-            None,
-            "without a rate_limit field the pair Go refuses was never received, so there is nothing \
-             to refuse"
-        );
-        // When `rate_limit` (or any other of those names) becomes a real field, this assertion
-        // starts failing, which is the point: its author has to come here, read the ruling on
-        // `Request::Watch`, and port the refusal Go attaches to it.
+        assert_eq!(watch_usage_refusal(&req), None);
     }
 
     #[test]
