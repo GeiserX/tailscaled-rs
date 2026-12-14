@@ -130,7 +130,11 @@ serde_json = "1"
 # Go's `encoding/json` sorts map keys). `serde_norway` is the maintained fork of the archived
 # `serde_yaml`, same libyaml-derived emitter, no C dependency.
 serde_norway = "0.9"
-clap = { version = "4", features = ["derive"] }
+# `string` lets `tnet completion` rebuild a trimmed copy of the command tree with owned names.
+clap = { version = "4", features = ["derive", "string"] }
+# Shell completion scripts for `tnet completion` (Go `tailscale completion`), generated from the
+# same clap definition the CLI parses with. Maintained by the clap project.
+clap_complete = "4"
 anyhow = "1"
 # chrono is already in the tree (the engine re-exports `DateTime<Utc>` on Node/StatusNode), but the
 # engine pulls it `default-features = false`, so the `to_rfc3339` formatter is absent. We depend on it
