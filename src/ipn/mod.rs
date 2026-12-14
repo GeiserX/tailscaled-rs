@@ -5987,17 +5987,10 @@ impl Backend {
         config::build_config(&self.prefs, &self.key_path, self.listen_port, &serve).await
     }
 
-    /// Whether a tracked key writer or a retained unsaved key is pending for `path` and will
-    /// overwrite the file on disk before [`begin_up`](Backend::begin_up) reads it.
-    fn has_pending_key_write(&self, path: &std::path::Path) -> bool {
-        // Read in reverse of the writer's handoff order (`feeds` -> `pending_saves` ->
-        // `unsaved_keys`):
-        // - The writer publishes into `pending_saves` before advancing its feed probe.
-        // - A failed final save inserts its retry into `unsaved_keys` before clearing
-        //   `pending_saves`.
-        // Checking unread feeds, then `pending_saves`, then `unsaved_keys` therefore never
-        // observes a transient false across either handoff.
-        let writer_pending = match &self.key_writer {
+    /// Whether the tracked key writer has an unread feed update or an in-flight/retrying save for
+    /// `path`.
+    fn has_writer_pending_key_write(&self, path: &std::path::Path) -> bool {
+        match &self.key_writer {
             KeyWriter::Idle => false,
             KeyWriter::Running {
                 task,
@@ -6012,13 +6005,28 @@ impl Backend {
                         .any(|f| f.path == path && f.has_unread_update())
                         || pending_saves.borrow().iter().any(|p| p == path))
             }
-        };
-        writer_pending
-            || self
-                .unsaved_keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(path)
+        }
+    }
+
+    /// Whether a stopped key writer left an unsaved accepted key retained for `path`.
+    fn has_unsaved_key(&self, path: &std::path::Path) -> bool {
+        self.unsaved_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(path)
+    }
+
+    /// Whether a tracked key writer or a retained unsaved key is pending for `path` and will
+    /// overwrite the file on disk before [`begin_up`](Backend::begin_up) reads it.
+    fn has_pending_key_write(&self, path: &std::path::Path) -> bool {
+        // Read in reverse of the writer's handoff order (`feeds` -> `pending_saves` ->
+        // `unsaved_keys`):
+        // - The writer publishes into `pending_saves` before advancing its feed probe.
+        // - A failed final save inserts its retry into `unsaved_keys` before clearing
+        //   `pending_saves`.
+        // Checking unread feeds, then `pending_saves`, then `unsaved_keys` therefore never
+        // observes a transient false across either handoff.
+        self.has_writer_pending_key_write(path) || self.has_unsaved_key(path)
     }
 
     /// Validate the config a rebuild would use, before the live device is torn down, without
@@ -6026,13 +6034,48 @@ impl Backend {
     /// which creates a missing file or migrates a legacy one; done while the node-key writer is
     /// live, that rename could replace the key control just accepted.
     ///
-    /// When no tracked key writer or retained unsaved key is pending for `self.key_path`, we still
-    /// perform a read-only check of the on-disk key file first so a malformed key fails here —
-    /// leaving the working device installed — rather than after [`begin_up`](Backend::begin_up)
-    /// tears it down. A missing file is accepted only when its parent directory can create it, and
-    /// a tracked pending write lets recovery proceed so the pending key can replace the bad file.
+    /// When a device is installed and a key write for `self.key_path` is pending, wait within the
+    /// bounded teardown deadline for the pending save to land before tearing the device down. If it
+    /// does not finish in time (or ended leaving an unsaved key), fail here with a retryable error
+    /// so the working device stays installed; once the save lands, re-check the key file before
+    /// proceeding.
     async fn preflight_config(&self) -> Result<()> {
-        if !self.has_pending_key_write(&self.key_path) {
+        if self.device.is_some() {
+            let mut pending_rx = match &self.key_writer {
+                KeyWriter::Running { pending_saves, .. } => {
+                    let mut rx = pending_saves.clone();
+                    let _ = rx.borrow_and_update();
+                    Some(rx)
+                }
+                KeyWriter::Idle => None,
+            };
+            if self.has_writer_pending_key_write(&self.key_path) {
+                if let Some(rx) = &mut pending_rx {
+                    let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+                    let settled = tokio::time::timeout_at(deadline, async {
+                        while self.has_writer_pending_key_write(&self.key_path) {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    if settled.is_err() && self.has_writer_pending_key_write(&self.key_path) {
+                        return Err(anyhow!("a node-key save is still running; retry shortly"));
+                    }
+                } else {
+                    return Err(anyhow!("a node-key save is still running; retry shortly"));
+                }
+            }
+            if self.has_unsaved_key(&self.key_path) {
+                return Err(anyhow!(
+                    "the node key control accepted last could not be saved to {}; rebuild aborted \
+                     before teardown; fix the disk and retry",
+                    self.key_path.display()
+                ));
+            }
+            config::check_key_file_readable(&self.key_path).await?;
+        } else if !self.has_pending_key_write(&self.key_path) {
             config::check_key_file_readable(&self.key_path).await?;
         }
         let serve = self.serve_config().await;
@@ -17598,6 +17641,81 @@ mod tests {
             be.stop_device_checked().await.unwrap(),
             KeyWriterStop::Clean
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebuild_with_stuck_pending_key_save_keeps_device_installed_and_recovers() {
+        // When a key save for `self.key_path` is still pending and does not finish within the
+        // bounded deadline, a rebuild (`Backend::set`) must fail WITHOUT tearing down the
+        // installed device. Once the save lands, a subsequent rebuild/preflight succeeds.
+        let dir = writer_dir("preflight-stuck-save-no-teardown").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("initial begin_up");
+        let built = build_device(&pending, None).await;
+        assert!(
+            be.finish_up(pending, built)
+                .expect("initial finish_up")
+                .is_none()
+        );
+        let original_ptr = std::sync::Arc::as_ptr(be.device.as_ref().expect("device installed"));
+
+        // Replace the idle device writer with one holding an in-flight save of K2 for the same
+        // key path, and corrupt the on-disk file.
+        if let KeyWriter::Running { task, .. } =
+            std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
+        {
+            task.abort();
+        }
+        let k1 = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let k2_bytes = tokio::fs::read(dir.join("k2.json")).await.unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        let (save, mut held) = held_save();
+        be.start_key_writer(rx, save);
+        tx.send(k2).unwrap();
+        held.entered().await;
+        tokio::fs::write(&be.key_path, b"corrupted on disk")
+            .await
+            .unwrap();
+
+        // Attempt a rebuild-only `set` while the save is stuck past the bounded deadline.
+        let mut set_fut = Box::pin(be.set(SetOptions {
+            shields_up: Some(true),
+            ..SetOptions::default()
+        }));
+        stays_pending(&mut set_fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(set_fut)
+            .await
+            .expect_err("stuck key save must fail rebuild");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("retry"),
+            "expected retryable error, got: {msg}"
+        );
+        let after = be
+            .device
+            .as_ref()
+            .expect("working device must stay installed when pending key save times out");
+        assert_eq!(std::sync::Arc::as_ptr(after), original_ptr);
+
+        // Once the save lands, recovery succeeds and the on-disk key is K2.
+        held.release();
+        assert!(held.finished().await);
+        drop(tx);
+        assert_ok(be.preflight_config().await);
+        assert_eq!(tokio::fs::read(&be.key_path).await.unwrap(), k2_bytes);
+
+        be.stop_device().await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
