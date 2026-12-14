@@ -1576,21 +1576,48 @@ enum DebugCmd {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
     },
-    /// Dump the node's current preferences as JSON (Go `tailscale debug prefs`). A read-only view of
-    /// the persisted prefs — the same data `tnet get` renders, but as the raw pretty-printed object
-    /// for scripting/debugging rather than the human/flag view.
-    Prefs,
+    /// Dump the node's current preferences as JSON (Go `tailscale debug prefs`,
+    /// `cmd/tailscale/cli/debug.go:257-266,631-647`). Pass `--pretty` for Go's single-line
+    /// `Prefs{...}` summary (`ipn/prefs.go:568-673`). Read-only.
+    Prefs {
+        /// If true, pretty-print a compact single-line summary instead of JSON.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "pretty"
+        )]
+        pretty: Option<bool>,
+    },
+    /// Ask the daemon to re-read its `--config` file (Go `tailscale debug reload-config`,
+    /// `cmd/tailscale/cli/debug.go:244-249`). Alias of top-level `tnet reload-config`.
+    ReloadConfig,
     /// Print this CLI process's Tailscale-relevant environment (Go `tailscale debug env`): the `TS_*`
     /// / `TAILNETD_*` env vars that influence the daemon + client (control URL, socket, state dir,
     /// log filter, the experiment gate) plus the build version. Purely local — reads the process
     /// environment, no daemon round-trip (matching Go, whose `debug env` dumps `os.Environ`-derived
     /// Tailscale settings). Values are printed verbatim; nothing is mutated.
     Env,
-    /// Dump the node's client metrics in Prometheus text format (Go `tailscale debug metrics`). The
-    /// same data as `tnet metrics`, exposed under `debug` for parity with Go's `debug metrics`
-    /// alias. Requires the node to be up. Write-gated like `tnet metrics` (the metrics may carry
-    /// operational detail — Go gates `serveMetrics` on PermitWrite).
-    Metrics,
+    /// Dump the node's client metrics in Prometheus text format (Go `tailscale debug metrics`,
+    /// `cmd/tailscale/cli/debug.go:138-147,938-989`). With `--watch`, polls every second and prints
+    /// delta values as counters change. Requires the node to be up. Write-gated like `tnet metrics`
+    /// (the metrics may carry operational detail — Go gates `serveMetrics` on PermitWrite).
+    Metrics {
+        /// Poll metrics every second and print delta values as they change.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "watch"
+        )]
+        watch: Option<bool>,
+    },
     /// Convert between a 4via6 IPv6 route and its `(site-id, IPv4-CIDR)` components (Go `tailscale
     /// debug via`). 4via6 lets several subnet routers advertise the *same* private IPv4 CIDR without
     /// collision by mapping each into a distinct IPv6 `via` route under `fd7a:115c:a1e0:b1a::/64`,
@@ -1648,10 +1675,36 @@ enum DebugCmd {
         #[arg(long)]
         auto_update: Option<bool>,
     },
-    /// Stream IPN notifications as one JSON object per line. By default the daemon sends
-    /// initial state, peers, preferences, policy and an exit-node suggestion when available,
-    /// then streams changes until interrupted or disconnected. Peer updates are full snapshots.
+    /// Stream IPN notifications as one JSON object per line (Go `tailscale debug watch-ipn`). By
+    /// default the daemon sends peers and policy, then streams changes until interrupted or
+    /// disconnected; `--initial` adds the backend state and prefs, and
+    /// `--initial-suggested-exit-node` the exit-node suggestion, as in Go. Peer updates are full
+    /// snapshots.
     WatchIpn {
+        /// Include the initial backend state and prefs in the first notification
+        /// (Go `cmd/tailscale/cli/debug.go:274,668-670`). Off by default, as in Go.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial"
+        )]
+        initial: Option<bool>,
+        /// Include the initial suggested exit node in the first notification
+        /// (Go `cmd/tailscale/cli/debug.go:281,686-688`). Off by default, as in Go.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial_suggested_exit_node"
+        )]
+        initial_suggested_exit_node: Option<bool>,
         /// Include the current status report in the first notification.
         #[arg(
             long,
@@ -3281,14 +3334,16 @@ async fn main() -> Result<()> {
         // groups.
         Command::Debug { cmd } => match cmd {
             DebugCmd::Capture { path, seconds } => run_debug_capture(&socket, path, seconds).await,
-            DebugCmd::Prefs => run_debug_prefs(&socket).await,
+            DebugCmd::Prefs { pretty } => run_debug_prefs(&socket, pretty.unwrap_or(false)).await,
+            // `debug reload-config` (Go `cmd/tailscale/cli/debug.go:244-249`) aliases `reload-config`.
+            DebugCmd::ReloadConfig => run_reload_config(&socket).await,
             // `debug env` is purely local (reads this process's environment) — no socket round-trip.
             DebugCmd::Env => {
                 run_debug_env();
                 Ok(())
             }
-            // `debug metrics` is the same data as `tnet metrics` (reuse the handler) — a Go alias.
-            DebugCmd::Metrics => run_metrics(&socket, Some(MetricsCmd::Print)).await,
+            // `debug metrics` dumps Prometheus text, or streams 1s deltas with `--watch`.
+            DebugCmd::Metrics { watch } => run_debug_metrics(&socket, watch.unwrap_or(false)).await,
             // `debug via` is pure local bit-math (4via6 encode/decode) — no socket round-trip.
             DebugCmd::Via {
                 site_or_route,
@@ -3319,9 +3374,21 @@ async fn main() -> Result<()> {
             // `debug watch-ipn` streams the IPN-bus notify path (masked watch) — a long-lived
             // read-only stream printing one JSON `Notify` per line.
             DebugCmd::WatchIpn {
+                initial,
+                initial_suggested_exit_node,
                 initial_status,
                 count,
-            } => run_debug_watch_ipn(&socket, initial_status.unwrap_or(false), count).await,
+            } => {
+                run_debug_watch_ipn(
+                    &socket,
+                    // Go's defaults for both are false (debug.go:274,281).
+                    initial.unwrap_or(false),
+                    initial_suggested_exit_node.unwrap_or(false),
+                    initial_status.unwrap_or(false),
+                    count,
+                )
+                .await
+            }
             // `debug local-creds` prints the `curl` command for the resolved LocalAPI socket — purely
             // local (it describes the socket the CLI WOULD talk to; no round-trip).
             DebugCmd::LocalCreds => {
@@ -4690,10 +4757,10 @@ async fn run_debug_capture(
     }
 }
 
-/// `debug prefs` (Go `tailscale debug prefs`): round-trip `GetPrefs` and print the prefs view as
-/// pretty JSON. The raw-object counterpart to `tnet get`'s human/flag rendering — same data
-/// (`Response::Prefs`), different shape, for scripting/debugging. Read-only.
-async fn run_debug_prefs(socket: &std::path::Path) -> Result<()> {
+/// `debug prefs` (Go `tailscale debug prefs`, `cmd/tailscale/cli/debug.go:257-266,631-647`):
+/// round-trip `GetPrefs` and print the prefs view as JSON, or as Go's compact single-line
+/// `Prefs{...}` summary when `--pretty` is set. Read-only.
+async fn run_debug_prefs(socket: &std::path::Path, pretty: bool) -> Result<()> {
     let view = match round_trip(socket, &Request::GetPrefs).await {
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
@@ -4708,13 +4775,170 @@ async fn run_debug_prefs(socket: &std::path::Path) -> Result<()> {
             return Err(e).with_context(|| format!("getting prefs at {}", socket.display()));
         }
     };
-    // Pretty JSON of the prefs view (Go's `json.MarshalIndent(prefs, "", "\t")`). `PrefsView` is a
-    // plain serde struct, so this cannot fail in practice; fall back to `{}` rather than panic.
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&view).unwrap_or_else(|_| "{}".to_string())
-    );
+    println!("{}", format_debug_prefs(&view, pretty));
     Ok(())
+}
+
+/// Format `debug prefs` output (Go `cmd/tailscale/cli/debug.go:640-645`). Pure → unit-testable.
+fn format_debug_prefs(view: &tailscaled_rs::localapi::PrefsView, pretty: bool) -> String {
+    if pretty {
+        return format_prefs_pretty(view);
+    }
+    serde_json::to_string_pretty(view).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Go's `Prefs.Pretty()` (`ipn/prefs.go:568-673`) over the fields the daemon's [`PrefsView`]
+/// carries, in Go's order and grammar: every item is `key=value ` with its own trailing space, the
+/// booleans Go prints only when set are printed only when set, strings use Go's `%q`, and on Linux
+/// `routes=` is always present (Go's `goos == "linux"` branch). Advertised routes include the two
+/// exit-node routes when this node offers itself as an exit node, because Go keeps them in
+/// `AdvertiseRoutes`.
+///
+/// Fields Go prints that the daemon does not model are left out rather than guessed: `want=`,
+/// `loggedout=`, `sync=`, `server=`, `notepad=`, `remoteconfig=`, `auto=`, `snat=`,
+/// `statefulFiltering=`, `services=`, `nf=`, `url=`, `netfilterKind=`, `tailnet=`, the relay-server
+/// items and the trailing `Persist{...}`. Go's line would end in `Persist...}`; without it the last
+/// item's trailing space is dropped so the line still ends in `}`.
+///
+/// [`PrefsView`]: tailscaled_rs::localapi::PrefsView
+fn format_prefs_pretty(p: &tailscaled_rs::localapi::PrefsView) -> String {
+    use std::fmt::Write as _;
+    let mut sb = String::from("Prefs{");
+    let _ = write!(sb, "ra={} ", p.accept_routes);
+    let _ = write!(sb, "dns={} ", p.accept_dns);
+    if p.ssh {
+        sb.push_str("ssh=true ");
+    }
+    if p.webclient {
+        sb.push_str("webclient=true ");
+    }
+    if p.shields_up {
+        sb.push_str("shields=true ");
+    }
+    if let Some(en) = p.exit_node.as_deref() {
+        let _ = write!(
+            sb,
+            "exit={} lan={} ",
+            sanitize_for_terminal(en),
+            p.exit_node_allow_lan_access
+        );
+    }
+    let mut routes: Vec<&str> = p.advertise_routes.iter().map(String::as_str).collect();
+    if p.advertise_exit_node {
+        routes.extend(["0.0.0.0/0", "::/0"]);
+    }
+    if !routes.is_empty() || cfg!(target_os = "linux") {
+        // Go's `%v` of a prefix slice: `[a b]`.
+        let _ = write!(sb, "routes=[{}] ", sanitize_for_terminal(&routes.join(" ")));
+    }
+    if !p.advertise_tags.is_empty() {
+        let _ = write!(
+            sb,
+            "tags={} ",
+            sanitize_for_terminal(&p.advertise_tags.join(","))
+        );
+    }
+    if let Some(host) = p.hostname.as_deref().filter(|h| !h.is_empty()) {
+        let _ = write!(sb, "host={} ", go_quote_str(host));
+    }
+    if let Some(op) = p.operator.as_deref().filter(|o| !o.is_empty()) {
+        let _ = write!(sb, "op={} ", go_quote_str(op));
+    }
+    // Go `AutoUpdatePrefs.Pretty` (`ipn/prefs.go:736-744`): apply wins, then check, else off.
+    sb.push_str(if p.auto_update == Some(true) {
+        "update=on "
+    } else if p.update_check {
+        "update=check "
+    } else {
+        "update=off "
+    });
+    // Go `AppConnectorPrefs.Pretty` (`ipn/prefs.go:746-750`).
+    if p.advertise_connector {
+        sb.push_str("appconnector=advertise ");
+    }
+    if p.report_posture {
+        sb.push_str("posture=true ");
+    }
+    let mut out = sb.trim_end().to_string();
+    out.push('}');
+    out
+}
+
+/// Go's `%q` / `strconv.Quote` for display: delegates to [`go_quote`] on the UTF-8 bytes so
+/// control characters and bidi overrides are escaped identically across CLI output.
+fn go_quote_str(s: &str) -> String {
+    go_quote(s.as_bytes())
+}
+
+/// Compute one delta block for `debug metrics --watch` (Go `cmd/tailscale/cli/debug.go:949-986`).
+/// First sight of a metric records its baseline without printing; subsequent samples print every
+/// changed integer metric formatted as `%-<maxNameLen>s %+5d => %v\n`, followed by a blank line.
+fn format_metrics_delta(sample: &str, last: &mut std::collections::HashMap<String, i64>) -> String {
+    use std::fmt::Write as _;
+    let mut changes: Vec<(String, i64, i64)> = Vec::new();
+    let mut max_name_len = 0usize;
+    for raw in sample.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(val_str), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let n = val_str.parse::<i64>().unwrap_or(0);
+        if let Some(prev) = last.insert(name.to_string(), n)
+            && prev != n
+        {
+            max_name_len = max_name_len.max(name.len());
+            changes.push((name.to_string(), prev, n));
+        }
+    }
+    if changes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (name, from, to) in changes {
+        let delta = to.wrapping_sub(from);
+        let _ = writeln!(out, "{name:<max_name_len$} {delta:+5} => {to}");
+    }
+    out.push('\n');
+    out
+}
+
+/// `debug metrics [--watch]` (Go `cmd/tailscale/cli/debug.go:938-989`). Without `--watch`, prints
+/// the Prometheus metrics text once; with `--watch`, polls every second and prints counter deltas.
+async fn run_debug_metrics(socket: &std::path::Path, watch: bool) -> Result<()> {
+    if !watch {
+        return run_metrics(socket, Some(MetricsCmd::Print)).await;
+    }
+    use std::io::Write as _;
+    let mut last = std::collections::HashMap::new();
+    loop {
+        let text = match round_trip(socket, &Request::Metrics).await {
+            Ok(Response::Metrics { text }) => text,
+            Ok(Response::Error { message }) => {
+                eprintln!("error: {message}");
+                std::process::exit(1);
+            }
+            Ok(other) => anyhow::bail!("unexpected response to metrics: {other:?}"),
+            Err(e) => {
+                return Err(e).with_context(|| format!("querying metrics at {}", socket.display()));
+            }
+        };
+        let delta = format_metrics_delta(&text, &mut last);
+        if !delta.is_empty() {
+            print!("{delta}");
+            let _ = std::io::stdout().flush();
+        }
+        // No Ctrl-C handler, on purpose: Go installs none either, so SIGINT ends the loop with the
+        // default disposition at any point, mid-request included. A tokio handler armed only around
+        // this sleep would swallow a Ctrl-C that arrives during the round trip above, because a fresh
+        // `ctrl_c()` future does not see a signal delivered before it was created. A closed stdout
+        // ends the loop the same way: `main` restores the default SIGPIPE disposition.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 /// `debug rebind` (Go `tailscale debug rebind`): ask the daemon to re-create the engine's UDP
@@ -12899,6 +13123,8 @@ async fn watch_status(socket: &std::path::Path, json: bool, filter: StatusFilter
 /// line-oriented JSON. This daemon sends full peer sets instead of Go's peer deltas.
 async fn run_debug_watch_ipn(
     socket: &std::path::Path,
+    initial: bool,
+    initial_suggested_exit_node: bool,
     initial_status: bool,
     count: i64,
 ) -> Result<()> {
@@ -12908,11 +13134,11 @@ async fn run_debug_watch_ipn(
     let (read_half, mut write_half) = stream.into_split();
 
     let mut line = serde_json::to_vec(&Request::Watch {
-        initial_state: true,
+        initial_state: initial,
         initial_netmap: true,
-        prefs: true,
+        prefs: initial,
         policy: true,
-        suggested_exit_node: true,
+        suggested_exit_node: initial_suggested_exit_node,
         initial_status,
     })?;
     line.push(b'\n');
@@ -30604,5 +30830,104 @@ users:
                 "leaked token for {argv:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_cli_parity_tests {
+    use super::*;
+    use tailscaled_rs::localapi::PrefsView;
+
+    /// Go's `Prefs.Pretty` (`ipn/prefs.go:568-673`): order, `key=value ` grammar, `%q` strings,
+    /// `update=` always present, `appconnector=advertise`, and exit-node routes folded into
+    /// `routes=` the way Go keeps them in `AdvertiseRoutes`.
+    #[test]
+    fn prefs_pretty_follows_go_order_and_grammar() {
+        let p = PrefsView {
+            hostname: Some("dev-box".into()),
+            exit_node: Some("100.64.0.9".into()),
+            advertise_exit_node: true,
+            advertise_routes: vec!["10.0.0.0/24".into()],
+            advertise_tags: vec!["tag:eng".into(), "tag:ci".into()],
+            accept_routes: true,
+            accept_dns: true,
+            shields_up: true,
+            ssh: true,
+            advertise_connector: true,
+            auto_update: Some(true),
+            update_check: true,
+            operator: Some("alice".into()),
+            report_posture: true,
+            webclient: true,
+            exit_node_allow_lan_access: true,
+            ..PrefsView::default()
+        };
+        assert_eq!(
+            format_prefs_pretty(&p),
+            "Prefs{ra=true dns=true ssh=true webclient=true shields=true exit=100.64.0.9 lan=true \
+             routes=[10.0.0.0/24 0.0.0.0/0 ::/0] tags=tag:eng,tag:ci host=\"dev-box\" op=\"alice\" \
+             update=on appconnector=advertise posture=true}"
+        );
+
+        // A plain node: only the always-printed items. Go prints `routes=[]` on Linux only.
+        let plain = PrefsView {
+            accept_dns: true,
+            update_check: true,
+            ..PrefsView::default()
+        };
+        let routes = if cfg!(target_os = "linux") {
+            "routes=[] "
+        } else {
+            ""
+        };
+        assert_eq!(
+            format_prefs_pretty(&plain),
+            format!("Prefs{{ra=false dns=true {routes}update=check}}")
+        );
+        // Go `AutoUpdatePrefs.Pretty`: apply=false with check off is `update=off`.
+        let off = PrefsView {
+            auto_update: Some(false),
+            ..PrefsView::default()
+        };
+        assert!(format_prefs_pretty(&off).ends_with("update=off}"));
+    }
+
+    /// Go's `%q` keeps printable text and escapes everything that could move the cursor or
+    /// reorder the line.
+    #[test]
+    fn go_quote_matches_strconv_quote() {
+        assert_eq!(go_quote_str("dev-box"), "\"dev-box\"");
+        assert_eq!(go_quote_str("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(go_quote_str("x\ny\tz"), "\"x\\ny\\tz\"");
+        assert_eq!(go_quote_str("\u{1b}[31m"), "\"\\x1b[31m\"");
+        assert_eq!(go_quote_str("\u{7f}"), "\"\\x7f\"");
+        assert_eq!(go_quote_str("ab\u{202e}c"), "\"ab\\u202ec\"");
+        assert_eq!(go_quote_str("café"), "\"café\"");
+    }
+
+    /// Go `runDaemonMetrics` (`cmd/tailscale/cli/debug.go:938-989`): the first sample only sets
+    /// the baseline, unchanged and non-`name value` lines print nothing, and the changed lines are
+    /// padded to the longest changed name with `%+5d`.
+    #[test]
+    fn metrics_delta_matches_go() {
+        let mut last = std::collections::HashMap::new();
+        assert_eq!(
+            format_metrics_delta(
+                "# HELP a x\na 1\nlong_name 5\nlabels{x=\"y\"} 2\n",
+                &mut last
+            ),
+            ""
+        );
+        assert_eq!(
+            format_metrics_delta("a 1\nlong_name 5\nlabels{x=\"y\"} 2\n", &mut last),
+            ""
+        );
+        assert_eq!(
+            format_metrics_delta(
+                "a 4\nlong_name 3\nlabels{x=\"y\"} 2\nbad line here\n",
+                &mut last
+            ),
+            "a            +3 => 4\nlong_name    -2 => 3\n\n"
+        );
     }
 }
