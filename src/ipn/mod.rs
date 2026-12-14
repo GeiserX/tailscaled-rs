@@ -393,6 +393,11 @@ enum KeyWriter {
         /// writer drops the earlier paths once the earlier writer has ended, and the channel
         /// closes when the writer itself ends.
         paths: tokio::sync::watch::Receiver<Vec<PathBuf>>,
+        /// Key file paths that currently have a key save in flight, a failed save queued for retry,
+        /// or an unread key update waiting for an earlier writer. Unlike `paths` (which always
+        /// includes the live device's key path while the device is up), a path is present here only
+        /// while a tracked write will actually replace the file on disk.
+        pending_saves: tokio::sync::watch::Receiver<Vec<PathBuf>>,
         /// Set when teardown could not reclaim the `Arc<Device>` (another request still holds it),
         /// so the engine's key feed stays open until that request ends. Kept on the running writer
         /// so retries keep reporting the open feed instead of claiming a save is running.
@@ -444,19 +449,31 @@ where
     F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send + 'static,
 {
     let (paths, _) = tokio::sync::watch::channel(vec![path.clone()]);
-    spawn_tracked_key_writer(keys, path, save, earlier, paths, UnsavedKeys::default())
+    let (pending_saves, _) = tokio::sync::watch::channel(Vec::new());
+    spawn_tracked_key_writer(
+        keys,
+        path,
+        save,
+        earlier,
+        paths,
+        pending_saves,
+        UnsavedKeys::default(),
+    )
 }
 
 /// [`spawn_key_writer`] that also publishes, on `paths`, the key files it may still write: once
 /// `earlier` has ended cleanly only `path` is left, and the channel closes when this writer ends.
 /// `switch remove` waits on it, so removing a profile whose save already landed does not wait for
-/// the live device's writer.
+/// the live device's writer. `pending_saves` publishes only the subset of paths that currently have
+/// a save in flight, queued for retry, or waiting behind `earlier`, so rebuild preflight can tell
+/// an idle live writer apart from one that will overwrite a malformed key file.
 fn spawn_tracked_key_writer<S, F>(
     mut keys: tokio::sync::watch::Receiver<tailscale::keys::PersistState>,
     path: PathBuf,
     save: S,
     earlier: KeyWriter,
     paths: tokio::sync::watch::Sender<Vec<PathBuf>>,
+    pending_saves: tokio::sync::watch::Sender<Vec<PathBuf>>,
     unsaved_keys: UnsavedKeys,
 ) -> tokio::task::JoinHandle<KeyWriterOutcome>
 where
@@ -464,6 +481,19 @@ where
     F: std::future::Future<Output = std::result::Result<(), tailscale::Error>> + Send + 'static,
 {
     tokio::spawn(async move {
+        let publish_pending =
+            |earlier_list: &[PathBuf],
+             self_pending: bool,
+             tx: &tokio::sync::watch::Sender<Vec<PathBuf>>| {
+                let mut next = earlier_list.to_vec();
+                if self_pending && !next.iter().any(|p| p == &path) {
+                    next.push(path.clone());
+                }
+                tx.send_modify(|ps| *ps = next);
+            };
+
+        let mut self_changed = keys.has_changed().unwrap_or(false);
+
         // A writer the previous device left behind (a save that outlived its teardown's deadline)
         // finishes first, so its late save never lands after this device's. If the earlier writer
         // panicked it has already exited (no further write can land from it), so log the panic and
@@ -471,10 +501,13 @@ where
         if let KeyWriter::Running {
             mut task,
             paths: mut earlier_paths,
+            pending_saves: mut earlier_pending_rx,
             ..
         } = earlier
         {
-            // While waiting, follow the earlier writer's list: when it drops a path whose writer
+            let mut earlier_pending = earlier_pending_rx.borrow_and_update().clone();
+            publish_pending(&earlier_pending, self_changed, &pending_saves);
+            // While waiting, follow the earlier writer's lists: when it drops a path whose writer
             // has ended, this writer drops it too. Otherwise, in a chain of three or more, a
             // removal waiting on the first profile would wait for the second writer's save.
             let joined = loop {
@@ -491,6 +524,18 @@ where
                         }
                         paths.send_modify(|ps| *ps = now);
                     }
+                    changed = earlier_pending_rx.changed() => {
+                        if changed.is_ok() {
+                            earlier_pending = earlier_pending_rx.borrow_and_update().clone();
+                            publish_pending(&earlier_pending, self_changed, &pending_saves);
+                        }
+                    }
+                    changed = keys.changed(), if !self_changed => {
+                        if changed.is_ok() {
+                            self_changed = true;
+                            publish_pending(&earlier_pending, true, &pending_saves);
+                        }
+                    }
                 }
             };
             if let Err(e) = joined {
@@ -499,6 +544,10 @@ where
         }
         // The earlier writer has ended (cleanly or via panic) and can no longer write.
         paths.send_modify(|ps| ps.retain(|p| p == &path));
+        if keys.has_changed().unwrap_or(false) {
+            self_changed = true;
+        }
+        publish_pending(&[], self_changed, &pending_saves);
 
         let mut pending: Option<tailscale::keys::PersistState> = None;
         let mut backoff = KEY_SAVE_RETRY_INITIAL;
@@ -506,9 +555,14 @@ where
         loop {
             match &pending {
                 None => {
-                    if keys.changed().await.is_err() {
-                        break;
+                    if !self_changed {
+                        publish_pending(&[], false, &pending_saves);
+                        if keys.changed().await.is_err() {
+                            break;
+                        }
                     }
+                    self_changed = false;
+                    publish_pending(&[], true, &pending_saves);
                     let state = keys.borrow_and_update().clone();
                     if save(path.clone(), state.clone()).await.is_err() {
                         tracing::warn!(
@@ -519,6 +573,7 @@ where
                         pending = Some(state);
                     } else {
                         backoff = KEY_SAVE_RETRY_INITIAL;
+                        publish_pending(&[], false, &pending_saves);
                     }
                 }
                 Some(unsaved) => {
@@ -537,6 +592,7 @@ where
                                     pending = Some(state);
                                 } else {
                                     pending = None;
+                                    publish_pending(&[], false, &pending_saves);
                                 }
                             }
                             Err(_) => break,
@@ -549,6 +605,7 @@ where
                                 );
                                 pending = None;
                                 backoff = KEY_SAVE_RETRY_INITIAL;
+                                publish_pending(&[], false, &pending_saves);
                             } else {
                                 backoff = (backoff * 2).min(KEY_SAVE_RETRY_MAX);
                                 tracing::warn!(
@@ -597,10 +654,12 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(path.clone(), retry);
+                publish_pending(&[], false, &pending_saves);
                 return KeyWriterOutcome::SaveFailed;
             }
         }
 
+        publish_pending(&[], false, &pending_saves);
         KeyWriterOutcome::Clean
     })
 }
@@ -5631,7 +5690,20 @@ impl Backend {
         if !paths.iter().any(|p| p == &self.key_path) {
             paths.push(self.key_path.clone());
         }
+        let mut pending_saves = match &earlier {
+            KeyWriter::Running {
+                task,
+                pending_saves,
+                ..
+            } if !task.is_finished() => pending_saves.borrow().clone(),
+            _ => Vec::new(),
+        };
+        if keys.has_changed().unwrap_or(false) && !pending_saves.iter().any(|p| p == &self.key_path)
+        {
+            pending_saves.push(self.key_path.clone());
+        }
         let (paths_tx, paths) = tokio::sync::watch::channel(paths);
+        let (pending_saves_tx, pending_saves) = tokio::sync::watch::channel(pending_saves);
         self.key_writer = KeyWriter::Running {
             task: spawn_tracked_key_writer(
                 keys,
@@ -5639,9 +5711,11 @@ impl Backend {
                 save,
                 earlier,
                 paths_tx,
+                pending_saves_tx,
                 self.unsaved_keys.clone(),
             ),
             paths,
+            pending_saves,
             held_open: false,
         };
     }
@@ -5812,13 +5886,46 @@ impl Backend {
         config::build_config(&self.prefs, &self.key_path, self.listen_port, &serve).await
     }
 
+    /// Whether a tracked key writer or a retained unsaved key is pending for `path` and will
+    /// overwrite the file on disk before [`begin_up`](Backend::begin_up) reads it.
+    fn has_pending_key_write(&self, path: &std::path::Path) -> bool {
+        if self
+            .unsaved_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(path)
+        {
+            return true;
+        }
+        match &self.key_writer {
+            KeyWriter::Idle => false,
+            KeyWriter::Running {
+                task,
+                pending_saves,
+                ..
+            } => !task.is_finished() && pending_saves.borrow().iter().any(|p| p == path),
+        }
+    }
+
     /// Validate the config a rebuild would use, before the live device is torn down, without
-    /// touching the key file. [`build_config`](Backend::build_config) loads the key, which creates a
-    /// missing file or migrates a legacy one; done while the node-key writer is live, that rename
-    /// could replace the key control just accepted. A throwaway key stands in: the checks here do
-    /// not depend on it, and the real bring-up loads the key after the writer barrier in
-    /// [`begin_up`](Backend::begin_up).
+    /// writing or migrating the key file. [`build_config`](Backend::build_config) loads the key,
+    /// which creates a missing file or migrates a legacy one; done while the node-key writer is
+    /// live, that rename could replace the key control just accepted.
+    ///
+    /// When no tracked key writer or retained unsaved key is pending for `self.key_path`, we still
+    /// perform a read-only check of the on-disk key file first so a malformed key fails here —
+    /// leaving the working device installed — rather than after [`begin_up`](Backend::begin_up)
+    /// tears it down. A missing file is accepted (the real loader mints one), and a tracked
+    /// pending write lets recovery proceed so the pending key can replace the bad file.
     async fn preflight_config(&self) -> Result<()> {
+        if matches!(self.key_writer, KeyWriter::Running { .. }) {
+            // Give a ready key writer one turn to observe a just-published key update before we
+            // inspect `pending_saves`.
+            tokio::task::yield_now().await;
+        }
+        if !self.has_pending_key_write(&self.key_path) {
+            config::check_key_file_readable(&self.key_path).await?;
+        }
         let serve = self.serve_config().await;
         config::build_config_with_key(
             &self.prefs,
@@ -16548,12 +16655,14 @@ mod tests {
         let earlier_path = dir.join("earlier.json");
         let (earlier_paths_tx, earlier_paths) =
             tokio::sync::watch::channel(vec![earlier_path.clone()]);
+        let (earlier_pending_tx, earlier_pending) = tokio::sync::watch::channel(Vec::new());
         let earlier_task = spawn_tracked_key_writer(
             rx1,
             earlier_path,
             |_, _| -> SaveFuture { panic!("save blew up") },
             KeyWriter::Idle,
             earlier_paths_tx,
+            earlier_pending_tx,
             UnsavedKeys::default(),
         );
         tx1.send(k2.clone()).unwrap();
@@ -16561,6 +16670,7 @@ mod tests {
         let earlier = KeyWriter::Running {
             task: earlier_task,
             paths: earlier_paths,
+            pending_saves: earlier_pending,
             held_open: false,
         };
         let calls = Calls::default();
@@ -16940,6 +17050,201 @@ mod tests {
             .expect_err("a malformed route must fail the preflight");
         assert!(format!("{err:#}").contains("not-a-cidr"), "{err:#}");
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn rebuild_set_with_malformed_key_keeps_running_device_installed() {
+        let dir = writer_dir("preflight-malformed-set").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("initial begin_up");
+        let built = build_device(&pending, None).await;
+        assert!(
+            be.finish_up(pending, built)
+                .expect("initial finish_up")
+                .is_none()
+        );
+        let original_ptr = std::sync::Arc::as_ptr(be.device.as_ref().expect("device installed"));
+
+        // Corrupt the on-disk key file while the device is running and its key writer is idle.
+        tokio::fs::write(&be.key_path, b"not valid json")
+            .await
+            .unwrap();
+
+        // Owned `Backend::set` rebuild path must fail in preflight without tearing down the device.
+        let err = be
+            .set(SetOptions {
+                shields_up: Some(true),
+                ..SetOptions::default()
+            })
+            .await
+            .expect_err("malformed key file must fail rebuild-only set");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("load key file"), "{msg}");
+        assert!(msg.contains("KeyFileRead"), "{msg}");
+        let after_owned = be
+            .device
+            .as_ref()
+            .expect("working device must stay installed after owned set preflight failure");
+        assert_eq!(std::sync::Arc::as_ptr(after_owned), original_ptr);
+
+        // Concurrent `drive_set` rebuild path must also fail in preflight without teardown.
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let err = drive_set(
+            &shared,
+            SetOptions {
+                shields_up: Some(false),
+                ..SetOptions::default()
+            },
+        )
+        .await
+        .expect_err("malformed key file must fail drive_set rebuild");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("load key file"), "{msg}");
+        assert!(msg.contains("KeyFileRead"), "{msg}");
+        {
+            let mut be = shared.lock().await;
+            let after_drive = be
+                .device
+                .as_ref()
+                .expect("working device must stay installed after drive_set preflight failure");
+            assert_eq!(std::sync::Arc::as_ptr(after_drive), original_ptr);
+            be.stop_device().await;
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reload_config_rebuild_with_malformed_key_keeps_running_device_installed() {
+        let dir = writer_dir("preflight-malformed-reload").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("initial begin_up");
+        let built = build_device(&pending, None).await;
+        assert!(
+            be.finish_up(pending, built)
+                .expect("initial finish_up")
+                .is_none()
+        );
+        let original_ptr = std::sync::Arc::as_ptr(be.device.as_ref().expect("device installed"));
+
+        let cfg_path = dir.join("daemon-config.json");
+        be.set_config_source(crate::conffile::ConfigSource::File(cfg_path.clone()));
+        tokio::fs::write(
+            &cfg_path,
+            br#"{"version":"alpha0","Hostname":"reloaded-host","ShieldsUp":true}"#,
+        )
+        .await
+        .unwrap();
+
+        // Corrupt the on-disk key file while the device is running and its key writer is idle.
+        tokio::fs::write(&be.key_path, b"not valid json")
+            .await
+            .unwrap();
+
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let err = drive_reload_config(&shared)
+            .await
+            .expect_err("malformed key file must fail reload-config rebuild");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("load key file"), "{msg}");
+        assert!(msg.contains("KeyFileRead"), "{msg}");
+        {
+            let mut be = shared.lock().await;
+            let after_reload = be
+                .device
+                .as_ref()
+                .expect("working device must stay installed after reload-config preflight failure");
+            assert_eq!(std::sync::Arc::as_ptr(after_reload), original_ptr);
+            be.stop_device().await;
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebuild_preflight_allows_recovery_when_key_writer_has_pending_save() {
+        // Case 1: a tracked key writer has an in-flight save for this path that will overwrite the
+        // malformed file at the writer barrier — preflight must allow recovery to proceed.
+        let (mut be, mut held, dir, k2_bytes) =
+            backend_with_held_save("preflight-pending-writer").await;
+        tokio::fs::write(&be.key_path, b"corrupted on disk")
+            .await
+            .unwrap();
+        assert_ok(be.preflight_config().await);
+
+        let key_path = be.key_path.clone();
+        let mut up_fut = Box::pin(be.begin_up(UpOptions::default(), None));
+        stays_pending(&mut up_fut).await;
+        held.release();
+        assert_ok(drive(up_fut).await);
+        assert!(held.finished().await);
+        assert_eq!(tokio::fs::read(&key_path).await.unwrap(), k2_bytes);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        // Case 2: a stopped writer left an unsaved accepted key for this path — `begin_up` will
+        // save it before reading the file, so preflight must allow recovery to proceed.
+        let (mut be, failing, dir, k2_bytes) =
+            backend_with_unsaved_key("preflight-unsaved-key").await;
+        tokio::fs::write(&be.key_path, b"corrupted on disk")
+            .await
+            .unwrap();
+        assert_ok(be.preflight_config().await);
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let key_path = be.key_path.clone();
+        assert_ok(drive(Box::pin(be.begin_up(UpOptions::default(), None))).await);
+        assert_eq!(tokio::fs::read(&key_path).await.unwrap(), k2_bytes);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn rebuild_preflight_accepts_legacy_key_file_without_migrating() {
+        let dir = writer_dir("preflight-legacy-key").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let be = backend_for(&dir);
+
+        // Build a valid legacy `KeyFile::Old` payload (`NodeState` shape with `disco_keys`,
+        // `machine_keys`, `network_lock_keys`, `node_keys`).
+        let legacy = serde_json::json!({
+            "key_state": {
+                "disco_keys": {
+                    "private": format!("privkey:{}", "11".repeat(32)),
+                    "public": format!("discokey:{}", "22".repeat(32)),
+                },
+                "machine_keys": {
+                    "private": format!("privkey:{}", "33".repeat(32)),
+                    "public": format!("mkey:{}", "44".repeat(32)),
+                },
+                "network_lock_keys": {
+                    "private": format!("nlpriv:{}", "55".repeat(32)),
+                    "public": format!("nlpub:{}", "66".repeat(32)),
+                },
+                "node_keys": {
+                    "private": format!("privkey:{}", "77".repeat(32)),
+                    "public": format!("nodekey:{}", "88".repeat(32)),
+                },
+            }
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        tokio::fs::write(&be.key_path, &legacy_bytes).await.unwrap();
+
+        assert_ok(be.preflight_config().await);
+        assert_eq!(
+            tokio::fs::read(&be.key_path).await.unwrap(),
+            legacy_bytes,
+            "preflight must not migrate or rewrite a legacy key file"
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

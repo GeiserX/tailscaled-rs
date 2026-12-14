@@ -131,6 +131,60 @@ pub(super) async fn build_config(
     build_config_with_key(prefs, key_state, listen_port, serve)
 }
 
+/// Read-only check that `key_path` is either absent (the real loader mints a fresh key) or parses
+/// in either the current (`PersistState`) or legacy (`NodeState`) on-disk key-file format. Never
+/// creates, migrates, renames, or chmods the file, so it is safe to run before the node-key writer
+/// barrier.
+///
+/// Mirrors `tailscale::config::load_key_file` (`BadFormatBehavior::Error`) and Go v1.106.0
+/// `initMachineKeyLocked` (`ipn/ipnlocal/local.go:4826-4838`) / `loadSavedPrefs`
+/// (`ipn/ipnlocal/profiles.go:669-698`): a missing key is not an error, while an unreadable or
+/// malformed stored key fails with the same error `build_config` returns.
+pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum KeyFile {
+        Old {
+            #[allow(dead_code)]
+            key_state: tailscale::keys::NodeState,
+        },
+        New {
+            #[allow(dead_code)]
+            key_state: tailscale::keys::PersistState,
+        },
+    }
+
+    let bytes = match tokio::fs::read(key_path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                path = %key_path.display(),
+                "reading key file during preflight"
+            );
+            return Err(anyhow!(
+                "load key file {}: {:?}",
+                key_path.display(),
+                tailscale::Error::KeyFileRead
+            ));
+        }
+    };
+    if let Err(e) = serde_json::from_slice::<KeyFile>(&bytes) {
+        tracing::error!(
+            error = %e,
+            path = %key_path.display(),
+            "parsing key file during preflight"
+        );
+        return Err(anyhow!(
+            "load key file {}: {:?}",
+            key_path.display(),
+            tailscale::Error::KeyFileRead
+        ));
+    }
+    Ok(())
+}
+
 /// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
 /// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
 /// legacy one with a rename, and that rename could land over a key the node-key writer has just
