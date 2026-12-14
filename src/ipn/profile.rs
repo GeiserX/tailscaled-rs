@@ -10,8 +10,10 @@
 //! ```text
 //! <state_dir>/prefs.json            ← default profile's prefs   (unchanged legacy path)
 //! <state_dir>/node.key.json         ← default profile's node key (unchanged legacy path)
+//! <state_dir>/netmap-cache/         ← default profile's netmap cache + TKA chain dir
 //! <state_dir>/profiles/<id>/prefs.json      ← a named profile's prefs
 //! <state_dir>/profiles/<id>/node.key.json   ← a named profile's node key
+//! <state_dir>/profiles/<id>/netmap-cache/   ← a named profile's netmap cache + TKA chain dir
 //! <state_dir>/profiles.json         ← metadata map: { "<id>": { "name": "<display>" } }
 //! <state_dir>/current-profile       ← the current profile id (absent ⇒ "default")
 //! ```
@@ -186,6 +188,23 @@ pub(super) fn profile_paths(state_dir: &Path, id: &str) -> (PathBuf, PathBuf) {
     } else {
         let dir = state_dir.join("profiles").join(id);
         (dir.join("prefs.json"), dir.join("node.key.json"))
+    }
+}
+
+/// The per-profile `netmap-cache` directory under `state_dir` — passed to the engine as
+/// `tailscale::Config.netmap_cache_dir`, which stores both the cached netmap and the persisted
+/// Tailnet-Lock chain (`tka-chain` / `tka-chain.lock`).
+///
+/// Mirrors Go's `profileDataPathLocked(id, "netmap-cache")` (`ipn/ipnlocal/diskcache.go:76`,
+/// `ipn/ipnlocal/local.go:6707-6716`): the default profile uses `<state_dir>/netmap-cache` next to
+/// its top-level `prefs.json`/`node.key.json`, and every named profile uses
+/// `<state_dir>/profiles/<id>/netmap-cache`. `id` MUST already be validated by
+/// [`is_valid_profile_id`].
+pub(super) fn profile_netmap_cache_dir(state_dir: &Path, id: &str) -> PathBuf {
+    if id == DEFAULT_PROFILE_ID {
+        state_dir.join("netmap-cache")
+    } else {
+        state_dir.join("profiles").join(id).join("netmap-cache")
     }
 }
 
@@ -614,6 +633,34 @@ mod tests {
         assert_eq!(
             unused_profile_id(&meta, || Ok::<_, ()>([0xab, 0xcd])),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn profile_netmap_cache_dir_is_scoped_per_profile() {
+        let root = Path::new("/var/lib/tailnetd");
+        assert_eq!(
+            profile_netmap_cache_dir(root, DEFAULT_PROFILE_ID),
+            PathBuf::from("/var/lib/tailnetd/netmap-cache")
+        );
+        assert_eq!(
+            profile_netmap_cache_dir(root, "work"),
+            PathBuf::from("/var/lib/tailnetd/profiles/work/netmap-cache")
+        );
+        // The cache sits beside the profile's prefs and key, for every id `profile_paths` accepts:
+        // a mixed-case id keeps its own spelling (#727), and a legacy named `DEFAULT` profile is a
+        // named profile, not the top-level default.
+        for id in [DEFAULT_PROFILE_ID, "work", "Work", "DEFAULT"] {
+            let (prefs, _) = profile_paths(root, id);
+            assert_eq!(
+                profile_netmap_cache_dir(root, id),
+                prefs.parent().unwrap().join("netmap-cache"),
+                "cache dir of {id:?} must sit in its profile directory"
+            );
+        }
+        assert_eq!(
+            profile_netmap_cache_dir(root, "DEFAULT"),
+            PathBuf::from("/var/lib/tailnetd/profiles/DEFAULT/netmap-cache")
         );
     }
 }
