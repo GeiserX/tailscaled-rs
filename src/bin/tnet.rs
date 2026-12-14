@@ -4859,7 +4859,7 @@ fn format_debug_prefs(view: &tailscaled_rs::localapi::PrefsView, pretty: bool) -
 /// `AdvertiseRoutes`.
 ///
 /// Fields Go prints that the daemon does not model are left out rather than guessed: `want=`,
-/// `loggedout=`, `sync=`, `server=`, `notepad=`, `remoteconfig=`, `auto=`, `snat=`,
+/// `loggedout=`, `sync=`, `server=`, `notepad=`, `remoteconfig=`, `snat=`,
 /// `statefulFiltering=`, `services=`, `nf=`, `url=`, `netfilterKind=`, `tailnet=`, the relay-server
 /// items and the trailing `Persist{...}`. Go's line would end in `Persist...}`; without it the last
 /// item's trailing space is dropped so the line still ends in `}`.
@@ -4886,6 +4886,10 @@ fn format_prefs_pretty(p: &tailscaled_rs::localapi::PrefsView) -> String {
             sanitize_for_terminal(en),
             p.exit_node_allow_lan_access
         );
+    }
+    if let Some(auto) = p.auto_exit_node.as_deref().filter(|s| !s.is_empty()) {
+        // Go `Prefs.pretty` (`ipn/prefs.go:608-610`): `if p.AutoExitNode.IsSet() { fmt.Fprintf(&sb, "auto=%v ", p.AutoExitNode) }`.
+        let _ = write!(sb, "auto={} ", sanitize_for_terminal(auto));
     }
     let mut routes: Vec<&str> = p.advertise_routes.iter().map(String::as_str).collect();
     if p.advertise_exit_node {
@@ -31210,6 +31214,16 @@ mod debug_cli_parity_tests {
             ..PrefsView::default()
         };
         assert!(format_prefs_pretty(&off).ends_with("update=off}"));
+        // Go `Prefs.Pretty` (`ipn/prefs.go:608-610`) prints `auto=<expr> ` when AutoExitNode is set.
+        let auto_p = PrefsView {
+            auto_exit_node: Some("any".into()),
+            ..PrefsView::default()
+        };
+        assert!(
+            format_prefs_pretty(&auto_p).contains("auto=any "),
+            "pretty prefs must include auto exit-node intent: {}",
+            format_prefs_pretty(&auto_p)
+        );
     }
 
     /// Go's `%q` keeps printable text and escapes everything that could move the cursor or

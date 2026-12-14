@@ -2258,6 +2258,18 @@ async fn stream_notify(
                     }
                     continue; // still no device — loop back to the device-derive/wait
                 }
+                () = async {
+                    if let Some(r) = resume_notify.as_ref() {
+                        r.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    // Go `ResumeWatchNotifications` (`ipn/ipnlocal/local.go:4176-4210`): replay
+                    // the initial snapshot even while no device is installed.
+                    replay_initial!();
+                    continue;
+                }
             }
         };
 
@@ -2362,8 +2374,21 @@ async fn stream_notify(
                 if flush_session_id(write_half, &mut session).await.is_err() {
                     return Ok(()); // client hung up
                 }
-                if life.changed().await.is_err() {
-                    return Ok(());
+                tokio::select! {
+                    res = life.changed() => {
+                        if res.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    () = async {
+                        if let Some(r) = resume_notify.as_ref() {
+                            r.notified().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        replay_initial!();
+                    }
                 }
                 continue;
             }
@@ -5230,14 +5255,32 @@ mod tests {
             })
             .await
         });
-        // Wait for the server to bind the socket.
-        for _ in 0..50 {
-            if sock.exists() {
-                break;
+        // Wait until `serve()` answers a `Version` probe over the socket, guaranteeing the
+        // `localapi_socket_path` metadata lookup completed and the accept loop is live.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "LocalAPI server did not answer Version before deadline"
+            );
+            if let Ok(mut client) = UnixStream::connect(&sock).await {
+                let mut req = serde_json::to_vec(&Request::Version).expect("encode Version");
+                req.push(b'\n');
+                if client.write_all(&req).await.is_ok() {
+                    let mut reader = BufReader::new(client);
+                    let mut resp_line = String::new();
+                    if reader.read_line(&mut resp_line).await.is_ok()
+                        && matches!(
+                            serde_json::from_str::<Response>(resp_line.trim()),
+                            Ok(Response::Version { .. })
+                        )
+                    {
+                        break;
+                    }
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(sock.exists(), "LocalAPI socket should be bound");
         std::os::unix::fs::symlink(&sock, &link).unwrap();
 
         // Dispatch as root (`peer_uid = Some(0)`) so the non-root `unix:` gate
@@ -9100,6 +9143,96 @@ mod tests {
             "no stale permit is left to end a later suspension"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_on_deviceless_watch_replays_initial_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsd-resume-deviceless-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (mut write_half, reader, _peer) = probed_socket_pair();
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+
+        let session = NotifySession::new(true).unwrap();
+        let reg_id = session.pending_id().unwrap();
+        let resume_notify = {
+            let mut be = backend.lock().await;
+            let _ended = be.register_watch_session(reg_id.clone());
+            be.register_watch_resume(reg_id)
+        };
+
+        let watch_be = Arc::clone(&backend);
+        let watch_task = tokio::spawn(async move {
+            stream_notify(
+                &mut write_half,
+                &watch_be,
+                session,
+                true,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some(resume_notify),
+            )
+            .await
+        });
+
+        let first_line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("initial frame should arrive promptly")
+            .unwrap()
+            .expect("initial frame line");
+        let first: crate::localapi::Response = serde_json::from_str(&first_line).unwrap();
+        let session_id = match first {
+            crate::localapi::Response::Notify(n) => n
+                .session_id
+                .expect("deviceless initial frame must carry session_id"),
+            other => panic!("expected Notify, got {other:?}"),
+        };
+
+        let resp = dispatch(
+            crate::localapi::Request::ResumeIpnBus {
+                session: session_id.clone(),
+            },
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(
+            matches!(resp, crate::localapi::Response::Ok { .. }),
+            "ResumeIpnBus should succeed: {resp:?}"
+        );
+
+        let replayed_line =
+            tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+                .await
+                .expect(
+                    "replayed initial frame should arrive after ResumeIpnBus on deviceless watch",
+                )
+                .unwrap()
+                .expect("replayed frame line");
+        let replayed: crate::localapi::Response = serde_json::from_str(&replayed_line).unwrap();
+        match replayed {
+            crate::localapi::Response::Notify(n) => assert_eq!(
+                n.session_id.as_deref(),
+                Some(session_id.as_str()),
+                "replayed initial frame must repeat the session_id"
+            ),
+            other => panic!("expected Notify replay, got {other:?}"),
+        }
+
+        watch_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

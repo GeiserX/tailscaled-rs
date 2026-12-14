@@ -1018,6 +1018,13 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) {
+        let started_refresh = self
+            .auto_tracker
+            .lock()
+            .await
+            .link_refresh
+            .as_ref()
+            .map(|r| r.since);
         let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
         publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
@@ -1036,7 +1043,10 @@ impl SuggestionHost for EngineSuggestions {
             )
             .await;
             if trigger == SuggestionTrigger::NetInfo {
-                self.auto_tracker.lock().await.link_refresh = None;
+                let mut tracker = self.auto_tracker.lock().await;
+                if tracker.link_refresh.as_ref().map(|r| r.since) == started_refresh {
+                    tracker.link_refresh = None;
+                }
             }
         }
     }
@@ -2306,6 +2316,28 @@ where
 pub struct PendingUp {
     config: tailscale::Config,
     generation: u64,
+    profile: String,
+    cache_dir: std::path::PathBuf,
+    cache_wipe_epoch: u64,
+    /// Pre-wipe builds for this profile that were still running when `begin_up` started.
+    /// [`build_device`] awaits their completion off-lock and re-clears `cache_dir` before starting
+    /// the new engine, so a superseded pre-logout runtime can never race on `cache_dir` with a
+    /// fresh login.
+    wait_before_build: Vec<tokio::sync::watch::Receiver<bool>>,
+    /// Dropped only after this build installs or its superseded orphan finishes [`shutdown_orphan`].
+    _in_flight_done: tokio::sync::watch::Sender<bool>,
+}
+
+/// A superseded device returned by [`Backend::finish_up`] for off-lock teardown by
+/// [`shutdown_orphan`].
+pub struct OrphanDevice {
+    device: std::sync::Arc<tailscale::Device>,
+    /// Set when a logout, force-reauth, or profile deletion wiped this profile's cache while this
+    /// build was in flight. After `device.shutdown(...)` finishes (flushing and stopping any late
+    /// runtime writes), [`shutdown_orphan`] removes this directory so the next login starts clean.
+    stale_cache_dir: Option<std::path::PathBuf>,
+    /// Held until both `device.shutdown(...)` and any `stale_cache_dir` removal complete.
+    _in_flight_done: tokio::sync::watch::Sender<bool>,
 }
 
 /// Workload-identity-federation / OAuth registration credentials (Go `tailscale up
@@ -2591,6 +2623,23 @@ pub async fn build_device(
     pending: &PendingUp,
     authkey: Option<secrecy::SecretString>,
 ) -> Result<tailscale::Device> {
+    if !pending.wait_before_build.is_empty() {
+        for mut rx in pending.wait_before_build.iter().cloned() {
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async move {
+                while rx.changed().await.is_ok() {}
+            })
+            .await;
+        }
+        if let Err(e) = tokio::fs::remove_dir_all(&pending.cache_dir).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %pending.cache_dir.display(),
+                error = %e,
+                "failed to clear netmap-cache directory after pre-wipe build settled"
+            );
+        }
+    }
     tailscale::Device::new_with_secret(&pending.config, authkey)
         .await
         .map_err(|e| anyhow!("engine start failed: {e:?}"))
@@ -2601,15 +2650,24 @@ pub async fn build_device(
 /// held** — the shutdown awaits up to [`SHUTDOWN_TIMEOUT`], and doing it under the lock would
 /// reintroduce the head-of-line stall the begin/finish split removes. A no-op for `None`.
 ///
-/// The orphan arrives as an [`Arc`](std::sync::Arc) (the type [`Backend::device`] and `finish_up`
-/// now deal in), but a superseded orphan was **never installed and never SSH-spawned**, so the
-/// `Arc` is uniquely owned (refcount 1) and [`Arc::into_inner`](std::sync::Arc::into_inner) always
-/// returns the owned `Device` for a graceful, consuming `shutdown`. Should that invariant ever be
-/// violated (some other clone outlives this), we fall through to dropping the last `Arc` clone — the
-/// engine's `Runtime::drop` still kills its actors — rather than leaking.
-pub async fn shutdown_orphan(orphan: Option<std::sync::Arc<tailscale::Device>>) {
-    if let Some(dev) = orphan {
-        match std::sync::Arc::into_inner(dev) {
+/// The orphan arrives wrapped in [`OrphanDevice`], whose [`Arc`](std::sync::Arc) was **never
+/// installed and never SSH-spawned**, so it is uniquely owned (refcount 1) and
+/// [`Arc::into_inner`](std::sync::Arc::into_inner) always returns the owned `Device` for a
+/// graceful, consuming `shutdown`. Should that invariant ever be violated (some other clone
+/// outlives this), we fall through to dropping the last `Arc` clone — the engine's `Runtime::drop`
+/// still kills its actors — rather than leaking.
+///
+/// When a logout, force-reauth, or profile delete wiped the profile's netmap cache while this
+/// build was in flight, `shutdown_orphan` removes `stale_cache_dir` AFTER `device.shutdown(...)`
+/// completes, so late netmap or Tailnet-Lock writes flushed during shutdown cannot survive on disk.
+pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
+    if let Some(OrphanDevice {
+        device,
+        stale_cache_dir,
+        _in_flight_done,
+    }) = orphan
+    {
+        match std::sync::Arc::into_inner(device) {
             // The normal path: a superseded orphan is uniquely owned, so we reclaim the `Device` and
             // shut it down gracefully (bounded; the engine's `Runtime::drop` also kills its actors if
             // this times out).
@@ -2625,6 +2683,17 @@ pub async fn shutdown_orphan(orphan: Option<std::sync::Arc<tailscale::Device>>) 
                 );
             }
         }
+        if let Some(cache_dir) = stale_cache_dir
+            && let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %cache_dir.display(),
+                error = %e,
+                "failed to clear netmap-cache directory recreated by superseded build"
+            );
+        }
+        drop(_in_flight_done);
     }
 }
 
@@ -2670,7 +2739,7 @@ pub async fn drive_up(
     // Phase 3: brief lock — install iff still current, returning any orphan to shut down off-lock.
     let orphan = {
         let mut be = backend.lock().await;
-        let orphan = be.finish_up(pending, built)?;
+        let orphan = be.finish_up(pending, built).await?;
         // On a successful install (no orphan → this attempt was current, not superseded), `finish_up`
         // flipped `has_logged_in` in memory; persist it so the accidental-revert guard's fresh-node
         // exemption survives a daemon restart. A superseded attempt (orphan present) did NOT install
@@ -2758,7 +2827,7 @@ async fn rebuild_running_device(
     // Phase 4: brief lock — install iff still current, returning any orphan to settle off-lock.
     let orphan = {
         let mut be = backend.lock().await;
-        let orphan = be.finish_up(pending, built)?;
+        let orphan = be.finish_up(pending, built).await?;
         // Persist the `has_logged_in` flip `finish_up` made on a successful install (see the doc
         // comment). Non-fatal on failure: the node is up.
         if orphan.is_none()
@@ -3471,6 +3540,17 @@ pub struct Backend {
     profile_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// Shared auto exit-node selection state between `Backend` and `suggested_exit_node_loop`.
     auto_exit_node_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+    /// Per-profile counter incremented whenever a logout, force-reauth, or profile deletion wipes
+    /// that profile's netmap-cache directory. Lets a superseded off-lock `build_device` detect that
+    /// its cache was wiped while it was running and clean up any directory recreated during orphan
+    /// shutdown.
+    cache_wipe_epoch: std::collections::HashMap<String, u64>,
+    /// In-flight off-lock `build_device` + `shutdown_orphan` operations per profile, keyed with the
+    /// `cache_wipe_epoch` they started under. A post-wipe `begin_up` attaches receivers for older
+    /// epochs so `build_device` waits off-lock for pre-logout orphans to shut down before opening
+    /// the profile's cache directory.
+    in_flight_builds:
+        std::collections::HashMap<String, Vec<(u64, tokio::sync::watch::Receiver<bool>)>>,
     /// Whether **this process** has attempted a boot-time auto-start (set by
     /// [`mark_boot_attempted_up`](Backend::mark_boot_attempted_up)). Process-local and deliberately
     /// NOT persisted: it lets the SIGHUP reload path distinguish "retry a bring-up we already
@@ -3867,6 +3947,8 @@ impl Backend {
             auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
                 AutoExitNodeTracker::default(),
             )),
+            cache_wipe_epoch: std::collections::HashMap::new(),
+            in_flight_builds: std::collections::HashMap::new(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
             // invariant). `has_persisted_node_key` reads only `key_path`, which is already set above.
@@ -4615,6 +4697,13 @@ impl Backend {
                      node-key save finishes"
                 )
             })?;
+        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, id);
+        match tokio::fs::remove_dir_all(&cache_dir).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow!("removing {}: {e}", cache_dir.display())),
+        }
+        *self.cache_wipe_epoch.entry(id.to_string()).or_insert(0) += 1;
         let serve_path = serve::config_path(&self.state_dir, id);
         for p in [&prefs_path, &key_path, &serve_path] {
             match tokio::fs::remove_file(p).await {
@@ -4622,17 +4711,6 @@ impl Backend {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(anyhow!("removing {}: {e}", p.display())),
             }
-        }
-        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, id);
-        if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                profile = id,
-                path = %cache_dir.display(),
-                error = %e,
-                "failed to remove profile netmap-cache directory"
-            );
         }
         if let Some(dir) = prefs_path.parent() {
             let _ = tokio::fs::remove_dir(dir).await;
@@ -5058,7 +5136,7 @@ impl Backend {
         // Single-owner path: settle the (rare) orphan inline. No external lock is held here, so the
         // off-lock requirement is trivially satisfied — but in practice nothing supersedes a
         // synchronous `up`, so this is virtually always a no-op.
-        let orphan = self.finish_up(pending, built)?;
+        let orphan = self.finish_up(pending, built).await?;
         // On a successful install, `finish_up` flipped `has_logged_in` in memory; persist it (same as
         // the `drive_up` path). Non-fatal on failure — the node is up. (Auto-start resuming an
         // already-logged-in node just re-writes the same flag.)
@@ -5107,7 +5185,7 @@ impl Backend {
                 // A `set`-driven rebuild never (re)authenticates → no WIF creds.
                 let pending = self.begin_up(UpOptions::default(), None).await?;
                 let built = build_device(&pending, None).await;
-                let orphan = self.finish_up(pending, built)?;
+                let orphan = self.finish_up(pending, built).await?;
                 // On a successful install `finish_up` flipped `has_logged_in` in memory; persist it
                 // (same contract as `drive_up`/`Backend::up`/`drive_set`) so a rebuild-`set` after a
                 // prior transient persist failure doesn't leave the flag true-in-memory/false-on-disk.
@@ -5439,7 +5517,12 @@ impl Backend {
         // whether or not the rename above succeeded (see `rename_error`).
         let reconciled: Result<SetAction> = match self.device.as_ref() {
             // No engine to reconcile — persisting above is the whole job; prefs apply on next `up`.
+            // Keep the auto-exit-node tracker aligned with `self.prefs` too, in case an off-lock
+            // `build_device` is currently in flight (`finish_up` also reconciles the engine).
             None => {
+                if named_exit_node {
+                    self.sync_auto_exit_node_tracker().await;
+                }
                 tracing::info!(
                     action = "persisted-only",
                     "set: reconcile decided (node down; prefs apply on next up)"
@@ -5983,15 +6066,7 @@ impl Backend {
         // Sync the auto-exit-node tracker with the reconciled prefs so the suggestion loop
         // spawned by `finish_up` starts in lockstep with `build_config` (which seeds
         // `UNRESOLVED_EXIT_NODE_ID` when `auto_exit_node` is active, and suppresses it on TUN).
-        {
-            let active_auto = tun_exit::engine_auto_exit_node(&self.prefs).map(str::to_string);
-            let mut guard = self.auto_exit_node_tracker.lock().await;
-            guard.resolved_id = active_auto
-                .as_ref()
-                .map(|_| crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string());
-            guard.expr = active_auto;
-            guard.link_refresh = None;
-        }
+        self.sync_auto_exit_node_tracker().await;
         self.persist_prefs().await?;
 
         let mut config = self.build_config().await?;
@@ -6016,10 +6091,49 @@ impl Backend {
         // current generation (no later `up`/`down` superseded it while the lock was released). The
         // bump also notifies status watchers (so one watching a replaced device re-derives).
         self.bump_generation();
+        let profile = self.current_profile.clone();
+        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &profile);
+        let cache_wipe_epoch = *self.cache_wipe_epoch.get(&profile).unwrap_or(&0);
+        let entry = self.in_flight_builds.entry(profile.clone()).or_default();
+        entry.retain(|(_, rx)| rx.has_changed().is_ok());
+        let wait_before_build: Vec<_> = entry
+            .iter()
+            .filter(|(epoch, _)| *epoch < cache_wipe_epoch)
+            .map(|(_, rx)| rx.clone())
+            .collect();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        entry.push((cache_wipe_epoch, done_rx));
         Ok(PendingUp {
             config,
             generation: self.generation,
+            profile,
+            cache_dir,
+            cache_wipe_epoch,
+            wait_before_build,
+            _in_flight_done: done_tx,
         })
+    }
+
+    /// Compute the engine `ExitNodeSelector` implied by `prefs` (same rule as `ipn::config`).
+    fn desired_engine_exit_node(prefs: &Prefs) -> Option<tailscale::ExitNodeSelector> {
+        if tun_exit::engine_auto_exit_node(prefs).is_some() {
+            Some(tailscale::ExitNodeSelector::StableId(
+                tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+            ))
+        } else {
+            tun_exit::engine_exit_node(prefs).map(|s| s.parse().unwrap())
+        }
+    }
+
+    /// Align `auto_exit_node_tracker` with the current `self.prefs`.
+    async fn sync_auto_exit_node_tracker(&self) {
+        let active_auto = tun_exit::engine_auto_exit_node(&self.prefs).map(str::to_string);
+        let mut guard = self.auto_exit_node_tracker.lock().await;
+        guard.resolved_id = active_auto
+            .as_ref()
+            .map(|_| crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string());
+        guard.expr = active_auto;
+        guard.link_refresh = None;
     }
 
     /// Phase 3 of the concurrent bring-up: install the freshly-built device — but only if no later
@@ -6053,27 +6167,59 @@ impl Backend {
     /// requested, so a feature-less daemon never reaches here with `ssh_enabled`). The task is torn
     /// down (aborted, then the device reclaimed and shut down) by [`stop_device`](Backend::stop_device).
     #[must_use = "the returned orphan device must be shut down off-lock"]
-    pub fn finish_up(
+    pub async fn finish_up(
         &mut self,
         pending: PendingUp,
         device: Result<tailscale::Device>,
-    ) -> Result<Option<std::sync::Arc<tailscale::Device>>> {
-        if pending.generation != self.generation {
+    ) -> Result<Option<OrphanDevice>> {
+        let PendingUp {
+            config: pending_config,
+            generation: pending_generation,
+            profile: pending_profile,
+            cache_dir: pending_cache_dir,
+            cache_wipe_epoch: pending_cache_wipe_epoch,
+            wait_before_build: _,
+            _in_flight_done,
+        } = pending;
+        if pending_generation != self.generation {
             // Superseded by a later up/down while we were handshaking. The newer intent is
-            // authoritative; hand any built device back (wrapped in the `Arc` the caller settles
-            // off-lock) to be torn down. A superseded build was never installed and never
-            // SSH-spawned, so its `Arc` is uniquely owned — `shutdown_orphan` reclaims it. A build
-            // error on a stale attempt is irrelevant (nothing to return).
+            // authoritative; hand any built device back (wrapped in `OrphanDevice` so the caller
+            // settles it off-lock) to be torn down. If a logout, force-reauth, or profile delete
+            // wiped this profile's cache while the build was in flight, instruct `shutdown_orphan`
+            // to remove any cache directory the orphan's runtime recreated before shutdown.
             tracing::debug!(
-                stale_generation = pending.generation,
+                stale_generation = pending_generation,
                 current_generation = self.generation,
                 "discarding superseded up() result"
             );
-            return Ok(device.ok().map(std::sync::Arc::new));
+            let current_wipe = *self.cache_wipe_epoch.get(&pending_profile).unwrap_or(&0);
+            let active_on_same_profile =
+                self.device.is_some() && self.current_profile == pending_profile;
+            let stale_cache_dir = (current_wipe != pending_cache_wipe_epoch
+                && !active_on_same_profile)
+                .then_some(pending_cache_dir);
+            return Ok(device.ok().map(|dev| OrphanDevice {
+                device: std::sync::Arc::new(dev),
+                stale_cache_dir,
+                _in_flight_done,
+            }));
         }
         // `device` is already an `anyhow::Result` with engine context from `build_device`. Wrap it in
         // the `Arc` BEFORE any SSH-task clone so the task and the backend share one engine handle.
         let device = std::sync::Arc::new(device?);
+        // Reconcile any exit-node edit (`tnet set --exit-node=...`) that landed while
+        // `build_device` was running off-lock, before installing the device or spawning the
+        // suggestion loop.
+        self.sync_auto_exit_node_tracker().await;
+        let desired_exit = Self::desired_engine_exit_node(&self.prefs);
+        if desired_exit != pending_config.exit_node
+            && let Err(e) = device.set_exit_node(desired_exit).await
+        {
+            tracing::warn!(
+                error = %e,
+                "finish_up: failed to apply exit-node edit made during bring-up"
+            );
+        }
         self.device = Some(device.clone());
         // Make the device-installed transition its OWN lifecycle wake edge. `begin_up` already bumped
         // the generation while `self.device` was STILL `None` (the device is built off-lock and only
@@ -6625,8 +6771,10 @@ impl Backend {
         // next registration would start under the old login's chain (refusing every peer of another
         // tailnet) and replay its netmap. Clearing before the key wipe keeps a failure clean: the
         // caller aborts with the key still on disk and nothing persisted, and a retry starts over.
-        // The device is already stopped (both callers run `stop_device` first), so no runtime holds
-        // the directory's lease or writes into it.
+        // An installed device is already stopped (both callers run `stop_device` first), and
+        // bumping `cache_wipe_epoch` ensures any superseded off-lock `build_device` still holding
+        // the directory lease removes any recreated cache after its orphan shutdown finishes — and
+        // any new `up` waits for that shutdown before opening the cache directory.
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
         match tokio::fs::remove_dir_all(&cache_dir).await {
             Ok(()) => {}
@@ -6638,6 +6786,10 @@ impl Backend {
                 ));
             }
         }
+        *self
+            .cache_wipe_epoch
+            .entry(self.current_profile.clone())
+            .or_insert(0) += 1;
         match tokio::fs::remove_file(&self.key_path).await {
             // Key file removed, or it was already absent — either way no node key is on disk now, so
             // the cache is `false`. Set only AFTER a successful wipe (mirrors logout's wipe-before-
@@ -9166,6 +9318,8 @@ mod tests {
             auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
                 AutoExitNodeTracker::default(),
             )),
+            cache_wipe_epoch: std::collections::HashMap::new(),
+            in_flight_builds: std::collections::HashMap::new(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
             has_node_key: false,
@@ -13165,6 +13319,7 @@ mod tests {
                 pending,
                 Err(anyhow!("handshake result is irrelevant once superseded")),
             )
+            .await
             .expect("a superseded finish_up is a successful no-op");
         assert!(
             orphan.is_none(),
@@ -13195,7 +13350,9 @@ mod tests {
             .await
             .expect("begin_up");
         // No superseding call → pending.generation == be.generation. A build error must surface.
-        let result = be.finish_up(pending, Err(anyhow!("simulated engine start failure")));
+        let result = be
+            .finish_up(pending, Err(anyhow!("simulated engine start failure")))
+            .await;
         assert!(
             result.is_err(),
             "a current (non-superseded) finish_up must propagate the engine error"
@@ -18174,6 +18331,7 @@ mod tests {
         let built = build_device(&pending, None).await;
         assert!(
             be.finish_up(pending, built)
+                .await
                 .expect("initial finish_up")
                 .is_none()
         );
@@ -18249,6 +18407,7 @@ mod tests {
         let built = build_device(&pending, None).await;
         assert!(
             be.finish_up(pending, built)
+                .await
                 .expect("initial finish_up")
                 .is_none()
         );
@@ -18294,6 +18453,7 @@ mod tests {
         let built = build_device(&pending, None).await;
         assert!(
             be.finish_up(pending, built)
+                .await
                 .expect("initial finish_up")
                 .is_none()
         );
@@ -18544,6 +18704,7 @@ mod tests {
         let built = build_device(&pending, None).await;
         assert!(
             be.finish_up(pending, built)
+                .await
                 .expect("initial finish_up")
                 .is_none()
         );
@@ -18751,6 +18912,7 @@ mod tests {
         let built = build_device(&pending, None).await;
         assert!(
             be.finish_up(pending, built)
+                .await
                 .expect("initial finish_up")
                 .is_none()
         );
@@ -19781,5 +19943,182 @@ mod tests {
             "removing serve-config.json should let the empty profile directory be removed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_profile_fails_and_keeps_metadata_when_netmap_cache_cannot_be_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-delete-profile-cache-fail-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        // A regular file where the cache directory belongs makes `remove_dir_all` fail.
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, "work");
+        tokio::fs::create_dir_all(cache_dir.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&cache_dir, b"not a directory")
+            .await
+            .unwrap();
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+
+        let err = be
+            .delete_profile("work")
+            .await
+            .expect_err("delete_profile must fail when netmap-cache removal fails");
+        assert!(
+            format!("{err:#}").contains("netmap-cache"),
+            "unexpected error: {err:#}"
+        );
+        let meta = profile::load_profiles_file(&dir).await;
+        assert!(
+            meta.profiles.contains_key("work"),
+            "profile metadata must remain so the operator can fix permissions and retry"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn finish_up_honors_exit_node_edits_made_during_bring_up() {
+        let dir = writer_dir("finish-up-exit-node-race").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        // Case 1: `up --exit-node=auto:any` starts building, then `set --exit-node=` clears it
+        // before `finish_up` installs the device.
+        let pending = be
+            .begin_up(
+                UpOptions {
+                    exit_node: Some(Some("auto:any".to_string())),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("begin_up auto:any");
+        let built = build_device(&pending, None).await;
+        let set_outcome = be
+            .begin_set(SetOptions {
+                exit_node: Some(None),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("set clear during bring-up");
+        assert!(matches!(set_outcome.action, SetAction::PersistedOnly));
+        assert!(
+            be.finish_up(pending, built)
+                .await
+                .expect("finish_up")
+                .is_none()
+        );
+        {
+            let guard = be.auto_exit_node_tracker.lock().await;
+            assert_eq!(
+                guard.expr, None,
+                "clearing exit node during bring-up must disarm the auto tracker"
+            );
+            assert_eq!(
+                guard.resolved_id, None,
+                "clearing exit node during bring-up must clear resolved_id"
+            );
+        }
+        be.stop_device().await;
+
+        // Case 2: plain `up` starts building, then `set --exit-node=auto:any` enables auto mode
+        // before `finish_up` installs the device.
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up plain");
+        let built = build_device(&pending, None).await;
+        let set_outcome = be
+            .begin_set(SetOptions {
+                exit_node: Some(Some("auto:any".to_string())),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("set auto:any during bring-up");
+        assert!(matches!(set_outcome.action, SetAction::PersistedOnly));
+        assert!(
+            be.finish_up(pending, built)
+                .await
+                .expect("finish_up")
+                .is_none()
+        );
+        {
+            let guard = be.auto_exit_node_tracker.lock().await;
+            assert_eq!(
+                guard.expr.as_deref(),
+                Some("any"),
+                "enabling auto exit node during bring-up must arm the auto tracker"
+            );
+            assert_eq!(
+                guard.resolved_id.as_deref(),
+                Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
+                "enabling auto exit node during bring-up must seed UNRESOLVED_EXIT_NODE_ID"
+            );
+        }
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn logout_during_in_flight_build_clears_cache_recreated_by_orphan() {
+        let dir = writer_dir("logout-orphan-cache").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+
+        // Phase 1 + 2: `up` begins and builds a device off-lock.
+        let pending = backend
+            .lock()
+            .await
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up");
+        let built = build_device(&pending, None).await;
+
+        // Concurrent `logout` runs while `build_device` is in flight: deletes the cache dir and
+        // supersedes the build's generation.
+        backend
+            .lock()
+            .await
+            .logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // Simulate the still-running orphan runtime writing a netmap or TKA chain entry after
+        // logout's `remove_dir_all`, recreating the profile cache directory.
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+        tokio::fs::write(cache_dir.join("netmap.json"), b"stale-netmap")
+            .await
+            .unwrap();
+
+        // Phase 3: the superseded build finishes and settles its orphan.
+        let orphan = backend
+            .lock()
+            .await
+            .finish_up(pending, built)
+            .await
+            .expect("superseded finish_up");
+        assert!(orphan.is_some(), "logout must have superseded the build");
+        shutdown_orphan(orphan).await;
+
+        assert!(
+            !tokio::fs::try_exists(&cache_dir).await.unwrap(),
+            "cache directory recreated by a pre-logout orphan must be removed after orphan shutdown"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
