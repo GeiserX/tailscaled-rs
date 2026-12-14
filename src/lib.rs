@@ -20,6 +20,8 @@
 //! - [`debugmode`] — `tailnetd debug`, the daemon-less network diagnostics subcommand (Go
 //!   `tailscaled debug`), which runs without a daemon or a socket — for the node that will not
 //!   come up at all.
+//! - [`httpclient`] — the `ureq` HTTP client, pinned to rustls' `ring` provider (the one crypto
+//!   provider in the tree).
 //! - [`hostreap`] — startup cleanup of host routes/DNS a *hard-killed* previous run left behind
 //!   (the engine's graceful teardown never ran), so a crash cannot outlive the daemon.
 //! - [`tunflag`] — `tailnetd --tun`, Go's tunnel-interface flag, resolved onto this fork's TUN
@@ -48,6 +50,7 @@ pub mod featureknob;
 pub mod goduration;
 pub mod hardening;
 pub mod hostreap;
+pub mod httpclient;
 pub mod httpproxy;
 pub mod ipforward;
 pub mod ipn;

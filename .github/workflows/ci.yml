@@ -45,6 +45,18 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
 
+      # ring is the only rustls crypto provider in the tree (see the ureq entry in Cargo.toml). A
+      # dependency bump that brings aws-lc-rs back (ureq 3.6 did, through its `rustls` feature) adds a
+      # C build and makes any rustls config built from the process default panic at runtime.
+      - name: One TLS crypto provider (no aws-lc-rs)
+        run: |
+          tree=$(cargo tree --workspace --all-features --target all --prefix none)
+          grep -q '^tailscaled-rs ' <<<"$tree" || { echo "::error::cargo tree did not list tailscaled-rs"; exit 1; }
+          if grep -E '^aws-lc-(rs|sys) ' <<<"$tree"; then
+            echo "::error::aws-lc-rs is in the dependency graph; ring must stay the only rustls crypto provider"
+            exit 1
+          fi
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
