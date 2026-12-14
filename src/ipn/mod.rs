@@ -17193,6 +17193,59 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebuild_set_with_missing_key_in_unreadable_dir_keeps_device_installed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = writer_dir("preflight-missing-key-0300").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("initial begin_up");
+        let built = build_device(&pending, None).await;
+        assert!(
+            be.finish_up(pending, built)
+                .expect("initial finish_up")
+                .is_none()
+        );
+        let original_ptr = std::sync::Arc::as_ptr(be.device.as_ref().expect("device installed"));
+
+        // Remove the key file and strip read permission from the state directory (mode 0300):
+        // prefs.json can still be saved, but the engine's write_atomic cannot open the parent dir.
+        tokio::fs::remove_file(&be.key_path).await.unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+        let err = be
+            .set(SetOptions {
+                shields_up: Some(true),
+                ..SetOptions::default()
+            })
+            .await
+            .expect_err("missing key in 0300 dir must fail rebuild before teardown");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("load key file"), "{msg}");
+        assert!(msg.contains("KeyFileWrite"), "{msg}");
+        let after = be
+            .device
+            .as_ref()
+            .expect("working device must stay installed when missing key cannot be created");
+        assert_eq!(std::sync::Arc::as_ptr(after), original_ptr);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn reload_config_rebuild_with_malformed_key_keeps_running_device_installed() {
         let dir = writer_dir("preflight-malformed-reload").await;
