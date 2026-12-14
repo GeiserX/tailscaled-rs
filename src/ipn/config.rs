@@ -131,15 +131,16 @@ pub(super) async fn build_config(
     build_config_with_key(prefs, key_state, listen_port, serve)
 }
 
-/// Read-only check that `key_path` is either absent (the real loader mints a fresh key) or parses
-/// in either the current (`PersistState`) or legacy (`NodeState`) on-disk key-file format. Never
-/// creates, migrates, renames, or chmods the file, so it is safe to run before the node-key writer
-/// barrier.
+/// Read-only check that `key_path` is either absent in a directory where the engine can create it
+/// (the real loader mints a fresh key) or parses in either the current (`PersistState`) or legacy
+/// (`NodeState`) on-disk key-file format. Never creates, migrates, renames, or chmods the file, so
+/// it is safe to run before the node-key writer barrier.
 ///
 /// Mirrors `tailscale::config::load_key_file` (`BadFormatBehavior::Error`) and Go v1.106.0
-/// `initMachineKeyLocked` (`ipn/ipnlocal/local.go:4826-4838`) / `loadSavedPrefs`
-/// (`ipn/ipnlocal/profiles.go:669-698`): a missing key is not an error, while an unreadable or
-/// malformed stored key fails with the same error `build_config` returns.
+/// `initMachineKeyLocked` (`ipn/ipnlocal/local.go:4826-4850`) / `loadSavedPrefs`
+/// (`ipn/ipnlocal/profiles.go:669-698`): a missing key is accepted only when the parent directory
+/// can hold the new key file, while an unreadable, malformed, or uncreatable key fails with the
+/// same error `build_config` returns.
 pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
@@ -156,7 +157,26 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
 
     let bytes = match tokio::fs::read(key_path).await {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let path = key_path.to_path_buf();
+            let creatable = tokio::task::spawn_blocking(move || check_key_dir_creatable(&path))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|r| r);
+            if let Err(e) = creatable {
+                tracing::error!(
+                    error = %e,
+                    path = %key_path.display(),
+                    "checking key file parent directory during preflight"
+                );
+                return Err(anyhow!(
+                    "load key file {}: {:?}",
+                    key_path.display(),
+                    tailscale::Error::KeyFileWrite
+                ));
+            }
+            return Ok(());
+        }
         Err(e) => {
             tracing::error!(
                 error = %e,
@@ -181,6 +201,63 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
             key_path.display(),
             tailscale::Error::KeyFileRead
         ));
+    }
+    Ok(())
+}
+
+/// Verify without creating anything that `key_path`'s parent directory exists and allows the
+/// engine's `write_atomic` to open the directory and create a temporary file in it.
+fn check_key_dir_creatable(key_path: &Path) -> std::io::Result<()> {
+    if key_path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", key_path.display()),
+        ));
+    }
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let meta = std::fs::metadata(parent)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "expected {} to be a directory",
+            parent.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c_path = std::ffi::CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "key file parent directory contains interior NUL byte",
+            )
+        })?;
+        // SAFETY: `c_path` is a valid NUL-terminated path and `AT_FDCWD` / `AT_EACCESS` are
+        // standard POSIX flags for checking effective-UID access without modifying the filesystem.
+        let rc = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::R_OK | libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Mirror `write_atomic`, which opens the parent directory before creating the temp file.
+        let _dir = std::fs::File::open(parent)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", parent.display()),
+            ));
+        }
     }
     Ok(())
 }
@@ -970,5 +1047,48 @@ mod tests {
         );
         assert_ne!(cfg3.peerapi_port, Some(port));
         let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_rejects_missing_key_in_uncreatable_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-perms-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("node.key");
+
+        // A missing key in a writable, readable, searchable directory is accepted without creating it.
+        check_key_file_readable(&key_path)
+            .await
+            .expect("missing key in 0700 dir must pass");
+        assert!(!key_path.exists(), "preflight must not create the key file");
+
+        // Mode 0300 (writable + searchable, not readable): the engine's write_atomic opens the
+        // parent directory before creating the temp file and fails with EACCES.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err = check_key_file_readable(&key_path)
+            .await
+            .expect_err("missing key in 0300 dir must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        // Mode 0500 (readable + searchable, not writable): creating the temp file fails with EACCES.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = check_key_file_readable(&key_path)
+            .await
+            .expect_err("missing key in 0500 dir must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
