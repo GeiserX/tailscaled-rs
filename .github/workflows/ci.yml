@@ -16,9 +16,10 @@ on:
   workflow_dispatch:
 
 # Collapse superseded runs of the same pull request. Pushes to main and dispatches are never
-# cancelled: only a newer push to the same PR branch replaces an older PR run.
+# cancelled: only a newer push to the same PR branch replaces an older PR run. Non-PR runs get
+# their own group (the run id), because GitHub also replaces a *pending* run in a shared group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
