@@ -2784,6 +2784,9 @@ async fn refuse_ssh_toggle_risk_if_needed(
         Ok(Response::Prefs(v)) => v.ssh,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to get-prefs (ssh-risk check): {other:?}"),
@@ -2858,6 +2861,174 @@ fn reset_sigpipe() {
     }
 }
 
+/// Reports whether a daemon error message is a LocalAPI access-denied refusal (the Rust
+/// counterpart of Go `local.IsAccessDeniedError`, `client/local/local.go:225-228`).
+fn is_access_denied_message(msg: &str) -> bool {
+    msg.contains("access denied") || msg.contains("serve config denied")
+}
+
+/// Shell-quote a single CLI argument for display in a copy-pasteable retry command, leaving simple
+/// shell-safe tokens unchanged.
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+    {
+        return arg.to_string();
+    }
+    if !arg.bytes().any(|b| b"\"$`\\!\n\r".contains(&b)) {
+        return format!("\"{arg}\"");
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Reports whether `args` may carry a credential or secret (e.g. `lock disable <secret>`,
+/// `--disablement-secret`, `--authkey`, `--client-secret`, `--id-token`). When true, the
+/// access-denied hint omits the argv-bearing retry command so secrets are not copied to stderr.
+fn args_contain_secret(args: &[String]) -> bool {
+    // Check flag-carried secrets anywhere in argv.
+    for arg in args {
+        if matches!(
+            arg.as_str(),
+            "--disablement-secret" | "--authkey" | "--auth-key" | "--client-secret" | "--id-token"
+        ) || arg.starts_with("--disablement-secret=")
+            || arg.starts_with("--authkey=")
+            || arg.starts_with("--auth-key=")
+            || arg.starts_with("--client-secret=")
+            || arg.starts_with("--id-token=")
+        {
+            return true;
+        }
+    }
+    // Check positional-secret subcommands (`tnet [--socket ...] lock disable <secret>`).
+    let mut positional = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--socket" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        positional.push(arg.as_str());
+        if positional.len() >= 2 {
+            break;
+        }
+    }
+    matches!(positional.as_slice(), ["lock", "disable"])
+}
+
+/// Format Go's non-root access-denied hint (`cmd/tailscale/cli/cli.go:167-170`).
+///
+/// Returns `Some(hint)` when `err_msg` is a LocalAPI access-denied refusal, the caller is not
+/// root (`uid != 0`), and the OS is not Windows. Shell-quotes arguments that need quoting, and
+/// omits the argv-bearing retry line for secret-bearing commands and when `args` is `None` (an
+/// argument that is not UTF-8).
+///
+/// `socket` is the socket both commands must name so they reach the daemon that refused (see
+/// [`hint_socket`]); `None` keeps Go's text. The retry command already carries a `--socket` given
+/// on the command line, so it only gets one added when the socket came from elsewhere.
+fn format_sudo_hint(
+    err_msg: &str,
+    args: Option<&[String]>,
+    socket: Option<&str>,
+    uid: u32,
+    is_windows: bool,
+) -> Option<String> {
+    if !is_access_denied_message(err_msg) || uid == 0 || is_windows {
+        return None;
+    }
+    let socket_flag = socket
+        .map(|s| format!(" --socket {}", shell_quote_arg(s)))
+        .unwrap_or_default();
+    let operator =
+        format!("To not require root, use 'sudo tnet{socket_flag} set --operator=$USER' once.");
+    let Some(args) = args.filter(|args| !args_contain_secret(args)) else {
+        return Some(format!("Re-run this command with 'sudo'.\n{operator}"));
+    };
+    let retry_socket = if explicit_socket_arg(args).is_some() {
+        ""
+    } else {
+        socket_flag.as_str()
+    };
+    let quoted: Vec<String> = args.iter().map(|a| shell_quote_arg(a)).collect();
+    Some(format!(
+        "Use 'sudo tnet{retry_socket} {}'.\n{operator}",
+        quoted.join(" ")
+    ))
+}
+
+/// The `--socket` value given on the command line (`--socket X` or `--socket=X`, last one wins,
+/// as clap resolves the global flag), or `None` when the default socket is in use.
+fn explicit_socket_arg(args: &[String]) -> Option<&str> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--socket" {
+            found = it.next().map(String::as_str);
+        } else if let Some(v) = arg.strip_prefix("--socket=") {
+            found = Some(v);
+        }
+    }
+    found
+}
+
+/// The socket the sudo hint names, given the command's UTF-8 argv (`None` when an argument is
+/// not UTF-8), the socket it used, and the socket a `sudo tnet` resolves.
+///
+/// A `--socket` on the command line is always named, as before. A socket chosen another way
+/// (`TAILNETD_SOCKET`, `TAILNETD_STATE_DIR`, the per-user default) is named only when it differs
+/// from what `sudo tnet` resolves, since sudo's environment reset drops those variables. `Err`
+/// when the socket must be named but is not UTF-8, so no command can carry it.
+fn hint_socket<'a>(
+    args: Option<&'a [String]>,
+    used: &'a std::path::Path,
+    sudo_default: &std::path::Path,
+) -> std::result::Result<Option<&'a str>, ()> {
+    if let Some(explicit) = args.and_then(explicit_socket_arg) {
+        return Ok(Some(explicit));
+    }
+    if used == sudo_default {
+        return Ok(None);
+    }
+    used.to_str().map(Some).ok_or(())
+}
+
+/// The socket this run talks to, recorded by `main` for the sudo hint.
+static HINT_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, current argv).
+fn current_sudo_hint(err_msg: &str) -> Option<String> {
+    #[cfg(unix)]
+    let uid = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    // `args_os`, not `args`: `std::env::args` panics on an argument that is not UTF-8.
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
+    let used = HINT_SOCKET
+        .get()
+        .cloned()
+        .unwrap_or_else(tailscaled_rs::socket_path);
+    match hint_socket(args.as_deref(), &used, &tailscaled_rs::system_socket_path()) {
+        Ok(socket) => format_sudo_hint(err_msg, args.as_deref(), socket, uid, cfg!(windows)),
+        // No command can name this socket, and one without it would reach another daemon.
+        Err(()) => format_sudo_hint(err_msg, None, None, uid, cfg!(windows))
+            .map(|_| "Re-run this command with 'sudo'.".to_string()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // FIRST: restore default SIGPIPE so a broken output pipe (`tnet status | head`) terminates
@@ -2870,8 +3041,9 @@ async fn main() -> Result<()> {
     // ⇒ no `--socket` needed on the ProxyCommand.
     let explicit_socket = cli.socket.clone();
     let socket = cli.socket.unwrap_or_else(tailscaled_rs::socket_path);
+    let _ = HINT_SOCKET.set(socket.clone());
 
-    match cli.command {
+    let result = match cli.command {
         Command::Up {
             authkey,
             authkey_file,
@@ -3495,7 +3667,14 @@ async fn main() -> Result<()> {
         Command::Configure {
             cmd: ConfigureCmd::MacVpn { cmd },
         } => run_configure_mac_vpn(cmd),
+    };
+    if let Err(err) = result {
+        if let Some(hint) = current_sudo_hint(&err.to_string()) {
+            return Err(anyhow::anyhow!("{err}\n\n{hint}"));
+        }
+        return Err(err);
     }
+    Ok(())
 }
 
 /// Print `tnet version` output (thin wrapper over [`format_version`], which is pure + unit-tested).
@@ -3515,6 +3694,9 @@ async fn send_ok_or_die(socket: &std::path::Path, request: Request) -> Result<()
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
@@ -3543,6 +3725,9 @@ async fn dispatch_simple(socket: &std::path::Path, request: Request) -> Result<(
         Response::IdToken { token } => println!("{token}"),
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response: {other:?}"),
@@ -3633,6 +3818,9 @@ async fn run_down(
         Ok(Response::Status(status)) => status.state,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status (down pre-check): {other:?}"),
@@ -3702,6 +3890,9 @@ async fn bugreport_round_trip(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to bugreport request: {other:?}"),
@@ -4118,6 +4309,9 @@ async fn run_up(
             } else {
                 eprintln!("error: {message}");
             }
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to up: {other:?}"),
@@ -4230,6 +4424,9 @@ async fn run_login(
             Response::Ok { .. } => {}
             Response::Error { message } => {
                 eprintln!("error: {message}");
+                if let Some(hint) = current_sudo_hint(&message) {
+                    eprintln!("\n{hint}");
+                }
                 std::process::exit(1);
             }
             // Neither step can draw another reply: the switch answers `Ok` or `Error` only, and
@@ -4298,6 +4495,9 @@ async fn run_login(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         // `login` mentions no pref, so the revert guard never triggers; any other reply is unexpected.
@@ -4390,6 +4590,9 @@ async fn run_set(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to set: {other:?}"),
@@ -4437,6 +4640,9 @@ async fn run_status(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to status: {other:?}"),
@@ -4478,6 +4684,9 @@ async fn run_debug_prefs(socket: &std::path::Path) -> Result<()> {
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug prefs: {other:?}"),
@@ -4505,6 +4714,9 @@ async fn run_debug_rebind(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug rebind: {other:?}"),
@@ -4524,6 +4736,9 @@ async fn run_debug_restun(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug restun: {other:?}"),
@@ -4654,6 +4869,9 @@ async fn run_debug_portmap(
             PortmapFrame::Log(line) => println!("{line}"),
             PortmapFrame::Failed(message) => {
                 eprintln!("error: {message}");
+                if let Some(hint) = current_sudo_hint(&message) {
+                    eprintln!("\n{hint}");
+                }
                 std::process::exit(1);
             }
             PortmapFrame::Unexpected(warning) => eprintln!("warning: {warning}"),
@@ -4718,6 +4936,9 @@ async fn run_reload_config(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to reload-config: {other:?}"),
@@ -4746,6 +4967,9 @@ async fn run_shutdown(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to shutdown: {other:?}"),
@@ -4768,6 +4992,9 @@ async fn run_check_ip_forwarding(socket: &std::path::Path) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to check-ip-forwarding: {other:?}"),
@@ -4803,6 +5030,9 @@ async fn run_check_prefs(
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to check-prefs: {other:?}"),
@@ -5154,6 +5384,9 @@ async fn run_debug_statedir(socket: &std::path::Path, local: bool, args: &[Strin
         },
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to debug statedir: {other:?}"),
@@ -5397,6 +5630,9 @@ async fn send_switch_or_die(socket: &std::path::Path, request: Request) -> Resul
         }
         Ok(Response::Error { message }) => {
             eprintln!("{message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
@@ -5433,6 +5669,9 @@ async fn run_switch(
             }
             Ok(Response::Error { message }) => {
                 eprintln!("error: {message}");
+                if let Some(hint) = current_sudo_hint(&message) {
+                    eprintln!("\n{hint}");
+                }
                 std::process::exit(1);
             }
             Ok(other) => anyhow::bail!("unexpected response to profile list: {other:?}"),
@@ -5974,6 +6213,9 @@ async fn run_get(
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to get request: {other:?}"),
@@ -6093,6 +6335,9 @@ async fn run_appc_routes(socket: &std::path::Path, all: bool, map: bool, n: bool
         Ok(Response::Prefs(v)) => v,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to appc-routes request: {other:?}"),
@@ -6159,6 +6404,9 @@ async fn run_whoami(socket: &std::path::Path, json: bool) -> Result<()> {
         }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to whois request: {other:?}"),
@@ -7072,6 +7320,9 @@ async fn resolve_ping_target(
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -7208,6 +7459,9 @@ async fn run_metrics(socket: &std::path::Path, cmd: Option<MetricsCmd>) -> Resul
         Ok(Response::Metrics { text }) => text,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to metrics: {other:?}"),
@@ -7234,6 +7488,9 @@ async fn run_lock_status(socket: &std::path::Path, json: bool) -> Result<()> {
         Ok(Response::Lock(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to lock status: {other:?}"),
@@ -7340,6 +7597,9 @@ async fn run_lock_log(
         Ok(Response::LockLog(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to lock log: {other:?}"),
@@ -7710,6 +7970,9 @@ async fn run_lock_init(socket: &std::path::Path, args: &LockInitArgs<'_>) -> Res
         Response::Lock(report) => report,
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock status: {other:?}"),
@@ -7749,6 +8012,9 @@ async fn run_lock_init(socket: &std::path::Path, args: &LockInitArgs<'_>) -> Res
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock init: {other:?}"),
@@ -7772,6 +8038,9 @@ async fn run_lock_sign(socket: &std::path::Path, node_key: &str) -> Result<()> {
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock sign: {other:?}"),
@@ -7796,6 +8065,9 @@ async fn run_lock_disable(socket: &std::path::Path, secret: &str) -> Result<()> 
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock disable: {other:?}"),
@@ -7875,6 +8147,9 @@ async fn run_dns_status(socket: &std::path::Path, all: bool, json: bool) -> Resu
         Ok(Response::DnsStatus(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to dns status: {other:?}"),
@@ -7910,6 +8185,9 @@ async fn run_dns_query(
         Ok(Response::DnsQuery(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to dns query: {other:?}"),
@@ -8116,6 +8394,9 @@ async fn fetch_netcheck(
         Ok(Response::Netcheck(r)) => Ok(r),
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to netcheck: {other:?}"),
@@ -8141,6 +8422,9 @@ async fn run_syspolicy(socket: &std::path::Path, request: Request, json: bool) -
         Ok(Response::Policy(r)) => r,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to syspolicy: {other:?}"),
@@ -8162,6 +8446,9 @@ async fn run_service_list(socket: &std::path::Path, json: bool) -> Result<()> {
         Ok(Response::Services { services }) => services,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to services request: {other:?}"),
@@ -8173,6 +8460,9 @@ async fn run_service_list(socket: &std::path::Path, json: bool) -> Result<()> {
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -9022,6 +9312,9 @@ async fn run_cert(
         Ok(Response::Cert { cert_pem, key_pem }) => (cert_pem, key_pem),
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to cert: {other:?}"),
@@ -9183,41 +9476,16 @@ fn check_exit_node_suggest_flags(force_probe: bool) -> Result<()> {
     Ok(())
 }
 
-/// The notice `exit-node suggest` prints when the daemon has no node to suggest — one string per
-/// reason, because the two reasons are not the same news.
-///
-/// `withheld_by_policy: false` is the ordinary empty answer (Go's empty `SuggestExitNode` response):
-/// nothing on this tailnet is an eligible exit-node candidate right now, and there is nothing the
-/// operator can do about it here.
-///
-/// `withheld_by_policy: true` is this build's own outcome and must not borrow the other's wording.
-/// The engine did pick a node; `AllowedSuggestedExitNodes` excludes it; and, unlike upstream, this
-/// build cannot re-rank the candidates to answer with the best *permitted* one — it is handed a
-/// single already-chosen node (engine ask #44). Printing "no eligible exit-node peer right now"
-/// there would be a plain falsehood, and it would hide the two things that DO work: list that node
-/// in the policy, or choose a permitted exit node by hand. The reply deliberately carries no id for
-/// the withheld node (keeping that node away from the caller is what the policy is for), so the
-/// notice says where the id is instead: the daemon logs it as `suggested_id` when it withholds.
-///
-/// Pure (a `bool` in, a `&'static str` out) so both notices are pinned by unit tests rather than by
-/// reading the terminal.
-fn exit_node_suggest_empty_notice(withheld_by_policy: bool) -> &'static str {
-    if withheld_by_policy {
-        "No exit node suggestion available: the AllowedSuggestedExitNodes policy does not list the \
-         node this build picked.\nThis build cannot re-rank to the best permitted node, so it \
-         suggests none. List that node in the policy (the daemon log names it as suggested_id), \
-         or choose a permitted one with `tnet exit-node list` and `tnet set --exit-node=<id>`."
-    } else {
-        "No exit node suggestion available (no eligible exit-node peer right now)."
-    }
+/// The notice `exit-node suggest` prints when the daemon has no node to suggest — Go's empty
+/// `SuggestExitNode` response (`cmd/tailscale/cli/exitnode.go:169-172`).
+fn exit_node_suggest_empty_notice() -> &'static str {
+    "No exit node suggestion is available."
 }
 
 /// `exit-node suggest` (Go `tailscale exit-node suggest`): ask the daemon for the best available exit
 /// node and print it with the `tnet set --exit-node=<id>` command to engage it. A `None` suggestion
-/// prints a clear notice and exits 0 (not an error — there was simply nothing to suggest, matching
-/// Go's empty response); *which* notice depends on why the answer is empty — see
-/// [`exit_node_suggest_empty_notice`], which keeps the policy refusal from being read as an empty
-/// tailnet. The suggested name is control-supplied text, so it is run through
+/// prints Go's notice and exits 0 (not an error — there was simply nothing to suggest, matching
+/// Go's empty response). The suggested name is control-supplied text, so it is run through
 /// `sanitize_for_terminal` before printing.
 ///
 /// `--force-probe` is refused first, before the socket is touched — the flag asks for a measurement
@@ -9231,7 +9499,6 @@ async fn run_exit_node_suggest(socket: &std::path::Path, force_probe: bool) -> R
     match response {
         Response::ExitNodeSuggestion {
             suggestion: Some(s),
-            ..
         } => {
             // Name is control-supplied — sanitize before printing. The id is a stable node id
             // (`[A-Za-z0-9]`-ish), echoed verbatim as the selector for `set --exit-node`.
@@ -9239,17 +9506,16 @@ async fn run_exit_node_suggest(socket: &std::path::Path, force_probe: bool) -> R
             println!("To use it, run: tnet set --exit-node={}", s.id);
             Ok(())
         }
-        Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy,
-        } => {
-            // Empty — an honest empty result, not an error. Exit 0 either way; the notice names
-            // which of the two empties this is.
-            println!("{}", exit_node_suggest_empty_notice(withheld_by_policy));
+        Response::ExitNodeSuggestion { suggestion: None } => {
+            // Empty — an honest empty result, not an error.
+            println!("{}", exit_node_suggest_empty_notice());
             Ok(())
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to exit-node suggest: {other:?}"),
@@ -9341,6 +9607,9 @@ async fn run_whois(
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to whois request: {other:?}"),
@@ -9659,6 +9928,12 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
                         println!("{e}");
                     }
                     eprintln!("{last}");
+                    // Go returns the last error from `runFileGet`, and `main` adds the sudo hint to
+                    // an access denial (`cmd/tailscale/cli/file.go:795-804`, `cli.go:167-170`).
+                    // `--loop` never returns, so it prints no hint, as in Go (`file.go:776-793`).
+                    if let Some(hint) = current_sudo_hint(&last) {
+                        eprintln!("\n{hint}");
+                    }
                     std::process::exit(1);
                 }
                 return Ok(());
@@ -9696,6 +9971,9 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to file request: {other:?}"),
@@ -9745,6 +10023,8 @@ async fn run_file_cp(
     // Send each file as its own transfer. A failure on one file is reported and makes the command
     // exit non-zero, but does not abort the remaining sends (mirrors a best-effort batch).
     let mut had_error = false;
+    // Go's sudo/operator hint, printed once after the whole batch (`cli.go:167-170`).
+    let mut hint = None;
     for file in files {
         let (path, send_name) = resolve_cp_file(file, name.as_deref())?;
         let req = Request::FileCp {
@@ -9763,11 +10043,17 @@ async fn run_file_cp(
             Response::Error { message } => {
                 eprintln!("error: sending {send_name}: {message}");
                 had_error = true;
+                if hint.is_none() {
+                    hint = current_sudo_hint(&message);
+                }
             }
             other => anyhow::bail!("unexpected response to file cp: {other:?}"),
         }
     }
     if had_error {
+        if let Some(hint) = hint {
+            eprintln!("\n{hint}");
+        }
         std::process::exit(1);
     }
     Ok(())
@@ -9785,6 +10071,9 @@ async fn run_file_targets(socket: &std::path::Path) -> Result<()> {
         }
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to file targets: {other:?}"),
@@ -13989,6 +14278,9 @@ async fn run_nc(socket: &std::path::Path, host: &str, port: u16) -> Result<()> {
         Response::Ok { .. } => {} // connection live — proceed to pipe
         Response::Error { message } => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected nc ack: {other:?}"),
@@ -14049,6 +14341,9 @@ async fn run_ssh(
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -15984,6 +16279,9 @@ async fn run_configure_kubeconfig(
         Ok(Response::Status(s)) => s,
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
@@ -21421,43 +21719,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_suggestion_says_which_empty_it_is() {
-        // Upstream filters the candidates before ranking them, so its empty answer means "nothing
-        // passed the filter" and it otherwise suggests the best PERMITTED node. This build is handed
-        // one already-chosen node and can only refuse it, so its empty answer has a second cause the
-        // operator can act on. Printing one notice for both would tell an administrator whose policy
-        // excluded the top pick that the tailnet has no exit node, which is false and points nowhere.
-        let withheld = exit_node_suggest_empty_notice(true);
-        assert!(
-            withheld.contains("AllowedSuggestedExitNodes"),
-            "the policy refusal must name the policy: {withheld}"
-        );
-        assert!(
-            withheld.contains("cannot re-rank"),
-            "it must admit why it has no permitted node to offer instead: {withheld}"
-        );
-        assert!(
-            withheld.contains("tnet set --exit-node=<id>"),
-            "it must point at the way out: {withheld}"
-        );
-        assert!(
-            withheld.contains("daemon log") && withheld.contains("suggested_id"),
-            "the reply carries no id, so it must say where the withheld node is named: {withheld}"
-        );
-        assert!(
-            !withheld.contains("no eligible exit-node peer"),
-            "the policy refusal must not borrow the empty-tailnet wording: {withheld}"
-        );
-
-        // The ordinary empty answer is unchanged — Go's empty response, nothing to act on.
-        let no_candidate = exit_node_suggest_empty_notice(false);
+    fn empty_suggestion_notice_matches_go() {
+        // Go `cmd/tailscale/cli/exitnode.go:169-172` prints this exact line when no exit node
+        // suggestion is available (whether no peer is eligible or AllowedSuggestedExitNodes
+        // filters them all out before ranking).
         assert_eq!(
-            no_candidate,
-            "No exit node suggestion available (no eligible exit-node peer right now)."
-        );
-        assert_ne!(
-            withheld, no_candidate,
-            "the two empties must not read the same"
+            exit_node_suggest_empty_notice(),
+            "No exit node suggestion is available."
         );
     }
 
@@ -29926,6 +30194,228 @@ users:
             hold(session)
                 .await
                 .expect("EOF after a registration failure is an ordinary stop");
+        }
+    }
+
+    /// [`format_sudo_hint`] for an argv given as UTF-8 with the default socket otherwise: the
+    /// command line's own `--socket`, if any, is the one named.
+    fn sudo_hint_for_args(
+        err_msg: &str,
+        args: &[String],
+        uid: u32,
+        is_windows: bool,
+    ) -> Option<String> {
+        format_sudo_hint(
+            err_msg,
+            Some(args),
+            explicit_socket_arg(args),
+            uid,
+            is_windows,
+        )
+    }
+
+    #[test]
+    fn sudo_hint_names_a_socket_sudo_would_not_resolve() {
+        let deny = "prefs write access denied";
+        let args = vec!["set".to_string(), "--hostname=x".to_string()];
+        let sudo_default = std::path::Path::new("/var/lib/tailnetd/tailnetd.sock");
+        // `TAILNETD_SOCKET=/tmp/other dir.sock tnet set --hostname=x`: sudo drops the variable, so
+        // both commands carry the socket.
+        let used = std::path::Path::new("/tmp/other dir.sock");
+        let socket = hint_socket(Some(&args), used, sudo_default).unwrap();
+        assert_eq!(socket, Some("/tmp/other dir.sock"));
+        assert_eq!(
+            format_sudo_hint(deny, Some(&args), socket, 1000, false),
+            Some(
+                "Use 'sudo tnet --socket \"/tmp/other dir.sock\" set --hostname=x'.\n\
+                 To not require root, use 'sudo tnet --socket \"/tmp/other dir.sock\" set \
+                 --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // The socket `sudo tnet` resolves anyway: Go's text, unchanged.
+        assert_eq!(
+            hint_socket(Some(&args), sudo_default, sudo_default),
+            Ok(None)
+        );
+        // A `--socket` on the command line is named once in the retry, as given.
+        let explicit: Vec<String> = ["--socket", "/run/t.sock", "up"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let socket = hint_socket(Some(&explicit), used, sudo_default).unwrap();
+        assert_eq!(socket, Some("/run/t.sock"));
+        assert_eq!(
+            format_sudo_hint(deny, Some(&explicit), socket, 1000, false),
+            Some(
+                "Use 'sudo tnet --socket /run/t.sock up'.\n\
+                 To not require root, use 'sudo tnet --socket /run/t.sock set --operator=$USER' \
+                 once."
+                    .to_string()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_hint_survives_arguments_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let deny = "prefs write access denied";
+        let sudo_default = std::path::Path::new("/var/lib/tailnetd/tailnetd.sock");
+        // An argument that is not UTF-8: no retry command, the operator line stays.
+        assert_eq!(
+            format_sudo_hint(deny, None, None, 1000, false),
+            Some(
+                "Re-run this command with 'sudo'.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // A socket that is not UTF-8 cannot be named in any command.
+        let used = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.sock"));
+        assert_eq!(hint_socket(None, used, sudo_default), Err(()));
+    }
+
+    #[test]
+    fn sudo_hint_matches_go_on_access_denied() {
+        let args = vec!["up".to_string(), "--accept-routes".to_string()];
+        // Non-root on Unix gets Go's exact two-line hint (`cmd/tailscale/cli/cli.go:168-170`).
+        assert_eq!(
+            sudo_hint_for_args("prefs write access denied", &args, 1000, false),
+            Some(
+                "Use 'sudo tnet up --accept-routes'.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // Go's `serve config denied` wording also triggers the hint.
+        assert!(sudo_hint_for_args("serve config denied", &args, 1000, false).is_some());
+        // Root (uid 0), Windows, and non-access-denied errors get no hint.
+        assert_eq!(
+            sudo_hint_for_args("prefs write access denied", &args, 0, false),
+            None
+        );
+        assert_eq!(
+            sudo_hint_for_args("prefs write access denied", &args, 1000, true),
+            None
+        );
+        assert_eq!(
+            sudo_hint_for_args("node is not up", &args, 1000, false),
+            None
+        );
+        // Refusals that sudo-or-operator would not fix get no hint: the path verbs and TUN settings
+        // (root or the daemon's own user), and Go's 401 for serving a path or a unix: socket.
+        for msg in [
+            "file cp: refused: the daemon opens this path itself, so only root or the daemon's \
+             own user may name it (caller uid 1000)",
+            "up --tun: refused: the data path is a daemon launch setting, so only root or the \
+             daemon's own user may change it (caller uid 1000)",
+            "must be root to serve a path or Unix socket",
+        ] {
+            assert_eq!(sudo_hint_for_args(msg, &args, 1000, false), None, "{msg}");
+        }
+    }
+
+    #[test]
+    fn sudo_hint_operator_setup_targets_the_selected_socket() {
+        let deny = "prefs write access denied";
+        let args: Vec<String> = ["--socket", "/tmp/my dir/t.sock", "up"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            sudo_hint_for_args(deny, &args, 1000, false),
+            Some(
+                "Use 'sudo tnet --socket \"/tmp/my dir/t.sock\" up'.\n\
+                 To not require root, use 'sudo tnet --socket \"/tmp/my dir/t.sock\" set \
+                 --operator=$USER' once."
+                    .to_string()
+            )
+        );
+        // `--socket=X` after the subcommand (the flag is global), on the secret-bearing branch too.
+        let args: Vec<String> = ["lock", "disable", "s3cr3t", "--socket=/run/t.sock"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            sudo_hint_for_args(deny, &args, 1000, false),
+            Some(
+                "Re-run this command with 'sudo'.\n\
+                 To not require root, use 'sudo tnet --socket /run/t.sock set --operator=$USER' \
+                 once."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sudo_hint_quotes_arguments_that_need_quoting() {
+        let args = vec![
+            "set".to_string(),
+            "--nickname".to_string(),
+            "Work laptop".to_string(),
+        ];
+        assert_eq!(
+            sudo_hint_for_args("prefs write access denied", &args, 1000, false),
+            Some(
+                "Use 'sudo tnet set --nickname \"Work laptop\"'.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+
+        let dollar_args = vec![
+            "set".to_string(),
+            "--nickname".to_string(),
+            "$HOME's box".to_string(),
+        ];
+        assert_eq!(
+            sudo_hint_for_args("prefs write access denied", &dollar_args, 1000, false),
+            Some(
+                "Use 'sudo tnet set --nickname '$HOME'\\''s box''.\n\
+                 To not require root, use 'sudo tnet set --operator=$USER' once."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sudo_hint_omits_argv_for_secret_bearing_commands() {
+        let expected = Some(
+            "Re-run this command with 'sudo'.\n\
+             To not require root, use 'sudo tnet set --operator=$USER' once."
+                .to_string(),
+        );
+        let cases: &[&[&str]] = &[
+            // With `--socket` the operator line names it; that case is covered by
+            // `sudo_hint_operator_setup_targets_the_selected_socket`.
+            &["lock", "disable", "deadbeef0123456789"],
+            &["lock", "init", "--disablement-secret", "deadbeef"],
+            &["lock", "init", "--disablement-secret=deadbeef"],
+            &["up", "--authkey", "tskey-auth-secret"],
+            &["up", "--authkey=tskey-auth-secret"],
+            &["login", "--auth-key=tskey-auth-secret"],
+            &["up", "--client-secret", "super-secret"],
+            &["up", "--id-token=eyJ.secret.jwt"],
+        ];
+        for argv in cases {
+            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let hint = sudo_hint_for_args("access denied", &args, 1000, false);
+            assert_eq!(hint, expected, "argv={argv:?}");
+            let text = hint.unwrap();
+            assert!(!text.contains("deadbeef"), "leaked secret for {argv:?}");
+            assert!(
+                !text.contains("tskey-auth-secret"),
+                "leaked authkey for {argv:?}"
+            );
+            assert!(
+                !text.contains("super-secret"),
+                "leaked client secret for {argv:?}"
+            );
+            assert!(
+                !text.contains("eyJ.secret.jwt"),
+                "leaked token for {argv:?}"
+            );
         }
     }
 }

@@ -1,33 +1,34 @@
 //! LocalAPI peer authorization (the `ipnauth` analogue).
 //!
-//! The control socket is a Unix domain socket. We authorize each connection by the **peer
+//! The control socket is a Unix domain socket. We authorize each request by the **peer
 //! process credentials** (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED`/`getpeereid` on macOS — both
-//! surfaced by `tokio::net::UnixStream::peer_cred()`), mirroring Tailscale's model:
+//! surfaced by `tokio::net::UnixStream::peer_cred()`), mirroring Go v1.106.0
+//! (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go:218-219,336-401`,
+//! `ipn/localapi/cert.go:48-52`):
 //!
-//! - **Anyone who can reach the socket may read** (`status`) — read commands are not gated.
-//! - **Only root (uid 0) or the same user that owns the daemon may write** (`up` / `down`, which
-//!   mutate node lifecycle and prefs).
-//!
-//! Note that "anyone may read" is bounded in practice by the `0700` state directory the socket
-//! lives in (see [`crate::ensure_state_dir_secure`] and the socket-dir hardening in
-//! [`crate::server`]): a different user typically cannot even traverse to the socket. The uid gate
-//! here is the second layer — it is what still denies *writes* if the socket is ever reachable.
-//!
-//! This is deliberately the MVP policy. The richer Tailscale "operator user" GID matrix is a later
-//! phase; the seam for it is [`AuthPolicy`] (constructed once at startup, threaded into the server)
-//! plus the peer's `gid` — see the note on [`AuthPolicy::for_peer`]. Growing to an operator tier
-//! means extending [`AuthPolicy`] and adding an `Access` variant, not rewriting the call sites.
+//! - **Anyone who can reach the socket may read** (`status`, `whois`, ...) — read commands are not
+//!   gated.
+//! - **Write access** (`up`, `down`, `set`, privacy-sensitive reads like `switch --list`,
+//!   `file list`, `dns query`, ...) goes to:
+//!   1. `root` (uid 0),
+//!   2. the daemon's own non-root effective uid,
+//!   3. the user named by the current profile's `--operator` pref (re-read per request), or
+//!   4. on macOS (`darwin`), members of the local `admin` group.
+//! - **Cert-only access** (`cert`, Go `PermitCert`) additionally goes to the user named or numbered
+//!   by `TS_PERMIT_CERT_UID`, allowing a non-root web server (`caddy`, `nginx`, `www-data`) to fetch
+//!   TLS certificates without gaining general write access.
+//! - If peer credentials cannot be read, we fail **closed** (`ReadOnly`).
 
 /// What a caller is allowed to do over the LocalAPI, decided from its peer credentials.
-///
-/// Two-variant rather than a `{read, write}` struct because read is currently unconditional — the
-/// distinction that matters is only "may this caller mutate?". A future operator tier adds a
-/// variant here (e.g. `Operator`) rather than a third bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// May issue read-only commands (`status`) but not mutate.
+    /// May issue read-only commands (`status`) but not mutate or fetch TLS certs.
     ReadOnly,
-    /// Fully authorized: may issue lifecycle/prefs mutations (`up`, `down`) as well as reads.
+    /// May issue read-only commands and `cert` (Go `PermitRead` + `PermitCert`, granted via
+    /// `TS_PERMIT_CERT_UID`, `ipn/ipnserver/server.go:390-401`, `ipn/localapi/cert.go:48-52`).
+    /// May not issue any other write command.
+    ReadAndCert,
+    /// Fully authorized: may issue all reads, writes, and `cert`.
     ReadWrite,
 }
 
@@ -36,14 +37,19 @@ impl Access {
     pub(crate) fn can_write(self) -> bool {
         matches!(self, Access::ReadWrite)
     }
+
+    /// Whether this access level may fetch TLS certificates (`PermitWrite || PermitCert`,
+    /// Go `ipn/localapi/cert.go:48-52`).
+    pub(crate) fn can_cert(self) -> bool {
+        matches!(self, Access::ReadWrite | Access::ReadAndCert)
+    }
 }
 
-/// The authorization policy, constructed **once** at daemon startup and threaded into the server.
+/// The authorization policy, constructed **once** at daemon startup and evaluated per request.
 ///
-/// Today it holds only the daemon's effective uid (the "owner" a peer is compared against). This
-/// is the deliberate extension seam: the Phase-2 operator-GID matrix adds fields here (an operator
-/// gid, an allowlist, …) and a richer [`Access`] variant, without changing the per-connection call
-/// sites in [`crate::server`].
+/// Captures the daemon's effective uid at startup; dynamic inputs (`--operator` from the active
+/// profile's prefs and `TS_PERMIT_CERT_UID` from the environment) are re-read per request, matching
+/// Go `ipn/ipnserver/server.go:218-219`.
 #[derive(Debug, Clone, Copy)]
 pub struct AuthPolicy {
     /// The daemon's effective uid — the "owner" that, alongside root, is granted write.
@@ -54,56 +60,314 @@ impl AuthPolicy {
     /// Build the policy from the current process. Call once at startup, not per connection.
     ///
     /// Uses the daemon's **effective** uid. This is correct for the "same user that owns the
-    /// daemon" policy as long as the daemon is not run setuid (euid == ruid); a setuid deployment
-    /// would make "owner" the setuid target rather than the launching user — revisit `peer_cred`'s
-    /// ruid then.
+    /// daemon" policy as long as the daemon is not run setuid (euid == ruid).
     pub fn from_current_process() -> Self {
         Self {
             owner_euid: current_euid(),
         }
     }
 
-    /// Construct a policy with an explicit owner uid. Test-only today (the unit tests below drive
-    /// the uid-policy decision without a real process); `#[cfg(test)]`-gated so it is not dead code
-    /// in the production build. A future config-driven construction would lift the gate.
+    /// Construct a policy with an explicit owner uid for unit tests.
     #[cfg(test)]
     pub(crate) fn with_owner_euid(owner_euid: u32) -> Self {
         Self { owner_euid }
     }
 
-    /// Decide a peer's [`Access`] from its uid under this policy.
+    /// Fast-path check: root (uid 0) or the daemon's own non-root owner uid always has write
+    /// access without needing a prefs lock, passwd lookup, or admin-group check
+    /// (`ipn/ipnauth/ipnauth.go:187-194`).
+    pub(crate) fn is_root_or_owner(&self, peer_uid: u32) -> bool {
+        peer_uid == 0 || (self.owner_euid != 0 && peer_uid == self.owner_euid)
+    }
+
+    /// Pure access decision given already-resolved inputs. Unit-testable without OS user/group
+    /// databases or environment variables.
     ///
-    /// Policy: root (uid 0) or the owner uid → `ReadWrite`; everyone else → `ReadOnly`. Pure, so it
-    /// is unit-testable without a socket.
-    pub(crate) fn access_for_uid(&self, peer_uid: u32) -> Access {
-        if peer_uid == 0 || peer_uid == self.owner_euid {
+    /// Mirrors Go `ConnIdentity.IsReadonlyConn` (`ipn/ipnauth/ipnauth.go:166-208`) and
+    /// `actor.CanFetchCerts` (`ipn/ipnserver/server.go:390-401`).
+    #[cfg(test)]
+    pub(crate) fn access_for_uid_resolved(
+        &self,
+        peer_uid: u32,
+        operator_uid: Option<u32>,
+        permit_cert_uid: Option<u32>,
+        is_admin: bool,
+    ) -> Access {
+        if self.is_root_or_owner(peer_uid) || operator_uid == Some(peer_uid) || is_admin {
             Access::ReadWrite
+        } else if permit_cert_uid == Some(peer_uid) {
+            Access::ReadAndCert
         } else {
             Access::ReadOnly
         }
     }
 
+    /// Decide a peer's [`Access`] from its uid under this policy with live OS lookups for
+    /// `operator_user`, the macOS `admin` group, and `TS_PERMIT_CERT_UID`, also reporting whether
+    /// the peer matched the active profile's `--operator` grant.
+    ///
+    /// Re-reads `operator_user` and `TS_PERMIT_CERT_UID` on every call, matching Go
+    /// `ipn/ipnserver/server.go:218-219`.
+    pub(crate) fn resolve_uid_live(
+        &self,
+        peer_uid: u32,
+        operator_user: Option<&str>,
+    ) -> (Access, bool) {
+        if self.is_root_or_owner(peer_uid) {
+            return (Access::ReadWrite, false);
+        }
+        let operator_uid = operator_user.and_then(operator_uid_from_name);
+        if operator_uid == Some(peer_uid) {
+            return (Access::ReadWrite, true);
+        }
+        if is_local_admin(peer_uid) {
+            return (Access::ReadWrite, false);
+        }
+        let permit_cert_uid = permit_cert_uid_from_env();
+        if permit_cert_uid == Some(peer_uid) {
+            return (Access::ReadAndCert, false);
+        }
+        (Access::ReadOnly, false)
+    }
+
+    /// Decide a peer's [`Access`] from its uid under this policy with live OS lookups for
+    /// `operator_user`, the macOS `admin` group, and `TS_PERMIT_CERT_UID`.
+    ///
+    /// Re-reads `operator_user` and `TS_PERMIT_CERT_UID` on every call, matching Go
+    /// `ipn/ipnserver/server.go:218-219`.
+    pub(crate) fn access_for_uid_live(&self, peer_uid: u32, operator_user: Option<&str>) -> Access {
+        self.resolve_uid_live(peer_uid, operator_user).0
+    }
+
+    /// Decide a peer's [`Access`] from its uid alone (no operator, no cert uid, no admin group).
+    #[cfg(test)]
+    pub(crate) fn access_for_uid(&self, peer_uid: u32) -> Access {
+        self.access_for_uid_resolved(peer_uid, None, None, false)
+    }
+
     /// Resolve the [`Access`] for a connected LocalAPI peer, plus its uid for logging.
     ///
-    /// Reads the peer's uid via `stream.peer_cred()` **once** and applies [`Self::access_for_uid`].
-    /// Returns `(access, Some(uid))` so the caller can log the exact uid that drove the decision
-    /// (no second `peer_cred()` syscall, and the log can never disagree with the authorization). If
-    /// the credential lookup fails, we fail **closed** (`ReadOnly`, `None` uid) — an unidentifiable
-    /// caller must never get write.
-    ///
-    /// The peer's `gid` (`cred.gid()`) is intentionally not consulted yet; it is the input the
-    /// future operator-GID tier will add here.
+    /// Reads the peer's uid via `stream.peer_cred()` **once** and evaluates it against the live
+    /// policy with no operator user. Prefer [`peer_uid`] + [`Self::access_for_uid_live`] in the
+    /// server so `--operator` changes take effect per request without reconnecting.
     pub fn for_peer(&self, stream: &tokio::net::UnixStream) -> (Access, Option<u32>) {
-        match stream.peer_cred() {
-            Ok(cred) => {
-                let uid = cred.uid();
-                (self.access_for_uid(uid), Some(uid))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "auth: peer_cred lookup failed; defaulting to read-only");
-                (Access::ReadOnly, None)
-            }
+        match peer_uid(stream) {
+            Some(uid) => (self.access_for_uid_live(uid, None), Some(uid)),
+            None => (Access::ReadOnly, None),
         }
+    }
+}
+
+/// Read the connected peer's uid via `stream.peer_cred()` once at accept time.
+///
+/// Returns `None` on failure so callers fail **closed** (`Access::ReadOnly`).
+pub fn peer_uid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    match stream.peer_cred() {
+        Ok(cred) => Some(cred.uid()),
+        Err(e) => {
+            tracing::warn!(error = %e, "auth: peer_cred lookup failed; defaulting to read-only");
+            None
+        }
+    }
+}
+
+/// Resolve a numeric uid string (`"998"`) or OS username (`"caddy"`) to its numeric uid.
+///
+/// Returns `None` on empty input, unparseable numeric overflow, interior NUL, or unknown user.
+/// Mirrors Go `userIDFromString` (`ipn/ipnserver/server.go:357-378`). Go keeps an all-digit value
+/// as the string itself and `CanFetchCerts` compares it to the peer's decimal uid string
+/// (`ipn/ipnserver/server.go:390-401`), so a value with a leading zero (`"0998"`) matches no uid.
+pub fn user_id_from_string(v: &str) -> Option<u32> {
+    if v.is_empty() {
+        return None;
+    }
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        if v.len() > 1 && v.starts_with('0') {
+            return None;
+        }
+        return v.parse::<u32>().ok();
+    }
+    lookup_uid_by_name(v)
+}
+
+/// Resolve the `--operator` pref to a uid. Go looks the operator up by **username only**
+/// (`LocalBackend.OperatorUserID` calls `osuser.LookupByUsername`, `ipn/ipnlocal/local.go:8080-8093`),
+/// so a numeric pref such as `"1000"` names the user called `1000`, never uid 1000. Unlike
+/// `TS_PERMIT_CERT_UID` ([`user_id_from_string`]), digits are not read as a uid here.
+pub(crate) fn operator_uid_from_name(name: &str) -> Option<u32> {
+    if name.is_empty() {
+        return None;
+    }
+    lookup_uid_by_name(name)
+}
+
+/// Read `TS_PERMIT_CERT_UID` from the process environment and resolve it to a uid.
+///
+/// Mirrors Go `actor.CanFetchCerts` (`ipn/ipnserver/server.go:390-401`).
+pub(crate) fn permit_cert_uid_from_env() -> Option<u32> {
+    let val = std::env::var("TS_PERMIT_CERT_UID").ok()?;
+    user_id_from_string(&val)
+}
+
+/// Look up a local username's numeric uid via thread-safe `getpwnam_r`.
+#[cfg(unix)]
+fn lookup_uid_by_name(name: &str) -> Option<u32> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let mut buf_len: usize = 1024;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `c_name` is a valid NUL-terminated C string, `buf` is a writable buffer of
+        // `buf_len` bytes, and `pwd`/`result` are valid out-pointers.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_name.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwnam_r` returned 0 with a non-null `result`, so `pwd` is initialized.
+            let pwd = unsafe { pwd.assume_init() };
+            return Some(pwd.pw_uid);
+        }
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(not(unix))]
+fn lookup_uid_by_name(_name: &str) -> Option<u32> {
+    None
+}
+
+/// Reports whether `uid` belongs to the platform's local administrator group.
+///
+/// Mirrors Go `isLocalAdmin` (`ipn/ipnauth/ipnauth.go:210-225`): on macOS (`darwin`), checks
+/// membership in the `admin` group; on other platforms returns `false`. Fails closed (`false`)
+/// on any lookup error.
+#[cfg(target_os = "macos")]
+pub fn is_local_admin(uid: u32) -> bool {
+    let Some((username, base_gid)) = lookup_user_by_uid(uid) else {
+        return false;
+    };
+    let Some(admin_gid) = lookup_gid_by_name("admin") else {
+        return false;
+    };
+    let mut ngroups: libc::c_int = 64;
+    let mut groups = vec![0 as libc::c_int; ngroups as usize];
+    // SAFETY: `username` is a valid NUL-terminated C string; `groups` holds `ngroups` elements.
+    let rc = unsafe {
+        libc::getgrouplist(
+            username.as_ptr(),
+            base_gid,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if rc == -1 && ngroups > 0 && (ngroups as usize) > groups.len() {
+        let needed = (ngroups as usize).min(4096);
+        groups.resize(needed, 0);
+        ngroups = needed as libc::c_int;
+        // SAFETY: `groups` now has length `ngroups`.
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                username.as_ptr(),
+                base_gid,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc2 == -1 {
+            return false;
+        }
+    }
+    let count = (ngroups.max(0) as usize).min(groups.len());
+    groups[..count].contains(&admin_gid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_local_admin(_uid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_user_by_uid(uid: u32) -> Option<(std::ffi::CString, libc::c_int)> {
+    let mut buf_len: usize = 1024;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `buf` is writable for `buf_len` bytes and `pwd`/`result` are valid out-pointers.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwuid_r` returned 0 with non-null `result`; `pw_name` points into `buf`.
+            let pwd = unsafe { pwd.assume_init() };
+            if pwd.pw_name.is_null() {
+                return None;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_owned();
+            return Some((name, pwd.pw_gid as libc::c_int));
+        }
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_gid_by_name(name: &str) -> Option<libc::c_int> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let mut buf_len: usize = 1024;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `c_name` is NUL-terminated; `buf` is writable for `buf_len` bytes.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getgrnam_r` returned 0 with non-null `result`.
+            let grp = unsafe { grp.assume_init() };
+            return Some(grp.gr_gid as libc::c_int);
+        }
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
     }
 }
 
@@ -247,8 +511,8 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // (`ipn/localapi/localapi.go:736-739`).
         Request::ReloadConfig => Some("reload-config access denied"),
         // `Cert` provisions a TLS cert and returns its PRIVATE KEY. Go gates `serveCert` on
-        // `PermitWrite || PermitCert` (`ipn/localapi/cert.go:48-51`); this daemon has no
-        // `PermitCert` tier yet, so it is a write.
+        // `PermitWrite || PermitCert` (`ipn/localapi/cert.go:48-51`), where `PermitCert` is
+        // granted to the uid named by `TS_PERMIT_CERT_UID` (`Access::ReadAndCert`).
         Request::Cert { .. } => Some("cert access denied"),
         // Tailnet lock mutations change tailnet-wide trust (`ipn/localapi/tailnetlock.go:55-58,
         // 83-86, 213-216`).
@@ -286,9 +550,18 @@ pub struct Denied;
 /// Authorize a request under a caller's [`Access`]: `Ok(())` if permitted, `Err(Denied)` otherwise.
 ///
 /// Pure and side-effect-free so the security-critical deny decision is directly unit-testable
-/// without a socket or a second uid. The server maps `Err(Denied)` to a
+/// without a socket or a second uid. `Request::Cert` succeeds under either `ReadWrite` or
+/// `ReadAndCert` (Go `PermitWrite || PermitCert`, `ipn/localapi/cert.go:48-52`); every other write
+/// verb requires `ReadWrite`. The server maps `Err(Denied)` to a
 /// [`crate::localapi::Response::Error`] carrying [`denied_message`] for the request.
 pub fn authorize(request: &crate::localapi::Request, access: Access) -> Result<(), Denied> {
+    if matches!(request, crate::localapi::Request::Cert { .. }) {
+        return if access.can_cert() {
+            Ok(())
+        } else {
+            Err(Denied)
+        };
+    }
     if requires_write(request) && !access.can_write() {
         Err(Denied)
     } else {
@@ -976,5 +1249,104 @@ mod tests {
             }
         }
         assert_eq!(denied_message(&Request::status()), "access denied");
+    }
+
+    #[test]
+    fn operator_uid_grants_write_access_and_other_uids_stay_read_only() {
+        // Mirrors Go `ipn/ipnauth/ipnauth.go:195-198`.
+        let p = AuthPolicy::with_owner_euid(0);
+        assert_eq!(
+            p.access_for_uid_resolved(2000, Some(2000), None, false),
+            Access::ReadWrite
+        );
+        assert_eq!(
+            p.access_for_uid_resolved(2001, Some(2000), None, false),
+            Access::ReadOnly
+        );
+    }
+
+    #[test]
+    fn local_admin_grants_write_access() {
+        // Mirrors Go `ipn/ipnauth/ipnauth.go:199-205` (darwin `admin` group).
+        let p = AuthPolicy::with_owner_euid(0);
+        assert_eq!(
+            p.access_for_uid_resolved(501, None, None, true),
+            Access::ReadWrite
+        );
+        assert_eq!(
+            p.access_for_uid_resolved(501, None, None, false),
+            Access::ReadOnly
+        );
+    }
+
+    #[test]
+    fn permit_cert_uid_grants_only_cert_and_reads() {
+        // Mirrors Go `ipn/ipnserver/server.go:390-401` and `ipn/localapi/cert.go:48-52`:
+        // `TS_PERMIT_CERT_UID` lets a non-root web server fetch certs, and NOTHING else that
+        // requires write permission.
+        let p = AuthPolicy::with_owner_euid(0);
+        let access = p.access_for_uid_resolved(998, None, Some(998), false);
+        assert_eq!(access, Access::ReadAndCert);
+        assert!(!access.can_write());
+        assert!(access.can_cert());
+
+        for (req, go) in go_gates() {
+            if matches!(req, Request::Cert { .. }) {
+                assert_eq!(authorize(&req, access), Ok(()), "cert must be allowed");
+            } else if go.is_some() {
+                assert_eq!(
+                    authorize(&req, access),
+                    Err(Denied),
+                    "ReadAndCert must NOT allow write verb {req:?}"
+                );
+            } else {
+                assert_eq!(
+                    authorize(&req, access),
+                    Ok(()),
+                    "ReadAndCert must allow read verb {req:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_id_from_string_matches_go() {
+        // Mirrors Go `userIDFromString` (`ipn/ipnserver/server.go:357-378`).
+        assert_eq!(user_id_from_string(""), None);
+        assert_eq!(user_id_from_string("0"), Some(0));
+        assert_eq!(user_id_from_string("998"), Some(998));
+        assert_eq!(user_id_from_string("99999999999999999999"), None);
+        assert_eq!(user_id_from_string("-1"), None);
+        // Go compares the configured digits as a string to the peer's decimal uid, so a leading
+        // zero matches no uid (`ipn/ipnserver/server.go:390-401`).
+        assert_eq!(user_id_from_string("0998"), None);
+        assert_eq!(user_id_from_string("00"), None);
+        assert_eq!(user_id_from_string("bad\0name"), None);
+        assert_eq!(user_id_from_string("definitely_no_such_user_998877"), None);
+        #[cfg(unix)]
+        assert_eq!(user_id_from_string("root"), Some(0));
+    }
+
+    #[test]
+    fn numeric_operator_is_a_username_not_a_uid() {
+        // Go resolves `--operator` with `osuser.LookupByUsername` only
+        // (`ipn/ipnlocal/local.go:8080-8093`): `--operator=424242` names a user called "424242",
+        // so it must not hand write access to uid 424242.
+        let p = AuthPolicy::with_owner_euid(0);
+        assert_eq!(operator_uid_from_name("424242"), None);
+        assert_eq!(operator_uid_from_name(""), None);
+        // Only "cannot write" is asserted: `TS_PERMIT_CERT_UID=424242` in the environment may
+        // rightly grant `ReadAndCert`, which is not what this test is about.
+        assert!(
+            !p.access_for_uid_live(424_242, Some("424242")).can_write(),
+            "a numeric --operator must not grant write access to that uid"
+        );
+        #[cfg(unix)]
+        assert_eq!(operator_uid_from_name("root"), Some(0));
+    }
+
+    #[test]
+    fn is_local_admin_fails_closed_for_unknown_uid() {
+        assert!(!is_local_admin(u32::MAX));
     }
 }

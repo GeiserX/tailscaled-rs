@@ -78,6 +78,7 @@ mod config;
 mod control_url;
 mod diag;
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
+pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;
@@ -135,16 +136,9 @@ async fn link_monitor_loop(device: std::sync::Arc<tailscale::Device>) {
 /// &en.ID }`).
 ///
 /// Go's split is by `err`, not by whether a node was found. A computation that succeeds with no
-/// eligible candidate returns an empty response and a nil error, so its id is the empty string, and
-/// that empty id is sent: it is how a watcher learns the suggestion went away. This fork's empty
-/// [`Response::ExitNodeSuggestion`](crate::localapi::Response) covers that case and a pick
-/// `AllowedSuggestedExitNodes` withholds (`withheld_by_policy`). The flag is for the `exit-node
-/// suggest` reply; the bus carries only an id, so both put "" there. For a withheld pick that is
-/// not always Go's answer: Go filters the candidates before ranking and would send the best
-/// permitted node, where this build cannot re-rank (engine ask #44). But "" is the only bus value
-/// that never steers a watcher onto a node the administrator excluded, and keeping the old id
-/// would leave exactly that on screen. Only an error (Go's `ErrNoPreferredDERP`, before any
-/// netcheck) carries nothing.
+/// eligible permitted candidate returns an empty response and a nil error, so its id is the empty
+/// string, and that empty id is sent: it is how a watcher learns the suggestion went away. Only an
+/// error (Go's `ErrNoPreferredDERP`, before any netcheck) carries nothing.
 pub fn suggested_exit_node_id(response: &crate::localapi::Response) -> Option<&str> {
     match response {
         crate::localapi::Response::ExitNodeSuggestion { suggestion, .. } => {
@@ -210,6 +204,48 @@ fn publish_suggested_exit_node(
         );
     }
     published
+}
+
+/// Like [`publish_suggested_exit_node`], but refuses to publish a suggestion computed under a
+/// superseded policy generation.
+fn publish_suggested_exit_node_if_current(
+    cell: &tokio::sync::watch::Sender<String>,
+    computed: &diag::ComputedSuggestion,
+    read_generation: impl Fn() -> u64,
+) -> bool {
+    if read_generation() != computed.policy_generation {
+        tracing::debug!(
+            computed_generation = computed.policy_generation,
+            "exit-node suggestion superseded by policy reload; discarding"
+        );
+        return false;
+    }
+    publish_suggested_exit_node(cell, &computed.response)
+}
+
+/// An exit-node suggestion a watch computed for its front-load, with the policy generation it was
+/// computed under. The watch publishes it later, after it released its device handle, through
+/// [`Backend::publish_front_loaded_suggestion`], which drops it if the policy reloaded in between.
+pub struct FrontLoadedSuggestion(diag::ComputedSuggestion);
+
+/// The body of [`Backend::publish_front_loaded_suggestion`], over an explicit generation reader so
+/// it is testable without touching the process-wide policy. Returns the answer to send the watcher,
+/// or `None` (send nothing, publish nothing) when a policy reload superseded it.
+fn accept_front_loaded_suggestion(
+    cell: &tokio::sync::watch::Sender<String>,
+    suggestion: FrontLoadedSuggestion,
+    read_generation: impl Fn() -> u64,
+) -> Option<crate::localapi::Response> {
+    let computed = suggestion.0;
+    if read_generation() != computed.policy_generation {
+        tracing::debug!(
+            computed_generation = computed.policy_generation,
+            "front-loaded exit-node suggestion superseded by policy reload; discarding"
+        );
+        return None;
+    }
+    publish_suggested_exit_node(cell, &computed.response);
+    Some(computed.response)
 }
 
 /// Why [`suggested_exit_node_loop`] recomputes the suggestion.
@@ -603,9 +639,9 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) {
-        let response = diag::recompute_exit_node_suggestion(&self.device).await;
+        let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
-        publish_suggested_exit_node(&self.cell, &response);
+        publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
     }
 }
 
@@ -1804,9 +1840,9 @@ const STATUS_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 /// [`STATUS_QUERY_TIMEOUT`]; `None` when it was not run or did not answer in time. Split out of
 /// [`Backend::front_load_suggested_exit_node`] so the gate and the bound are testable without a
 /// live engine. `compute` is a lazy future, so outside `Running` the engine is never asked at all.
-async fn bounded_front_load<F>(state: State, compute: F) -> Option<crate::localapi::Response>
+async fn bounded_front_load<T, F>(state: State, compute: F) -> Option<T>
 where
-    F: std::future::Future<Output = crate::localapi::Response>,
+    F: std::future::Future<Output = T>,
 {
     if state != State::Running {
         return None;
@@ -2645,7 +2681,23 @@ pub struct UpOptions {
     /// accidental-revert guard / `--reset` lockstep (changing it on an already-registered node is a
     /// no-op until a fresh register). Default for a fresh node is `false` (persistent).
     pub ephemeral: Option<bool>,
+    /// Set by the LocalAPI server when the caller is not root or the daemon owner: the persisted TUN
+    /// settings (`tun_enabled`, `tun_name`, `tun_mtu`) are kept across `reset: true`, skipped by the
+    /// accidental-revert guard, and never written from this request. Explicit TUN values from such a
+    /// caller are admitted only when they equal the saved ones; [`Backend::begin_up`] checks that
+    /// again under its lock, so an owner change after the server's check refuses the request.
+    pub preserve_tun_on_reset: bool,
+    /// When `true` alongside `reset: true` and `operator: None`, preserve the current
+    /// `operator_user` across the reset (Go `applyImplicitPrefs`, `cmd/tailscale/cli/up.go:1162-1163`),
+    /// so an invoking operator running `up --reset` does not lock themselves out of subsequent
+    /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
+    pub preserve_operator_on_reset: bool,
 }
+
+/// The refusal for explicit TUN values that differ from the saved ones, from a caller that may not
+/// change them (see [`UpOptions::preserve_tun_on_reset`]).
+const TUN_SETTINGS_REFUSAL: &str = "up --tun: refused: the data path is a daemon launch setting, so \
+                                    only root or the daemon's own user may change it";
 
 impl UpOptions {
     /// Whether this `up` mentions any **pref** flag (anything that would change persisted prefs).
@@ -2973,6 +3025,12 @@ pub struct Backend {
     /// and awaits every one before it reclaims the device `Arc`. Spawned only by
     /// [`spawn_taildrop_wait`](Backend::spawn_taildrop_wait).
     taildrop_waits: tokio::task::JoinSet<()>,
+    /// Orders LocalAPI writes against changes of the active profile: a write authorized by the
+    /// active profile's `--operator` grant holds it shared until it is done, and a profile switch
+    /// holds it exclusively, so such a write never lands on a profile its grant did not come from.
+    /// Taken by the server only, never while the backend lock is held. See
+    /// [`profile_gate`](Backend::profile_gate).
+    profile_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// Whether **this process** has attempted a boot-time auto-start (set by
     /// [`mark_boot_attempted_up`](Backend::mark_boot_attempted_up)). Process-local and deliberately
     /// NOT persisted: it lets the SIGHUP reload path distinguish "retry a bring-up we already
@@ -3116,6 +3174,10 @@ pub struct Backend {
     /// Foreground serves (Go `ServeConfig.Foreground`): session id → (profile it was set on, its
     /// config). Never persisted; see [`crate::localapi::ServeConfig::foreground`].
     serve_foreground: std::collections::BTreeMap<String, (String, serve::ServeConfig)>,
+    /// Test-only system policy settings applied by [`reconcile_sys_policy`](Backend::reconcile_sys_policy)
+    /// without mutating the process-global policy store.
+    #[cfg(test)]
+    test_sys_policy: Option<Vec<crate::localapi::PolicySetting>>,
 }
 
 /// One arming of the always-on reconnect timer — the state Go's `startReconnectTimerLocked` captures
@@ -3354,6 +3416,7 @@ impl Backend {
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
+            profile_gate: std::sync::Arc::default(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
             // invariant). `has_persisted_node_key` reads only `key_path`, which is already set above.
@@ -3377,6 +3440,8 @@ impl Backend {
             netmap_name: None,
             watch_sessions: Default::default(),
             serve_foreground: Default::default(),
+            #[cfg(test)]
+            test_sys_policy: None,
         };
         backend.has_node_key = backend.has_persisted_node_key().await;
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
@@ -3417,13 +3482,18 @@ impl Backend {
     /// log when they go looking, and the alternative — reporting intent that changes nothing — is the
     /// failure this whole path exists to remove.
     fn reconcile_sys_policy(&mut self, at: &'static str) {
-        let applied = syspolicy::apply_to_prefs(
-            &mut self.prefs,
-            syspolicy::PolicyOverrides {
-                always_on: self.override_always_on,
-                exit_node: self.override_exit_node_policy,
-            },
-        );
+        let overrides = syspolicy::PolicyOverrides {
+            always_on: self.override_always_on,
+            exit_node: self.override_exit_node_policy,
+        };
+        #[cfg(test)]
+        let applied = if let Some(settings) = &self.test_sys_policy {
+            syspolicy::apply_settings_to_prefs_for_test(settings, &mut self.prefs, overrides)
+        } else {
+            syspolicy::apply_to_prefs(&mut self.prefs, overrides)
+        };
+        #[cfg(not(test))]
+        let applied = syspolicy::apply_to_prefs(&mut self.prefs, overrides);
         for change in &applied.changed {
             tracing::info!(
                 at,
@@ -3857,7 +3927,7 @@ impl Backend {
         let meta = profile::load_profiles_file(&self.state_dir).await;
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
-        self.activate_profile(&resolved, true).await
+        self.activate_profile(&resolved, true, None).await
     }
 
     /// Create profile `id` and switch to it — the explicit form of what `switch` used to do by
@@ -3893,7 +3963,7 @@ impl Backend {
                 "profile {existing:?} already exists{case_note}; switch to it without --new"
             ));
         }
-        self.activate_profile(id, true).await
+        self.activate_profile(id, true, None).await
     }
 
     /// Switch to a new, empty profile: Go's `LocalBackend.NewProfile` (`profileManager.
@@ -3916,32 +3986,50 @@ impl Backend {
     /// ([`register_current_profile`](Backend::register_current_profile)). Files an abandoned login
     /// left under a drawn id are cleared before the id is used, so a new profile starts empty.
     pub async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
-        self.switch_to_empty_profile_drawing(|| {
+        self.switch_to_empty_profile_as(false).await
+    }
+
+    /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile) for a caller that may or may
+    /// not change the host TUN settings. With `keep_tun` (a caller that is not root or the daemon
+    /// owner, see `check_host_setting_caller`), resetting the current unfinished profile in place
+    /// keeps its TUN settings, as `up --reset` does for that caller
+    /// ([`UpOptions::preserve_tun_on_reset`]). A switch to a new profile is unchanged.
+    pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+        self.switch_to_empty_profile_drawing(keep_tun, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
         })
         .await
     }
 
-    /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile) with the id's random bytes
-    /// drawn from `draw`, so a test can pick the id.
+    /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) with the id's random
+    /// bytes drawn from `draw`, so a test can pick the id.
     async fn switch_to_empty_profile_drawing<E: std::fmt::Display>(
         &mut self,
+        keep_tun: bool,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
-        if !self.prefs.has_logged_in {
-            return self.reset_to_empty_profile().await;
-        }
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
-        // The current profile is taken even when it is not listed, so its files are never cleared.
-        meta.profiles
-            .entry(self.current_profile.clone())
-            .or_default();
-        let id = profile::unused_profile_id(&meta, draw)
-            .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
-            .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
-        self.remove_profile_files(&id).await?;
-        self.activate_profile(&id, false).await
+        // Carry the active profile's operator grant across the empty-profile switch so a
+        // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
+        // requests that follow (and can switch back if login is cancelled).
+        let prev_operator = self.prefs.operator_user.clone();
+        let outcome = if !self.prefs.has_logged_in {
+            self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
+                .await?
+        } else {
+            let mut meta = profile::load_profiles_file(&self.state_dir).await;
+            // The current profile is taken even when it is not listed, so its files are never cleared.
+            meta.profiles
+                .entry(self.current_profile.clone())
+                .or_default();
+            let id = profile::unused_profile_id(&meta, draw)
+                .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
+                .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
+            self.remove_profile_files(&id).await?;
+            self.activate_profile(&id, false, prev_operator.as_deref())
+                .await?
+        };
+        Ok(outcome)
     }
 
     /// Reset the current profile, which has never logged in, to an empty one: the branch of Go's
@@ -3956,7 +4044,11 @@ impl Backend {
     /// exactly as a new one does, and its name is cleared.
     ///
     /// The node key is kept: `login` sends `force_reauth`, which discards it before it registers.
-    async fn reset_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
+    async fn reset_to_empty_profile(
+        &mut self,
+        keep_tun: bool,
+        keep_operator: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         let mut meta = profile::load_profiles_file(&self.state_dir).await;
         let named = meta
             .profiles
@@ -3980,13 +4072,35 @@ impl Backend {
                 .await
                 .with_context(|| "persisting profiles.json")?;
         }
-        match tokio::fs::remove_file(&self.prefs_path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow!("removing {}: {e}", self.prefs_path.display())),
+        let mut next_prefs = Prefs::default();
+        if keep_tun {
+            next_prefs.tun_enabled = self.prefs.tun_enabled;
+            next_prefs.tun_name = self.prefs.tun_name.clone();
+            next_prefs.tun_mtu = self.prefs.tun_mtu;
+        }
+        if let Some(op) = keep_operator {
+            next_prefs.operator_user = Some(op.to_string());
+        }
+        let has_kept_prefs = next_prefs.tun_enabled
+            || next_prefs.tun_name.is_some()
+            || next_prefs.tun_mtu.is_some()
+            || next_prefs.operator_user.is_some();
+        if has_kept_prefs {
+            // Persist the kept host TUN settings and/or carried operator grant atomically so an
+            // in-place reset cannot wipe them on disk if the daemon restarts before a later `up`.
+            next_prefs
+                .save(&self.prefs_path)
+                .await
+                .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+        } else {
+            match tokio::fs::remove_file(&self.prefs_path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("removing {}: {e}", self.prefs_path.display())),
+            }
         }
         self.end_profile_foreground_serves(&self.current_profile.clone());
-        self.prefs = Prefs::default();
+        self.prefs = next_prefs;
         self.ever_configured = false;
         self.boot_attempted_up = false;
         // The same profile-change edge as a switch (see `activate_profile`).
@@ -4063,7 +4177,12 @@ impl Backend {
     /// `register` is false only for a new profile from
     /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile), which is listed once it has
     /// logged in rather than now.
-    async fn activate_profile(&mut self, target: &str, register: bool) -> Result<SwitchOutcome> {
+    async fn activate_profile(
+        &mut self,
+        target: &str,
+        register: bool,
+        carry_operator: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         if profile::same_profile(target, &self.current_profile) {
             // Already on it: nothing is torn down and nothing is written. Say so — reporting this as
             // a switch would claim a teardown that never happened (Go: `Already on account %q`).
@@ -4082,18 +4201,37 @@ impl Backend {
 
         // Compute the target's state into LOCALS first, and do every fallible disk write BEFORE
         // committing anything to `self`. This is the D1 fix: the in-memory active-profile identity
-        // (`current_profile`/`prefs`/paths) is mutated only after BOTH persisted writes succeed, so a
-        // failed `profiles.json`/pointer write leaves the live backend coherently on the OLD profile
-        // (matching the unchanged on-disk pointer) rather than diverging — in-memory ahead of disk.
+        // (`current_profile`/`prefs`/paths) is mutated only after every persisted write succeeds, so a
+        // failed prefs/`profiles.json`/pointer write leaves the live backend coherently on the OLD
+        // profile (matching the unchanged on-disk pointer) rather than diverging — in-memory ahead
+        // of disk.
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, target);
         let ever_configured = tokio::fs::try_exists(&prefs_path).await.unwrap_or(false);
         // Re-derive the node-key cache for the TARGET profile (we are about to repoint `key_path` at
         // its key file). Computed here, into a local, alongside the other target state so it is only
         // committed to `self` after every fallible write succeeds (the D1 ordering above).
         let has_node_key = key_file_has_node_key(&key_path).await;
-        let prefs = Prefs::load(&prefs_path)
+        let mut prefs = Prefs::load(&prefs_path)
             .await
             .with_context(|| format!("loading prefs for profile {target:?}"))?;
+
+        // (0) When carrying the outgoing profile's operator grant onto a new empty profile,
+        // durably save the new profile's defaults + carried operator BEFORE registering or
+        // moving `current-profile`, and BEFORE `reconcile_sys_policy` mutates the live in-memory
+        // copy. If this write fails, the previous profile stays current on disk and in memory and
+        // the unfinished profile stays unlisted; if it succeeds, no policy-pinned pref (such as
+        // `Hostname`) is baked into `prefs.json`.
+        let mut carried_operator = false;
+        if prefs.operator_user.is_none()
+            && let Some(op) = carry_operator
+        {
+            prefs.operator_user = Some(op.to_string());
+            prefs
+                .save(&prefs_path)
+                .await
+                .with_context(|| format!("saving prefs to {}", prefs_path.display()))?;
+            carried_operator = true;
+        }
 
         // (1) Register the target in profiles.json (so `--list` shows it) if it is a new named
         // profile — before the pointer, so a crash between them only leaves a harmless extra entry.
@@ -4142,6 +4280,9 @@ impl Backend {
         // profile's prefs too, so a switch cannot be used to step out from under it. In memory only
         // (the swap above already persisted everything a switch owes to disk).
         self.reconcile_sys_policy("profile switch");
+        if carried_operator {
+            let _ = self.prefs_tx.send(());
+        }
         // The device is down (we tore it down above and never auto-`up` the target), so the target's
         // state is already final — derive it from the same source `status` uses. `have_self_node` is
         // false for the same reason: no device, hence no netmap.
@@ -4283,6 +4424,27 @@ impl Backend {
     /// boot-posture log line.
     pub fn prefs_ssh(&self) -> bool {
         self.prefs.ssh_enabled
+    }
+
+    /// The configured local operator user (`--operator`), or `None` if unset. Read per LocalAPI
+    /// write request by the server's authorization gate, matching Go's `LocalBackend.OperatorUserID`
+    /// (`ipn/ipnlocal/local.go:8068-8093`, `ipn/ipnserver/server.go:218`).
+    pub fn operator_user(&self) -> Option<&str> {
+        self.prefs.operator_user.as_deref()
+    }
+
+    /// Reports whether any explicitly supplied TUN flag in an `Up` request differs from the
+    /// currently saved TUN settings. Used to let non-owner operators resubmit unchanged TUN values
+    /// while refusing any attempt to alter host TUN configuration.
+    pub fn up_changes_tun_settings(
+        &self,
+        tun: Option<bool>,
+        tun_name: Option<&str>,
+        tun_mtu: Option<u16>,
+    ) -> bool {
+        tun.is_some_and(|v| v != self.prefs.tun_enabled)
+            || tun_name.is_some_and(|v| self.prefs.tun_name.as_deref() != Some(v))
+            || tun_mtu.is_some_and(|v| self.prefs.tun_mtu != Some(v))
     }
 
     /// Whether a usable persisted node key exists on disk — the signal the daemon uses to decide
@@ -5005,6 +5167,15 @@ impl Backend {
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
     ) -> Result<PendingUp> {
+        // A caller that may not change the TUN settings may still resubmit the saved values. The
+        // server compares them before this lock is taken; compare again here, where they would be
+        // applied, so an owner change in between refuses the request instead of answering success
+        // while the explicit values are ignored.
+        if opts.preserve_tun_on_reset
+            && self.up_changes_tun_settings(opts.tun, opts.tun_name.as_deref(), opts.tun_mtu)
+        {
+            return Err(anyhow!(TUN_SETTINGS_REFUSAL));
+        }
         // PRE-VALIDATE the advertised route SET FIRST — before tearing down the device, mutating, or
         // persisting prefs. Same persist-before-validate gap as `begin_set`: `build_config` (below,
         // the final authority on the CIDR parse) only rejects a malformed CIDR AFTER `stop_device` +
@@ -5047,6 +5218,7 @@ impl Backend {
         tun_exit::check_up(
             &self.prefs,
             opts.reset,
+            opts.preserve_tun_on_reset,
             opts.tun,
             opts.exit_node.as_ref().map(Option::as_deref),
             syspolicy::exit_node_policy().pinned.is_some(),
@@ -5144,7 +5316,29 @@ impl Backend {
         // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
         // Placed AFTER the force-reauth wipe (above) so a wipe failure can't leave prefs half-reset.
         if opts.reset {
+            let saved_tun = if opts.preserve_tun_on_reset {
+                Some((
+                    self.prefs.tun_enabled,
+                    self.prefs.tun_name.clone(),
+                    self.prefs.tun_mtu,
+                ))
+            } else {
+                None
+            };
+            let saved_operator = if opts.preserve_operator_on_reset {
+                self.prefs.operator_user.clone()
+            } else {
+                None
+            };
             self.prefs.reset_up_managed_to_default();
+            if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
+                self.prefs.tun_enabled = tun_enabled;
+                self.prefs.tun_name = tun_name;
+                self.prefs.tun_mtu = tun_mtu;
+            }
+            if let Some(op) = saved_operator {
+                self.prefs.operator_user = Some(op);
+            }
         }
 
         if let Some(h) = opts.hostname {
@@ -5157,14 +5351,18 @@ impl Backend {
         }
         // TUN overrides: `Some` sets the persisted pref, `None` leaves it unchanged (so a plain
         // `up` after a `tun`-enabled `up` keeps TUN). The name/mtu only matter when enabled.
-        if let Some(tun) = opts.tun {
-            self.prefs.tun_enabled = tun;
-        }
-        if opts.tun_name.is_some() {
-            self.prefs.tun_name = opts.tun_name;
-        }
-        if opts.tun_mtu.is_some() {
-            self.prefs.tun_mtu = opts.tun_mtu;
+        // A caller that may not change TUN settings never writes them (see
+        // `UpOptions::preserve_tun_on_reset`).
+        if !opts.preserve_tun_on_reset {
+            if let Some(tun) = opts.tun {
+                self.prefs.tun_enabled = tun;
+            }
+            if opts.tun_name.is_some() {
+                self.prefs.tun_name = opts.tun_name;
+            }
+            if opts.tun_mtu.is_some() {
+                self.prefs.tun_mtu = opts.tun_mtu;
+            }
         }
         // Exit-node + route-advertising overrides. Each uses the same "unchanged unless named"
         // sentinel as the rest of `UpOptions`, but `exit_node` is a *double* `Option`: the OUTER
@@ -5215,14 +5413,11 @@ impl Backend {
         // "unchanged unless named" sentinel; `operator` is the double `Option` (`Some(None)` clears,
         // mirroring Go's `--operator=`).
         //
-        // OPERATOR, vs Go's `applyImplicitPrefs`: Go re-carries an `OperatorUser` that equals the
-        // invoking `$USER` across an `up` that did not mention `--operator`, so its REPLACE semantics
-        // cannot lock you out of your own daemon. This PATCH merge needs no such carve-out on the
-        // ordinary path — an unmentioned pref is simply never touched — and on `--reset` (the one
-        // genuine replace) we deliberately DO clear it, because the daemon has no notion of the
-        // invoking user at this layer and, today, `operator_user` gates nothing: the LocalAPI write
-        // policy is still root/same-euid. Whoever wires the operator authorization matrix must
-        // revisit this together with Go's carve-out.
+        // OPERATOR, matching Go's `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`):
+        // an `up --reset` that did not mention `--operator` preserves `operator_user` when the
+        // invoking peer IS that operator (`preserve_operator_on_reset`), so the operator cannot
+        // lock themselves out of their own daemon. An explicit `--operator=` (`Some(None)`) always
+        // clears it below.
         if let Some(op) = opts.operator {
             self.prefs.operator_user = op;
         }
@@ -5898,6 +6093,16 @@ impl Backend {
         self.device.clone()
     }
 
+    /// The gate that orders operator-authorized writes against profile switches (see the field).
+    pub fn profile_gate(&self) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        std::sync::Arc::clone(&self.profile_gate)
+    }
+
+    /// The id of the currently active profile (`"default"` or a 4-hex-char id).
+    pub fn current_profile_id(&self) -> &str {
+        &self.current_profile
+    }
+
     /// Start a Taildrop long-poll on the live device (Go `AwaitWaitingFiles`,
     /// `feature/taildrop/ext.go:293-328`) as a task owned by this backend, so that
     /// [`stop_device`](Backend::stop_device) can end it before reclaiming the device. Returns
@@ -6507,12 +6712,9 @@ impl Backend {
     /// Suggest the best available exit node (the `tnet exit-node suggest` path; the
     /// `suggested_exit_node` watch bit's front-load is the bounded
     /// [`front_load_suggested_exit_node`](Backend::front_load_suggested_exit_node)) **and put the
-    /// answer on the notify bus if it moved**. See [`diag::suggest_exit_node`] for the `suggest_exit_node()` →
-    /// [`Response::ExitNodeSuggestion`](crate::localapi::Response) mapping (`Ok(None)` = no eligible
-    /// candidate, an honest empty result, not an error) and for the `AllowedSuggestedExitNodes`
-    /// allow-list the engine's answer is filtered through — a suggestion that list excludes comes
-    /// back empty *and flagged* (`withheld_by_policy`), because unlike Go this build cannot re-rank to
-    /// the best permitted node and must not pass its refusal off as an empty tailnet.
+    /// answer on the notify bus if it moved**. See [`diag::suggest_exit_node`] for the
+    /// `suggest_exit_node_allowed()` → [`Response::ExitNodeSuggestion`](crate::localapi::Response)
+    /// mapping (`Ok(None)` = no eligible permitted candidate, an honest empty result, not an error).
     ///
     /// This is the port of Go's `LocalBackend.suggestExitNodeLocked`, which computes the suggestion
     /// and, in the same function, notifies every client when the pick differs from the last one.
@@ -6528,9 +6730,24 @@ impl Backend {
         backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
         dev: &tailscale::Device,
     ) -> crate::localapi::Response {
-        let response = diag::suggest_exit_node(dev).await;
-        backend.lock().await.publish_suggested_exit_node(&response);
-        response
+        let computed = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == computed.policy_generation {
+            guard.publish_suggested_exit_node(&computed.response);
+            return computed.response;
+        }
+        drop(guard);
+        // Policy reloaded after `compute_suggestion` returned and before we took the lock;
+        // recompute once more under the current policy so neither caller nor watchers see a
+        // superseded suggestion.
+        let fresh = diag::suggest_exit_node(dev).await;
+        let guard = backend.lock().await;
+        if syspolicy::policy_generation() == fresh.policy_generation {
+            guard.publish_suggested_exit_node(&fresh.response);
+            fresh.response
+        } else {
+            crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
+        }
     }
 
     /// The computing half of the `suggested_exit_node` watch bit's front-load (Go
@@ -6554,14 +6771,34 @@ impl Backend {
     /// bounded by [`STATUS_QUERY_TIMEOUT`]. Either way out publishes nothing and returns `None`, the
     /// analogue of Go's error arm.
     ///
-    /// This only computes. The caller publishes ([`publish_suggested_exit_node`](Backend::publish_suggested_exit_node))
-    /// after releasing its device handle: the publish waits for the backend lock, and a handle held
-    /// across that wait would keep the engine from being reclaimed by a teardown holding the lock.
+    /// This only computes. The caller publishes
+    /// ([`publish_front_loaded_suggestion`](Backend::publish_front_loaded_suggestion)) after
+    /// releasing its device handle: the publish waits for the backend lock, and a handle held across
+    /// that wait would keep the engine from being reclaimed by a teardown holding the lock.
     pub async fn front_load_suggested_exit_node(
         dev: &tailscale::Device,
-    ) -> Option<crate::localapi::Response> {
+    ) -> Option<FrontLoadedSuggestion> {
         let state = state_from_device(dev.device_state()).0;
-        bounded_front_load(state, diag::suggest_exit_node(dev)).await
+        let computed = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
+        if syspolicy::policy_generation() != computed.policy_generation {
+            return None;
+        }
+        Some(FrontLoadedSuggestion(computed))
+    }
+
+    /// Publish a watch's front-loaded suggestion to every notify watcher, unless a policy reload
+    /// happened since it was computed: the reload's own recompute publishes the current answer, and
+    /// a stale one published after it would stay in the cell. Returns the answer to send the
+    /// watcher, or `None` when it was superseded.
+    pub fn publish_front_loaded_suggestion(
+        &self,
+        suggestion: FrontLoadedSuggestion,
+    ) -> Option<crate::localapi::Response> {
+        accept_front_loaded_suggestion(
+            &self.suggested_exit_node_tx,
+            suggestion,
+            syspolicy::policy_generation,
+        )
     }
 
     /// Publish a freshly-computed exit-node suggestion to every notify watcher, if it differs from
@@ -8137,6 +8374,7 @@ mod tests {
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
+            profile_gate: std::sync::Arc::default(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
             has_node_key: false,
@@ -8153,6 +8391,8 @@ mod tests {
             netmap_name: None,
             watch_sessions: Default::default(),
             serve_foreground: Default::default(),
+            #[cfg(test)]
+            test_sys_policy: None,
         }
     }
 
@@ -8174,26 +8414,13 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
             }),
-            withheld_by_policy: false,
         }
     }
 
-    /// An `ExitNodeSuggestion` reply for a computation that found no eligible candidate — Go's empty
-    /// response with a nil error.
+    /// An `ExitNodeSuggestion` reply for a computation that found no eligible permitted candidate —
+    /// Go's empty response with a nil error.
     fn empty_suggestion() -> crate::localapi::Response {
-        crate::localapi::Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        }
-    }
-
-    /// An `ExitNodeSuggestion` reply whose engine pick `AllowedSuggestedExitNodes` excluded: empty,
-    /// and flagged so the `exit-node suggest` reply does not read as an empty tailnet.
-    fn withheld_suggestion() -> crate::localapi::Response {
-        crate::localapi::Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: true,
-        }
+        crate::localapi::Response::ExitNodeSuggestion { suggestion: None }
     }
 
     /// An engine failure, the shape `diag::suggest_exit_node` returns for Go's `ErrNoPreferredDERP`.
@@ -8324,11 +8551,6 @@ mod tests {
             "no candidate is a nil error in Go, so its empty id is sent"
         );
         assert_eq!(
-            suggested_exit_node_id(&withheld_suggestion()),
-            Some(""),
-            "a pick the allow-list withholds is no suggestion on the bus, never the excluded id"
-        );
-        assert_eq!(
             suggested_exit_node_id(&failed_suggestion()),
             None,
             "an error carries no SuggestedExitNode at all"
@@ -8336,21 +8558,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pick_withheld_by_policy_clears_the_suggestion_for_every_watcher() {
+    async fn an_empty_suggestion_clears_the_suggestion_for_every_watcher() {
         let be = suggestion_backend();
         let mut rx = be.watch_suggested_exit_node();
 
         assert!(be.publish_suggested_exit_node(&suggestion_response("nodeid-a", "berlin")));
         rx.borrow_and_update();
 
-        // The allow-list now excludes the engine's pick. The bus has no withheld flag, and keeping
-        // "nodeid-a" would keep advertising a node the administrator excluded, so it clears.
+        // No eligible permitted candidate remains: clearing must reach watchers as "".
         assert!(
-            be.publish_suggested_exit_node(&withheld_suggestion()),
-            "a withheld pick must not leave the excluded id on watchers"
+            be.publish_suggested_exit_node(&empty_suggestion()),
+            "an empty pick must clear the previous id on watchers"
         );
         assert_eq!(*rx.borrow_and_update(), "");
-        // Remembered as "", the same value a plain empty answer leaves: no second frame.
+        // Remembered as "": a second empty answer produces no second frame.
         assert!(!be.publish_suggested_exit_node(&empty_suggestion()));
         assert!(!rx.has_changed().unwrap());
     }
@@ -8459,7 +8680,7 @@ mod tests {
         ] {
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
-                bounded_front_load(state, std::future::pending()),
+                bounded_front_load(state, std::future::pending::<crate::localapi::Response>()),
             )
             .await
             .unwrap_or_else(|_| panic!("the front-load waited on the engine in {state:?}"));
@@ -8471,7 +8692,10 @@ mod tests {
     async fn the_front_load_gives_up_on_a_running_engine_that_does_not_answer() {
         let answer = tokio::time::timeout(
             STATUS_QUERY_TIMEOUT * 10,
-            bounded_front_load(State::Running, std::future::pending()),
+            bounded_front_load(
+                State::Running,
+                std::future::pending::<crate::localapi::Response>(),
+            ),
         )
         .await
         .expect("the front-load must be bounded even in Running");
@@ -8489,7 +8713,6 @@ mod tests {
             answer,
             Some(crate::localapi::Response::ExitNodeSuggestion {
                 suggestion: Some(s),
-                withheld_by_policy: false,
             }) if s.id == "nodeid-a"
         ));
     }
@@ -11420,7 +11643,9 @@ mod tests {
             .unwrap();
 
         let outcome = be
-            .switch_to_empty_profile_drawing(|| Ok::<_, std::convert::Infallible>([0x0a, 0x0b]))
+            .switch_to_empty_profile_drawing(false, || {
+                Ok::<_, std::convert::Infallible>([0x0a, 0x0b])
+            })
             .await
             .unwrap();
         assert!(matches!(outcome, SwitchOutcome::Switched { ref id, .. } if id == "0a0b"));
@@ -11446,9 +11671,11 @@ mod tests {
         assert_eq!(be.list_profiles().await.len(), 1);
 
         // A login that finishes is listed, under the nickname it was given.
-        be.switch_to_empty_profile_drawing(|| Ok::<_, std::convert::Infallible>([0x0c, 0x0d]))
-            .await
-            .unwrap();
+        be.switch_to_empty_profile_drawing(false, || {
+            Ok::<_, std::convert::Infallible>([0x0c, 0x0d])
+        })
+        .await
+        .unwrap();
         be.prefs.node_nickname = Some("work".into());
         be.prefs.has_logged_in = true;
         be.persist_prefs().await.unwrap();
@@ -11680,7 +11907,7 @@ mod tests {
 
         let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(|| {
+            .switch_to_empty_profile_drawing(false, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -16654,5 +16881,490 @@ mod tests {
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
         assert!(be.unsaved_keys.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The server admits explicit TUN values from a non-owner only when they equal the saved ones,
+    /// but it checks under one backend lock and `begin_up` writes under another. An owner change in
+    /// between must not be reverted by the non-owner's stale values.
+    #[tokio::test]
+    async fn non_owner_up_never_writes_tun_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-non-owner-tun-write-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        // The owner changed the TUN settings after the server compared the non-owner's values.
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("owner0".into());
+        be.prefs.tun_mtu = Some(1400);
+
+        let stale = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(false),
+                    tun_name: Some("stale0".into()),
+                    tun_mtu: Some(1280),
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("stale TUN values from a non-owner must be refused, not reported as applied");
+        assert!(
+            format!("{stale:#}").contains(TUN_SETTINGS_REFUSAL),
+            "expected the TUN settings refusal, got: {stale:#}"
+        );
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("owner0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1400));
+
+        // Resubmitting exactly the saved values is still accepted (any later failure here is the
+        // test environment's, not the TUN check's).
+        let same = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(true),
+                    tun_name: Some("owner0".into()),
+                    tun_mtu: Some(1400),
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        if let Err(e) = same {
+            assert!(
+                !format!("{e:#}").contains(TUN_SETTINGS_REFUSAL),
+                "the saved TUN values must not be refused: {e:#}"
+            );
+        }
+
+        // Root or the daemon owner still writes them.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(false),
+                    tun_name: Some("root0".into()),
+                    tun_mtu: Some(1280),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("root0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1280));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A non-owner `up --reset --exit-node` on a TUN node keeps TUN, so the exit node could not be
+    /// used: it is refused before anything is torn down or saved.
+    #[tokio::test]
+    async fn non_owner_reset_with_exit_node_on_a_tun_node_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-keep-tun-exit-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.hostname = Some("before".into());
+
+        let err = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: true,
+                    exit_node: Some(Some("100.64.0.9".into())),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("an exit node in kept TUN mode must be refused");
+        assert!(
+            format!("{err:#}").contains(tun_exit::REFUSAL),
+            "expected the TUN exit-node refusal, got: {err:#}"
+        );
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.exit_node, None);
+        assert_eq!(be.prefs.hostname.as_deref(), Some("before"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_tun_settings_for_non_owner_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-preserve-tun-reset-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("tailscale0".into());
+        be.prefs.tun_mtu = Some(1420);
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Non-owner operator reset: `hostname` resets, but TUN settings stay intact even if
+        // `build_config` fails (e.g. non-root without TUN permissions or unconfigured control).
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(be.prefs.tun_mtu, Some(1420));
+
+        // Verify persisted prefs on disk kept the TUN settings.
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert!(reloaded.prefs.tun_enabled);
+        assert_eq!(reloaded.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert_eq!(reloaded.prefs.tun_mtu, Some(1420));
+
+        // Root / daemon owner reset (`preserve_tun_on_reset: false`) still resets TUN settings.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_tun_on_reset: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name, None);
+        assert_eq!(be.prefs.tun_mtu, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn operator_reset_of_an_unfinished_profile_keeps_host_tun_settings() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-login-keeps-tun-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        for keep_tun in [true, false] {
+            be.prefs.tun_enabled = true;
+            be.prefs.tun_name = Some("tn0".into());
+            be.prefs.tun_mtu = Some(1280);
+            be.prefs.hostname = Some("unfinished".into());
+            be.ever_configured = true;
+            be.persist_prefs().await.unwrap();
+
+            let outcome = be.switch_to_empty_profile_as(keep_tun).await.unwrap();
+            assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+            assert_eq!(
+                be.prefs.hostname, None,
+                "the reset still clears the profile"
+            );
+            let tun = (
+                be.prefs.tun_enabled,
+                be.prefs.tun_name.clone(),
+                be.prefs.tun_mtu,
+            );
+            let reloaded = Backend::load(&dir).await.unwrap();
+            let reloaded_tun = (
+                reloaded.prefs.tun_enabled,
+                reloaded.prefs.tun_name.clone(),
+                reloaded.prefs.tun_mtu,
+            );
+            if keep_tun {
+                assert_eq!(
+                    tun,
+                    (true, Some("tn0".into()), Some(1280)),
+                    "an operator's in-place reset must keep the host TUN settings"
+                );
+                assert_eq!(
+                    reloaded_tun,
+                    (true, Some("tn0".into()), Some(1280)),
+                    "an operator's in-place reset must keep the host TUN settings on disk across restart"
+                );
+                assert_eq!(
+                    reloaded.prefs.hostname, None,
+                    "the reset must still clear other prefs on disk"
+                );
+            } else {
+                assert_eq!(
+                    tun,
+                    (false, None, None),
+                    "root's reset clears them, as before"
+                );
+                assert_eq!(
+                    reloaded_tun,
+                    (false, None, None),
+                    "root's reset clears them on disk, as before"
+                );
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_preserves_operator_across_login_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-login-preserves-op-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+
+        // Case 1: unfinished profile (never logged in) with operator set.
+        be.prefs.operator_user = Some("alice".into());
+        be.prefs.hostname = Some("unfinished".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let outcome = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+        assert_eq!(be.prefs.hostname, None);
+        assert_eq!(
+            be.operator_user(),
+            Some("alice"),
+            "unfinished-profile reset must preserve operator grant for login"
+        );
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(
+            reloaded.operator_user(),
+            Some("alice"),
+            "unfinished-profile reset must persist operator grant across restart"
+        );
+        assert_eq!(reloaded.prefs.hostname, None);
+
+        // Case 2: logged-in profile with operator set switches to a new empty profile.
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        let SwitchOutcome::Switched { id: new_id, .. } =
+            be.switch_to_empty_profile().await.unwrap()
+        else {
+            panic!("expected switch to a new empty profile");
+        };
+        assert_eq!(
+            be.operator_user(),
+            Some("alice"),
+            "new empty profile must preserve operator grant for login"
+        );
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(reloaded.current_profile_id(), new_id);
+        assert_eq!(
+            reloaded.operator_user(),
+            Some("alice"),
+            "new empty profile must persist operator grant across restart"
+        );
+        let listed = reloaded.list_profiles().await;
+        assert!(
+            !listed.iter().any(|p| p.id == new_id),
+            "unfinished new empty profile must remain unlisted: {listed:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_prefs_save_failure_keeps_previous_profile_current() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-empty-profile-save-fail-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+
+        // Force `Prefs::save` for profile `abcd` to fail with EISDIR while `remove_profile_files`
+        // and `Prefs::load` still succeed: `atomic_write` stages into `prefs.json.tmp.<pid>`.
+        let target_id = "abcd";
+        let (target_prefs, _) = profile::profile_paths(&dir, target_id);
+        let blocker = target_prefs
+            .parent()
+            .unwrap()
+            .join(format!("prefs.json.tmp.{}", std::process::id()));
+        tokio::fs::create_dir_all(&blocker).await.unwrap();
+
+        let err = be
+            .switch_to_empty_profile_drawing(false, || Ok::<_, &str>([0xab, 0xcd]))
+            .await
+            .expect_err("prefs save failure must fail the empty-profile switch");
+        assert!(
+            err.to_string().contains("saving prefs"),
+            "unexpected error: {err:#}"
+        );
+
+        // Previous profile must remain current both in memory and on disk, and the unfinished
+        // profile must stay unlisted.
+        assert_eq!(be.current_profile_id(), profile::DEFAULT_PROFILE_ID);
+        assert_eq!(be.operator_user(), Some("alice"));
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(reloaded.current_profile_id(), profile::DEFAULT_PROFILE_ID);
+        assert_eq!(reloaded.operator_user(), Some("alice"));
+        let listed = reloaded.list_profiles().await;
+        assert!(
+            !listed.iter().any(|p| p.id == target_id),
+            "unfinished profile must stay unlisted after failed save: {listed:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn switch_to_empty_profile_does_not_persist_syspolicy_hostname() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-empty-profile-syspolicy-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.has_logged_in = true;
+        be.prefs.operator_user = Some("alice".into());
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+        be.test_sys_policy =
+            Some(syspolicy::resolve_json_for_test(r#"{"Hostname": "policy-pinned"}"#).unwrap());
+
+        let SwitchOutcome::Switched { id: new_id, .. } =
+            be.switch_to_empty_profile().await.unwrap()
+        else {
+            panic!("expected switch to a new empty profile");
+        };
+        assert_eq!(be.operator_user(), Some("alice"));
+        assert_eq!(
+            be.prefs.hostname.as_deref(),
+            Some("policy-pinned"),
+            "live in-memory prefs must still reflect active system policy"
+        );
+
+        // Persisted prefs must hold defaults + carried operator without policy mutations, so a
+        // restart without the policy does not retain the policy-pinned Hostname.
+        let (new_prefs_path, _) = profile::profile_paths(&dir, &new_id);
+        let on_disk = Prefs::load(&new_prefs_path).await.unwrap();
+        assert_eq!(on_disk.operator_user.as_deref(), Some("alice"));
+        assert_eq!(
+            on_disk.hostname, None,
+            "policy-pinned Hostname must not be persisted into the new profile's prefs.json"
+        );
+
+        let reloaded = Backend::load(&dir).await.unwrap();
+        assert_eq!(reloaded.current_profile_id(), new_id);
+        assert_eq!(reloaded.operator_user(), Some("alice"));
+        assert_eq!(reloaded.prefs.hostname, None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_reset_preserves_invoking_operator_unless_explicitly_cleared() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-preserve-op-reset-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.operator_user = Some("alice".into());
+        be.prefs.hostname = Some("before".into());
+        be.persist_prefs().await.unwrap();
+
+        // Implicit reset by the invoking operator preserves `operator_user`.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_operator_on_reset: true,
+                    operator: None,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.prefs.hostname, None);
+        assert_eq!(be.operator_user(), Some("alice"));
+
+        // Explicit `--operator=` (`Some(None)`) clears `operator_user`.
+        let _ = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    preserve_operator_on_reset: true,
+                    operator: Some(None),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(be.operator_user(), None);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_changes_tun_settings_allows_unchanged_resubmission_and_blocks_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-tun-change-check-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let mut be = Backend::load(&dir).await.expect("load backend");
+        be.prefs.tun_enabled = true;
+        be.prefs.tun_name = Some("ts0".to_string());
+        be.prefs.tun_mtu = Some(1280);
+
+        assert!(
+            !be.up_changes_tun_settings(Some(true), Some("ts0"), Some(1280)),
+            "resubmitting unchanged TUN values must not be treated as a change"
+        );
+        assert!(be.up_changes_tun_settings(Some(false), None, None));
+        assert!(be.up_changes_tun_settings(None, Some("ts1"), None));
+        assert!(be.up_changes_tun_settings(None, None, Some(1400)));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A front-load computed before a policy reload is published after the reload's own recompute,
+    /// so it must be dropped, not published over the fresh answer.
+    #[test]
+    fn a_front_loaded_suggestion_superseded_by_a_reload_is_not_published() {
+        let (cell, rx) = tokio::sync::watch::channel("fresh-id".to_string());
+        let stale = FrontLoadedSuggestion(diag::ComputedSuggestion {
+            response: crate::localapi::Response::ExitNodeSuggestion { suggestion: None },
+            policy_generation: 1,
+        });
+        assert!(accept_front_loaded_suggestion(&cell, stale, || 2).is_none());
+        assert_eq!(*rx.borrow(), "fresh-id");
+
+        let current = FrontLoadedSuggestion(diag::ComputedSuggestion {
+            response: crate::localapi::Response::ExitNodeSuggestion { suggestion: None },
+            policy_generation: 2,
+        });
+        assert!(matches!(
+            accept_front_loaded_suggestion(&cell, current, || 2),
+            Some(crate::localapi::Response::ExitNodeSuggestion { suggestion: None })
+        ));
+        assert_eq!(*rx.borrow(), "");
     }
 }

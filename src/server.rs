@@ -37,6 +37,56 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 /// tasks/fds. The CLI opens one short-lived connection per command, so 128 is far above normal use.
 const MAX_CONNECTIONS: usize = 128;
 
+/// Connection permits reserved exclusively for trusted management callers (root or the daemon's
+/// own effective uid) out of [`MAX_CONNECTIONS`], so a flood of unprivileged peers on a `0666`
+/// socket cannot starve management operations (`down`, `logout`, `set`).
+const RESERVED_PRIVILEGED_CONNECTIONS: usize = 16;
+
+/// Deadline for a client to send a complete request line before an idle connection is closed and
+/// its permit released. Bounds idle peers on a `0666` shared socket without affecting long-lived
+/// `Watch`/`Nc` streams (which leave the request-line loop once their request line is received).
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Two-tier connection permit pool: unprivileged peers draw only from `general`
+/// (`MAX_CONNECTIONS - RESERVED_PRIVILEGED_CONNECTIONS`), while privileged callers (root or daemon
+/// owner) draw from `general` and fall back to `privileged` when `general` is full.
+struct ConnPool {
+    general: Arc<Semaphore>,
+    privileged: Arc<Semaphore>,
+}
+
+impl ConnPool {
+    fn new(max_total: usize, reserved_privileged: usize) -> Self {
+        let reserved = reserved_privileged.min(max_total);
+        Self {
+            general: Arc::new(Semaphore::new(max_total - reserved)),
+            privileged: Arc::new(Semaphore::new(reserved)),
+        }
+    }
+
+    fn try_acquire(&self, is_privileged: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if let Ok(permit) = Arc::clone(&self.general).try_acquire_owned() {
+            return Some(permit);
+        }
+        if is_privileged {
+            return Arc::clone(&self.privileged).try_acquire_owned().ok();
+        }
+        None
+    }
+
+    /// Free permits across both halves of the pool.
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.general.available_permits() + self.privileged.available_permits()
+    }
+}
+
+/// Reports whether `peer_uid` is a trusted management caller (root or the daemon's own effective
+/// uid) eligible for the reserved connection permits in [`ConnPool`].
+fn is_privileged_peer(peer_uid: Option<u32>) -> bool {
+    peer_uid.is_some_and(|uid| uid == 0 || uid == auth::current_euid())
+}
+
 /// Separate, smaller cap on concurrent **long-lived** connections (`Watch` streams + `Nc` splices),
 /// which hold their slot for the client's whole (possibly hours-long) lifetime — unlike a one-shot
 /// `status`/`up`/`down` that returns immediately. Without a separate budget, a local user could open
@@ -45,6 +95,17 @@ const MAX_CONNECTIONS: usize = 128;
 /// This sub-cap is drawn from a DISTINCT semaphore, so long-lived streams can never exhaust the pool
 /// the one-shot control commands use. 32 is far above any real `--watch`/`nc` fan-out.
 const MAX_STREAM_CONNECTIONS: usize = 32;
+
+/// Stream permits within [`MAX_STREAM_CONNECTIONS`] that only root and the daemon owner may take,
+/// so a peer that fills the general stream budget cannot lock them out of `watch`, `nc` or a
+/// waiting `file list`. The same split as [`RESERVED_PRIVILEGED_CONNECTIONS`] in [`ConnPool`].
+const RESERVED_PRIVILEGED_STREAMS: usize = 4;
+
+/// The long-lived stream budget: [`MAX_STREAM_CONNECTIONS`] in total, with
+/// [`RESERVED_PRIVILEGED_STREAMS`] of them kept for root and the daemon owner.
+fn new_stream_pool() -> ConnPool {
+    ConnPool::new(MAX_STREAM_CONNECTIONS, RESERVED_PRIVILEGED_STREAMS)
+}
 
 /// Deadline for a single `write_response` to a client. A `Watch` client that stops reading fills the
 /// socket send buffer and would otherwise park the writing task forever, pinning a stream permit (the
@@ -121,13 +182,18 @@ impl ShutdownRefusal {
 ///
 /// Authorisation goes through [`auth::authorize`] rather than `access.can_write()` so there stays
 /// exactly one authority on which verbs mutate (its match over `Request` is exhaustive, so a new
-/// verb has to make the decision explicitly). Pure — no lock, no I/O — so every rung is unit-testable
-/// without a socket, a second uid, or a policy file.
-pub fn shutdown_verdict(access: Access, allowed_by_policy: bool) -> Result<(), ShutdownRefusal> {
+/// verb has to make the decision explicitly). The policy comes in as a callback that runs only
+/// after write access is granted, so a refused caller never causes a policy read (Go reads the
+/// policy only past the `PermitWrite` check, `ipn/localapi/localapi.go:1915-1923`). No lock, no
+/// I/O of its own, so every rung is unit-testable without a socket, a second uid, or a policy file.
+pub fn shutdown_verdict(
+    access: Access,
+    allowed_by_policy: impl FnOnce() -> bool,
+) -> Result<(), ShutdownRefusal> {
     if auth::authorize(&Request::Shutdown, access).is_err() {
         return Err(ShutdownRefusal::AccessDenied);
     }
-    if !allowed_by_policy {
+    if !allowed_by_policy() {
         return Err(ShutdownRefusal::DeniedByPolicy);
     }
     Ok(())
@@ -189,34 +255,44 @@ pub async fn serve(
     backend: Arc<Mutex<Backend>>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    let socket_perm = socket_permissions(platform_uses_peer_creds());
+    #[cfg(not(unix))]
+    let socket_perm: u32 = 0;
+
     if let Some(dir) = socket_path.parent() {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .with_context(|| format!("creating socket dir {}", dir.display()))?;
-        // Harden the socket's parent dir to 0700 here, in `serve` itself — we don't trust the
-        // caller to have done it, because `serve` is called directly (the integration tests, and
-        // any deployment where `TAILNETD_SOCKET` points outside the 0700 state dir). The dir is the
-        // real reach gate (mirrors `crate::ensure_state_dir_secure`): a different user typically
-        // cannot even traverse into it. We deliberately leave the *socket inode* broadly connectable
-        // (no 0600 chmod) — the "anyone who can reach it may read" contract relies on the dir, not
-        // the socket mode, and a 0600 socket would also lock out root, breaking read-for-all.
-        ensure_dir_0700(dir).await?;
+        // Prepare the socket's parent directory using Go's `safesocket/unixsocket.go:47-64` rules:
+        // leave pre-existing directories alone (a `0700` state dir stays `0700`; a `0755` run dir
+        // stays `0755`), and if we create a new directory for a `0666` peer-cred socket under a
+        // restrictive umask, open it to `0755` so non-root callers can reach the socket.
+        prepare_socket_dir(dir, socket_perm).await?;
     }
     // A stale socket from a prior run would make bind fail with EADDRINUSE.
     let _ = tokio::fs::remove_file(socket_path).await;
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding LocalAPI socket {}", socket_path.display()))?;
+    #[cfg(unix)]
+    {
+        let bound_id = bound_socket_id(socket_path).await;
+        // Set the socket inode mode as Go `safesocket/unixsocket.go:69,85-91` does: `0666` when
+        // peer credentials authenticate callers (`SO_PEERCRED`/`LOCAL_PEERCRED`), `0600` otherwise.
+        if let Err(err) = chmod_socket_inode(socket_path, socket_perm, bound_id).await {
+            drop(listener);
+            cleanup_bound_socket(socket_path, bound_id).await;
+            return Err(err);
+        }
+    }
     tracing::info!(socket = %socket_path.display(), "LocalAPI listening");
 
     // Build the auth policy ONCE (it captures the daemon's effective uid); reused for every peer.
     let policy = AuthPolicy::from_current_process();
-    // Cap concurrent connections; the permit is held for a connection's whole lifetime.
-    let conn_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // Cap concurrent connections while reserving slots for root and the daemon owner.
+    let conn_pool = ConnPool::new(MAX_CONNECTIONS, RESERVED_PRIVILEGED_CONNECTIONS);
     // A SEPARATE, smaller budget for long-lived streams (`Watch`/`Nc`) so they cannot exhaust the
     // general pool above and starve short-lived control commands. Acquired inside `handle_conn` only
     // when a connection turns into a stream.
-    let stream_limit = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+    let stream_limit = Arc::new(new_stream_pool());
     // Track in-flight handlers so shutdown can drain them instead of dropping them mid-flight.
     let mut conns: JoinSet<()> = JoinSet::new();
 
@@ -256,15 +332,16 @@ pub async fn serve(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
-                        // Authorize once, at accept: `for_peer` reads `peer_cred()` (which needs the
-                        // whole stream) before `handle_conn` splits it into halves, and returns both
-                        // the access decision and the uid we log — so the logged uid can never
-                        // disagree with the authorization.
-                        let (access, peer_uid) = policy.for_peer(&stream);
+                        reap_finished_handlers(&mut conns);
+                        // Read `peer_cred()` ONCE at accept (before `into_split`), failing closed
+                        // to `None` on error. Per-request authorization re-reads `--operator` and
+                        // `TS_PERMIT_CERT_UID` on every write request, matching Go
+                        // `ipn/ipnserver/server.go:218-219`.
+                        let peer_uid = auth::peer_uid(&stream);
                         let backend = Arc::clone(&backend);
                         // Acquire a connection permit; if the cap is exhausted, drop the connection
                         // (closing it) rather than queueing unboundedly. Held for the handler's life.
-                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                        let Some(permit) = conn_pool.try_acquire(is_privileged_peer(peer_uid)) else {
                             tracing::warn!("LocalAPI: connection cap reached; dropping connection");
                             continue;
                         };
@@ -272,8 +349,15 @@ pub async fn serve(
                         let stop_requested = Arc::clone(&stop_requested);
                         conns.spawn(async move {
                             let _permit = permit;
-                            if let Err(e) =
-                                handle_conn(stream, access, peer_uid, backend, stream_limit, stop_requested).await
+                            if let Err(e) = handle_conn_with_auth(
+                                stream,
+                                ConnAuth::Policy(policy),
+                                peer_uid,
+                                backend,
+                                stream_limit,
+                                stop_requested,
+                            )
+                            .await
                             {
                                 tracing::warn!(error = %e, "LocalAPI: connection error");
                             }
@@ -312,49 +396,909 @@ pub async fn serve(
     Ok(())
 }
 
-/// Enforce `0700` on `dir` (the socket's parent). Mirrors [`crate::ensure_state_dir_secure`]: a
-/// pre-existing group/world-accessible dir is tightened (and logged) rather than trusted. No-op
-/// beyond the directory already existing on non-unix targets.
-async fn ensure_dir_0700(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = tokio::fs::metadata(dir)
-            .await
-            .with_context(|| format!("stat socket dir {}", dir.display()))?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o700 {
-            tracing::warn!(
-                path = %dir.display(),
-                found = format!("{mode:o}"),
-                "LocalAPI: socket dir not 0700; tightening (it gates who can reach the control socket)"
-            );
-            let mut perms = meta.permissions();
-            perms.set_mode(0o700);
-            tokio::fs::set_permissions(dir, perms)
-                .await
-                .with_context(|| format!("chmod 0700 socket dir {}", dir.display()))?;
+/// Drop the handlers that have already finished, so the set tracks live connections only and does
+/// not keep one entry for every connection the daemon has ever served. The connection cap bounds
+/// live handlers, not finished ones; the shutdown drain still waits for whatever is live.
+fn reap_finished_handlers(conns: &mut JoinSet<()>) {
+    while let Some(joined) = conns.try_join_next() {
+        if let Err(e) = joined
+            && e.is_panic()
+        {
+            tracing::warn!(error = %e, "LocalAPI: connection handler panicked");
         }
     }
+}
+
+/// Reports whether `os` (`std::env::consts::OS`) authenticates LocalAPI Unix socket peers via
+/// kernel peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED` / `getpeereid`).
+///
+/// Mirrors Go `safesocket.GOOSUsesPeerCreds` (`safesocket/safesocket.go:155-161`).
+pub(crate) fn os_uses_peer_creds(os: &str) -> bool {
+    matches!(os, "linux" | "macos" | "freebsd" | "solaris" | "illumos")
+}
+
+/// Reports whether the current platform uses peer credentials on the LocalAPI Unix socket.
+///
+/// Mirrors Go `safesocket.PlatformUsesPeerCreds` (`safesocket/safesocket.go:146-151`).
+pub(crate) fn platform_uses_peer_creds() -> bool {
+    os_uses_peer_creds(std::env::consts::OS)
+}
+
+/// File mode for the LocalAPI Unix socket inode (`safesocket/unixsocket.go:85-91`).
+///
+/// Returns `0666` on platforms with peer credentials so any local user who can traverse the socket
+/// directory can connect (and receive read-only access unless [`AuthPolicy`] grants write), and
+/// `0600` (owner-only) on platforms without peer credentials.
+#[cfg(unix)]
+fn socket_permissions(uses_peer_creds: bool) -> u32 {
+    if uses_peer_creds { 0o666 } else { 0o600 }
+}
+
+/// Ensure the socket's parent directory exists with Go's reach semantics
+/// (`safesocket/unixsocket.go:47-64`).
+///
+/// - Any directory component that already exists (or is created concurrently by another process) has
+///   its permissions left untouched: a `0700` state directory holding unencrypted keys stays `0700`,
+///   and a pre-created `0755` run directory (such as `/run/tailnetd`) stays `0755`.
+/// - Each component this invocation actually creates is created with mode `0755`; when
+///   `socket_perm == 0o666` and a restrictive umask stripped all group/other bits
+///   (`mode & 0o077 == 0`), that newly created component is `chmod`ed to `0755`.
+async fn prepare_socket_dir(
+    dir: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] socket_perm: u32,
+) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match tokio::fs::metadata(dir).await {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat socket dir {}", dir.display()));
+        }
+    }
+    #[cfg(unix)]
+    create_socket_dir_unix(dir, socket_perm)?;
     #[cfg(not(unix))]
-    let _ = dir;
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("creating socket dir {}", dir.display()))?;
     Ok(())
 }
 
+/// Create missing components of `dir` one by one with mode `0755` (Go `os.MkdirAll(sockDir, 0755)`,
+/// `safesocket/unixsocket.go:49`), tracking which components this call actually created:
+/// - Newly created components that had all group/other bits stripped by a restrictive umask
+///   (e.g. `0077`) are opened to `0755` when `socket_perm == 0o666` (`safesocket/unixsocket.go:57-63`).
+/// - Pre-existing components — including any created concurrently by another process
+///   (`ErrorKind::AlreadyExists`) — are left with their existing permissions untouched.
+#[cfg(unix)]
+fn create_socket_dir_unix(dir: &Path, socket_perm: u32) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Component, PathBuf};
+
+    let mut current = PathBuf::new();
+    for comp in dir.components() {
+        current.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::DirBuilder::new().mode(0o755).create(&current) {
+            Ok(()) => open_new_socket_dir_if_restricted(&current, socket_perm),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::metadata(&current)
+                    .with_context(|| format!("stat socket dir {}", current.display()))?;
+                if !meta.is_dir() {
+                    anyhow::bail!(
+                        "socket dir component {} exists and is not a directory",
+                        current.display()
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating socket dir {}", current.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record the `(dev, ino)` identity of the Unix socket just bound at `socket_path`, so both
+/// `chmod_socket_inode` and error-path cleanup act only on the socket this invocation bound.
+#[cfg(unix)]
+async fn bound_socket_id(socket_path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = tokio::fs::symlink_metadata(socket_path).await.ok()?;
+    if meta.file_type().is_socket() && meta.uid() == auth::current_euid() {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+/// Remove `socket_path` on a post-bind setup failure, but ONLY if the pathname still refers to the
+/// exact socket inode this invocation bound (never unlink a replacement pathname).
+///
+/// The check and the unlink go through one descriptor of the socket dir, and only in a dir that
+/// other users cannot change ([`parent_dir_is_trusted`]): there nobody but root and the daemon can
+/// replace the checked entry before it is unlinked. In any other dir the path is left alone; the
+/// next start removes a stale socket before it binds.
+#[cfg(unix)]
+async fn cleanup_bound_socket(socket_path: &Path, expected_id: Option<(u64, u64)>) {
+    let Some(expected) = expected_id else {
+        return;
+    };
+    if let Err(e) = unlink_bound_socket(socket_path, expected) {
+        tracing::warn!(
+            socket = %socket_path.display(),
+            error = %format!("{e:#}"),
+            "LocalAPI: left the socket in place after a failed setup"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn unlink_bound_socket(socket_path: &Path, expected: (u64, u64)) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = socket_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("socket path has no file name"))?;
+    let c_parent = CString::new(parent.as_os_str().as_bytes())?;
+    let c_name = CString::new(file_name.as_bytes())?;
+    let dir_fd = open_dir_for_lookup(&c_parent).context("opening the socket dir")?;
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid and `dir_st` is a valid out-pointer.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat the socket dir");
+    }
+    let euid = auth::current_euid();
+    if !parent_dir_is_trusted(&dir_st, euid) {
+        anyhow::bail!("the socket dir is writable by other users");
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, `st` is a valid out-pointer.
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error()).context("lstat the socket");
+    }
+    if !stat_is_socket(&st) || st.st_uid != euid || stat_dev_ino(&st) != expected {
+        anyhow::bail!("the path no longer names the socket this daemon bound");
+    }
+    // SAFETY: `dir_fd` is valid and `c_name` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("unlink the socket");
+    }
+    Ok(())
+}
+
+/// Open a directory only to look names up in it (`fstat`, `*at` calls), so it needs search
+/// permission and not read permission: a daemon-owned `0300` socket dir must still work, as it does
+/// for Go, which binds and chmods by path. Linux uses `O_PATH`, macOS and FreeBSD `O_SEARCH`; where
+/// the search-only open is refused (a kernel without `O_SEARCH`), a plain read open is tried.
+#[cfg(unix)]
+fn open_dir_for_lookup(c_dir: &std::ffi::CStr) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    let search = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let search = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    let search = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let read = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let open = |flags: libc::c_int| {
+        // SAFETY: `c_dir` is NUL-terminated; the fd is wrapped in `OwnedFd` immediately on success.
+        let raw = unsafe { libc::open(c_dir.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw >= 0` is a freshly opened owned file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    };
+    match open(search) {
+        Ok(fd) => Ok(fd),
+        Err(e) if search == read => Err(e),
+        Err(e) => open(read).map_err(|_| e),
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_is_socket(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+/// The socket dir can be changed by users other than root and the daemon, and the chmod cannot be
+/// bound to the socket inode, so a pathname chmod could hit a file swapped in after the check.
+///
+/// A `0666` socket is only a reach setting: peer credentials still authenticate every caller, so the
+/// daemon keeps the bind-time mode, logs why, and keeps running. macOS `/var/run` (`root:daemon`,
+/// `0775`) is such a dir, and Go puts its socket there (`paths/paths.go:59-60`); refusing to start
+/// would be a regression. A `0600` socket has no peer credentials behind it, so it is refused.
+#[cfg(unix)]
+fn skip_chmod_in_untrusted_dir(parent: &Path, socket_path: &Path, socket_perm: u32) -> Result<()> {
+    if socket_perm == 0o666 {
+        tracing::warn!(
+            socket = %socket_path.display(),
+            dir = %parent.display(),
+            "LocalAPI socket dir is writable by other users; leaving the socket at its bind-time mode, so non-root callers may not reach it"
+        );
+        return Ok(());
+    }
+    anyhow::bail!(
+        "socket dir {} is writable by untrusted users; refusing to chmod {}",
+        parent.display(),
+        socket_path.display()
+    )
+}
+
+/// Reports whether a parent directory cannot have our socket unlinked/replaced by an untrusted
+/// user: owned by root or `current_euid()` and either not group/world-writable (`mode & 0o022 == 0`)
+/// or carrying the sticky bit (`S_ISVTX`, e.g. `/tmp` at `1777`).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn parent_dir_is_trusted(st: &libc::stat, euid: u32) -> bool {
+    let trusted_owner = st.st_uid == 0 || st.st_uid == euid;
+    let mode = st.st_mode as u32;
+    let no_untrusted_write = (mode & 0o022) == 0;
+    let sticky = (mode & (libc::S_ISVTX as u32)) != 0;
+    trusted_owner && (no_untrusted_write || sticky)
+}
+
+/// Set the bound socket's mode, as Go's `os.Chmod(path, perm)` does (`safesocket/unixsocket.go:69`),
+/// applying the permission change to the verified socket inode without following symlinks.
+///
+/// - On Linux: opens the socket entry with `openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)`,
+///   verifies `fstat(fd)` (`S_ISSOCK`, `uid == current_euid()`, and matching `(dev, ino)` if given),
+///   and applies `chmod` via `/proc/self/fd/{fd}` so the permission change is bound to that exact
+///   inode. If `/proc` is unavailable (`ENOENT`), requires a trusted parent directory before
+///   falling back to `fchmodat`.
+/// - On macOS/FreeBSD: opens the parent directory, verifies `fstat(dirfd)` is not modifiable by
+///   untrusted users and `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` matches the bound socket, then
+///   calls `fchmodat(dirfd, name, mode, AT_SYMLINK_NOFOLLOW)`.
+#[cfg(unix)]
+async fn chmod_socket_inode(
+    socket_path: &Path,
+    socket_perm: u32,
+    expected_id: Option<(u64, u64)>,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = socket_path.file_name().ok_or_else(|| {
+        anyhow::anyhow!("LocalAPI socket {} has no file name", socket_path.display())
+    })?;
+    let c_parent = CString::new(parent.as_os_str().as_bytes())
+        .with_context(|| format!("invalid socket parent path {}", parent.display()))?;
+    let c_name = CString::new(file_name.as_bytes())
+        .with_context(|| format!("invalid socket file name {}", socket_path.display()))?;
+
+    let dir_fd = open_dir_for_lookup(&c_parent)
+        .with_context(|| format!("opening socket dir {}", parent.display()))?;
+    let euid = auth::current_euid();
+
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid and `dir_st` is a valid out-pointer.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fstat socket dir {}", parent.display()));
+    }
+
+    let verify_stat = |st: &libc::stat| -> Result<()> {
+        if !stat_is_socket(st) || st.st_uid != euid {
+            anyhow::bail!(
+                "LocalAPI socket {} is no longer the socket this daemon bound; refusing to chmod it",
+                socket_path.display()
+            );
+        }
+        if let Some(expected) = expected_id
+            && stat_dev_ino(st) != expected
+        {
+            anyhow::bail!(
+                "LocalAPI socket {} inode changed after bind; refusing to chmod it",
+                socket_path.display()
+            );
+        }
+        Ok(())
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated. `O_PATH | O_NOFOLLOW` opens the
+        // socket inode itself without connecting or following symlinks.
+        let sock_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if sock_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                anyhow::bail!(
+                    "LocalAPI socket {} is a symlink; refusing to chmod it",
+                    socket_path.display()
+                );
+            }
+            return Err(err).with_context(|| {
+                format!("opening LocalAPI socket inode {}", socket_path.display())
+            });
+        }
+        // SAFETY: `sock_raw >= 0` is a freshly opened owned file descriptor.
+        let sock_fd = unsafe { OwnedFd::from_raw_fd(sock_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `sock_fd` is valid and `st` is a valid out-pointer.
+        if unsafe { libc::fstat(sock_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("fstat LocalAPI socket {}", socket_path.display()));
+        }
+        verify_stat(&st)?;
+
+        let proc_fd_path = CString::new(format!("/proc/self/fd/{}", sock_fd.as_raw_fd()))
+            .expect("numeric fd path has no NUL");
+        #[allow(clippy::unnecessary_cast)]
+        let rc = unsafe { libc::chmod(proc_fd_path.as_ptr(), socket_perm as libc::mode_t) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err).with_context(|| {
+                format!(
+                    "chmod {socket_perm:04o} LocalAPI socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+        // `/proc` unavailable: fall back to `fchmodat` only if the parent directory cannot be
+        // modified by untrusted users.
+        if !parent_dir_is_trusted(&dir_st, euid) {
+            return skip_chmod_in_untrusted_dir(parent, socket_path, socket_perm);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if unsafe {
+            libc::fchmodat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                socket_perm as libc::mode_t,
+                0,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "chmod {socket_perm:04o} LocalAPI socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, `st` is a valid out-pointer.
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("lstat LocalAPI socket {}", socket_path.display()));
+        }
+        verify_stat(&st)?;
+        if !parent_dir_is_trusted(&dir_st, euid) {
+            return skip_chmod_in_untrusted_dir(parent, socket_path, socket_perm);
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        let flags = 0;
+        #[allow(clippy::unnecessary_cast)]
+        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated.
+        if unsafe {
+            libc::fchmodat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                socket_perm as libc::mode_t,
+                flags,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "chmod {socket_perm:04o} LocalAPI socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Mirrors Go `safesocket/unixsocket.go:57-63`: if a freshly-created socket directory for a `0666`
+/// socket had all group/other bits stripped by a restrictive umask (e.g. `0077`), open it to `0755`
+/// so non-root callers can reach the socket.
+///
+/// Go chmods by path. Here the mode change goes through a descriptor opened with `O_NOFOLLOW` and
+/// applies only to a directory the daemon owns, so a symlink swapped in for the new component after
+/// `mkdir` is never followed and its target is never widened. When that cannot be confirmed the
+/// directory keeps its mode (non-root callers may then not reach the socket), with a warning.
+#[cfg(unix)]
+fn open_new_socket_dir_if_restricted(dir: &Path, socket_perm: u32) {
+    if socket_perm != 0o666 {
+        return;
+    }
+    if let Err(e) = widen_new_socket_dir(dir) {
+        tracing::warn!(
+            path = %dir.display(),
+            error = %format!("{e:#}"),
+            "LocalAPI: left the newly created socket dir at its mode"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn widen_new_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: `c_dir` is NUL-terminated; the fd is wrapped in `OwnedFd` immediately on success.
+    let raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error()).context("opening the new socket dir");
+    }
+    // SAFETY: `raw >= 0` is a freshly opened owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is valid and `st` is a valid out-pointer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat the new socket dir");
+    }
+    if st.st_uid != auth::current_euid() {
+        anyhow::bail!("the new socket dir is not owned by the daemon");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_mode as u32) & 0o077 != 0 {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a valid descriptor of the directory checked above.
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o755) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("chmod 0755 the new socket dir");
+    }
+    Ok(())
+}
+
+/// How a connection resolves its [`Access`] on each write request.
+#[derive(Clone, Copy)]
+enum ConnAuth {
+    /// Fixed access tier, used by unit tests driving `handle_conn` directly.
+    #[cfg(test)]
+    Fixed(Access),
+    /// Live policy: re-reads the active profile's `--operator` pref and `TS_PERMIT_CERT_UID`
+    /// per request, matching Go `ipn/ipnserver/server.go:218-219`.
+    Policy(AuthPolicy),
+}
+
+/// Run a blocking OS account lookup (`getpwnam_r`, `getgrouplist`) on a detached OS thread rather
+/// than Tokio's blocking pool.
+///
+/// Tokio's runtime drop waits for every started `spawn_blocking` job to finish, so a stalled
+/// account service on the blocking pool would prevent daemon exit after `serve` drains and tears
+/// down the backend (even though `handle_conn` was aborted). Spawning a detached thread with a
+/// oneshot reply keeps async workers free, isolates shutdown from stalled OS lookups, and fails
+/// closed (`fallback`) if spawning fails or the lookup panics.
+async fn run_detached_account_lookup<T, F>(fallback: T, f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("localapi-auth".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "LocalAPI: failed to spawn account-lookup thread; failing closed");
+        return fallback;
+    }
+    rx.await.unwrap_or(fallback)
+}
+
+impl ConnAuth {
+    async fn resolve(self, peer_uid: Option<u32>, backend: &Arc<Mutex<Backend>>) -> Access {
+        match self {
+            #[cfg(test)]
+            ConnAuth::Fixed(access) => access,
+            ConnAuth::Policy(policy) => {
+                let Some(uid) = peer_uid else {
+                    return Access::ReadOnly;
+                };
+                if policy.is_root_or_owner(uid) {
+                    return Access::ReadWrite;
+                }
+                let operator = {
+                    let be = backend.lock().await;
+                    be.operator_user().map(str::to_string)
+                };
+                // The operator, admin-group and cert-uid lookups call blocking libc account
+                // functions (`getpwnam_r`, `getgrouplist`). Run them on a detached thread so a
+                // slow account service neither parks an async worker nor holds Tokio runtime drop
+                // after daemon teardown. Go waits for the same lookup with no deadline
+                // (`ipn/ipnlocal/local.go:8080-8093`), so this does not add one. A lookup that
+                // fails to finish (spawn error or panic) fails closed.
+                run_detached_account_lookup(Access::ReadOnly, move || {
+                    policy.access_for_uid_live(uid, operator.as_deref())
+                })
+                .await
+            }
+        }
+    }
+}
+
+impl ConnAuth {
+    /// Whether this caller's write grant does not depend on the active profile: root and the
+    /// daemon owner. An `--operator` grant comes from the active profile's prefs.
+    fn grant_is_profile_independent(self, peer_uid: Option<u32>) -> bool {
+        match self {
+            #[cfg(test)]
+            ConnAuth::Fixed(_) => false,
+            ConnAuth::Policy(policy) => peer_uid.is_some_and(|uid| policy.is_root_or_owner(uid)),
+        }
+    }
+}
+
+/// Holds the backend's profile gate for one write request (see [`Backend::profile_gate`]).
+/// Only kept alive for its `Drop`.
+enum ProfileHold {
+    /// A write whose grant may come from the active profile's `--operator`.
+    Shared {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
+    /// A request that changes the active profile.
+    Exclusive {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+}
+
+/// Requests that change which profile is active.
+fn changes_active_profile(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::SwitchProfile { .. }
+            | Request::CreateProfile { .. }
+            | Request::SwitchToEmptyProfile
+            | Request::DeleteProfile { .. }
+    )
+}
+
+/// Result of authorizing a write request under the profile gate.
+struct ResolvedWrite {
+    access: Access,
+    /// True when the caller matched the active profile's `--operator` grant during the initial
+    /// lookup. Carried through the `(profile, operator)` recheck so `up --reset` never starts a
+    /// second account lookup while holding the shared profile gate.
+    matched_operator: bool,
+    hold: Option<ProfileHold>,
+}
+
+/// Resolve a write request's [`Access`] so that the grant still holds when the write runs.
+///
+/// Go reads the operator grant once per request and runs the handler later
+/// (`ipn/ipnserver/server.go:217-218`), so a profile switch in between lets the outgoing profile's
+/// operator write the incoming profile. Here a write whose grant may come from `--operator` holds
+/// the profile gate shared from before the grant is read until the caller drops the hold after the
+/// write, and a profile switch holds it exclusively: the switch waits for such writes, and such a
+/// write that arrives during a switch is authorized against the new profile. Root and the daemon
+/// owner hold nothing unless they switch profiles, so their writes never wait on the gate.
+async fn resolve_under_profile_hold(
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    req: &Request,
+) -> ResolvedWrite {
+    resolve_under_profile_hold_with(
+        conn_auth,
+        peer_uid,
+        backend,
+        req,
+        |policy, uid, op| async move {
+            run_detached_account_lookup((Access::ReadOnly, false), move || {
+                policy.resolve_uid_live(uid, op.as_deref())
+            })
+            .await
+        },
+    )
+    .await
+}
+
+async fn resolve_under_profile_hold_with<F, Fut>(
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    req: &Request,
+    mut lookup: F,
+) -> ResolvedWrite
+where
+    F: FnMut(AuthPolicy, u32, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = (Access, bool)>,
+{
+    let switches = changes_active_profile(req);
+    if conn_auth.grant_is_profile_independent(peer_uid) {
+        let access = conn_auth.resolve(peer_uid, backend).await;
+        if !switches {
+            // Root and the daemon owner hold no profile gate here, so the operator match that
+            // `up --reset` needs (Go `applyImplicitPrefs`, `cmd/tailscale/cli/up.go:1162-1163`)
+            // can be looked up without blocking a profile switch.
+            let matched_operator = match peer_uid {
+                Some(uid)
+                    if matches!(
+                        req,
+                        Request::Up {
+                            reset: true,
+                            operator: None,
+                            ..
+                        }
+                    ) =>
+                {
+                    let op = backend.lock().await.operator_user().map(str::to_string);
+                    match op {
+                        Some(op) => {
+                            run_detached_account_lookup(None, move || {
+                                auth::operator_uid_from_name(&op)
+                            })
+                            .await
+                                == Some(uid)
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+            return ResolvedWrite {
+                access,
+                matched_operator,
+                hold: None,
+            };
+        }
+        // Taken with the backend lock released (the temporary guard ends with this statement).
+        let gate = backend.lock().await.profile_gate();
+        let hold = ProfileHold::Exclusive {
+            _guard: gate.write_owned().await,
+        };
+        return ResolvedWrite {
+            access,
+            matched_operator: false,
+            hold: Some(hold),
+        };
+    }
+    loop {
+        let (gate, profile_before, operator_before) = {
+            let be = backend.lock().await;
+            (
+                be.profile_gate(),
+                be.current_profile_id().to_string(),
+                be.operator_user().map(str::to_string),
+            )
+        };
+        // Resolve the grant BEFORE acquiring `profile_gate`, so a stalled account lookup
+        // (`getpwnam_r` / `getgrouplist`) never holds the gate and cannot block root's
+        // profile switches.
+        let (access, matched_operator) = match conn_auth {
+            #[cfg(test)]
+            ConnAuth::Fixed(a) => (a, false),
+            ConnAuth::Policy(policy) => match peer_uid {
+                None => (Access::ReadOnly, false),
+                Some(uid) if policy.is_root_or_owner(uid) => (Access::ReadWrite, false),
+                Some(uid) => lookup(policy, uid, operator_before.clone()).await,
+            },
+        };
+        if auth::authorize(req, access).is_err() {
+            return ResolvedWrite {
+                access,
+                matched_operator: false,
+                hold: None,
+            };
+        }
+        let hold = if switches {
+            ProfileHold::Exclusive {
+                _guard: gate.write_owned().await,
+            }
+        } else {
+            ProfileHold::Shared {
+                _guard: gate.read_owned().await,
+            }
+        };
+        // Verify the active profile and operator did not change while the lookup ran without
+        // the gate. If they did, release the gate and re-resolve against the new state.
+        let unchanged = {
+            let be = backend.lock().await;
+            be.current_profile_id() == profile_before
+                && be.operator_user() == operator_before.as_deref()
+        };
+        if unchanged {
+            return ResolvedWrite {
+                access,
+                matched_operator,
+                hold: Some(hold),
+            };
+        }
+        drop(hold);
+    }
+}
+
+/// Why a profile-scoped stream request was refused before it started.
+enum StreamRefusal {
+    /// The caller lacks write permission.
+    Denied,
+    /// The stream budget is exhausted.
+    AtCap,
+}
+
+/// Authorize a profile-scoped stream request (`nc`, a waiting `file_list`) and take what it acts
+/// on from the backend, both under one profile hold (see [`resolve_under_profile_hold`]).
+///
+/// The grant may come from the active profile's `--operator`, and the device the request acts on
+/// belongs to the active profile too. Reading both under the hold keeps a profile switch from
+/// landing between them, which would hand the outgoing profile's operator the incoming profile's
+/// device. The hold ends here, before the stream runs: what `take` returns stays on the device
+/// the grant was checked against, and a later switch stops that device (a parked wait then answers
+/// an empty list and the client asks again), so a long stream never blocks a switch. Nothing is
+/// written to the client while the hold is kept.
+async fn grant_stream<T>(
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    req: &Request,
+    stream_limit: &Arc<ConnPool>,
+    take: impl AsyncFnOnce(&Arc<Mutex<Backend>>) -> T,
+) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, T), StreamRefusal> {
+    let resolved = resolve_under_profile_hold(conn_auth, peer_uid, backend, req).await;
+    if auth::authorize(req, resolved.access).is_err() {
+        return Err(StreamRefusal::Denied);
+    }
+    // After the auth check, so a denied request never consumes a permit.
+    let permit = stream_limit
+        .try_acquire(is_privileged_peer(peer_uid))
+        .ok_or(StreamRefusal::AtCap)?;
+    let taken = take(backend).await;
+    drop(resolved.hold);
+    Ok((permit, taken))
+}
+
+#[cfg(test)]
 async fn handle_conn(
     stream: UnixStream,
     access: Access,
     peer_uid: Option<u32>,
     backend: Arc<Mutex<Backend>>,
-    stream_limit: Arc<Semaphore>,
+    stream_limit: Arc<ConnPool>,
     stop_requested: Arc<Notify>,
+) -> Result<()> {
+    handle_conn_with_timeout(
+        stream,
+        access,
+        peer_uid,
+        backend,
+        stream_limit,
+        stop_requested,
+        REQUEST_READ_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn handle_conn_with_timeout(
+    stream: UnixStream,
+    access: Access,
+    peer_uid: Option<u32>,
+    backend: Arc<Mutex<Backend>>,
+    stream_limit: Arc<ConnPool>,
+    stop_requested: Arc<Notify>,
+    read_timeout: std::time::Duration,
+) -> Result<()> {
+    handle_conn_with_auth_and_timeout(
+        stream,
+        ConnAuth::Fixed(access),
+        peer_uid,
+        backend,
+        stream_limit,
+        stop_requested,
+        read_timeout,
+    )
+    .await
+}
+
+async fn handle_conn_with_auth(
+    stream: UnixStream,
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: Arc<Mutex<Backend>>,
+    stream_limit: Arc<ConnPool>,
+    stop_requested: Arc<Notify>,
+) -> Result<()> {
+    handle_conn_with_auth_and_timeout(
+        stream,
+        conn_auth,
+        peer_uid,
+        backend,
+        stream_limit,
+        stop_requested,
+        REQUEST_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn handle_conn_with_auth_and_timeout(
+    stream: UnixStream,
+    conn_auth: ConnAuth,
+    peer_uid: Option<u32>,
+    backend: Arc<Mutex<Backend>>,
+    stream_limit: Arc<ConnPool>,
+    stop_requested: Arc<Notify>,
+    read_timeout: std::time::Duration,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = Vec::new();
 
     loop {
-        match read_capped_line(&mut reader, &mut line).await? {
+        let read_result = match tokio::time::timeout(
+            read_timeout,
+            read_capped_line(&mut reader, &mut line),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                tracing::debug!(
+                    peer_uid = ?peer_uid,
+                    "LocalAPI: idle connection timed out waiting for request line"
+                );
+                break;
+            }
+        };
+        match read_result {
             LineResult::Eof => break,
             LineResult::TooLong => {
                 // A line exceeded the cap: refuse it and close the connection (the framing is now
@@ -423,7 +1367,8 @@ async fn handle_conn(
                         // flood of `Watch` connections can't starve the short-lived control pool. If
                         // the stream budget is exhausted, refuse cleanly (the client can retry) rather
                         // than holding the connection — a `Watch` is best-effort observability.
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
+                        let Some(_stream_permit) =
+                            stream_limit.try_acquire(is_privileged_peer(peer_uid))
                         else {
                             tracing::warn!("LocalAPI: stream cap reached; refusing watch");
                             write_response(
@@ -533,47 +1478,54 @@ async fn handle_conn(
                     // overlay TCP stream bidirectionally (taking over `reader` + `write_half`). On a
                     // denied/failed connect it writes a normal error line and keeps the request loop
                     // alive (the connection was never hijacked).
-                    Ok(Request::Nc { host, port }) => {
-                        if auth::authorize(
-                            &Request::Nc {
-                                host: host.clone(),
-                                port,
-                            },
-                            access,
+                    Ok(req @ Request::Nc { .. }) => {
+                        // The grant and the device are read under one profile hold, so the
+                        // connect runs on the device of the profile the grant came from.
+                        let granted = grant_stream(
+                            conn_auth,
+                            peer_uid,
+                            &backend,
+                            &req,
+                            &stream_limit,
+                            async |b| b.lock().await.device_handle(),
                         )
-                        .is_err()
-                        {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission (requires root or the same user that owns the daemon)");
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: auth::denied_message(&Request::Nc { host, port })
-                                        .into(),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        }
-                        // A long-lived splice: take a permit from the SEPARATE stream budget (after
-                        // the auth check, so a denied nc never consumes one). If exhausted, refuse —
-                        // the connection was never hijacked, so keep the request loop alive.
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
-                        else {
-                            tracing::warn!("LocalAPI: stream cap reached; refusing nc");
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: "too many concurrent watch/nc streams; try again"
-                                        .into(),
-                                },
-                            )
-                            .await?;
-                            continue;
+                        .await;
+                        let (_stream_permit, dev) = match granted {
+                            Ok(granted) => granted,
+                            Err(StreamRefusal::Denied) => {
+                                tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI nc: caller lacks write permission");
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: auth::denied_message(&req).into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            // A long-lived splice runs on the SEPARATE stream budget. If it is
+                            // exhausted, refuse: the connection was never hijacked, so keep the
+                            // request loop alive.
+                            Err(StreamRefusal::AtCap) => {
+                                tracing::warn!("LocalAPI: stream cap reached; refusing nc");
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: "too many concurrent watch/nc streams; try again"
+                                            .into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
+                        let Request::Nc { host, port } = req else {
+                            unreachable!("matched as nc above");
                         };
                         // `stream_nc` returns Ok(true) if it hijacked the connection (spliced to EOF),
                         // Ok(false) if it only wrote an error line (connect failed) and the loop
                         // should continue serving this peer.
-                        if stream_nc(&mut reader, &mut write_half, &backend, &host, port).await? {
+                        if stream_nc(&mut reader, &mut write_half, dev, &host, port).await? {
                             break;
                         }
                     }
@@ -582,8 +1534,9 @@ async fn handle_conn(
                     // WRITE (it asks the LAN gateway to forward traffic inward), so it is authorized
                     // here before anything is sent, exactly like `nc`.
                     Ok(req @ Request::DebugPortmap { .. }) => {
+                        let access = conn_auth.resolve(peer_uid, &backend).await;
                         if auth::authorize(&req, access).is_err() {
-                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug portmap: caller lacks write permission (requires root or the same user that owns the daemon)");
+                            tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug portmap: caller lacks write permission");
                             write_response(
                                 &mut write_half,
                                 &Response::Error {
@@ -596,7 +1549,8 @@ async fn handle_conn(
                         // A long-lived stream (up to the requested duration): take a permit from the
                         // SEPARATE stream budget, after the auth check so a denied run never consumes
                         // one. If exhausted, refuse cleanly and keep serving this peer.
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
+                        let Some(_stream_permit) =
+                            stream_limit.try_acquire(is_privileged_peer(peer_uid))
                         else {
                             tracing::warn!("LocalAPI: stream cap reached; refusing debug portmap");
                             write_response(
@@ -625,8 +1579,8 @@ async fn handle_conn(
                     // "no" still has a usable connection, exactly as a refused `POST` leaves Go's
                     // HTTP connection open.
                     Ok(Request::Shutdown) => {
-                        if let Err(refusal) = shutdown_verdict(access, shutdown_allowed_by_policy())
-                        {
+                        let access = conn_auth.resolve(peer_uid, &backend).await;
+                        if let Err(refusal) = shutdown_verdict(access, shutdown_allowed_by_policy) {
                             // Audit every refused attempt to stop the daemon, naming which rung
                             // answered — an unauthorized caller probing the socket and a permitted
                             // caller hitting a policy that says no are different events. The
@@ -672,37 +1626,52 @@ async fn handle_conn(
                             wait_sec: Some(secs),
                         },
                     ) if secs > 0 => {
-                        if auth::authorize(&req, access).is_err() {
-                            tracing::warn!(
-                                peer_uid = ?peer_uid,
-                                "denied LocalAPI file_list wait: caller lacks write permission (requires root or the same user that owns the daemon)"
-                            );
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: auth::denied_message(&req).into(),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let Ok(_stream_permit) = Arc::clone(&stream_limit).try_acquire_owned()
-                        else {
-                            tracing::warn!("LocalAPI: stream cap reached; refusing file_list wait");
-                            write_response(
-                                &mut write_half,
-                                &Response::Error {
-                                    message: "too many concurrent watch/nc streams; try again"
-                                        .into(),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        };
+                        // The grant and the wait are taken under one profile hold, so the wait
+                        // runs on the device of the profile the grant came from. A later switch
+                        // stops that device, which ends the wait with an empty list.
+                        let granted = grant_stream(
+                            conn_auth,
+                            peer_uid,
+                            &backend,
+                            &req,
+                            &stream_limit,
+                            async |b| b.lock().await.spawn_taildrop_wait(),
+                        )
+                        .await;
                         // The wait runs as a backend-owned task (not here), so `down`, a profile
                         // switch or daemon shutdown ends it before reclaiming the device `Arc`
                         // instead of finding it still held by this connection.
-                        let wait = backend.lock().await.spawn_taildrop_wait();
+                        let (_stream_permit, wait) = match granted {
+                            Ok(granted) => granted,
+                            Err(StreamRefusal::Denied) => {
+                                tracing::warn!(
+                                    peer_uid = ?peer_uid,
+                                    "denied LocalAPI file_list wait: caller lacks write permission (requires root or the same user that owns the daemon)"
+                                );
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: auth::denied_message(&req).into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            Err(StreamRefusal::AtCap) => {
+                                tracing::warn!(
+                                    "LocalAPI: stream cap reached; refusing file_list wait"
+                                );
+                                write_response(
+                                    &mut write_half,
+                                    &Response::Error {
+                                        message: "too many concurrent watch/nc streams; try again"
+                                            .into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
                         let Some((rx, abort)) = wait else {
                             write_response(
                                 &mut write_half,
@@ -722,7 +1691,25 @@ async fn handle_conn(
                         }
                     }
                     Ok(req) => {
-                        let response = dispatch(req, access, peer_uid, &backend).await;
+                        let resolved = if auth::requires_write(&req) {
+                            resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await
+                        } else {
+                            ResolvedWrite {
+                                access: Access::ReadOnly,
+                                matched_operator: false,
+                                hold: None,
+                            }
+                        };
+                        let response = dispatch_with_operator_match(
+                            req,
+                            resolved.access,
+                            peer_uid,
+                            resolved.matched_operator,
+                            &backend,
+                        )
+                        .await;
+                        // The write is done: a waiting profile switch may go ahead.
+                        drop(resolved.hold);
                         write_response(&mut write_half, &response).await?;
                     }
                     Err(e) => {
@@ -1897,13 +2884,20 @@ async fn emit_suggested_exit_node_front_load(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
     backend: &Arc<Mutex<Backend>>,
-    response: Option<Response>,
+    suggestion: Option<ipn::FrontLoadedSuggestion>,
     suggested_rx: &mut tokio::sync::watch::Receiver<String>,
 ) -> Result<()> {
-    let Some(response) = response else {
+    let Some(suggestion) = suggestion else {
         return Ok(()); // not computed: Go's error arm, no field
     };
-    backend.lock().await.publish_suggested_exit_node(&response);
+    // `None` when a policy reload superseded it: its recompute publishes the current answer.
+    let Some(response) = backend
+        .lock()
+        .await
+        .publish_front_loaded_suggestion(suggestion)
+    else {
+        return Ok(());
+    };
     emit_suggestion_front_load(write_half, session, &response, suggested_rx).await
 }
 
@@ -2078,20 +3072,19 @@ fn project_notify(
 /// wrote an error line because the connect could not be established (the caller keeps the request
 /// loop alive).
 ///
-/// The connect runs off the backend lock (clone the device handle, drop the lock — like the other
-/// diagnostics), so a long-lived `nc` never holds the lock. After the one-line `Ok` ack, the daemon
+/// `dev` is the device handle the caller took together with the grant (see [`grant_stream`]);
+/// `None` means no node is up. The connect runs off the backend lock, so a long-lived `nc` never
+/// holds the lock. After the one-line `Ok` ack, the daemon
 /// copies in both directions concurrently: `reader` (which carries any bytes the client already sent
 /// after the request line) → the overlay stream, and the overlay stream → `write_half`. When either
 /// direction hits EOF the splice ends and the connection closes.
 async fn stream_nc(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
-    backend: &Arc<Mutex<Backend>>,
+    dev: Option<Arc<tailscale::Device>>,
     host: &str,
     port: u16,
 ) -> Result<bool> {
-    // Off-lock device handle, like the other diagnostics.
-    let dev = { backend.lock().await.device_handle() };
     let Some(dev) = dev else {
         write_response(
             write_half,
@@ -2352,10 +3345,21 @@ async fn read_capped_line(
     }
 }
 
+#[cfg(test)]
 async fn dispatch(
     req: Request,
     access: Access,
     peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+) -> Response {
+    dispatch_with_operator_match(req, access, peer_uid, false, backend).await
+}
+
+async fn dispatch_with_operator_match(
+    req: Request,
+    access: Access,
+    peer_uid: Option<u32>,
+    matched_operator: bool,
     backend: &Arc<Mutex<Backend>>,
 ) -> Response {
     // Authorization gate: writes require root or the daemon's owner. Reads (`status`) are never
@@ -2735,6 +3739,16 @@ async fn dispatch(
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
         // when the node is up; see `Backend::set_serve_config`.
         Request::SetServeConfig { config, if_match } => {
+            // Go refuses a path or `unix:` handler from anyone but root before it looks at the
+            // ETag (`ipn/localapi/serve.go:55-63`), with 401 rather than the 403 of a missing write
+            // permission, so the CLI adds no `--operator` hint to it.
+            if let Some(message) = ipn::serve::serve_config_root_refusal(&config, peer_uid) {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI set serve config: path or unix: handler from a non-root caller"
+                );
+                return Response::Error { message };
+            }
             let mut be = backend.lock().await;
             // The ETag is checked inside, in Go's order (`ipn/ipnlocal/serve.go:355-383`).
             match be
@@ -2772,7 +3786,12 @@ async fn dispatch(
         // so the login and its `--nickname` do not land on the profile the node was already on.
         Request::SwitchToEmptyProfile => {
             let mut be = backend.lock().await;
-            switch_outcome_response(be.switch_to_empty_profile().await)
+            // Resetting an unfinished profile in place must not let a caller that may not change
+            // the data path (an operator) clear the host TUN settings with it.
+            let keep_tun =
+                crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "login")
+                    .is_err();
+            switch_outcome_response(be.switch_to_empty_profile_as(keep_tun).await)
         }
         // `switch remove <id>` (Go `tailscale switch remove`). Refuses an unknown profile, and the
         // reserved `default` one; the CURRENT profile is left alone and reported as a success, which
@@ -2940,6 +3959,15 @@ async fn dispatch(
         // `debug capture` taps the dataplane for `seconds` then writes a pcap. Off-lock (it runs for
         // multiple seconds — never hold the backend Mutex across it), like `ping`/`whois`/`file_cp`.
         Request::DebugCapture { path, seconds } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "debug capture")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI debug capture: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 // Default the window to 10s when the client omits it (matches the CLI default).
@@ -2987,6 +4015,28 @@ async fn dispatch(
             id_token,
             audience,
         } => {
+            // The data path is a launch setting in Go; see `check_host_setting_caller`.
+            // Non-owner operators cannot change TUN settings (or reset them via `--reset`), but
+            // resubmitting already-saved unchanged TUN values is allowed so the revert guard and
+            // authorization check agree.
+            let host_setting_err =
+                crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "up --tun")
+                    .err();
+            if let Some(ref message) = host_setting_err
+                && (tun.is_some() || tun_name.is_some() || tun_mtu.is_some())
+                && backend
+                    .lock()
+                    .await
+                    .up_changes_tun_settings(tun, tun_name.as_deref(), tun_mtu)
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI up: TUN settings from a caller that is not root or the daemon owner"
+                );
+                return Response::Error {
+                    message: message.clone(),
+                };
+            }
             // Confine the plaintext authkey to the smallest scope: wrap it into a `SecretString`
             // right at the boundary and hand the engine path the secret. (The wire type stays
             // `String` because `SecretString` does not serialize.)
@@ -3009,6 +4059,13 @@ async fn dispatch(
                         .to_string(),
                 };
             }
+            let preserve_tun_on_reset = host_setting_err.is_some();
+            // Go `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`): when `up --reset`
+            // omits `--operator`, preserve the invoking operator's own grant so the reset does not
+            // lock them out of subsequent writes. An explicit `--operator=` still clears it.
+            // `matched_operator` was resolved outside the profile gate and rechecked against
+            // `(current_profile, operator_user)` under the gate, so no account lookup runs here.
+            let preserve_operator_on_reset = reset && operator.is_none() && matched_operator;
             // The routing fields (exit node + advertised exit/routes) flow straight through to
             // prefs via `UpOptions`; their semantics are documented on the field types.
             let opts = ipn::UpOptions {
@@ -3032,6 +4089,8 @@ async fn dispatch(
                 reset,
                 force_reauth,
                 ephemeral,
+                preserve_tun_on_reset,
+                preserve_operator_on_reset,
             };
             // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
             // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't
@@ -3149,6 +4208,15 @@ async fn dispatch(
         // extra clone and takes the documented benign "drop the last clone" path. That is the correct
         // trade — a `down` no longer blocks for a multi-minute transfer — not a regression.
         Request::FileCp { path, peer, name } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file cp")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file cp: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_cp(&dev, &path, &peer, name.as_deref()).await,
@@ -3182,6 +4250,15 @@ async fn dispatch(
             dest,
             delete_after,
         } => {
+            if let Err(message) =
+                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file get")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file get: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_get(&dev, &name, &dest, delete_after).await,
@@ -3193,6 +4270,17 @@ async fn dispatch(
         // `file get <dir>` drains the whole inbox into a directory under a conflict policy. Off-lock
         // (the per-file copies can be large), like `file_get`/`file_cp`.
         Request::FileGetDir { dir, conflict } => {
+            // `/dev/null` only deletes from the Taildrop inbox and never touches a host path.
+            if dir != "/dev/null"
+                && let Err(message) =
+                    crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file get")
+            {
+                tracing::warn!(
+                    peer_uid = ?peer_uid,
+                    "denied LocalAPI file get dir: cross-uid daemon path access"
+                );
+                return Response::Error { message };
+            }
             let dev = { backend.lock().await.device_handle() };
             match dev {
                 Some(dev) => Backend::file_get_dir(&dev, &dir, conflict).await,
@@ -3486,7 +4574,7 @@ mod tests {
             Access::ReadOnly,
             None,
             backend,
-            Arc::new(Semaphore::new(0)),
+            Arc::new(ConnPool::new(0, 0)),
             Arc::new(Notify::new()),
         ));
         let mut peer = BufReader::new(client);
@@ -3536,7 +4624,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tailnetd-watch-eof-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Arc::new(ConnPool::new(1, 0));
         for (request, frames) in [
             (
                 r#"{"cmd":"watch","initial_status":true,"prefs":true,"policy":true}"#,
@@ -3611,7 +4699,7 @@ mod tests {
             Access::ReadWrite,
             None,
             backend.clone(),
-            Arc::new(Semaphore::new(8)),
+            Arc::new(ConnPool::new(8, 0)),
             Arc::new(Notify::new()),
         ));
         let (read, writer) = client.into_split();
@@ -4226,7 +5314,7 @@ mod tests {
                 Access::ReadWrite,
                 None,
                 backend.clone(),
-                Arc::new(Semaphore::new(8)),
+                Arc::new(ConnPool::new(8, 0)),
                 Arc::new(Notify::new()),
             ));
             let (read, write) = client.into_split();
@@ -4368,17 +5456,13 @@ mod tests {
                 id: "nodeid-a".to_string(),
                 name: "berlin".to_string(),
             }),
-            withheld_by_policy: false,
         };
         assert!(backend.lock().await.publish_suggested_exit_node(&pick));
         let frame = next_notify_frame(&mut reader).await;
         assert_eq!(frame.suggested_exit_node.as_deref(), Some("nodeid-a"));
 
         // No eligible candidate any more: Go sends `SuggestedExitNode: ""`, and so does this.
-        let none = Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        };
+        let none = Response::ExitNodeSuggestion { suggestion: None };
         assert!(backend.lock().await.publish_suggested_exit_node(&none));
         let frame = next_notify_frame(&mut reader).await;
         assert_eq!(
@@ -4410,7 +5494,6 @@ mod tests {
                 id: id.to_string(),
                 name: "berlin".to_string(),
             }),
-            withheld_by_policy: false,
         }
     }
 
@@ -4530,10 +5613,7 @@ mod tests {
         );
 
         // No eligible candidate is a nil error in Go: the front-load carries the empty id.
-        let empty = Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        };
+        let empty = Response::ExitNodeSuggestion { suggestion: None };
         assert!(be.publish_suggested_exit_node(&empty));
         assert_eq!(run_front_load(&empty, &mut rx).await, [Some(String::new())]);
         assert!(!rx.has_changed().unwrap());
@@ -4695,37 +5775,719 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn ensure_dir_0700_tightens_loose_dir() {
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn os_uses_peer_creds_matches_go_safesocket() {
+        // Mirrors Go `safesocket.GOOSUsesPeerCreds` (`safesocket/safesocket.go:155-161`), with
+        // Rust's `"macos"` for Go's `"darwin"`.
+        for os in ["linux", "macos", "freebsd", "solaris", "illumos"] {
+            assert!(os_uses_peer_creds(os), "{os} must use peer creds");
+        }
+        for os in ["windows", "openbsd", "netbsd", "android", "ios"] {
+            assert!(!os_uses_peer_creds(os), "{os} must not use peer creds");
+        }
+    }
 
-        // A process-id-namespaced temp dir (matches the harness convention in tests/localapi_loop.rs)
-        // created world/group-accessible (0777) must be tightened to 0700 — it is the reach gate for
-        // the control socket.
-        let dir = std::env::temp_dir().join(format!(
-            "tailnetd-ensure0700-{}-{}",
+    #[cfg(unix)]
+    #[test]
+    fn socket_permissions_follow_peer_cred_support() {
+        // Mirrors Go `socketPermissionsForOS` (`safesocket/unixsocket.go:85-91`).
+        assert_eq!(socket_permissions(true), 0o666);
+        assert_eq!(socket_permissions(false), 0o600);
+    }
+
+    #[cfg(unix)]
+    fn unique_socket_test_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "tailnetd-{tag}-{}-{}",
             std::process::id(),
-            // A nanosecond suffix keeps parallel tests in this same PID from colliding on the path.
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
-        ));
+        ))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_socket_dir_preserves_existing_0700_state_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A pre-existing 0700 directory (e.g. the state dir holding unencrypted keys) must NEVER be
+        // loosened when `serve` prepares the socket dir (`safesocket/unixsocket.go:48`).
+        let dir = unique_socket_test_dir("preserve0700");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 
-        ensure_dir_0700(&dir).await.expect("ensure_dir_0700");
+        prepare_socket_dir(&dir, 0o666)
+            .await
+            .expect("prepare_socket_dir");
 
         let mode = std::fs::metadata(&dir)
             .expect("stat dir")
             .permissions()
             .mode()
             & 0o777;
-        // Best-effort cleanup before the assertion so a failure still removes the dir.
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(mode, 0o700, "loose socket dir must be tightened to 0700");
+        assert_eq!(mode, 0o700, "existing 0700 state dir must stay 0700");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_socket_dir_preserves_existing_0755_run_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A pre-existing 0755 run directory (e.g. `/run/tailnetd`) must NOT be tightened to 0700,
+        // so non-root callers can traverse to the 0666 socket (`safesocket/unixsocket.go:48`).
+        let dir = unique_socket_test_dir("preserve0755");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+
+        prepare_socket_dir(&dir, 0o666)
+            .await
+            .expect("prepare_socket_dir");
+
+        let mode = std::fs::metadata(&dir)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o755, "existing 0755 run dir must stay 0755");
+    }
+
+    /// The `0755` widening applies to the directory itself, never through a symlink swapped in
+    /// for it: the symlink's target keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn open_new_socket_dir_if_restricted_never_follows_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_socket_test_dir("widenlink");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("private");
+        std::fs::create_dir_all(&target).expect("create target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        let link = base.join("run");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        open_new_socket_dir_if_restricted(&link, 0o666);
+        let mode = std::fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(mode, 0o700, "a symlink's target must never be widened");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_new_socket_dir_if_restricted_rescues_0700_only_for_0666_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Mirrors Go `safesocket/unixsocket.go:57-63`: when a newly created dir has `mode & 0077 == 0`
+        // (e.g. from umask 0077), open it to 0755 for a 0666 socket, and leave it 0700 for a 0600 socket.
+        let dir_666 = unique_socket_test_dir("rescue666");
+        let _ = std::fs::remove_dir_all(&dir_666);
+        std::fs::create_dir_all(&dir_666).expect("create temp dir");
+        std::fs::set_permissions(&dir_666, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        open_new_socket_dir_if_restricted(&dir_666, 0o666);
+        let mode_666 = std::fs::metadata(&dir_666)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&dir_666);
+        assert_eq!(
+            mode_666, 0o755,
+            "new 0700 dir for 0666 socket must open to 0755"
+        );
+
+        let dir_600 = unique_socket_test_dir("keep600");
+        let _ = std::fs::remove_dir_all(&dir_600);
+        std::fs::create_dir_all(&dir_600).expect("create temp dir");
+        std::fs::set_permissions(&dir_600, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        open_new_socket_dir_if_restricted(&dir_600, 0o600);
+        let mode_600 = std::fs::metadata(&dir_600)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&dir_600);
+        assert_eq!(
+            mode_600, 0o700,
+            "new 0700 dir for 0600 socket must stay 0700"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_refuses_a_symlink_swapped_in_after_bind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Someone who can write the socket directory replaces the socket with a symlink to a file
+        // they want opened up. `chmod` follows symlinks, so the daemon must check with `lstat` first
+        // and leave the target alone.
+        // Short path: macOS caps a Unix socket path at 104 bytes, and the temp dir is long.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-cs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("secret");
+        std::fs::write(&target, b"x").expect("write target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let sock = dir.join("tailnetd.sock");
+        std::os::unix::fs::symlink(&target, &sock).expect("symlink");
+
+        let err = chmod_socket_inode(&sock, 0o666, None).await.unwrap_err();
+        let target_mode = std::fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        // A real socket at the same path is chmodded.
+        std::fs::remove_file(&sock).expect("remove symlink");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let bound_id = bound_socket_id(&sock).await;
+        chmod_socket_inode(&sock, 0o666, bound_id)
+            .await
+            .expect("chmod own socket");
+        let sock_mode = std::fs::metadata(&sock)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            err.to_string().contains("refusing to chmod"),
+            "a swapped-in symlink must be refused, got: {err:#}"
+        );
+        assert_eq!(target_mode, 0o600, "the symlink target must keep its mode");
+        assert_eq!(sock_mode, 0o666, "the daemon's own socket must be chmodded");
+    }
+
+    /// Runs only as the child of `new_socket_dir_is_0755_under_a_permissive_umask`, which sets the
+    /// environment variable: it clears the umask (process-wide, hence the separate process) and
+    /// creates a nested socket directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_socket_dir_umask_child() {
+        let Some(dir) = std::env::var_os("TAILNETD_TEST_UMASK0_DIR") else {
+            return;
+        };
+        // SAFETY: umask has no preconditions; this process exists only for this test.
+        unsafe { libc::umask(0) };
+        prepare_socket_dir(std::path::Path::new(&dir), 0o666)
+            .await
+            .expect("prepare_socket_dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_socket_dir_is_0755_under_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Go creates a missing socket directory with `os.MkdirAll(sockDir, 0755)`
+        // (`safesocket/unixsocket.go:49`). With umask 0, `create_dir_all` would make it 0777, and
+        // any local user could then replace the 0666 socket inside it.
+        let base = unique_socket_test_dir("umask0");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("run").join("tailnetd");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::tests::new_socket_dir_umask_child",
+                "--test-threads=1",
+            ])
+            .env("TAILNETD_TEST_UMASK0_DIR", &dir)
+            .status()
+            .expect("run child test");
+        let modes: Vec<u32> = [base.join("run"), dir.clone()]
+            .iter()
+            .map(|d| {
+                std::fs::metadata(d)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(status.success(), "child test failed");
+        assert_eq!(
+            modes,
+            vec![0o755, 0o755],
+            "every created directory must be 0755"
+        );
+    }
+
+    /// Runs [`serve_sets_socket_inode_permissions_like_go_child`] in a child process under umask
+    /// `0022`. The new run dir's mode depends on the umask (a `0027` umask leaves it `0750`, which
+    /// the production rule rightly keeps), so the inherited one must not decide the result.
+    #[cfg(unix)]
+    #[test]
+    fn serve_sets_socket_inode_permissions_like_go() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::tests::serve_sets_socket_inode_permissions_like_go_child",
+                "--test-threads=1",
+            ])
+            .env("TAILNETD_TEST_SOCKMODE_CHILD", "1")
+            .status()
+            .expect("run child test");
+        assert!(status.success(), "child test failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_sets_socket_inode_permissions_like_go_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("TAILNETD_TEST_SOCKMODE_CHILD").is_none() {
+            return;
+        }
+        // SAFETY: umask has no preconditions; this process exists only for this test.
+        unsafe { libc::umask(0o022) };
+
+        // Keep the socket path short: macOS limits Unix domain socket paths to 104 bytes, and
+        // `std::env::temp_dir()` (`/var/folders/...`) plus a nanosecond suffix can exceed it.
+        let base = std::path::PathBuf::from(format!(
+            "/tmp/ts-sp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let run_dir = base.join("run");
+        let sock_path = run_dir.join("tailnetd.sock");
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod state dir 0700");
+
+        let backend = Arc::new(Mutex::new(
+            Backend::load(&state_dir).await.expect("load backend"),
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let sock_for_server = sock_path.clone();
+        let server = tokio::spawn(async move {
+            serve(&sock_for_server, backend, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        // Wait until `serve` answers a `Version` request (guaranteeing `chmod_socket_inode`
+        // completed and the accept loop is live) before sampling the socket and directory modes.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not answer Version before deadline"
+            );
+            if let Ok(mut client) = UnixStream::connect(&sock_path).await {
+                let mut req = serde_json::to_vec(&Request::Version).expect("encode Version");
+                req.push(b'\n');
+                if client.write_all(&req).await.is_ok() {
+                    let mut reader = BufReader::new(client);
+                    let mut resp_line = String::new();
+                    if reader.read_line(&mut resp_line).await.is_ok()
+                        && matches!(
+                            serde_json::from_str::<Response>(resp_line.trim()),
+                            Ok(Response::Version { .. })
+                        )
+                    {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let sock_mode = std::fs::metadata(&sock_path)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        let dir_mode = std::fs::metadata(&run_dir)
+            .expect("stat run dir")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        let _ = tx.send(());
+        server.await.expect("join server").expect("serve ok");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let expected_sock = socket_permissions(platform_uses_peer_creds());
+        assert_eq!(
+            sock_mode, expected_sock,
+            "socket inode mode must match Go socketPermissionsForOS ({expected_sock:04o})"
+        );
+        if expected_sock == 0o666 {
+            assert_eq!(
+                dir_mode & 0o055,
+                0o055,
+                "newly created run dir for 0666 socket must be traversable by group/other"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_socket_dir_umask077_child() {
+        let Some(dir) = std::env::var_os("TAILNETD_TEST_UMASK077_DIR") else {
+            return;
+        };
+        // SAFETY: umask has no preconditions; this process exists only for this test.
+        unsafe { libc::umask(0o077) };
+        prepare_socket_dir(std::path::Path::new(&dir), 0o666)
+            .await
+            .expect("prepare_socket_dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_socket_dir_ancestors_are_0755_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_socket_test_dir("umask077");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("parent").join("leaf");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::tests::new_socket_dir_umask077_child",
+                "--test-threads=1",
+            ])
+            .env("TAILNETD_TEST_UMASK077_DIR", &dir)
+            .status()
+            .expect("run child test");
+        let modes: Vec<u32> = [base.join("parent"), dir.clone()]
+            .iter()
+            .map(|d| {
+                std::fs::metadata(d)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(status.success(), "child test failed");
+        assert_eq!(
+            modes,
+            vec![0o755, 0o755],
+            "every newly created ancestor and leaf must be 0755 under umask 0077"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_socket_dir_unix_preserves_concurrently_created_0700_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_socket_test_dir("race0700");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create base");
+        let dir = base.join("existing");
+        std::fs::create_dir(&dir).expect("create existing dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        // Simulates another process creating `dir` as 0700 after `prepare_socket_dir`'s initial
+        // `NotFound` check: `AlreadyExists` must preserve the 0700 mode.
+        create_socket_dir_unix(&dir, 0o666).expect("create_socket_dir_unix");
+        let mode = std::fs::metadata(&dir)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(mode, 0o700, "pre-existing 0700 dir must not be chmodded");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_bound_socket_removes_bound_inode_and_spares_replacement() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-cl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        {
+            // A dir only the daemon can change, whatever the umask made of it.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let sock = dir.join("tailnetd.sock");
+
+        // Case 1: pathname still points to the bound socket -> removed.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let bound_id = bound_socket_id(&sock).await;
+        drop(listener);
+        cleanup_bound_socket(&sock, bound_id).await;
+        assert!(!sock.exists(), "bound socket must be unlinked on failure");
+
+        // Case 2: pathname was replaced by another file -> NOT removed.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind 2");
+        let bound_id = bound_socket_id(&sock).await;
+        drop(listener);
+        std::fs::remove_file(&sock).expect("remove original");
+        std::fs::write(&sock, b"replacement").expect("write replacement");
+        cleanup_bound_socket(&sock, bound_id).await;
+        assert!(sock.exists(), "replacement pathname must NOT be unlinked");
+
+        // Case 3: the socket is still ours, but the dir lets other users swap entries between the
+        // check and the unlink -> left in place.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(&sock).expect("remove replacement");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod 0777");
+            let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind 3");
+            let bound_id = bound_socket_id(&sock).await;
+            drop(listener);
+            cleanup_bound_socket(&sock, bound_id).await;
+            assert!(
+                std::fs::symlink_metadata(&sock).is_ok(),
+                "a socket in a dir other users can write must be left in place"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A socket dir other users can write (macOS `/var/run` is `root:daemon 0775`) must not stop the
+    /// daemon: where the chmod cannot be bound to the inode the `0666` socket keeps its bind-time mode,
+    /// and a `0600` socket is refused. On Linux the chmod goes through `/proc/self/fd`, so it applies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_in_untrusted_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-ud-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).expect("chmod 0775");
+        let sock = dir.join("tailnetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        let bound_id = bound_socket_id(&sock).await;
+
+        let wide = chmod_socket_inode(&sock, 0o666, bound_id).await;
+        let mode = std::fs::metadata(&sock).expect("stat").permissions().mode() & 0o777;
+        let narrow = chmod_socket_inode(&sock, 0o600, bound_id).await;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(wide.is_ok(), "0666 socket must not fail: {wide:?}");
+        if cfg!(target_os = "linux") {
+            assert_eq!(mode, 0o666);
+            assert!(narrow.is_ok(), "{narrow:?}");
+        } else {
+            assert_eq!(mode, 0o700, "bind-time mode must be kept");
+            assert!(
+                narrow.is_err(),
+                "0600 socket in an untrusted dir must be refused"
+            );
+        }
+    }
+
+    /// A daemon-owned socket dir without read permission (`0300`) still lets the daemon set the
+    /// socket mode: looking names up in a directory needs search permission only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_needs_no_read_permission_on_the_socket_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if auth::current_euid() == 0 {
+            eprintln!("skipping: root bypasses directory permissions");
+            return;
+        }
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-nr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("tailnetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let bound_id = bound_socket_id(&sock).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).expect("chmod 0300");
+
+        let result = chmod_socket_inode(&sock, 0o666, bound_id).await;
+        let mode = std::fs::metadata(&sock).map(|m| m.permissions().mode() & 0o777);
+        drop(listener);
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            result.is_ok(),
+            "a 0300 socket dir must not stop the daemon: {result:?}"
+        );
+        assert_eq!(mode.expect("stat socket"), 0o666);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_socket_inode_refuses_mismatched_inode_id() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ts-im-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("tailnetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let (dev, ino) = bound_socket_id(&sock).await.expect("bound id");
+        let err = chmod_socket_inode(&sock, 0o666, Some((dev, ino.wrapping_add(1))))
+            .await
+            .unwrap_err();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.to_string().contains("refusing to chmod"),
+            "mismatched inode must be refused, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_budget_still_admits_root_and_the_daemon_owner() {
+        let (backend, dir) = down_backend("stream-reserve").await;
+        let pool = Arc::new(new_stream_pool());
+        let general: Vec<_> = std::iter::from_fn(|| pool.try_acquire(false)).collect();
+        assert_eq!(
+            general.len(),
+            MAX_STREAM_CONNECTIONS - RESERVED_PRIVILEGED_STREAMS,
+            "an unprivileged peer fills only the general stream budget"
+        );
+        let req = Request::Nc {
+            host: "peer".into(),
+            port: 22,
+        };
+        let euid = auth::current_euid();
+        let other = if euid == 0 { 1 } else { euid + 1 };
+        let refused = grant_stream(
+            ConnAuth::Fixed(Access::ReadWrite),
+            Some(other),
+            &backend,
+            &req,
+            &pool,
+            async |_| (),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(StreamRefusal::AtCap)),
+            "an unprivileged operator must not take a reserved stream permit"
+        );
+        let mut reserved = Vec::new();
+        for uid in [0, euid] {
+            let granted = grant_stream(
+                ConnAuth::Fixed(Access::ReadWrite),
+                Some(uid),
+                &backend,
+                &req,
+                &pool,
+                async |_| (),
+            )
+            .await;
+            let Ok((permit, ())) = granted else {
+                panic!("uid {uid} must get a reserved stream permit");
+            };
+            reserved.push(permit);
+        }
+        drop((general, reserved));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conn_pool_reserves_capacity_for_privileged_callers() {
+        let pool = ConnPool::new(10, 3);
+        let mut unpriv = Vec::new();
+        for _ in 0..7 {
+            unpriv.push(pool.try_acquire(false).expect("unprivileged slot"));
+        }
+        assert!(
+            pool.try_acquire(false).is_none(),
+            "unprivileged peers must not consume reserved slots"
+        );
+        let mut priv_permits = Vec::new();
+        for _ in 0..3 {
+            priv_permits.push(pool.try_acquire(true).expect("privileged reserved slot"));
+        }
+        assert!(
+            pool.try_acquire(true).is_none(),
+            "total pool cap must still be enforced"
+        );
+        drop(unpriv);
+        drop(priv_permits);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_connection_closes_after_read_timeout() {
+        let dir = unique_socket_test_dir("idle-to");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+        let stream_limit = Arc::new(new_stream_pool());
+        let stop_requested = Arc::new(Notify::new());
+
+        let (server_stream, _client_stream) = UnixStream::pair().expect("unix stream pair");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_conn_with_timeout(
+                server_stream,
+                Access::ReadOnly,
+                Some(1000),
+                backend,
+                stream_limit,
+                stop_requested,
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "idle connection must exit cleanly after read timeout, got: {result:?}"
+        );
     }
 
     // ---------------------------------------------------------------------------------------
@@ -4741,12 +6503,32 @@ mod tests {
     #[test]
     fn an_unauthorized_shutdown_is_refused_before_the_policy_is_read() {
         for allowed_by_policy in [false, true] {
+            let reads = std::cell::Cell::new(0);
             assert_eq!(
-                shutdown_verdict(Access::ReadOnly, allowed_by_policy),
+                shutdown_verdict(Access::ReadOnly, || {
+                    reads.set(reads.get() + 1);
+                    allowed_by_policy
+                }),
                 Err(ShutdownRefusal::AccessDenied),
                 "a read-only caller must get the access refusal with policy={allowed_by_policy}"
             );
+            assert_eq!(
+                reads.get(),
+                0,
+                "a read-only caller must not cause a policy read (policy={allowed_by_policy})"
+            );
         }
+        // An authorized writer does reach the policy, exactly once.
+        let reads = std::cell::Cell::new(0);
+        let _ = shutdown_verdict(Access::ReadWrite, || {
+            reads.set(reads.get() + 1);
+            true
+        });
+        assert_eq!(
+            reads.get(),
+            1,
+            "an authorized writer must consult the policy"
+        );
     }
 
     /// The second rung: write access is necessary and NOT sufficient. A caller that may issue
@@ -4756,15 +6538,725 @@ mod tests {
     #[test]
     fn a_writer_is_refused_until_the_policy_allows_it() {
         assert_eq!(
-            shutdown_verdict(Access::ReadWrite, false),
+            shutdown_verdict(Access::ReadWrite, || false),
             Err(ShutdownRefusal::DeniedByPolicy),
             "write access alone must NOT be enough to stop the daemon"
         );
         assert_eq!(
-            shutdown_verdict(Access::ReadWrite, true),
+            shutdown_verdict(Access::ReadWrite, || true),
             Ok(()),
             "write access AND the policy must together permit the shutdown"
         );
+    }
+
+    /// A write authorized through the active profile's operator grant and a profile switch never
+    /// overlap: the switch waits for in-flight writes, and a write arriving during a switch waits
+    /// for it. Writes do not wait for each other.
+    #[tokio::test]
+    async fn operator_writes_and_profile_switches_do_not_overlap() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-profile-hold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+        let operator = ConnAuth::Fixed(Access::ReadWrite);
+        let down = || Request::Down { reason: None };
+        let switch = || Request::SwitchProfile {
+            target: "work".into(),
+        };
+        let shared = Arc::clone(&backend);
+        let spawn_resolve = move |req: Request| {
+            let backend = Arc::clone(&shared);
+            tokio::spawn(async move {
+                resolve_under_profile_hold(operator, Some(1000), &backend, &req).await
+            })
+        };
+
+        let first = resolve_under_profile_hold(operator, Some(1000), &backend, &down())
+            .await
+            .hold;
+        let second = tokio::time::timeout(Duration::from_secs(5), spawn_resolve(down()))
+            .await
+            .expect("a second write must not wait for the first")
+            .expect("join")
+            .hold;
+        let switching = spawn_resolve(switch());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !switching.is_finished(),
+            "a profile switch must wait for in-flight operator writes"
+        );
+        drop(first);
+        drop(second);
+        let switch_hold = tokio::time::timeout(Duration::from_secs(5), switching)
+            .await
+            .expect("the switch must proceed once the writes are done")
+            .expect("join")
+            .hold;
+
+        let writing = spawn_resolve(down());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !writing.is_finished(),
+            "an operator write must wait for an in-flight profile switch"
+        );
+        drop(switch_hold);
+        tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("the write must proceed once the switch is done")
+            .expect("join");
+
+        // Root and the daemon owner never take the gate for an ordinary write.
+        let root = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
+        let hold = resolve_under_profile_hold(root, Some(0), &backend, &down())
+            .await
+            .hold;
+        assert!(
+            hold.is_none(),
+            "a root write must not hold the profile gate"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stalled account lookup for a non-owner `SwitchProfile` must not hold the exclusive
+    /// profile gate: root's own profile switch must proceed immediately, and when the stalled
+    /// lookup later returns it must re-resolve against the new active profile rather than reusing
+    /// a stale grant.
+    #[tokio::test]
+    async fn stalled_non_owner_switch_lookup_does_not_block_root_profile_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let (backend, dir) = down_backend("stalled-lookup-profile-gate").await;
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                operator: Some(Some("alice".into())),
+                ..Default::default()
+            })
+            .await
+            .expect("set operator");
+        }
+        let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let non_owner = {
+            let backend = Arc::clone(&backend);
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            let calls = Arc::clone(&calls);
+            tokio::spawn(async move {
+                let req = Request::SwitchProfile {
+                    target: "work".into(),
+                };
+                resolve_under_profile_hold_with(
+                    policy,
+                    Some(1000),
+                    &backend,
+                    &req,
+                    move |_policy, _uid, op| {
+                        let entered_tx = Arc::clone(&entered_tx);
+                        let release_rx = Arc::clone(&release_rx);
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                if let Some(tx) = entered_tx.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = release_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                            }
+                            if op.as_deref() == Some("alice") {
+                                (Access::ReadWrite, true)
+                            } else {
+                                (Access::ReadOnly, false)
+                            }
+                        }
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("non-owner lookup must start")
+            .expect("entered");
+
+        // While the non-owner's SwitchProfile lookup is stalled, root's SwitchProfile must acquire
+        // the exclusive profile gate without waiting.
+        let root_switch = Request::SwitchProfile {
+            target: "root-target".into(),
+        };
+        let root_resolved = tokio::time::timeout(
+            Duration::from_millis(500),
+            resolve_under_profile_hold(policy, Some(0), &backend, &root_switch),
+        )
+        .await
+        .expect("a stalled non-owner lookup must not block root's profile switch");
+        assert!(root_resolved.access.can_write());
+        assert!(root_resolved.hold.is_some());
+        // Root changes the active profile's operator while holding the exclusive gate.
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                operator: Some(None),
+                ..Default::default()
+            })
+            .await
+            .expect("clear operator");
+        }
+        drop(root_resolved.hold);
+
+        // Release the stalled lookup: it returned ReadWrite for the old operator, so it must notice
+        // the change, re-resolve against the new state, and be denied without holding the gate.
+        let _ = release_tx.send(());
+        let non_owner_resolved = tokio::time::timeout(Duration::from_secs(5), non_owner)
+            .await
+            .expect("non-owner must finish after lookup unblocks")
+            .expect("join");
+        assert!(
+            !non_owner_resolved.access.can_write(),
+            "stale grant from before root's change must not survive re-verification"
+        );
+        assert!(
+            non_owner_resolved.hold.is_none(),
+            "denied non-owner must not return a profile hold"
+        );
+        assert!(
+            !non_owner_resolved.matched_operator,
+            "denied non-owner must not report an operator match"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "lookup must re-run after operator/profile changed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `up --reset` must carry the operator match from the initial lookup through the
+    /// `(profile, operator)` recheck instead of running a second `getpwnam_r` account lookup while
+    /// holding the shared profile gate.
+    #[tokio::test]
+    async fn operator_reset_reuses_initial_operator_match_without_lookup_under_gate() {
+        let (backend, dir) = down_backend("operator-reset-no-second-lookup").await;
+        // Use a username that does not exist in the host's passwd database: if `dispatch` did a
+        // second `auth::operator_uid_from_name` lookup under the gate, it would return `None` and
+        // wipe `operator_user` during `up --reset`.
+        let synthetic_op = "tailnetd-no-such-operator-user-9b";
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                operator: Some(Some(synthetic_op.into())),
+                hostname: Some("before-reset".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("seed operator and hostname");
+        }
+        let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(0));
+        let req = Request::Up {
+            authkey: None,
+            hostname: None,
+            control_url: Some("http://127.0.0.1:1".into()),
+            tun: None,
+            tun_name: None,
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: true,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        let resolved = resolve_under_profile_hold_with(
+            policy,
+            Some(1000),
+            &backend,
+            &req,
+            |_policy, _uid, op| async move {
+                if op.as_deref() == Some(synthetic_op) {
+                    (Access::ReadWrite, true)
+                } else {
+                    (Access::ReadOnly, false)
+                }
+            },
+        )
+        .await;
+        assert!(resolved.access.can_write());
+        assert!(resolved.matched_operator);
+        assert!(resolved.hold.is_some());
+
+        let _ = dispatch_with_operator_match(
+            req,
+            resolved.access,
+            Some(1000),
+            resolved.matched_operator,
+            &backend,
+        )
+        .await;
+        drop(resolved.hold);
+
+        let be = backend.lock().await;
+        assert_eq!(
+            be.operator_user(),
+            Some(synthetic_op),
+            "up --reset must preserve operator from initial lookup without a second OS lookup"
+        );
+        drop(be);
+        let persisted = crate::prefs::Prefs::load(&dir.join("prefs.json"))
+            .await
+            .expect("load persisted prefs after reset");
+        assert_eq!(
+            persisted.operator_user.as_deref(),
+            Some(synthetic_op),
+            "persisted prefs must keep operator after up --reset"
+        );
+        assert_eq!(
+            persisted.hostname, None,
+            "up --reset must clear the seeded pre-reset hostname in persisted prefs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon owner (or root) who is also the active profile's `--operator` keeps that grant
+    /// on `up --reset` without `--operator`, as Go's `applyImplicitPrefs` does for any invoking
+    /// user named by the grant (`cmd/tailscale/cli/up.go:1162-1163`).
+    #[tokio::test]
+    async fn owner_who_is_the_operator_keeps_it_on_reset() {
+        let Some(uid) = auth::operator_uid_from_name("nobody") else {
+            eprintln!("skipping: no `nobody` user on this host");
+            return;
+        };
+        let (backend, dir) = down_backend("owner-operator-reset").await;
+        backend
+            .lock()
+            .await
+            .begin_set(crate::ipn::SetOptions {
+                operator: Some(Some("nobody".into())),
+                hostname: Some("before-reset".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("seed operator and hostname");
+        let req = Request::Up {
+            authkey: None,
+            hostname: None,
+            control_url: Some("http://127.0.0.1:1".into()),
+            tun: None,
+            tun_name: None,
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: true,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(uid));
+        let resolved = resolve_under_profile_hold(policy, Some(uid), &backend, &req).await;
+        assert!(
+            resolved.hold.is_none(),
+            "an owner write takes no profile gate"
+        );
+        let _ = dispatch_with_operator_match(
+            req,
+            resolved.access,
+            Some(uid),
+            resolved.matched_operator,
+            &backend,
+        )
+        .await;
+        assert_eq!(
+            backend.lock().await.operator_user(),
+            Some("nobody"),
+            "an owner who is the operator keeps the grant on up --reset"
+        );
+        let persisted = crate::prefs::Prefs::load(&dir.join("prefs.json"))
+            .await
+            .expect("load persisted prefs after owner reset");
+        assert_eq!(
+            persisted.operator_user.as_deref(),
+            Some("nobody"),
+            "persisted prefs must keep operator after owner up --reset"
+        );
+        assert_eq!(
+            persisted.hostname, None,
+            "owner up --reset must clear the seeded pre-reset hostname in persisted prefs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stalled blocking account lookup must not hold Tokio runtime drop after connection
+    /// handlers are aborted on daemon teardown.
+    #[test]
+    fn stalled_account_lookup_does_not_block_runtime_shutdown() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let handle = rt.spawn(async move {
+            run_detached_account_lookup(Access::ReadOnly, move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Access::ReadWrite
+            })
+            .await
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking lookup must start");
+        handle.abort();
+
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        let dropper = std::thread::spawn(move || {
+            drop(rt);
+            let _ = dropped_tx.send(());
+        });
+        let dropped = dropped_rx.recv_timeout(std::time::Duration::from_millis(500));
+        // Always release the parked lookup thread so the test never leaks it, even on failure.
+        let _ = release_tx.send(());
+        let _ = dropper.join();
+        assert!(
+            dropped.is_ok(),
+            "Tokio runtime drop must not wait on a stalled account lookup"
+        );
+    }
+
+    /// `nc` and a waiting `file_list` read the grant and take the device under one profile hold:
+    /// a profile switch cannot land after the grant is read and before the device is taken, and
+    /// the hold ends once the device is taken, so a running stream does not block a switch.
+    #[tokio::test]
+    async fn a_stream_grant_holds_off_a_profile_switch_until_it_has_taken_the_device() {
+        use std::time::Duration;
+
+        let (backend, dir) = down_backend("stream-grant-hold").await;
+        let operator = ConnAuth::Fixed(Access::ReadWrite);
+        let stream_limit = Arc::new(ConnPool::new(1, 0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let granting = {
+            let backend = Arc::clone(&backend);
+            let stream_limit = Arc::clone(&stream_limit);
+            tokio::spawn(async move {
+                let req = Request::Nc {
+                    host: "peer".into(),
+                    port: 22,
+                };
+                grant_stream(
+                    operator,
+                    Some(1000),
+                    &backend,
+                    &req,
+                    &stream_limit,
+                    async |_| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                    },
+                )
+                .await
+                .is_ok()
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the grant reaches the device step")
+            .expect("entered");
+
+        // The grant is read, the device not yet taken: a switch must wait.
+        let spawn_switch = || {
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move {
+                let req = Request::SwitchProfile {
+                    target: "work".into(),
+                };
+                let hold = resolve_under_profile_hold(operator, Some(1000), &backend, &req)
+                    .await
+                    .hold;
+                drop(hold);
+            })
+        };
+        let switching = spawn_switch();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !switching.is_finished(),
+            "a profile switch must wait until the stream has taken its device"
+        );
+        release_tx.send(()).expect("release the device step");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), granting)
+                .await
+                .expect("the grant finishes")
+                .expect("join"),
+            "an operator is granted the stream"
+        );
+        tokio::time::timeout(Duration::from_secs(5), switching)
+            .await
+            .expect("the switch proceeds once the device is taken")
+            .expect("join");
+
+        // The stream itself (its permit still held) does not block a later switch.
+        let req = Request::FileList { wait_sec: Some(5) };
+        let held = grant_stream(
+            operator,
+            Some(1000),
+            &backend,
+            &req,
+            &stream_limit,
+            async |_| (),
+        )
+        .await;
+        assert!(held.is_ok(), "an operator is granted the wait");
+        tokio::time::timeout(Duration::from_secs(5), spawn_switch())
+            .await
+            .expect("a running stream must not block a profile switch")
+            .expect("join");
+        drop(held);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `nc` and waiting `file_list` arms read their grant under the profile hold: while a
+    /// profile switch holds it, neither answers; once the switch is done, both are authorized
+    /// against the profile now active (and here find no node up).
+    #[tokio::test]
+    async fn nc_and_file_list_wait_are_authorized_after_an_in_flight_profile_switch() {
+        use std::time::Duration;
+
+        let (backend, dir) = down_backend("stream-arms-hold").await;
+        for req in [
+            r#"{"cmd":"nc","host":"peer","port":22}"#,
+            r#"{"cmd":"file_list","wait_sec":1}"#,
+        ] {
+            let gate = backend.lock().await.profile_gate();
+            let switch_hold = gate.write_owned().await;
+            let (client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_conn(
+                server,
+                Access::ReadWrite,
+                Some(1000),
+                Arc::clone(&backend),
+                Arc::new(ConnPool::new(4, 0)),
+                Arc::new(Notify::new()),
+            ));
+            let mut peer = BufReader::new(client);
+            peer.get_mut()
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), peer.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "{req} must not be answered while a profile switch is in flight, got {line:?}"
+            );
+            drop(switch_hold);
+            tokio::time::timeout(Duration::from_secs(5), peer.read_line(&mut line))
+                .await
+                .expect("answered once the switch is done")
+                .unwrap();
+            assert_eq!(
+                line, "{\"kind\":\"error\",\"message\":\"node is not up\"}\n",
+                "{req}"
+            );
+            drop(peer);
+            task.await.unwrap().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finished_connection_handlers_are_reaped() {
+        let mut conns: JoinSet<()> = JoinSet::new();
+        for _ in 0..3 {
+            conns.spawn(async {});
+        }
+        let (_hold, release) = tokio::sync::oneshot::channel::<()>();
+        conns.spawn(async move {
+            let _ = release.await;
+        });
+        // Let the three short handlers run to completion.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        reap_finished_handlers(&mut conns);
+        assert_eq!(conns.len(), 1, "only the live handler may stay tracked");
+        conns.abort_all();
+    }
+
+    #[tokio::test]
+    async fn operator_pref_change_takes_effect_mid_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        // Mirrors Go `ipn/ipnserver/server.go:218`: `OperatorUserID()` is re-read per request,
+        // so setting or clearing `--operator` takes effect on an already-open connection.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-op-reread-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+
+        // The operator pref is a USERNAME (Go `OperatorUserID` looks it up with
+        // `LookupByUsername`), so the test needs a real non-root, non-admin account: `nobody`
+        // exists on Linux and macOS.
+        let Some(synthetic_uid) = auth::operator_uid_from_name("nobody") else {
+            eprintln!("skipping: no `nobody` user on this host");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_ne!(synthetic_uid, 0);
+        let policy = AuthPolicy::with_owner_euid(0);
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        let stream_limit = Arc::new(new_stream_pool());
+        let stop_requested = Arc::new(Notify::new());
+        let task = tokio::spawn(handle_conn_with_auth(
+            server,
+            ConnAuth::Policy(policy),
+            Some(synthetic_uid),
+            Arc::clone(&backend),
+            stream_limit,
+            stop_requested,
+        ));
+
+        let (read_half, mut write_half) = client.into_split();
+        let mut reader = BufReader::new(read_half);
+        async fn send_down(w: &mut tokio::net::unix::OwnedWriteHalf) {
+            let line = serde_json::to_string(&Request::Down { reason: None }).unwrap();
+            w.write_all(line.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+        }
+
+        // 1. Before `--operator` is set: denied.
+        send_down(&mut write_half).await;
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert_eq!(
+            resp.trim(),
+            r#"{"kind":"error","message":"prefs write access denied"}"#,
+            "non-operator must be denied before --operator is set"
+        );
+
+        // 2. Root sets `--operator=nobody`: the very next request on the SAME connection succeeds.
+        let set_op = Request::Set {
+            hostname: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            ssh: None,
+            advertise_connector: None,
+            auto_update: None,
+            update_check: None,
+            operator: Some(Some("nobody".to_string())),
+            nickname: None,
+            report_posture: None,
+            webclient: None,
+            exit_node_allow_lan_access: None,
+        };
+        let _ = dispatch(set_op, Access::ReadWrite, Some(0), &backend).await;
+
+        send_down(&mut write_half).await;
+        resp.clear();
+        reader.read_line(&mut resp).await.unwrap();
+        assert!(
+            !resp.contains("prefs write access denied"),
+            "configured operator must be allowed on the next request: got {resp}"
+        );
+
+        // 3. Root clears `--operator`: the next request on the SAME connection is denied again.
+        let clear_op = Request::Set {
+            hostname: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            ssh: None,
+            advertise_connector: None,
+            auto_update: None,
+            update_check: None,
+            operator: Some(None),
+            nickname: None,
+            report_posture: None,
+            webclient: None,
+            exit_node_allow_lan_access: None,
+        };
+        let _ = dispatch(clear_op, Access::ReadWrite, Some(0), &backend).await;
+
+        send_down(&mut write_half).await;
+        resp.clear();
+        reader.read_line(&mut resp).await.unwrap();
+        assert_eq!(
+            resp.trim(),
+            r#"{"kind":"error","message":"prefs write access denied"}"#,
+            "clearing --operator must deny the next request on the same connection"
+        );
+
+        drop(write_half);
+        drop(reader);
+        task.await.expect("join").expect("handle_conn ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each refusal is Go's 403 body and NOTHING ELSE. `http.Error(w, "shutdown access denied",
@@ -4836,7 +7328,7 @@ mod tests {
             "with no policy source registered, `AllowTailscaledRestart` must read false"
         );
         assert_eq!(
-            shutdown_verdict(Access::ReadWrite, shutdown_allowed_by_policy()),
+            shutdown_verdict(Access::ReadWrite, shutdown_allowed_by_policy),
             Err(ShutdownRefusal::DeniedByPolicy),
             "an unconfigured daemon must refuse `shutdown` even from its owner"
         );
@@ -5361,7 +7853,7 @@ mod tests {
             Access::ReadWrite,
             None,
             backend,
-            Arc::new(Semaphore::new(0)),
+            Arc::new(ConnPool::new(0, 0)),
             Arc::new(Notify::new()),
         ));
         let mut peer = BufReader::new(client);
@@ -5399,7 +7891,7 @@ mod tests {
             Access::ReadWrite,
             None,
             backend,
-            Arc::new(Semaphore::new(0)),
+            Arc::new(ConnPool::new(0, 0)),
             Arc::new(Notify::new()),
         ));
         let mut peer = BufReader::new(client);
@@ -5853,6 +8345,180 @@ mod tests {
         drop(lines);
         watch_task.abort();
         let _ = watch_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_uid_writer_cannot_invoke_path_taking_verbs() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-path-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.expect("load backend")));
+
+        let owner = auth::current_euid();
+        // Pick a uid guaranteed to differ from both root (0) and `owner`.
+        let other_uid = if owner == 424_242 { 424_243 } else { 424_242 };
+
+        let path_requests = [
+            Request::FileCp {
+                path: "/etc/shadow".into(),
+                peer: "peer".into(),
+                name: None,
+            },
+            Request::FileGet {
+                name: "x".into(),
+                dest: "/tmp/out".into(),
+                delete_after: false,
+            },
+            Request::FileGetDir {
+                dir: "/tmp".into(),
+                conflict: crate::localapi::ConflictPolicy::Skip,
+            },
+            Request::DebugCapture {
+                path: "/tmp/cap.pcap".into(),
+                seconds: Some(1),
+            },
+        ];
+
+        // Even with Access::ReadWrite (e.g. an `--operator` or macOS admin caller), a non-root
+        // peer whose uid differs from the daemon's own uid must be refused BEFORE touching any path.
+        for req in &path_requests {
+            let resp = dispatch(req.clone(), Access::ReadWrite, Some(other_uid), &backend).await;
+            match resp {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("refused"),
+                        "cross-uid {req:?} must be denied, got: {message}"
+                    );
+                }
+                other => panic!("cross-uid {req:?} must error, got: {other:?}"),
+            }
+            // Missing peer credentials must also fail closed.
+            let resp_none = dispatch(req.clone(), Access::ReadWrite, None, &backend).await;
+            match resp_none {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("refused"),
+                        "missing peer cred {req:?} must be denied, got: {message}"
+                    );
+                }
+                other => panic!("missing peer cred {req:?} must error, got: {other:?}"),
+            }
+            // Root (0) and daemon owner pass the path-caller guard (and hit "node is not up" here).
+            for allowed_uid in [0, owner] {
+                let resp_ok =
+                    dispatch(req.clone(), Access::ReadWrite, Some(allowed_uid), &backend).await;
+                match resp_ok {
+                    Response::Error { message } => {
+                        assert_eq!(
+                            message, "node is not up",
+                            "uid {allowed_uid} must pass path guard for {req:?}, got: {message}"
+                        );
+                    }
+                    other => panic!("unexpected response for uid {allowed_uid}: {other:?}"),
+                }
+            }
+        }
+
+        // A serve config with a path handler needs uid 0, as in Go; write access is not enough.
+        let mut web = crate::localapi::WebServerConfig::default();
+        web.handlers.insert(
+            "/".into(),
+            crate::localapi::HttpHandler {
+                path: "/etc".into(),
+                ..Default::default()
+            },
+        );
+        let mut path_cfg = crate::localapi::ServeConfig::default();
+        path_cfg.web.insert("host.example.ts.net:443".into(), web);
+        let set_path = Request::SetServeConfig {
+            config: path_cfg,
+            if_match: None,
+        };
+        match dispatch(
+            set_path.clone(),
+            Access::ReadWrite,
+            Some(other_uid),
+            &backend,
+        )
+        .await
+        {
+            Response::Error { message } if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                assert_eq!(message, "must be root to serve a path or Unix socket");
+            }
+            other if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                panic!("a non-root path serve must be refused, got: {other:?}")
+            }
+            _ => {}
+        }
+        if let Response::Error { message } =
+            dispatch(set_path, Access::ReadWrite, Some(0), &backend).await
+        {
+            assert_ne!(message, "must be root to serve a path or Unix socket");
+        }
+
+        // `up --tun*` picks the kernel data path, a launch setting in Go: root or the daemon's own
+        // user only.
+        let up_tun = |tun_name: &str| Request::Up {
+            authkey: None,
+            control_url: None,
+            hostname: None,
+            tun: Some(true),
+            tun_name: Some(tun_name.into()),
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: false,
+            force_reauth: false,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+        };
+        for uid in [Some(other_uid), None] {
+            match dispatch(up_tun("eth0"), Access::ReadWrite, uid, &backend).await {
+                Response::Error { message } => assert!(
+                    message.starts_with("up --tun: refused"),
+                    "uid {uid:?} must not pick the data path, got: {message}"
+                ),
+                other => panic!("uid {uid:?} must not pick the data path, got: {other:?}"),
+            }
+        }
+
+        // `/dev/null` only wipes the inbox and touches no host path, so a cross-uid writer is allowed.
+        let wipe = Request::FileGetDir {
+            dir: "/dev/null".into(),
+            conflict: crate::localapi::ConflictPolicy::Skip,
+        };
+        let resp_wipe = dispatch(wipe, Access::ReadWrite, Some(other_uid), &backend).await;
+        match resp_wipe {
+            Response::Error { message } => {
+                assert_eq!(
+                    message, "node is not up",
+                    "/dev/null wipe must pass path guard, got: {message}"
+                );
+            }
+            other => panic!("unexpected response for /dev/null wipe: {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

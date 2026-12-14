@@ -528,162 +528,112 @@ pub(super) async fn netcheck(dev: &tailscale::Device) -> Response {
 }
 
 /// Suggest the best available exit node (the `tnet exit-node suggest` / Go `tailscale exit-node
-/// suggest` → `LocalClient.SuggestExitNode` path). Maps the engine's `Device::suggest_exit_node()`:
-/// `Ok(Some(s))` → [`Response::ExitNodeSuggestion`] carrying the node's stable id + display name (the
-/// CLI prints it with a `--exit-node=<id>` hint); `Ok(None)` → `ExitNodeSuggestion(None)`, an **honest
-/// empty result** (no eligible candidate — mirroring Go returning an empty response, NOT an error);
-/// an engine error (e.g. no netcheck report yet → no measured preferred DERP region for the
-/// latency ranking) → a clear [`Response::Error`]. Read-only — it computes a suggestion, mutates
-/// nothing (engaging the node is a separate `set --exit-node`).
-///
-/// The engine's answer is then passed through the administrator's `AllowedSuggestedExitNodes`
-/// allow-list ([`permitted_suggestion`]), so a policy-managed node is never steered onto a node the
-/// administrator excluded — and, when that withholds the answer, the reply says so
-/// ([`suggestion_response`]) instead of looking like an empty tailnet.
-pub(super) async fn suggest_exit_node(dev: &tailscale::Device) -> Response {
-    compute_suggestion(dev, true).await
+/// suggest` → `LocalClient.SuggestExitNode` path). Reads `AllowedSuggestedExitNodes` once and
+/// passes it to `Device::suggest_exit_node_allowed`, so the engine filters candidates before
+/// ranking (Go `ipn/ipnlocal/local.go:9286-9299,9353-9364`). Maps the engine's answer:
+/// `Ok(Some(s))` → [`Response::ExitNodeSuggestion`] carrying the node's stable id + display name
+/// (the CLI prints it with a `--exit-node=<id>` hint); `Ok(None)` → `ExitNodeSuggestion {
+/// suggestion: None }`, an **honest empty result** (no eligible permitted candidate — mirroring Go
+/// returning an empty response, NOT an error); an engine error (e.g. no netcheck report yet → no
+/// measured preferred DERP region for the latency ranking) → a clear [`Response::Error`]. Read-only
+/// — it computes a suggestion, mutates nothing (engaging the node is a separate `set --exit-node`).
+/// An exit-node suggestion paired with the policy generation it was computed under, so callers
+/// can verify the policy did not change before publishing it to watchers.
+pub(super) struct ComputedSuggestion {
+    pub(super) response: Response,
+    pub(super) policy_generation: u64,
+}
+
+pub(super) async fn suggest_exit_node(dev: &tailscale::Device) -> ComputedSuggestion {
+    compute_suggestion(dev).await
 }
 
 /// The same computation as [`suggest_exit_node`], for the daemon's own recomputes: the ones Go runs
-/// on every netmap and on an `AllowedSuggestedExitNodes` change, with nobody asking. The only
-/// difference is the log level of a withheld pick. A netmap can arrive every few seconds, and a
-/// warning on each would bury the one an operator's own `exit-node suggest` produces.
-pub(super) async fn recompute_exit_node_suggestion(dev: &tailscale::Device) -> Response {
-    compute_suggestion(dev, false).await
+/// on every netmap and on an `AllowedSuggestedExitNodes` change, with nobody asking.
+pub(super) async fn recompute_exit_node_suggestion(dev: &tailscale::Device) -> ComputedSuggestion {
+    compute_suggestion(dev).await
 }
 
-/// The body of [`suggest_exit_node`] and [`recompute_exit_node_suggestion`]. `warn_withheld` picks
-/// the level the allow-list's withholding is logged at.
-async fn compute_suggestion(dev: &tailscale::Device, warn_withheld: bool) -> Response {
-    match dev.suggest_exit_node().await {
-        Ok(suggestion) => {
-            let engine_pick = suggestion.as_ref().map(|s| s.id.0.clone());
-            let allow_list = super::syspolicy::allowed_suggested_exit_nodes();
-            let response = suggestion_response(suggestion, allow_list.as_ref());
-            if let (
-                Some(id),
-                Response::ExitNodeSuggestion {
-                    withheld_by_policy: true,
-                    ..
-                },
-            ) = (engine_pick, &response)
-            {
-                let allowed = allow_list.as_ref().map_or(0, |set| set.len());
-                if warn_withheld {
-                    tracing::warn!(
-                        suggested_id = %id,
-                        allowed,
-                        "exit-node suggest: withholding the suggestion — AllowedSuggestedExitNodes \
-                         does not list it; this build cannot re-rank to the best allowed node (see \
-                         ENGINE_ASKS #44)"
-                    );
-                } else {
-                    tracing::debug!(
-                        suggested_id = %id,
-                        allowed,
-                        "exit-node suggestion recomputed: withheld by AllowedSuggestedExitNodes"
-                    );
-                }
-            }
-            response
+/// Convert the daemon's `AllowedSuggestedExitNodes` policy set into the engine's
+/// `Option<HashSet<StableNodeId>>` input (Go `fillAllowedSuggestions`,
+/// `ipn/ipnlocal/local.go:9286-9299`).
+///
+/// `None` (policy unset) stays `None` (allow all eligible peers, Go's nil set). `Some(empty)`
+/// (policy configured to `[]`) stays `Some(empty)` (allow nothing, Go's non-nil empty set).
+pub(super) fn allowed_exit_node_ids(
+    allow_list: Option<&std::collections::BTreeSet<String>>,
+) -> Option<std::collections::HashSet<tailscale::StableNodeId>> {
+    allow_list.map(|set| set.iter().cloned().map(tailscale::StableNodeId).collect())
+}
+
+/// Maximum recomputes when system policy reloads concurrently with an in-flight engine call.
+const MAX_SUGGESTION_POLICY_RETRIES: usize = 8;
+
+/// Pure core of [`compute_suggestion`]: snapshots the policy generation and allow-list before
+/// querying the engine, then rechecks the generation after. If the policy reloaded during the
+/// engine call, the stale result is discarded and recomputed under the new policy.
+async fn compute_suggestion_with<F, Fut>(
+    read_generation: impl Fn() -> u64,
+    read_allowed: impl Fn() -> Option<std::collections::BTreeSet<String>>,
+    mut query: F,
+) -> ComputedSuggestion
+where
+    F: FnMut(Option<std::collections::HashSet<tailscale::StableNodeId>>) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<Option<tailscale::ExitNodeSuggestion>, String>,
+        >,
+{
+    for _ in 0..MAX_SUGGESTION_POLICY_RETRIES {
+        let generation = read_generation();
+        let allow_list = read_allowed();
+        let allowed = allowed_exit_node_ids(allow_list.as_ref());
+        let result = query(allowed).await;
+        if read_generation() == generation {
+            let response = match result {
+                Ok(suggestion) => suggestion_response(suggestion),
+                Err(message) => Response::Error { message },
+            };
+            return ComputedSuggestion {
+                response,
+                policy_generation: generation,
+            };
         }
-        Err(e) => Response::Error {
-            message: format!("exit-node suggest failed: {e:?}"),
-        },
+    }
+    // Policy kept changing across every retry; return an honest empty suggestion rather than
+    // accepting one computed under a superseded policy.
+    ComputedSuggestion {
+        response: Response::ExitNodeSuggestion { suggestion: None },
+        policy_generation: read_generation(),
     }
 }
 
-/// What the allow-list left of the engine's answer — the three outcomes `tnet exit-node suggest` has
-/// to tell apart, kept as a type so neither the daemon nor the CLI can collapse the last two.
-#[derive(Debug, PartialEq, Eq)]
-enum PermittedSuggestion {
-    /// A node to suggest: the engine's pick, which the administrator permits (or has not restricted).
-    Suggest(crate::localapi::ExitNodeSuggestionView),
-    /// The engine had nothing eligible to suggest — Go's empty `SuggestExitNode` response.
-    NoCandidate,
-    /// The engine picked a node that `AllowedSuggestedExitNodes` excludes. Not Go's shape (Go would
-    /// have answered with the best *permitted* node); see [`permitted_suggestion`].
-    WithheldByPolicy,
+/// The body of [`suggest_exit_node`] and [`recompute_exit_node_suggestion`]. Reads the
+/// `AllowedSuggestedExitNodes` policy and generation before calling
+/// `Device::suggest_exit_node_allowed`, and recomputes if the policy reloaded during the call.
+async fn compute_suggestion(dev: &tailscale::Device) -> ComputedSuggestion {
+    compute_suggestion_with(
+        super::syspolicy::policy_generation,
+        super::syspolicy::allowed_suggested_exit_nodes,
+        |allowed| async move {
+            dev.suggest_exit_node_allowed(allowed.as_ref())
+                .await
+                .map_err(|e| format!("exit-node suggest failed: {e:?}"))
+        },
+    )
+    .await
 }
 
-/// Render the engine's answer into the `SuggestExitNode` reply, applying the allow-list on the way
-/// through — the whole of [`suggest_exit_node`]'s success arm, split out so the policy gate's effect
-/// on the *reply* is reachable from a test (building a `tailscale::Device` needs a live engine, so
-/// the `async` function above is not).
+/// Render the engine's policy-filtered answer into the `SuggestExitNode` reply.
 ///
-/// Neither empty outcome is a [`Response::Error`]: both are `ExitNodeSuggestion { suggestion: None }`,
-/// the shape Go returns when no candidate passes (an empty `apitype.ExitNodeSuggestionResponse` with
-/// a nil error), which is what lets `tnet exit-node suggest` print a notice rather than fail. They
-/// differ in `withheld_by_policy`: a suggestion the allow-list excludes sets it, so the refusal does
-/// not reach the client looking like an empty tailnet (see [`PermittedSuggestion::WithheldByPolicy`]).
-fn suggestion_response(
-    suggestion: Option<tailscale::ExitNodeSuggestion>,
-    allow_list: Option<&std::collections::BTreeSet<String>>,
-) -> Response {
-    match permitted_suggestion(suggestion, allow_list) {
-        PermittedSuggestion::Suggest(view) => Response::ExitNodeSuggestion {
-            suggestion: Some(view),
-            withheld_by_policy: false,
-        },
-        PermittedSuggestion::NoCandidate => Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: false,
-        },
-        PermittedSuggestion::WithheldByPolicy => Response::ExitNodeSuggestion {
-            suggestion: None,
-            withheld_by_policy: true,
-        },
-    }
-}
-
-/// Apply the administrator's exit-node suggestion allow-list to the engine's answer — the daemon-side
-/// half of Go's `AllowedSuggestedExitNodes` gate (`suggestExitNodeUsingDERP`'s
-/// `if allowList != nil && !allowList.Contains(peer.StableID()) { continue }`,
-/// `ipn/ipnlocal/local.go`).
-///
-/// `allow_list` is [`syspolicy::allowed_suggested_exit_nodes`](super::syspolicy::allowed_suggested_exit_nodes):
-/// `None` when the key is unset, which is **no restriction** (Go's nil set), and `Some(set)` when it
-/// is configured — including `Some(empty)` for a configured empty array, which permits nothing. A
-/// suggestion the set excludes is withheld: recommending a forbidden node, which an operator would
-/// then engage with `set --exit-node=<id>`, is the one outcome the policy exists to prevent.
-///
-/// **Refuse, not re-rank — and not silently.** Go filters the *candidate list* before the
-/// DERP-latency ranking, so it answers with the best node the administrator permits, and empties only
-/// when no candidate passes the filter at all. This daemon is handed one already-chosen node, so an
-/// allow-list that excludes the engine's top pick while permitting a runner-up yields no suggestion
-/// here where Go yields that runner-up. Engine ask #44 in `docs/ENGINE_ASKS.md`. That outcome is NOT
-/// Go's empty response — it only coincides with it when the permitted set happens to be empty — so it
-/// does not get to look like one: [`PermittedSuggestion::WithheldByPolicy`] is a distinct outcome,
-/// reaches the client as `withheld_by_policy` and reaches the operator as its own message, because
-/// "no exit node exists" and "you may not be steered onto the one that does" are different facts and
-/// only the second has a fix (list the node, or pick a permitted one by hand).
-///
-/// The blocking input is the **candidate set**, and specifically each peer's `suggest-exit-node`
-/// node-capability: verified against the pinned engine rev, Go's predicate (online + that capability +
-/// advertises an exit route) lives on `ExitNodeCandidate`, which is built inside
-/// `Runtime::suggest_exit_node` and never crosses `Device`. The daemon's own peer view
-/// (`tailscale::StatusNode`) carries no capability map, and `whois` reads capabilities only one
-/// address at a time. DERP-region latencies, by contrast, *are* reachable here (`Device::netcheck`) —
-/// so latency is not what is missing, and an implementer should not go looking for it. Ranking from
-/// the peer list anyway would mean guessing the eligibility predicate, which risks suggesting a node
-/// Go never would: a different algorithm wearing Go's name, so it is deliberately not written.
-/// The withholding is also logged (by [`compute_suggestion`]), for the operator reading the daemon
-/// log rather than the CLI. (The engine's suggestion is *sticky*, so a withheld node stays withheld
-/// across calls rather than flapping.)
-fn permitted_suggestion(
-    suggestion: Option<tailscale::ExitNodeSuggestion>,
-    allow_list: Option<&std::collections::BTreeSet<String>>,
-) -> PermittedSuggestion {
-    let Some(suggestion) = suggestion else {
-        return PermittedSuggestion::NoCandidate;
-    };
-    let id = suggestion.id.0;
-    match allow_list {
-        // Logged by the caller, `compute_suggestion`, at a level that depends on who asked.
-        Some(allowed) if !allowed.contains(&id) => PermittedSuggestion::WithheldByPolicy,
-        _ => PermittedSuggestion::Suggest(crate::localapi::ExitNodeSuggestionView {
-            id,
-            name: suggestion.name,
+/// `None` is not a [`Response::Error`]: it becomes `ExitNodeSuggestion { suggestion: None }`, the
+/// shape Go returns when no eligible permitted candidate exists (an empty
+/// `apitype.ExitNodeSuggestionResponse` with a nil error), which lets `tnet exit-node suggest`
+/// print a notice rather than fail.
+fn suggestion_response(suggestion: Option<tailscale::ExitNodeSuggestion>) -> Response {
+    Response::ExitNodeSuggestion {
+        suggestion: suggestion.map(|s| crate::localapi::ExitNodeSuggestionView {
+            id: s.id.0,
+            name: s.name,
         }),
     }
 }
@@ -926,6 +876,66 @@ fn ping_peer_relay(peers: &[tailscale::StatusNode], dst: std::net::IpAddr) -> Op
         .iter()
         .find(|p| p.tailscale_ips.contains(&dst))
         .and_then(|p| p.peer_relay.clone())
+}
+
+/// Refuse daemon-side filesystem IO on a caller-supplied path when the peer's uid is neither root
+/// (uid 0) nor the daemon's own effective uid.
+///
+/// Unlike Go's HTTP LocalAPI (which streams file/pcap bytes so the CLI opens paths as the caller's
+/// uid: `feature/taildrop/localapi.go:65-470`, `feature/capture/capture.go:29`), `FileCp`,
+/// `FileGet`, `FileGetDir` (for host paths), and `DebugCapture` open caller-named paths inside the
+/// daemon process. Once `--operator` or macOS `admin` group membership grants write access to a
+/// non-root user, allowing that caller to name arbitrary host paths for a root daemon to read or
+/// write would be a root file read/write primitive.
+///
+/// The same holds for `tnet up --tun/--tun-name/--tun-mtu` (see [`check_host_setting_caller`]).
+///
+/// Fail closed: `peer_uid == None` (unavailable peer credentials) is also refused.
+pub(crate) fn check_path_caller(
+    peer_uid: Option<u32>,
+    daemon_euid: u32,
+    verb: &str,
+) -> Result<(), String> {
+    match peer_uid {
+        Some(0) => Ok(()),
+        Some(uid) if uid == daemon_euid => Ok(()),
+        // Not worded as an "access denied": the CLI answers that with Go's `--operator` hint,
+        // and being the operator is exactly what does not help here.
+        Some(uid) => Err(format!(
+            "{verb}: refused: the daemon opens this path itself, so only root or the daemon's own \
+             user may name it (caller uid {uid})"
+        )),
+        None => Err(format!(
+            "{verb}: refused: the caller's uid is unknown, and the daemon opens this path itself"
+        )),
+    }
+}
+
+/// Refuse `tnet up --tun/--tun-name/--tun-mtu` from a caller that is neither root nor the daemon's
+/// own uid.
+///
+/// Go has no such request: the data path is a `tailscaled --tun` launch flag
+/// (`cmd/tailscaled/tailscaled.go:216`, `args.tunname`), so only whoever starts the daemon picks it.
+/// This fork also accepts it over the LocalAPI, which makes the daemon create (or attach to) a
+/// kernel interface with a caller-chosen name. Write access alone, which `--operator` or the macOS
+/// `admin` group now grants, must not reach that, so it gets the same rule as the path verbs.
+pub(crate) fn check_host_setting_caller(
+    peer_uid: Option<u32>,
+    daemon_euid: u32,
+    verb: &str,
+) -> Result<(), String> {
+    match peer_uid {
+        Some(0) => Ok(()),
+        Some(uid) if uid == daemon_euid => Ok(()),
+        Some(uid) => Err(format!(
+            "{verb}: refused: the data path is a daemon launch setting, so only root or the \
+             daemon's own user may change it (caller uid {uid})"
+        )),
+        None => Err(format!(
+            "{verb}: refused: the caller's uid is unknown, and the data path is a daemon launch \
+             setting"
+        )),
+    }
 }
 
 /// Send a local file to a tailnet peer via Taildrop (the `tnet file cp` / Go `tailscale file cp`
@@ -2921,204 +2931,49 @@ mod tests {
         ids.iter().map(|id| id.to_string()).collect()
     }
 
-    /// The suggestion a `PermittedSuggestion::Suggest` carries, or a panic naming what came instead.
-    fn suggested(outcome: super::PermittedSuggestion) -> crate::localapi::ExitNodeSuggestionView {
-        match outcome {
-            super::PermittedSuggestion::Suggest(view) => view,
-            other => panic!("expected a suggestion, got {other:?}"),
-        }
-    }
-
     #[test]
-    fn an_unrestricted_node_gets_the_engines_suggestion_verbatim() {
-        use super::permitted_suggestion;
-        // `None` = `AllowedSuggestedExitNodes` unset = Go's nil set = no restriction. A node with no
-        // policy file must keep getting suggestions, id and name untouched.
-        let view = suggested(permitted_suggestion(
-            Some(suggestion("nodeTOPPICK", "exit-1.example.ts.net")),
-            None,
-        ));
-        assert_eq!(view.id, "nodeTOPPICK");
-        assert_eq!(view.name, "exit-1.example.ts.net");
-    }
+    fn allowed_exit_node_ids_preserves_none_empty_and_exact_case() {
+        use super::allowed_exit_node_ids;
+        // Go `fillAllowedSuggestions` (`ipn/ipnlocal/local.go:9286-9299`):
+        // - unset policy (`None`) -> `None` (nil set: allow all)
+        // - configured empty policy (`Some(empty)`) -> `Some(empty)` (non-nil empty set: allow none)
+        // - configured list -> exact `StableNodeId` membership preserving case
+        assert_eq!(allowed_exit_node_ids(None), None);
 
-    #[test]
-    fn a_suggestion_the_administrator_permits_is_handed_back() {
-        use super::permitted_suggestion;
-        let allowed = allow(&["nodeAAA", "nodeTOPPICK"]);
-        let view = suggested(permitted_suggestion(
-            Some(suggestion("nodeTOPPICK", "exit-1.example.ts.net")),
-            Some(&allowed),
-        ));
-        assert_eq!(view.id, "nodeTOPPICK");
-        assert_eq!(view.name, "exit-1.example.ts.net");
-    }
+        let empty = allow(&[]);
+        let converted_empty = allowed_exit_node_ids(Some(&empty))
+            .expect("configured empty policy must stay Some(empty), not None");
+        assert!(converted_empty.is_empty());
 
-    #[test]
-    fn a_suggestion_outside_the_allow_list_is_withheld() {
-        use super::{PermittedSuggestion, permitted_suggestion};
-        // The bug this closes: the engine ranks on DERP latency alone and can hand back a node the
-        // administrator excluded, which the operator would then engage with `set --exit-node=<id>`.
-        let allowed = allow(&["nodeAAA", "nodeBBB"]);
-        assert_eq!(
-            permitted_suggestion(
-                Some(suggestion("nodeFORBIDDEN", "exit-9.example.ts.net")),
-                Some(&allowed),
-            ),
-            PermittedSuggestion::WithheldByPolicy
+        let populated = allow(&["nodeAAA", "nodeBBB"]);
+        let converted = allowed_exit_node_ids(Some(&populated)).expect("populated set");
+        assert_eq!(converted.len(), 2);
+        assert!(converted.contains(&tailscale::StableNodeId("nodeAAA".to_string())));
+        assert!(converted.contains(&tailscale::StableNodeId("nodeBBB".to_string())));
+        assert!(
+            !converted.contains(&tailscale::StableNodeId("NODEAAA".to_string())),
+            "StableNodeId matching is exact and case-sensitive"
         );
     }
 
     #[test]
-    fn a_configured_empty_allow_list_withholds_every_suggestion() {
-        use super::{PermittedSuggestion, permitted_suggestion};
-        // `Some(empty)` is a configured `[]`: a restriction no node satisfies. Distinct from `None`.
-        let allowed = allow(&[]);
-        assert_eq!(
-            permitted_suggestion(
-                Some(suggestion("nodeAAA", "exit-1.example.ts.net")),
-                Some(&allowed)
-            ),
-            PermittedSuggestion::WithheldByPolicy
-        );
-    }
-
-    #[test]
-    fn no_suggestion_stays_no_suggestion_under_every_allow_list() {
-        use super::{PermittedSuggestion, permitted_suggestion};
-        // `Ok(None)` from the engine (no eligible candidate) is already the honest empty result; the
-        // filter must not turn it into anything else, whatever the policy says — and in particular
-        // must not claim a policy withheld a suggestion that was never made.
-        let allowed = allow(&["nodeAAA"]);
-        assert_eq!(
-            permitted_suggestion(None, None),
-            PermittedSuggestion::NoCandidate
-        );
-        assert_eq!(
-            permitted_suggestion(None, Some(&allowed)),
-            PermittedSuggestion::NoCandidate
-        );
-        assert_eq!(
-            permitted_suggestion(None, Some(&allow(&[]))),
-            PermittedSuggestion::NoCandidate
-        );
-    }
-
-    #[test]
-    fn an_excluded_suggestion_replies_with_an_empty_result_not_an_error() {
-        use super::suggestion_response;
-        // The gate has to be *wired into the reply*, and the reply for an excluded node has to be the
-        // honest empty result Go sends (an empty ExitNodeSuggestionResponse with a nil error), so
-        // `tnet exit-node suggest` prints "no suggestion available" instead of failing. Asserting on
-        // `permitted_suggestion` alone would not catch a success arm that skipped the filter.
-        let allowed = allow(&["nodeAAA", "nodeBBB"]);
-        let reply = suggestion_response(
-            Some(suggestion("nodeFORBIDDEN", "exit-9.example.ts.net")),
-            Some(&allowed),
-        );
-        match reply {
-            super::Response::ExitNodeSuggestion {
-                suggestion,
-                withheld_by_policy,
-            } => {
-                assert_eq!(
-                    suggestion, None,
-                    "a node outside the allow-list must not reach the caller"
-                );
-                assert!(
-                    withheld_by_policy,
-                    "the empty result must say the policy, not the tailnet, emptied it"
-                );
-            }
-            other => panic!("an excluded suggestion must stay an empty result, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_permitted_suggestion_reaches_the_reply_intact() {
-        use super::suggestion_response;
-        // The other half of the wiring: the gate must not eat a suggestion the administrator allows,
-        // and the id/name must arrive unaltered (the id is the `--exit-node=<id>` selector).
-        let allowed = allow(&["nodeAAA"]);
-        let reply = suggestion_response(
-            Some(suggestion("nodeAAA", "exit-1.example.ts.net")),
-            Some(&allowed),
-        );
-        match reply {
-            super::Response::ExitNodeSuggestion {
-                suggestion: Some(view),
-                withheld_by_policy: false,
-            } => {
-                assert_eq!(view.id, "nodeAAA");
-                assert_eq!(view.name, "exit-1.example.ts.net");
-            }
-            other => panic!("a listed node must be suggested, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_allow_list_matches_the_stable_id_exactly() {
-        use super::{PermittedSuggestion, permitted_suggestion};
-        // Membership is whole-id equality (Go `set.Set[tailcfg.StableNodeID].Contains`), not a prefix
-        // or substring test — a near-miss id is not a match in either direction.
-        let allowed = allow(&["nodeAAA"]);
-        for id in ["nodeAA", "nodeAAAA", "NODEAAA", " nodeAAA"] {
-            assert_eq!(
-                permitted_suggestion(
-                    Some(suggestion(id, "exit-1.example.ts.net")),
-                    Some(&allowed)
-                ),
-                PermittedSuggestion::WithheldByPolicy,
-                "{id} is not the listed id and must not be suggested"
-            );
-        }
-    }
-
-    #[test]
-    fn a_policy_refusal_does_not_reach_the_client_as_an_empty_tailnet() {
+    fn suggestion_response_maps_some_and_none_without_error() {
         use super::suggestion_response;
         use crate::localapi::Response;
-        // Upstream filters the candidates BEFORE ranking, so its empty answer means "nothing passed
-        // the filter". This build filters one already-chosen node afterwards, so its empty answer can
-        // also mean "the one node ranked was not permitted" — which upstream would have answered by
-        // suggesting the best permitted node instead. The two must not look alike on the wire: a
-        // client that cannot tell them apart tells the operator the tailnet has no exit node when the
-        // truth is that policy, not the tailnet, is what emptied the answer.
-        let allowed = allow(&["nodeAAA", "nodeBBB"]);
-        let withheld = suggestion_response(
-            Some(suggestion("nodeFORBIDDEN", "exit-9.example.ts.net")),
-            Some(&allowed),
-        );
-        match withheld {
-            Response::ExitNodeSuggestion {
-                suggestion: None,
-                withheld_by_policy: true,
-            } => {}
-            other => panic!("a policy refusal must say so, got {other:?}"),
-        }
 
-        // The engine's own empty answer keeps the plain shape — the flag is not a blanket "empty".
-        match suggestion_response(None, Some(&allowed)) {
-            Response::ExitNodeSuggestion {
-                suggestion: None,
-                withheld_by_policy: false,
-            } => {}
-            other => panic!("no candidate is not a policy refusal, got {other:?}"),
-        }
-
-        // And a permitted suggestion is carried through unflagged.
-        match suggestion_response(
-            Some(suggestion("nodeAAA", "exit-1.example.ts.net")),
-            Some(&allowed),
-        ) {
+        match suggestion_response(Some(suggestion("nodeAAA", "exit-1.example.ts.net"))) {
             Response::ExitNodeSuggestion {
                 suggestion: Some(view),
-                withheld_by_policy: false,
             } => {
                 assert_eq!(view.id, "nodeAAA");
                 assert_eq!(view.name, "exit-1.example.ts.net");
             }
-            other => panic!("a permitted node must be suggested, got {other:?}"),
+            other => panic!("expected ExitNodeSuggestion(Some), got {other:?}"),
+        }
+
+        match suggestion_response(None) {
+            Response::ExitNodeSuggestion { suggestion: None } => {}
+            other => panic!("expected ExitNodeSuggestion(None), got {other:?}"),
         }
     }
 
@@ -3179,5 +3034,137 @@ mod tests {
             None,
         );
         assert_eq!(v4_report.node_ipv4.as_deref(), Some("100.64.0.7"));
+    }
+
+    #[test]
+    fn check_path_caller_allows_only_root_and_daemon_owner() {
+        use super::check_path_caller;
+        // Root daemon (euid 0): only root peer (uid 0) may hand it host paths.
+        assert_eq!(check_path_caller(Some(0), 0, "file cp"), Ok(()));
+        let err = check_path_caller(Some(1000), 0, "file cp").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+        // Not an "access denied": the CLI would answer that with the `--operator` hint.
+        assert!(!err.contains("access denied"), "got: {err}");
+        assert!(err.contains("file cp"), "got: {err}");
+
+        // Non-root daemon (euid 1000): root (0) and same-uid owner (1000) pass; another user fails.
+        assert_eq!(check_path_caller(Some(0), 1000, "file get"), Ok(()));
+        assert_eq!(check_path_caller(Some(1000), 1000, "file get"), Ok(()));
+        let err = check_path_caller(Some(1001), 1000, "file get").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+
+        // Missing peer credentials fail closed.
+        let err = check_path_caller(None, 0, "debug capture").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+        let err = check_path_caller(None, 1000, "debug capture").unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+    }
+
+    #[test]
+    fn check_host_setting_caller_allows_only_root_and_daemon_owner() {
+        use super::check_host_setting_caller;
+        assert_eq!(check_host_setting_caller(Some(0), 0, "up --tun"), Ok(()));
+        assert_eq!(
+            check_host_setting_caller(Some(1000), 1000, "up --tun"),
+            Ok(())
+        );
+        assert!(check_host_setting_caller(Some(1001), 1000, "up --tun").is_err());
+        assert!(check_host_setting_caller(Some(1000), 0, "up --tun").is_err());
+        assert!(check_host_setting_caller(None, 0, "up --tun").is_err());
+    }
+
+    #[tokio::test]
+    async fn compute_suggestion_recomputes_when_policy_reloads_mid_call() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::compute_suggestion_with;
+        use crate::localapi::Response;
+
+        let generation = AtomicU64::new(1);
+        let calls = AtomicU64::new(0);
+
+        let computed = compute_suggestion_with(
+            || generation.load(Ordering::Acquire),
+            || {
+                if generation.load(Ordering::Acquire) == 1 {
+                    Some(allow(&["nodeA", "nodeB"]))
+                } else {
+                    Some(allow(&["nodeB"]))
+                }
+            },
+            |allowed| {
+                let n = calls.fetch_add(1, Ordering::AcqRel);
+                let gen_ref = &generation;
+                async move {
+                    if n == 0 {
+                        // Simulate policy reloading mid-engine-call to revoke nodeA.
+                        gen_ref.store(2, Ordering::Release);
+                        Ok(Some(suggestion("nodeA", "exit-a.example.ts.net")))
+                    } else {
+                        let allowed = allowed.expect("recompute must pass updated allow-list");
+                        assert!(allowed.contains(&tailscale::StableNodeId("nodeB".to_string())));
+                        assert!(!allowed.contains(&tailscale::StableNodeId("nodeA".to_string())));
+                        Ok(Some(suggestion("nodeB", "exit-b.example.ts.net")))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(computed.policy_generation, 2);
+        match computed.response {
+            Response::ExitNodeSuggestion {
+                suggestion: Some(view),
+            } => {
+                assert_eq!(view.id, "nodeB");
+                assert_eq!(view.name, "exit-b.example.ts.net");
+            }
+            other => panic!("expected recomputed nodeB suggestion, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_suggestion_returns_empty_when_policy_reloads_to_empty_allow_list() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::compute_suggestion_with;
+        use crate::localapi::Response;
+
+        let generation = AtomicU64::new(1);
+        let calls = AtomicU64::new(0);
+
+        let computed = compute_suggestion_with(
+            || generation.load(Ordering::Acquire),
+            || {
+                if generation.load(Ordering::Acquire) == 1 {
+                    None
+                } else {
+                    Some(allow(&[]))
+                }
+            },
+            |allowed| {
+                let n = calls.fetch_add(1, Ordering::AcqRel);
+                let gen_ref = &generation;
+                async move {
+                    if n == 0 {
+                        gen_ref.store(2, Ordering::Release);
+                        Ok(Some(suggestion("nodeA", "exit-a.example.ts.net")))
+                    } else {
+                        let allowed = allowed.expect("empty allow-list must stay Some(empty)");
+                        assert!(allowed.is_empty());
+                        Ok(None)
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(computed.policy_generation, 2);
+        assert!(matches!(
+            computed.response,
+            Response::ExitNodeSuggestion { suggestion: None }
+        ));
     }
 }

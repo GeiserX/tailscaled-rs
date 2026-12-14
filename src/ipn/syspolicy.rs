@@ -137,14 +137,9 @@
 //!
 //! A further key acts on an *answer* rather than on a pref: `AllowedSuggestedExitNodes` is the
 //! administrator's allow-list for exit-node suggestions, resolved as a set by
-//! [`allowed_suggested_exit_nodes`] and applied by [`diag::suggest_exit_node`](super::diag), which
-//! withholds a suggestion the list excludes rather than recommending a node the administrator ruled
-//! out. Go filters *candidates* before the latency ranking and so answers with the best permitted
-//! node; this daemon is handed the engine's already-chosen one, so it can refuse but not re-rank.
-//! The missing half — an allow-list that excludes only the engine's top pick, where Go would answer
-//! with the runner-up — is engine ask #44 in `docs/ENGINE_ASKS.md`; until it lands, the refusal is
-//! reported as a refusal (`withheld_by_policy` on the reply, its own `tnet` notice) rather than as
-//! Go's "no candidate" empty, which it only matches when the permitted set is empty.
+//! [`allowed_suggested_exit_nodes`] and passed by [`diag::suggest_exit_node`](super::diag) straight
+//! into `Device::suggest_exit_node_allowed`, so the engine filters *candidates* before latency
+//! ranking and answers with the best permitted node (matching Go `ipn/ipnlocal/local.go:9286-9299,9353-9364`).
 //!
 //! Two consequences worth stating. The applied values are **persisted** into `prefs.json` by
 //! whichever write follows (a profile load applies in memory only and writes nothing, so merely
@@ -355,6 +350,17 @@ static REGISTERED: RwLock<Vec<PolicySource>> = RwLock::new(Vec::new());
 static POLICY_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 
+/// Monotonic generation bumped on every effective policy change (in lockstep with
+/// [`POLICY_CHANGED`]). Callers that run an async computation against a policy snapshot (such as
+/// `Device::suggest_exit_node_allowed`) compare the generation before and after so a result
+/// computed under a superseded policy is discarded rather than returned or published.
+static POLICY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current effective policy generation.
+pub(super) fn policy_generation() -> u64 {
+    POLICY_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Subscribe to policy-change ticks (a masked `Watch` with the `policy` bit). The receiver re-reads
 /// [`effective_policy`] on each tick. `subscribe()` starts synced (no spurious initial tick), so a
 /// watcher emits its first policy frame from its own initial snapshot, not from this channel —
@@ -380,6 +386,7 @@ static LAST_PUBLISHED: Mutex<Vec<PolicySetting>> = Mutex::new(Vec::new());
 /// Called from exactly one place, [`reload_and_publish`], so the "only on an actual change" rule
 /// cannot be bypassed by a future send site.
 fn notify_policy_changed() {
+    POLICY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let _ = POLICY_CHANGED.send(());
 }
 
@@ -1136,8 +1143,9 @@ fn read_string_lists(store: &Map<String, Value>) -> BTreeMap<&'static str, Vec<S
 /// Collapsing the two would make every node with no policy file one that can never be suggested an
 /// exit node.
 ///
-/// Read by [`diag::suggest_exit_node`](super::diag), which refuses to hand back a suggestion outside
-/// the set. Side-effect-free, like every other read of the registered stores — see the invariant on
+/// Read by [`diag::suggest_exit_node`](super::diag), which passes it into
+/// `Device::suggest_exit_node_allowed` so the engine filters candidates before ranking.
+/// Side-effect-free, like every other read of the registered stores — see the invariant on
 /// [`registered_store_settings`].
 pub(super) fn allowed_suggested_exit_nodes() -> Option<BTreeSet<String>> {
     allowed_suggestions_in(
@@ -1519,6 +1527,22 @@ pub(super) struct PolicyOverrides {
 /// file. Persisting the result is the caller's job.
 pub(super) fn apply_to_prefs(prefs: &mut Prefs, overrides: PolicyOverrides) -> PolicyApplication {
     apply_settings_to_prefs(&registered_store_settings(), prefs, overrides)
+}
+
+#[cfg(test)]
+pub(super) fn apply_settings_to_prefs_for_test(
+    settings: &[PolicySetting],
+    prefs: &mut Prefs,
+    overrides: PolicyOverrides,
+) -> PolicyApplication {
+    apply_settings_to_prefs(settings, prefs, overrides)
+}
+
+#[cfg(test)]
+pub(super) fn resolve_json_for_test(json: &str) -> Result<Vec<PolicySetting>, String> {
+    let store = parse_json_store(json.as_bytes())?;
+    validate(&store)?;
+    Ok(read_settings(&store, JSON_FILE_SOURCE_NAME))
 }
 
 /// The decision behind [`apply_to_prefs`], over an already-merged setting list so the whole of Go's
@@ -2498,10 +2522,9 @@ mod tests {
             // Chained exactly as the server chains them: the policy read feeds the verdict, and a
             // caller who may already write is refused until the administrator says otherwise.
             sees: |s| {
-                crate::server::shutdown_verdict(
-                    crate::auth::Access::ReadWrite,
-                    boolean_setting(&s.settings, PKEY_ALLOW_TAILSCALED_RESTART, false),
-                )
+                crate::server::shutdown_verdict(crate::auth::Access::ReadWrite, || {
+                    boolean_setting(&s.settings, PKEY_ALLOW_TAILSCALED_RESTART, false)
+                })
                 .is_ok()
             },
         },

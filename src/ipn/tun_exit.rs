@@ -69,14 +69,20 @@ pub(crate) fn check(tun: bool, exit_node: Option<&str>, request_names_it: bool) 
 /// start (both with and without `--reset`), letting policy keep the selector in prefs while
 /// [`engine_exit_node`] omits it from the engine config. Explicit exit-node selections and
 /// unmanaged saved selectors are still refused when TUN is enabled.
+///
+/// `keep_tun` is [`UpOptions::preserve_tun_on_reset`](super::UpOptions::preserve_tun_on_reset):
+/// the request keeps the saved TUN settings through `--reset` and writes none of its own, so the
+/// check judges the saved TUN value, not the reset default or the request's TUN flag.
 pub(crate) fn check_up(
     prefs: &Prefs,
     reset: bool,
+    keep_tun: bool,
     opt_tun: Option<bool>,
     opt_exit_node: Option<Option<&str>>,
     policy_pinned: bool,
 ) -> Result<()> {
-    let base_tun = !reset && prefs.tun_enabled;
+    let opt_tun = if keep_tun { None } else { opt_tun };
+    let base_tun = (keep_tun || !reset) && prefs.tun_enabled;
     let base_exit = if reset || policy_pinned {
         None
     } else {
@@ -151,14 +157,36 @@ mod tests {
     fn check_up_allows_inherited_policy_exit_node_with_tun() {
         let saved = prefs(false, Some("100.64.0.9"));
         // Inherited policy-pinned exit node: `up --tun` and `up --reset --tun` both pass.
-        check_up(&saved, false, Some(true), None, true).unwrap();
-        check_up(&saved, true, Some(true), None, true).unwrap();
+        check_up(&saved, false, false, Some(true), None, true).unwrap();
+        check_up(&saved, true, false, Some(true), None, true).unwrap();
         // Explicit `--exit-node` is still refused even when policy pins one.
-        check_up(&saved, false, Some(true), Some(Some("100.64.0.9")), true).unwrap_err();
+        check_up(
+            &saved,
+            false,
+            false,
+            Some(true),
+            Some(Some("100.64.0.9")),
+            true,
+        )
+        .unwrap_err();
         // Unmanaged saved exit node is still refused on `up --tun` without `--reset`.
-        check_up(&saved, false, Some(true), None, false).unwrap_err();
+        check_up(&saved, false, false, Some(true), None, false).unwrap_err();
         // `--reset` clears an unmanaged saved exit node, so `up --reset --tun` passes.
-        check_up(&saved, true, Some(true), None, false).unwrap();
+        check_up(&saved, true, false, Some(true), None, false).unwrap();
+    }
+
+    /// A caller that may not change TUN settings keeps them through `up --reset`, so its exit node
+    /// is judged against the saved TUN mode: refused on a TUN node, whatever TUN flag it sent. An
+    /// owner reset still returns TUN to its default, so the same request passes.
+    #[test]
+    fn check_up_judges_kept_tun_settings_on_reset() {
+        let tun_node = prefs(true, None);
+        let exit = Some(Some("100.64.0.9"));
+        check_up(&tun_node, true, true, None, exit, false).unwrap_err();
+        check_up(&tun_node, true, true, Some(false), exit, false).unwrap_err();
+        check_up(&tun_node, true, false, None, exit, false).unwrap();
+        let netstack_node = prefs(false, None);
+        check_up(&netstack_node, true, true, Some(true), exit, false).unwrap();
     }
 
     /// A policy pin refuses every explicit `--exit-node`, even one naming the pinned IP, so the
@@ -181,7 +209,7 @@ mod tests {
             assert!(text.contains("non-default"), "{name}: {text}");
         }
         let pinned_in_tun = prefs(true, Some("100.64.0.9"));
-        check_up(&pinned_in_tun, false, Some(false), None, true).unwrap();
+        check_up(&pinned_in_tun, false, false, Some(false), None, true).unwrap();
     }
 
     #[test]
