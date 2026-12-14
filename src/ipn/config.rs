@@ -1133,8 +1133,6 @@ mod tests {
             super::super::tun_exit::health_warning(&prefs),
             Some(super::super::tun_exit::HEALTH_WARNING)
         );
-        let cfg = config_for_prefs(&prefs).await;
-        assert_eq!(cfg.exit_node, None);
 
         // Auto mode on the netstack is unaffected and passes the unresolved sentinel.
         let netstack = Prefs {
@@ -1145,6 +1143,13 @@ mod tests {
         assert_eq!(
             super::super::tun_exit::engine_auto_exit_node(&netstack),
             Some(crate::prefs::ANY_EXIT_NODE)
+        );
+        let cfg = config_for_prefs(&netstack).await;
+        assert_eq!(
+            cfg.exit_node,
+            Some(tailscale::ExitNodeSelector::StableId(
+                tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string())
+            ))
         );
     }
 
