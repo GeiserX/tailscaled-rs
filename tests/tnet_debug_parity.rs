@@ -220,7 +220,8 @@ async fn debug_watch_ipn_mask_flags_toggle_initial_and_suggested_exit_node() {
         req,
         json!({
             "cmd": "watch",
-            "initial_netmap": true,
+            "peer_changes": true,
+            "peer_patches": true,
             "policy": true
         })
     );
@@ -242,7 +243,8 @@ async fn debug_watch_ipn_mask_flags_toggle_initial_and_suggested_exit_node() {
         json!({
             "cmd": "watch",
             "initial_state": true,
-            "initial_netmap": true,
+            "peer_changes": true,
+            "peer_patches": true,
             "prefs": true,
             "policy": true,
             "suggested_exit_node": true

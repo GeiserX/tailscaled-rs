@@ -5240,24 +5240,17 @@ mod tests {
         assert!(sock.exists(), "LocalAPI socket should be bound");
         std::os::unix::fs::symlink(&sock, &link).unwrap();
 
-        let send_one = |req: &Request| {
-            let sock = sock.clone();
-            let line = serde_json::to_vec(req).unwrap();
-            async move {
-                let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-                stream.write_all(&line).await.unwrap();
-                stream.write_all(b"\n").await.unwrap();
-                stream.flush().await.unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut buf = String::new();
-                reader.read_line(&mut buf).await.unwrap();
-                serde_json::from_str::<Response>(buf.trim()).unwrap()
-            }
+        // Dispatch as root (`peer_uid = Some(0)`) so the non-root `unix:` gate
+        // (`serve_config_root_refusal`) does not preempt the LocalAPI-socket refusal check;
+        // `serve()` above already populated `localapi_socket_path` on `backend`.
+        let send_one = |req: Request| {
+            let backend = Arc::clone(&backend);
+            async move { dispatch(req, Access::ReadWrite, Some(0), &backend).await }
         };
 
         // 1. Direct TCP forward to `unix:<socket>` is refused.
         let tcp_direct = tcp_cfg(9000, &format!("unix:{}", sock.display()));
-        match send_one(&Request::SetServeConfig {
+        match send_one(Request::SetServeConfig {
             config: tcp_direct,
             if_match: None,
         })
@@ -5272,7 +5265,7 @@ mod tests {
 
         // 2. Symlink to the LocalAPI socket is also refused.
         let tcp_symlink = tcp_cfg(9000, &format!("unix:{}", link.display()));
-        match send_one(&Request::SetServeConfig {
+        match send_one(Request::SetServeConfig {
             config: tcp_symlink,
             if_match: None,
         })
@@ -5308,7 +5301,7 @@ mod tests {
         );
         let mut fg_outer = crate::localapi::ServeConfig::default();
         fg_outer.foreground.insert("sess-1".into(), fg_inner);
-        match send_one(&Request::SetServeConfig {
+        match send_one(Request::SetServeConfig {
             config: fg_outer,
             if_match: None,
         })
@@ -5324,7 +5317,7 @@ mod tests {
         // 4. A different unix socket is NOT refused by this check. (The engine may still refuse a
         // `unix:` TCP forward it cannot dial; that is a different refusal.)
         let tcp_other = tcp_cfg(9000, &format!("unix:{}", other.display()));
-        match send_one(&Request::SetServeConfig {
+        match send_one(Request::SetServeConfig {
             config: tcp_other,
             if_match: None,
         })
