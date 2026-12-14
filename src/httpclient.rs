@@ -47,8 +47,13 @@ mod tests {
                 let _ = stream.read(&mut buf);
             }
         });
+        // No proxy: a proxy from the environment would fail the request before it reaches the
+        // listener, and `join()` would then wait forever on `accept()`.
         let result = super::agent()
             .get(&format!("https://127.0.0.1:{port}/"))
+            .config()
+            .proxy(None)
+            .build()
             .call();
         assert!(
             result.is_err(),
