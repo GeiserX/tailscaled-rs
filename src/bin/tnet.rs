@@ -4879,11 +4879,13 @@ fn format_prefs_pretty(p: &tailscaled_rs::localapi::PrefsView) -> String {
     if p.shields_up {
         sb.push_str("shields=true ");
     }
-    if let Some(en) = p.exit_node.as_deref() {
+    // Go prints `ExitNodeID`, which holds the unresolved `auto:any` sentinel while an auto exit
+    // node has not resolved yet (`ipn/prefs.go:602-607`, `ipn/ipnlocal/local.go:2429-2431`).
+    if let Some(en) = p.effective_exit_node() {
         let _ = write!(
             sb,
             "exit={} lan={} ",
-            sanitize_for_terminal(en),
+            sanitize_for_terminal(&en),
             p.exit_node_allow_lan_access
         );
     }
@@ -31220,7 +31222,7 @@ mod debug_cli_parity_tests {
             ..PrefsView::default()
         };
         assert!(
-            format_prefs_pretty(&auto_p).contains("auto=any "),
+            format_prefs_pretty(&auto_p).contains("exit=auto:any lan=false auto=any "),
             "pretty prefs must include auto exit-node intent: {}",
             format_prefs_pretty(&auto_p)
         );
