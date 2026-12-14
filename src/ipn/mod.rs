@@ -425,7 +425,7 @@ impl KeyWriterFeed {
                 // final unread value is still buffered; a single poll of `changed()` sees it.
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 matches!(
-                    std::pin::pin!(tmp.changed()).poll(&mut cx),
+                    std::pin::pin!(tokio::task::unconstrained(tmp.changed())).poll(&mut cx),
                     std::task::Poll::Ready(Ok(()))
                 )
             }
@@ -17504,19 +17504,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn has_pending_key_write_does_not_miss_handoff_to_unsaved_keys() {
-        // When a writer's final save fails, it inserts its retry into `unsaved_keys` and then
-        // clears `pending_saves`. `has_pending_key_write` must read the writer state before
-        // `unsaved_keys` so it never observes a transient `false` across that handoff.
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU8, Ordering};
-
-        let dir = writer_dir("pending-handoff").await;
+    async fn has_pending_key_write_sees_the_handoff_to_unsaved_keys() {
+        // Force the schedule: the reader checks one source, then the writer inserts the retry into
+        // `unsaved_keys` and clears `pending_saves`, then the reader checks the other source. The
+        // writer holds the `pending_saves` write lock across the handoff, so a reader that reads
+        // `unsaved_keys` first sees it empty and then the cleared list.
+        let dir = writer_dir("handoff-order").await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
         let key_path = be.key_path.clone();
-
         let (_paths_tx, paths_rx) = tokio::sync::watch::channel(vec![key_path.clone()]);
         let (pending_tx, pending_rx) = tokio::sync::watch::channel(vec![key_path.clone()]);
         let (_feeds_tx, feeds_rx) = tokio::sync::watch::channel(Vec::new());
@@ -17527,49 +17524,21 @@ mod tests {
             pending_saves: pending_rx,
             feeds: feeds_rx,
         };
-
-        let phase = Arc::new(AtomicU8::new(0));
-        let phase_bg = phase.clone();
         let unsaved_bg = be.unsaved_keys.clone();
         let path_bg = key_path.clone();
-        const ROUNDS: usize = 5_000;
-
-        let writer_thread = std::thread::spawn(move || {
-            for _ in 0..ROUNDS {
-                // Start of round: path is in pending_saves, not yet in unsaved_keys.
-                pending_tx.send_modify(|ps| *ps = vec![path_bg.clone()]);
-                unsaved_bg.lock().unwrap().remove(&path_bg);
-                phase_bg.store(1, Ordering::Release);
-
-                // Exact writer handoff order: insert into unsaved_keys, then clear pending_saves.
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            pending_tx.send_modify(|ps| {
+                in_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 let retry: RetryKeySave = Box::new(|| Box::pin(async { false }));
                 unsaved_bg.lock().unwrap().insert(path_bg.clone(), retry);
-                pending_tx.send_modify(Vec::clear);
-
-                phase_bg.store(2, Ordering::Release);
-                while phase_bg.load(Ordering::Acquire) != 0 {
-                    std::hint::spin_loop();
-                }
-            }
+                ps.clear();
+            });
         });
-
-        let mut missed = false;
-        for _ in 0..ROUNDS {
-            while phase.load(Ordering::Acquire) == 0 {
-                std::hint::spin_loop();
-            }
-            while phase.load(Ordering::Acquire) == 1 {
-                if !be.has_pending_key_write(&key_path) {
-                    missed = true;
-                }
-            }
-            if !be.has_pending_key_write(&key_path) {
-                missed = true;
-            }
-            phase.store(0, Ordering::Release);
-        }
-        writer_thread.join().unwrap();
-
+        in_rx.recv().unwrap();
+        let seen = be.has_pending_key_write(&key_path);
+        writer.join().unwrap();
         if let KeyWriter::Running { task, .. } =
             std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
         {
@@ -17577,8 +17546,35 @@ mod tests {
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
         assert!(
-            !missed,
-            "has_pending_key_write returned false during pending_saves -> unsaved_keys handoff"
+            seen,
+            "has_pending_key_write missed the pending_saves -> unsaved_keys handoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_final_key_on_closed_feed_is_seen_with_coop_budget_spent() {
+        use std::future::Future as _;
+        let dir = writer_dir("coop-budget").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let k1 = throwaway_key(&dir, "k1.json").await;
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        let feed = KeyWriterFeed::new(dir.join("node.key.json"), &rx);
+        tx.send(k2).unwrap();
+        drop(tx);
+        // Spend this task's cooperative budget without yielding, as a long request handler can.
+        let (btx, mut brx) = tokio::sync::watch::channel(0u32);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for i in 0..512 {
+            btx.send(i).unwrap();
+            let _ = std::pin::pin!(brx.changed()).poll(&mut cx);
+        }
+        let seen = feed.has_unread_update();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        assert!(
+            seen,
+            "a final unread key on a closed feed was missed once the coop budget ran out"
         );
     }
 
