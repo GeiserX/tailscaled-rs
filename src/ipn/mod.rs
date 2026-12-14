@@ -5897,22 +5897,23 @@ impl Backend {
     /// Whether a tracked key writer or a retained unsaved key is pending for `path` and will
     /// overwrite the file on disk before [`begin_up`](Backend::begin_up) reads it.
     fn has_pending_key_write(&self, path: &std::path::Path) -> bool {
-        if self
-            .unsaved_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(path)
-        {
-            return true;
-        }
-        match &self.key_writer {
+        // Read the writer state first: a failed final save inserts its retry into `unsaved_keys`
+        // before clearing `pending_saves`, so a path that has left `pending_saves` is already in
+        // `unsaved_keys`.
+        let writer_pending = match &self.key_writer {
             KeyWriter::Idle => false,
             KeyWriter::Running {
                 task,
                 pending_saves,
                 ..
             } => !task.is_finished() && pending_saves.borrow().iter().any(|p| p == path),
-        }
+        };
+        writer_pending
+            || self
+                .unsaved_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(path)
     }
 
     /// Validate the config a rebuild would use, before the live device is torn down, without
@@ -17277,6 +17278,83 @@ mod tests {
         assert_ok(drive(Box::pin(be.begin_up(UpOptions::default(), None))).await);
         assert_eq!(tokio::fs::read(&key_path).await.unwrap(), k2_bytes);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn has_pending_key_write_does_not_miss_handoff_to_unsaved_keys() {
+        // When a writer's final save fails, it inserts its retry into `unsaved_keys` and then
+        // clears `pending_saves`. `has_pending_key_write` must read the writer state before
+        // `unsaved_keys` so it never observes a transient `false` across that handoff.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let dir = writer_dir("pending-handoff").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let key_path = be.key_path.clone();
+
+        let (_paths_tx, paths_rx) = tokio::sync::watch::channel(vec![key_path.clone()]);
+        let (pending_tx, pending_rx) = tokio::sync::watch::channel(vec![key_path.clone()]);
+        let task = tokio::spawn(std::future::pending::<KeyWriterOutcome>());
+        be.key_writer = KeyWriter::Running {
+            task,
+            paths: paths_rx,
+            pending_saves: pending_rx,
+            held_open: false,
+        };
+
+        let phase = Arc::new(AtomicU8::new(0));
+        let phase_bg = phase.clone();
+        let unsaved_bg = be.unsaved_keys.clone();
+        let path_bg = key_path.clone();
+        const ROUNDS: usize = 5_000;
+
+        let writer_thread = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                // Start of round: path is in pending_saves, not yet in unsaved_keys.
+                pending_tx.send_modify(|ps| *ps = vec![path_bg.clone()]);
+                unsaved_bg.lock().unwrap().remove(&path_bg);
+                phase_bg.store(1, Ordering::Release);
+
+                // Exact writer handoff order: insert into unsaved_keys, then clear pending_saves.
+                let retry: RetryKeySave = Box::new(|| Box::pin(async { false }));
+                unsaved_bg.lock().unwrap().insert(path_bg.clone(), retry);
+                pending_tx.send_modify(Vec::clear);
+
+                phase_bg.store(2, Ordering::Release);
+                while phase_bg.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+
+        let mut missed = false;
+        for _ in 0..ROUNDS {
+            while phase.load(Ordering::Acquire) == 0 {
+                std::hint::spin_loop();
+            }
+            while phase.load(Ordering::Acquire) == 1 {
+                if !be.has_pending_key_write(&key_path) {
+                    missed = true;
+                }
+            }
+            if !be.has_pending_key_write(&key_path) {
+                missed = true;
+            }
+            phase.store(0, Ordering::Release);
+        }
+        writer_thread.join().unwrap();
+
+        if let KeyWriter::Running { task, .. } = std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
+        {
+            task.abort();
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        assert!(
+            !missed,
+            "has_pending_key_write returned false during pending_saves -> unsaved_keys handoff"
+        );
     }
 
     #[tokio::test]
