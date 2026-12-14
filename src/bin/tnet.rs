@@ -6191,7 +6191,9 @@ fn http_get_bytes(url: &str, accept: Option<&str>, max_bytes: u64) -> Result<Vec
         env!("CARGO_PKG_VERSION"),
         " (tnet update)"
     );
-    let mut req = ureq::get(url).header("User-Agent", ua);
+    let mut req = tailscaled_rs::httpclient::agent()
+        .get(url)
+        .header("User-Agent", ua);
     if let Some(a) = accept {
         req = req.header("Accept", a);
     }

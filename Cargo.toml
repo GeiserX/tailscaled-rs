@@ -171,12 +171,17 @@ ipnet = "2.12"
 # silent no-op. Already in the tree transitively via the engine (3.x).
 serde_with = "3"
 # `tnet update`: a minimal rustls-backed HTTP client for the GitHub Releases version-check + asset
-# download. ureq 3 defaults to rustls (the `ring` provider + webpki-roots — the SAME crypto family the
-# engine already pulls, so NO OpenSSL is introduced), follows the api.github.com → CDN cross-host 30x
-# redirect (dropping the auth header on the different host), and is blocking — called from
-# `tokio::task::spawn_blocking`. `default-features = false` drops the gzip default (a tarball download
-# needs no client-side gunzip). Smallest capable footprint for one GET + one download.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# download (also the captive-portal probe and `tailnetd debug`). rustls + webpki-roots, so NO OpenSSL
+# is introduced; it follows the api.github.com → CDN cross-host 30x redirect (dropping the auth header
+# on the different host), and is blocking — called from `tokio::task::spawn_blocking`.
+# `rustls-no-provider`, NOT `rustls`: since ureq 3.6 the `rustls` feature pulls in the aws-lc-rs
+# crypto provider (a C build via cmake/aws-lc-sys) instead of ring. That would put a SECOND provider in
+# the tree next to ring (see the `rustls` entry below), and any rustls config built from the process
+# default would then panic at runtime. So ureq gets no provider from its features, and
+# `src/httpclient.rs` hands every agent the ring provider explicitly; always build requests through
+# `httpclient::agent()`, never `ureq::get`. `default-features = false` also drops the gzip default (a
+# tarball download needs no client-side gunzip). CI fails if aws-lc-rs re-enters the graph.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # `tnet update`: verify the downloaded release tarball against its published `.sha256` sidecar
 # (GNU `sha256sum` format). INTEGRITY only (detects corruption/truncation), NOT authenticity — the
 # fork has no signing infrastructure; `update` says so plainly. `sha2` already resolves transitively

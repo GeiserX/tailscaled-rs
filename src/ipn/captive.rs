@@ -706,7 +706,8 @@ fn probe_endpoint_with(
 ///   a probe tunnelled through a proxy would report on the proxy's connectivity instead;
 /// - **a hard [`TIMEOUT`]**.
 fn http_probe(request: &ProbeRequest) -> anyhow::Result<ProbeResponse> {
-    let mut req = ureq::get(request.url.as_str())
+    let mut req = crate::httpclient::agent()
+        .get(request.url.as_str())
         .config()
         .max_redirects(0)
         .http_status_as_error(false)

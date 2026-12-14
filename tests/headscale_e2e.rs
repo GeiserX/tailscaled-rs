@@ -795,7 +795,8 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
         let auth = format!("Bearer {hs_apikey}");
         let renamed = new_name.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let body = ureq::get(&format!("{api}/api/v1/node"))
+            let body = tailscaled_rs::httpclient::agent()
+                .get(&format!("{api}/api/v1/node"))
                 .header("Authorization", &auth)
                 .call()
                 .map_err(|e| format!("list nodes: {e}"))?
@@ -816,7 +817,8 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
                 .and_then(|n| n["id"].as_str())
                 .ok_or_else(|| format!("no headscale node holds {self_ipv4}: {body}"))?
                 .to_string();
-            ureq::post(&format!("{api}/api/v1/node/{id}/rename/{renamed}"))
+            tailscaled_rs::httpclient::agent()
+                .post(&format!("{api}/api/v1/node/{id}/rename/{renamed}"))
                 .header("Authorization", &auth)
                 .send_empty()
                 .map_err(|e| format!("rename node {id}: {e}"))?;

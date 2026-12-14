@@ -266,7 +266,8 @@ fn get_url(raw: &str) -> Result<()> {
     );
 
     let started = Instant::now();
-    let mut response = ureq::get(url.as_str())
+    let mut response = crate::httpclient::agent()
+        .get(url.as_str())
         .config()
         // Go's bare `http.Transport` does not follow redirects: a 302 is the answer, not a detour.
         .max_redirects(0)
