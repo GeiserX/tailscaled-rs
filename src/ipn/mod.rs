@@ -17745,6 +17745,16 @@ mod tests {
             .expect("working device must stay installed when pending key save times out");
         assert_eq!(std::sync::Arc::as_ptr(after), original_ptr);
 
+        // The wait itself is bounded by SHUTDOWN_TIMEOUT. `preflight_config` registers its
+        // deadline before its first await, so a single advance crosses it without racing setup.
+        let mut preflight = Box::pin(be.preflight_config());
+        stays_pending(&mut preflight).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(preflight)
+            .await
+            .expect_err("preflight must give up at SHUTDOWN_TIMEOUT while the save is stuck");
+        assert!(format!("{err:#}").contains("still running"), "{err:#}");
+
         // Once the save lands, recovery succeeds and the on-disk key is K2.
         held.release();
         assert!(held.finished().await);
