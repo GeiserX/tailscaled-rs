@@ -380,6 +380,59 @@ enum KeyWriterStop {
     SaveFailed,
 }
 
+/// Live probe of one key writer's feed, kept on [`KeyWriter::Running`] so preflight can detect
+/// accepted-but-unread key updates without `yield_now`.
+#[derive(Clone)]
+struct KeyWriterFeed {
+    path: PathBuf,
+    rx: std::sync::Arc<
+        std::sync::Mutex<tokio::sync::watch::Receiver<tailscale::keys::PersistState>>,
+    >,
+}
+
+impl KeyWriterFeed {
+    fn new(
+        path: PathBuf,
+        keys: &tokio::sync::watch::Receiver<tailscale::keys::PersistState>,
+    ) -> Self {
+        Self {
+            path,
+            rx: std::sync::Arc::new(std::sync::Mutex::new(keys.clone())),
+        }
+    }
+
+    /// Advance this probe to the version the writer has just consumed from `keys`.
+    fn sync_from(&self, keys: &tokio::sync::watch::Receiver<tailscale::keys::PersistState>) {
+        *self
+            .rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = keys.clone();
+    }
+
+    /// Whether the feed holds a newer key that the writer has not consumed yet (including a final
+    /// update sent right before the feed closed).
+    fn has_unread_update(&self) -> bool {
+        use std::future::Future as _;
+        let mut tmp = self
+            .rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match tmp.has_changed() {
+            Ok(changed) => changed,
+            Err(_) => {
+                // `watch::Receiver::has_changed` returns `Err` once the sender drops, even if a
+                // final unread value is still buffered; a single poll of `changed()` sees it.
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                matches!(
+                    std::pin::pin!(tmp.changed()).poll(&mut cx),
+                    std::task::Poll::Ready(Ok(()))
+                )
+            }
+        }
+    }
+}
+
 /// The writer slot for the live device's node key. [`Idle`](KeyWriter::Idle) when no writer is
 /// running, [`Running`](KeyWriter::Running) from [`finish_up`](Backend::finish_up) until
 /// [`stop_device_checked`](Backend::stop_device_checked) has seen the writer end. A panicked
@@ -398,6 +451,9 @@ enum KeyWriter {
         /// includes the live device's key path while the device is up), a path is present here only
         /// while a tracked write will actually replace the file on disk.
         pending_saves: tokio::sync::watch::Receiver<Vec<PathBuf>>,
+        /// Live feed probes for this writer and any earlier writer it still waits on, ordered from
+        /// oldest to newest.
+        feeds: tokio::sync::watch::Receiver<Vec<KeyWriterFeed>>,
         /// Set when teardown could not reclaim the `Arc<Device>` (another request still holds it),
         /// so the engine's key feed stays open until that request ends. Kept on the running writer
         /// so retries keep reporting the open feed instead of claiming a save is running.
@@ -450,6 +506,8 @@ where
 {
     let (paths, _) = tokio::sync::watch::channel(vec![path.clone()]);
     let (pending_saves, _) = tokio::sync::watch::channel(Vec::new());
+    let self_feed = KeyWriterFeed::new(path.clone(), &keys);
+    let (feeds, _) = tokio::sync::watch::channel(vec![self_feed.clone()]);
     spawn_tracked_key_writer(
         keys,
         path,
@@ -457,6 +515,8 @@ where
         earlier,
         paths,
         pending_saves,
+        self_feed,
+        feeds,
         UnsavedKeys::default(),
     )
 }
@@ -467,6 +527,7 @@ where
 /// the live device's writer. `pending_saves` publishes only the subset of paths that currently have
 /// a save in flight, queued for retry, or waiting behind `earlier`, so rebuild preflight can tell
 /// an idle live writer apart from one that will overwrite a malformed key file.
+#[allow(clippy::too_many_arguments)]
 fn spawn_tracked_key_writer<S, F>(
     mut keys: tokio::sync::watch::Receiver<tailscale::keys::PersistState>,
     path: PathBuf,
@@ -474,6 +535,8 @@ fn spawn_tracked_key_writer<S, F>(
     earlier: KeyWriter,
     paths: tokio::sync::watch::Sender<Vec<PathBuf>>,
     pending_saves: tokio::sync::watch::Sender<Vec<PathBuf>>,
+    self_feed: KeyWriterFeed,
+    feeds: tokio::sync::watch::Sender<Vec<KeyWriterFeed>>,
     unsaved_keys: UnsavedKeys,
 ) -> tokio::task::JoinHandle<KeyWriterOutcome>
 where
@@ -502,17 +565,22 @@ where
             mut task,
             paths: mut earlier_paths,
             pending_saves: mut earlier_pending_rx,
+            feeds: mut earlier_feeds_rx,
             ..
         } = earlier
         {
             let mut earlier_pending = earlier_pending_rx.borrow_and_update().clone();
             publish_pending(&earlier_pending, self_changed, &pending_saves);
+            let mut earlier_feeds = earlier_feeds_rx.borrow_and_update().clone();
+            earlier_feeds.push(self_feed.clone());
+            feeds.send_modify(|fs| *fs = earlier_feeds);
             // While waiting, follow the earlier writer's lists: when it drops a path whose writer
             // has ended, this writer drops it too. Otherwise, in a chain of three or more, a
             // removal waiting on the first profile would wait for the second writer's save.
             // A closed feed reports `Err` from `changed()` at once on every poll, so each closed
             // feed must leave the select, or this loop would spin until the earlier writer ends.
             let mut earlier_pending_closed = false;
+            let mut earlier_feeds_closed = false;
             let mut keys_closed = false;
             let joined = loop {
                 tokio::select! {
@@ -536,6 +604,15 @@ where
                             earlier_pending_closed = true;
                         }
                     }
+                    changed = earlier_feeds_rx.changed(), if !earlier_feeds_closed => {
+                        if changed.is_ok() {
+                            let mut now = earlier_feeds_rx.borrow_and_update().clone();
+                            now.push(self_feed.clone());
+                            feeds.send_modify(|fs| *fs = now);
+                        } else {
+                            earlier_feeds_closed = true;
+                        }
+                    }
                     changed = keys.changed(), if !self_changed && !keys_closed => {
                         if changed.is_ok() {
                             self_changed = true;
@@ -552,6 +629,7 @@ where
         }
         // The earlier writer has ended (cleanly or via panic) and can no longer write.
         paths.send_modify(|ps| ps.retain(|p| p == &path));
+        feeds.send_modify(|fs| *fs = vec![self_feed.clone()]);
         if keys.has_changed().unwrap_or(false) {
             self_changed = true;
         }
@@ -572,6 +650,10 @@ where
                     self_changed = false;
                     publish_pending(&[], true, &pending_saves);
                     let state = keys.borrow_and_update().clone();
+                    // Publish into `pending_saves` BEFORE advancing `self_feed` so a concurrent
+                    // `has_pending_key_write` that checks `feeds` then `pending_saves` never sees
+                    // a transient false across the handoff.
+                    self_feed.sync_from(&keys);
                     if save(path.clone(), state.clone()).await.is_err() {
                         tracing::warn!(
                             path = %path.display(),
@@ -590,6 +672,7 @@ where
                             Ok(()) => {
                                 // A newer key supersedes the unsaved one; try it immediately.
                                 let state = keys.borrow_and_update().clone();
+                                self_feed.sync_from(&keys);
                                 backoff = KEY_SAVE_RETRY_INITIAL;
                                 if save(path.clone(), state.clone()).await.is_err() {
                                     tracing::warn!(
@@ -5710,8 +5793,15 @@ impl Backend {
         {
             pending_saves.push(self.key_path.clone());
         }
+        let mut feeds_init = match &earlier {
+            KeyWriter::Running { task, feeds, .. } if !task.is_finished() => feeds.borrow().clone(),
+            _ => Vec::new(),
+        };
+        let self_feed = KeyWriterFeed::new(self.key_path.clone(), &keys);
+        feeds_init.push(self_feed.clone());
         let (paths_tx, paths) = tokio::sync::watch::channel(paths);
         let (pending_saves_tx, pending_saves) = tokio::sync::watch::channel(pending_saves);
+        let (feeds_tx, feeds) = tokio::sync::watch::channel(feeds_init);
         self.key_writer = KeyWriter::Running {
             task: spawn_tracked_key_writer(
                 keys,
@@ -5720,10 +5810,13 @@ impl Backend {
                 earlier,
                 paths_tx,
                 pending_saves_tx,
+                self_feed,
+                feeds_tx,
                 self.unsaved_keys.clone(),
             ),
             paths,
             pending_saves,
+            feeds,
             held_open: false,
         };
     }
@@ -5897,16 +5990,28 @@ impl Backend {
     /// Whether a tracked key writer or a retained unsaved key is pending for `path` and will
     /// overwrite the file on disk before [`begin_up`](Backend::begin_up) reads it.
     fn has_pending_key_write(&self, path: &std::path::Path) -> bool {
-        // Read the writer state first: a failed final save inserts its retry into `unsaved_keys`
-        // before clearing `pending_saves`, so a path that has left `pending_saves` is already in
-        // `unsaved_keys`.
+        // Read in reverse of the writer's handoff order (`feeds` -> `pending_saves` ->
+        // `unsaved_keys`):
+        // - The writer publishes into `pending_saves` before advancing its feed probe.
+        // - A failed final save inserts its retry into `unsaved_keys` before clearing
+        //   `pending_saves`.
+        // Checking unread feeds, then `pending_saves`, then `unsaved_keys` therefore never
+        // observes a transient false across either handoff.
         let writer_pending = match &self.key_writer {
             KeyWriter::Idle => false,
             KeyWriter::Running {
                 task,
                 pending_saves,
+                feeds,
                 ..
-            } => !task.is_finished() && pending_saves.borrow().iter().any(|p| p == path),
+            } => {
+                !task.is_finished()
+                    && (feeds
+                        .borrow()
+                        .iter()
+                        .any(|f| f.path == path && f.has_unread_update())
+                        || pending_saves.borrow().iter().any(|p| p == path))
+            }
         };
         writer_pending
             || self
@@ -5924,14 +6029,9 @@ impl Backend {
     /// When no tracked key writer or retained unsaved key is pending for `self.key_path`, we still
     /// perform a read-only check of the on-disk key file first so a malformed key fails here —
     /// leaving the working device installed — rather than after [`begin_up`](Backend::begin_up)
-    /// tears it down. A missing file is accepted (the real loader mints one), and a tracked
-    /// pending write lets recovery proceed so the pending key can replace the bad file.
+    /// tears it down. A missing file is accepted only when its parent directory can create it, and
+    /// a tracked pending write lets recovery proceed so the pending key can replace the bad file.
     async fn preflight_config(&self) -> Result<()> {
-        if matches!(self.key_writer, KeyWriter::Running { .. }) {
-            // Give a ready key writer one turn to observe a just-published key update before we
-            // inspect `pending_saves`.
-            tokio::task::yield_now().await;
-        }
         if !self.has_pending_key_write(&self.key_path) {
             config::check_key_file_readable(&self.key_path).await?;
         }
@@ -16665,6 +16765,9 @@ mod tests {
         let (earlier_paths_tx, earlier_paths) =
             tokio::sync::watch::channel(vec![earlier_path.clone()]);
         let (earlier_pending_tx, earlier_pending) = tokio::sync::watch::channel(Vec::new());
+        let earlier_feed = KeyWriterFeed::new(earlier_path.clone(), &rx1);
+        let (earlier_feeds_tx, earlier_feeds) =
+            tokio::sync::watch::channel(vec![earlier_feed.clone()]);
         let earlier_task = spawn_tracked_key_writer(
             rx1,
             earlier_path,
@@ -16672,6 +16775,8 @@ mod tests {
             KeyWriter::Idle,
             earlier_paths_tx,
             earlier_pending_tx,
+            earlier_feed,
+            earlier_feeds_tx,
             UnsavedKeys::default(),
         );
         tx1.send(k2.clone()).unwrap();
@@ -16680,6 +16785,7 @@ mod tests {
             task: earlier_task,
             paths: earlier_paths,
             pending_saves: earlier_pending,
+            feeds: earlier_feeds,
             held_open: false,
         };
         let calls = Calls::default();
@@ -16729,6 +16835,9 @@ mod tests {
         let (earlier_paths_tx, earlier_paths) =
             tokio::sync::watch::channel(vec![earlier_path.clone()]);
         let (earlier_pending_tx, earlier_pending) = tokio::sync::watch::channel(Vec::new());
+        let earlier_feed = KeyWriterFeed::new(earlier_path.clone(), &rx1);
+        let (earlier_feeds_tx, earlier_feeds) =
+            tokio::sync::watch::channel(vec![earlier_feed.clone()]);
         let earlier_task = spawn_tracked_key_writer(
             rx1,
             earlier_path,
@@ -16736,12 +16845,15 @@ mod tests {
             KeyWriter::Idle,
             earlier_paths_tx,
             earlier_pending_tx,
+            earlier_feed,
+            earlier_feeds_tx,
             UnsavedKeys::default(),
         );
         let earlier = KeyWriter::Running {
             task: earlier_task,
             paths: earlier_paths,
             pending_saves: earlier_pending,
+            feeds: earlier_feeds,
             held_open: false,
         };
         // The later writer's device goes away without a new key: its feed closes at once.
@@ -17349,11 +17461,13 @@ mod tests {
 
         let (_paths_tx, paths_rx) = tokio::sync::watch::channel(vec![key_path.clone()]);
         let (pending_tx, pending_rx) = tokio::sync::watch::channel(vec![key_path.clone()]);
+        let (_feeds_tx, feeds_rx) = tokio::sync::watch::channel(Vec::new());
         let task = tokio::spawn(std::future::pending::<KeyWriterOutcome>());
         be.key_writer = KeyWriter::Running {
             task,
             paths: paths_rx,
             pending_saves: pending_rx,
+            feeds: feeds_rx,
             held_open: false,
         };
 
@@ -17408,6 +17522,83 @@ mod tests {
             !missed,
             "has_pending_key_write returned false during pending_saves -> unsaved_keys handoff"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unread_replacement_key_is_pending_immediately_and_idle_feed_still_fails() {
+        // An accepted replacement key sent on the writer feed must be visible as pending
+        // immediately, before the writer task is polled (no reliance on `yield_now`). Once the
+        // writer consumes and saves it, an idle feed must again report no pending write so a
+        // malformed file fails preflight with `KeyFileRead`.
+        let dir = writer_dir("unread-feed-pending").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let k1 = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        let (save, mut held) = held_save();
+        be.start_key_writer(rx, save);
+
+        // Let the writer start and park on the idle feed.
+        tokio::task::yield_now().await;
+        tokio::fs::write(&be.key_path, b"corrupted on disk")
+            .await
+            .unwrap();
+        assert!(
+            !be.has_pending_key_write(&be.key_path),
+            "idle feed must not report a pending write"
+        );
+        let err = be
+            .preflight_config()
+            .await
+            .expect_err("idle feed with malformed key must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
+
+        // Send a replacement key WITHOUT yielding so the writer has not polled `changed()` yet.
+        tx.send(k2).unwrap();
+        assert!(
+            be.has_pending_key_write(&be.key_path),
+            "accepted-but-unread key update must be treated as pending without yielding"
+        );
+
+        // Let the writer pick up and finish the save.
+        held.entered().await;
+        held.release();
+        assert!(held.finished().await);
+        // Give the writer one turn to clear `pending_saves` after the save future resolves.
+        tokio::task::yield_now().await;
+        assert!(
+            !be.has_pending_key_write(&be.key_path),
+            "idle feed after a completed save must not report a pending write"
+        );
+
+        // Corrupt again while idle: preflight must fail with KeyFileRead.
+        tokio::fs::write(&be.key_path, b"corrupted again")
+            .await
+            .unwrap();
+        let err = be
+            .preflight_config()
+            .await
+            .expect_err("idle feed after save must fail preflight on malformed key");
+        assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
+
+        // Also verify an unread key followed immediately by feed close is seen before polling.
+        let k3 = throwaway_key(&dir, "k3.json").await;
+        tx.send(k3).unwrap();
+        drop(tx);
+        assert!(
+            be.has_pending_key_write(&be.key_path),
+            "unread key on a just-closed feed must be treated as pending without yielding"
+        );
+
+        assert_eq!(
+            be.stop_device_checked().await.unwrap(),
+            KeyWriterStop::Clean
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
