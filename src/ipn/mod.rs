@@ -2699,9 +2699,11 @@ async fn build_device_with_wait_timeout(
                     Ok(()) => state.dirty = false,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.dirty = false,
                     // The previous registration's netmap cache and Tailnet-Lock chain must never
-                    // reach the new engine: refuse to start and leave the cache marked dirty so a
-                    // later `up` retries the clear.
+                    // reach the new engine: refuse to start and keep the cache marked dirty so a
+                    // later `up` retries the clear (even if we entered via `wait_before_build`
+                    // after an earlier timed-out build had already cleared `dirty`).
                     Err(e) => {
+                        state.dirty = true;
                         return Err(anyhow!(
                             "failed to clear netmap-cache directory {} from before the logout: {e}",
                             pending.cache_dir.display()
@@ -2774,6 +2776,7 @@ pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
                 } else if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
+                    state.dirty = true;
                     tracing::warn!(
                         path = %cache_dir.display(),
                         error = %e,
@@ -20421,16 +20424,168 @@ mod tests {
         );
         drop(first);
 
-        // Once the path is fixed, the next `up` retries the clear and starts.
+        // Once the path is fixed to a removable directory with stale contents, the next `up`
+        // retries the clear (proving `dirty` stayed set) and starts.
         tokio::fs::remove_file(&cache_dir).await.unwrap();
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+        tokio::fs::write(cache_dir.join("stale-netmap.json"), b"stale")
+            .await
+            .unwrap();
         let second = be
             .begin_up(UpOptions::default(), None)
             .await
             .expect("second begin_up");
         let second_built = build_device(&second, None).await;
         assert!(second_built.is_ok(), "{:?}", second_built.err());
+        assert!(
+            !tokio::fs::try_exists(cache_dir.join("stale-netmap.json"))
+                .await
+                .unwrap(),
+            "retry after failed clear must still remove stale cache files"
+        );
         let _ = be.finish_up(second, second_built).await;
         be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_clear_failure_marks_cache_dirty_for_next_login() {
+        let dir = writer_dir("logout-orphan-clear-failure-marks-dirty").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up before logout");
+        let old_built = build_device(&old, None).await;
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // Post-logout build times out waiting for `old`, clears `dirty = false`, claims the epoch,
+        // and then fails BEFORE `old` settles.
+        let failed_new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let _ = build_device_with_wait_timeout(&failed_new, None, Duration::from_millis(20)).await;
+        let _ = be
+            .finish_up(failed_new, Err(anyhow!("simulated handshake failure")))
+            .await;
+
+        // `old` settles with an unremovable cache path (plain file) while no post-wipe owner exists.
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+        tokio::fs::create_dir_all(cache_dir.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&cache_dir, b"stale").await.unwrap();
+        let orphan = be
+            .finish_up(old, old_built)
+            .await
+            .expect("superseded finish_up");
+        assert!(orphan.is_some());
+        shutdown_orphan(orphan).await;
+
+        // `old` is done so `next` has an empty `wait_before_build`; it must still see `dirty` and
+        // refuse to start while the stale cache cannot be cleared.
+        let next = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("next begin_up");
+        let err = build_device(&next, None)
+            .await
+            .err()
+            .expect("next build must refuse to start after orphan cleanup failed to clear cache");
+        assert!(
+            err.to_string()
+                .contains("failed to clear netmap-cache directory"),
+            "{err}"
+        );
+        drop(next);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn wait_before_build_clear_failure_marks_cache_dirty_for_later_login() {
+        let dir = writer_dir("logout-wait-before-build-clear-failure-marks-dirty").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up before logout");
+        let old_built = build_device(&old, None).await;
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // First post-logout build times out waiting for `old` (clearing `dirty = false`) and fails
+        // before `old` settles.
+        let failed_new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let _ = build_device_with_wait_timeout(&failed_new, None, Duration::from_millis(20)).await;
+        let _ = be
+            .finish_up(failed_new, Err(anyhow!("simulated handshake failure")))
+            .await;
+
+        // `waiting` captures `old` in `wait_before_build` while `dirty` is false.
+        let waiting = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("waiting begin_up");
+
+        // `old` settles cleanly (cache path absent -> NotFound), leaving `dirty` false.
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+        let orphan = be
+            .finish_up(old, old_built)
+            .await
+            .expect("superseded finish_up");
+        assert!(orphan.is_some());
+        shutdown_orphan(orphan).await;
+
+        // An unremovable cache path appears before `waiting` enters `build_device`. `waiting`
+        // enters the clear branch only via `!wait_before_build.is_empty()` and fails.
+        tokio::fs::create_dir_all(cache_dir.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&cache_dir, b"stale").await.unwrap();
+        let err = build_device(&waiting, None)
+            .await
+            .err()
+            .expect("waiting build must fail when cache cannot be cleared");
+        assert!(
+            err.to_string()
+                .contains("failed to clear netmap-cache directory"),
+            "{err}"
+        );
+        drop(waiting);
+
+        // `after` has an empty `wait_before_build` (`old` already settled); it must still refuse
+        // to start because `waiting`'s failed clear re-marked `dirty = true`.
+        let after = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("after begin_up");
+        let err = build_device(&after, None)
+            .await
+            .err()
+            .expect("subsequent build must refuse to start after wait_before_build clear failed");
+        assert!(
+            err.to_string()
+                .contains("failed to clear netmap-cache directory"),
+            "{err}"
+        );
+        drop(after);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
