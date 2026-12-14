@@ -16439,6 +16439,30 @@ mod tests {
         panic!("the operation never finished");
     }
 
+    /// Poll `fut` to completion while stepping paused time forward until it finishes or a bounded
+    /// budget expires.
+    ///
+    /// Use this instead of a single `tokio::time::advance(SHUTDOWN_TIMEOUT)` + [`drive`] whenever
+    /// `fut` may run real blocking or cross-task work (such as `tokio::fs` in `persist_prefs` or
+    /// `load_profiles_file`, or an engine query in `stop_device_checked`) before registering its
+    /// `SHUTDOWN_TIMEOUT` deadline. Under heavy load that setup can outlast [`stays_pending`], so
+    /// a single upfront advance lands before the deadline is computed and leaves `drive` wedged.
+    /// The iteration cap is bounded, so an unbounded product wait still panics here.
+    async fn drive_past_timeout<F: std::future::Future + Unpin>(mut fut: F) -> F::Output {
+        let step = Duration::from_millis(250);
+        let mut advanced = Duration::ZERO;
+        for _ in 0..2500 {
+            if let std::task::Poll::Ready(v) = poll_once(&mut fut) {
+                return v;
+            }
+            tokio::time::advance(step).await;
+            advanced += step;
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the operation never finished after advancing {advanced:?}");
+    }
+
     /// A key file at `dir/name` minted by the engine's loader: a throwaway identity.
     async fn throwaway_key(dir: &std::path::Path, name: &str) -> PersistState {
         tailscale::config::load_key_file(dir.join(name), Default::default())
@@ -17063,16 +17087,14 @@ mod tests {
         // continues, leaving `work`'s writer in `self.key_writer`.
         let mut sw = Box::pin(be.switch_profile("default"));
         stays_pending(&mut sw).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert_ok(drive(sw).await);
+        assert_ok(drive_past_timeout(sw).await);
         assert_eq!(be.current_profile, "default");
         assert!(matches!(be.key_writer, KeyWriter::Running { .. }));
 
         // Removing `work` while its save is still stuck must fail closed without deleting the key.
         let mut del = Box::pin(be.delete_profile("work"));
         stays_pending(&mut del).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(del)
+        let err = drive_past_timeout(del)
             .await
             .expect_err("delete_profile must fail closed while outgoing save is pending");
         assert!(format!("{err:#}").contains("still running"), "{err:#}");
@@ -17112,8 +17134,7 @@ mod tests {
 
         let mut sw = Box::pin(be.switch_profile("default"));
         stays_pending(&mut sw).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert_ok(drive(sw).await);
+        assert_ok(drive_past_timeout(sw).await);
         assert_eq!(be.current_profile, "default");
 
         // `default`'s device is up: its key feed stays open, so its writer keeps running.
@@ -17172,8 +17193,7 @@ mod tests {
 
         let mut sw = Box::pin(be.create_profile("home"));
         stays_pending(&mut sw).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert_ok(drive(sw).await);
+        assert_ok(drive_past_timeout(sw).await);
         assert_eq!(be.current_profile, "home");
         // `home`'s writer is chained behind `work`'s: its save of K3 starts once `work`'s ends.
         let kh = tailscale::config::load_key_file(&be.key_path, Default::default())
@@ -17188,8 +17208,7 @@ mod tests {
 
         let mut sw = Box::pin(be.switch_profile("default"));
         stays_pending(&mut sw).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert_ok(drive(sw).await);
+        assert_ok(drive_past_timeout(sw).await);
         assert_eq!(be.current_profile, "default");
         let kd = tailscale::config::load_key_file(&be.key_path, Default::default())
             .await
@@ -17712,8 +17731,7 @@ mod tests {
             ..SetOptions::default()
         }));
         stays_pending(&mut set_fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(set_fut)
+        let err = drive_past_timeout(set_fut)
             .await
             .expect_err("stuck key save must fail rebuild");
         let msg = format!("{err:#}");
@@ -17901,8 +17919,7 @@ mod tests {
         // First teardown: extra device + open feed -> must report another request.
         let mut fut = Box::pin(be.stop_device_checked());
         stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(fut)
+        let err = drive_past_timeout(fut)
             .await
             .expect_err("open feed + held save must time out");
         assert!(format!("{err:#}").contains("another request"), "{err:#}");
@@ -18663,8 +18680,7 @@ mod tests {
 
         let mut sw = Box::pin(be.switch_profile("default"));
         stays_pending(&mut sw).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert_ok(drive(sw).await);
+        assert_ok(drive_past_timeout(sw).await);
         assert_eq!(be.current_profile, "default");
 
         let kd = tailscale::config::load_key_file(&be.key_path, Default::default())
