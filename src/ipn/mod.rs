@@ -510,6 +510,10 @@ where
             // While waiting, follow the earlier writer's lists: when it drops a path whose writer
             // has ended, this writer drops it too. Otherwise, in a chain of three or more, a
             // removal waiting on the first profile would wait for the second writer's save.
+            // A closed feed reports `Err` from `changed()` at once on every poll, so each closed
+            // feed must leave the select, or this loop would spin until the earlier writer ends.
+            let mut earlier_pending_closed = false;
+            let mut keys_closed = false;
             let joined = loop {
                 tokio::select! {
                     joined = &mut task => break joined,
@@ -524,16 +528,20 @@ where
                         }
                         paths.send_modify(|ps| *ps = now);
                     }
-                    changed = earlier_pending_rx.changed() => {
+                    changed = earlier_pending_rx.changed(), if !earlier_pending_closed => {
                         if changed.is_ok() {
                             earlier_pending = earlier_pending_rx.borrow_and_update().clone();
                             publish_pending(&earlier_pending, self_changed, &pending_saves);
+                        } else {
+                            earlier_pending_closed = true;
                         }
                     }
-                    changed = keys.changed(), if !self_changed => {
+                    changed = keys.changed(), if !self_changed && !keys_closed => {
                         if changed.is_ok() {
                             self_changed = true;
                             publish_pending(&earlier_pending, true, &pending_saves);
+                        } else {
+                            keys_closed = true;
                         }
                     }
                 }
@@ -16690,6 +16698,70 @@ mod tests {
             "the replacement writer reports its own clean outcome"
         );
         assert_eq!(*calls.lock().unwrap(), [json_of(&k2)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A writer waiting for an earlier one must not spin when its own key feed closes without a
+    /// new key: `changed()` on a closed feed returns at once, so a branch that keeps polling it
+    /// busy-loops until the earlier writer ends.
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_key_writer_does_not_spin_when_its_feed_closes() {
+        // CPU time of this thread only: the test runtime is single-threaded, so the writer task
+        // runs here, and other tests running in parallel do not count.
+        fn cpu_micros() -> i64 {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: clock_gettime fills the timespec it is given; the clock id is valid.
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) },
+                0
+            );
+            ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
+        }
+        let dir = writer_dir("closed-feed").await;
+        let k1 = throwaway_key(&dir, "k1.json").await;
+        // The earlier writer stays alive: its feed is open and never changes.
+        let (tx1, rx1) = tokio::sync::watch::channel(k1.clone());
+        let earlier_path = dir.join("earlier.json");
+        let (earlier_paths_tx, earlier_paths) =
+            tokio::sync::watch::channel(vec![earlier_path.clone()]);
+        let (earlier_pending_tx, earlier_pending) = tokio::sync::watch::channel(Vec::new());
+        let earlier_task = spawn_tracked_key_writer(
+            rx1,
+            earlier_path,
+            recording_save(Calls::default(), None, false),
+            KeyWriter::Idle,
+            earlier_paths_tx,
+            earlier_pending_tx,
+            UnsavedKeys::default(),
+        );
+        let earlier = KeyWriter::Running {
+            task: earlier_task,
+            paths: earlier_paths,
+            pending_saves: earlier_pending,
+            held_open: false,
+        };
+        // The later writer's device goes away without a new key: its feed closes at once.
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        drop(tx);
+        let later = spawn_key_writer(
+            rx,
+            dir.join("k.json"),
+            recording_save(Calls::default(), None, false),
+            earlier,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = cpu_micros();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let burned = cpu_micros() - before;
+        assert!(
+            burned < 150_000,
+            "waiting writer burned {burned} us of CPU in 500 ms"
+        );
+        drop(tx1);
+        assert_eq!(later.await.unwrap(), KeyWriterOutcome::Clean);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
