@@ -84,8 +84,9 @@
 //! - `ExitNodeID` is **not applied**. Go pins a `tailcfg.StableNodeID`, and parks the pref on a
 //!   deliberately invalid id while an `auto:` expression is unresolved so that traffic blackholes
 //!   instead of leaking past the policy. This fork's exit node is one selector resolved by tailnet IP
-//!   or MagicDNS name (`resolve_exit_node_arg`), with no stable-node-id form and no auto-selection —
-//!   so storing the id would match no peer, and a selector that matches no peer egresses DIRECTLY.
+//!   or MagicDNS name (`resolve_exit_node_arg`), with no stable-node-id form and no policy-driven
+//!   auto-selection (the operator's `--exit-node=auto:any` is not wired to this key) — so storing
+//!   the id would match no peer, and a selector that matches no peer egresses DIRECTLY.
 //!   That is the leak the blackhole exists to prevent, so the honest answer is to refuse the key
 //!   loudly instead of appearing to honour it. Go's mutual exclusion is kept: a configured
 //!   `ExitNodeID` suppresses `ExitNodeIP` here too, so the refusal is one message rather than a
@@ -1673,14 +1674,14 @@ fn apply_exit_node_policy(
     if let Some(id) = configured_string(settings, PKEY_EXIT_NODE_ID).filter(|id| !id.is_empty()) {
         // Go turns an `auto:`-prefixed id into an `ExitNodeExpression` and parks `ExitNodeID` on a
         // deliberately invalid id until the pick resolves, so traffic blackholes rather than leaking
-        // outside the policy. Both halves need machinery this build does not have — it refuses
-        // `--exit-node auto:…` by name for the same reason — so the two cases are named separately
-        // and neither is applied.
+        // outside the policy (`ipn/ipnlocal/local.go:2400-2431`). The operator path now has the
+        // expression (`--exit-node=auto:any`, `Prefs::auto_exit_node`), but this key is not wired
+        // to it yet, and on TUN exit nodes are temporarily blocked (see `super::tun_exit`). So the
+        // two cases are named separately and neither is applied.
         let reason = if id.starts_with("auto:") {
             format!(
-                "{id:?}: automatic exit-node selection (`auto:`…) is not supported by this build, \
-                 which has no expression to resolve and no blackhole state to park on while it is \
-                 unresolved; pin a concrete node with ExitNodeIP"
+                "{id:?}: automatic exit-node selection (`auto:`…) from policy is not applied by \
+                 this build yet; pin a concrete node with ExitNodeIP"
             )
         } else {
             format!(
@@ -1719,7 +1720,8 @@ fn apply_exit_node_policy(
     // Stored in the address's canonical form, which is what `resolve_exit_node_arg` and the engine's
     // selector both parse back.
     let want = addr.to_string();
-    if prefs.exit_node.as_deref() != Some(want.as_str()) {
+    let cleared_auto = prefs.auto_exit_node.take().is_some();
+    if cleared_auto || prefs.exit_node.as_deref() != Some(want.as_str()) {
         prefs.exit_node = Some(want.clone());
         out.changed.push(PolicyChange {
             key: PKEY_EXIT_NODE_IP,
@@ -3172,9 +3174,8 @@ mod tests {
 
     #[test]
     fn an_auto_exit_node_expression_is_refused_by_name() {
-        // The `auto:` form needs both an expression resolver and a blackhole state to park on; this
-        // build has neither, and refuses `--exit-node auto:…` on the operator path for the same
-        // reason. The refusal must name the feature, not the node.
+        // The `auto:` form is not wired from policy yet (the operator path has it). The refusal must
+        // name the feature, not the node.
         let mut prefs = Prefs::default();
         let applied = apply(r#"{"ExitNodeID": "auto:any"}"#, &mut prefs);
         assert_eq!(prefs.exit_node, None);

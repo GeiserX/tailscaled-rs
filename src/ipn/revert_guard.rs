@@ -123,12 +123,12 @@ pub(super) fn check_accidental_reverts(
         }
     }
     if opts.exit_node.is_none()
-        && prefs.exit_node != d.exit_node
-        && let Some(v) = &prefs.exit_node
+        && (prefs.exit_node != d.exit_node || prefs.auto_exit_node != d.auto_exit_node)
+        && let Some(v) = prefs.effective_exit_node_arg()
     {
         reverts.push(RevertedPref {
             key: "exit_node".into(),
-            value: v.clone(),
+            value: v,
         });
     }
     if opts.advertise_exit_node.is_none() && prefs.advertise_exit_node != d.advertise_exit_node {
@@ -292,6 +292,7 @@ mod tests {
             accept_dns: _,
             shields_up: _,
             exit_node: _,
+            auto_exit_node: _,
             advertise_exit_node: _,
             advertise_routes: _,
             advertise_tags: _,
@@ -326,6 +327,9 @@ mod tests {
             ("accept_dns", |p| p.accept_dns = false),
             ("shields_up", |p| p.shields_up = true),
             ("exit_node", |p| p.exit_node = Some("100.64.0.9".into())),
+            ("exit_node", |p| {
+                p.auto_exit_node = Some(crate::prefs::ANY_EXIT_NODE.into())
+            }),
             ("advertise_exit_node", |p| p.advertise_exit_node = true),
             ("advertise_routes", |p| {
                 p.advertise_routes = vec!["10.0.0.0/8".into()]
@@ -383,7 +387,10 @@ mod tests {
                 "accept_routes" => assert_eq!(reset_prefs.accept_routes, d.accept_routes),
                 "accept_dns" => assert_eq!(reset_prefs.accept_dns, d.accept_dns),
                 "shields_up" => assert_eq!(reset_prefs.shields_up, d.shields_up),
-                "exit_node" => assert_eq!(reset_prefs.exit_node, d.exit_node),
+                "exit_node" => {
+                    assert_eq!(reset_prefs.exit_node, d.exit_node);
+                    assert_eq!(reset_prefs.auto_exit_node, d.auto_exit_node);
+                }
                 "advertise_exit_node" => {
                     assert_eq!(reset_prefs.advertise_exit_node, d.advertise_exit_node)
                 }

@@ -61,6 +61,14 @@ pub(crate) fn check(tun: bool, exit_node: Option<&str>, request_names_it: bool) 
     Ok(())
 }
 
+/// Any exit-node selector stored in `prefs`: concrete `exit_node` or non-empty `auto_exit_node`.
+fn configured_exit_node(prefs: &Prefs) -> Option<&str> {
+    prefs
+        .exit_node
+        .as_deref()
+        .or_else(|| prefs.auto_exit_node.as_deref().filter(|e| !e.is_empty()))
+}
+
 /// Evaluate [`check`] for an `up` request against the current `prefs` and whether system policy
 /// currently pins `ExitNodeIP`.
 ///
@@ -86,7 +94,7 @@ pub(crate) fn check_up(
     let base_exit = if reset || policy_pinned {
         None
     } else {
-        prefs.exit_node.as_deref()
+        configured_exit_node(prefs)
     };
     let tun = opt_tun.unwrap_or(base_tun);
     let exit = opt_exit_node.unwrap_or(base_exit);
@@ -96,7 +104,7 @@ pub(crate) fn check_up(
 
 /// Whether these prefs ask for a combination the daemon will not run.
 pub(crate) fn suppressed(prefs: &Prefs) -> bool {
-    TUN_EXIT_NODE_BLOCKED && prefs.tun_enabled && prefs.exit_node.is_some()
+    TUN_EXIT_NODE_BLOCKED && prefs.tun_enabled && configured_exit_node(prefs).is_some()
 }
 
 /// The exit-node selector the engine gets for these prefs: the saved one, or `None` while
@@ -106,6 +114,15 @@ pub(crate) fn engine_exit_node(prefs: &Prefs) -> Option<&str> {
         return None;
     }
     prefs.exit_node.as_deref()
+}
+
+/// The auto exit-node expression the engine gets for these prefs: the saved one, or `None` while
+/// [`suppressed`].
+pub(crate) fn engine_auto_exit_node(prefs: &Prefs) -> Option<&str> {
+    if suppressed(prefs) {
+        return None;
+    }
+    prefs.auto_exit_node.as_deref().filter(|e| !e.is_empty())
 }
 
 /// The health warning for these prefs, if any.
@@ -229,5 +246,27 @@ mod tests {
         assert_eq!(engine_exit_node(&netstack), Some("exit-a"));
         assert_eq!(health_warning(&netstack), None);
         assert_eq!(health_warning(&prefs(true, None)), None);
+    }
+
+    #[test]
+    fn auto_exit_node_follows_the_same_tun_rules() {
+        let saved_auto = Prefs {
+            tun_enabled: false,
+            auto_exit_node: Some("any".into()),
+            ..Prefs::default()
+        };
+        check_up(&saved_auto, false, false, Some(true), None, false).unwrap_err();
+        check_up(&saved_auto, true, false, Some(true), None, false).unwrap();
+
+        let tun_auto = Prefs {
+            tun_enabled: true,
+            auto_exit_node: Some("any".into()),
+            ..Prefs::default()
+        };
+        assert!(suppressed(&tun_auto));
+        assert_eq!(engine_auto_exit_node(&tun_auto), None);
+        assert_eq!(health_warning(&tun_auto), Some(HEALTH_WARNING));
+        assert!(!suppressed(&saved_auto));
+        assert_eq!(engine_auto_exit_node(&saved_auto), Some("any"));
     }
 }

@@ -675,21 +675,31 @@ pub(super) fn build_config_with_key(
     // Shields-up (Go `ShieldsUp`): block inbound peer connections terminating on this node. The
     // engine wraps the live packet filter in its `ShieldsUpFilter` when this is set.
     config.block_incoming = prefs.shields_up;
-    // Exit node: prefs store the raw selector string; parse it into the engine's
-    // `ExitNodeSelector`. `FromStr` is infallible (a bare IP → `Ip`, anything else → `Name`),
-    // so the parse cannot fail — `Err` is `core::convert::Infallible` and `unwrap` here is
-    // unreachable, not a fallible-result-swallow. `None` leaves `config.exit_node` at its
-    // default (no exit node = direct egress).
+    // Exit node: when `auto_exit_node` is set (Go `Prefs.AutoExitNode`, `ipn/prefs.go:101-118`),
+    // seed the engine with the unresolved sentinel `StableId("auto:any")`, which matches no peer
+    // (`ipn/prefs.go:1194-1201`), until `suggested_exit_node_loop` resolves the best permitted exit
+    // node from the live netmap. Otherwise parse the concrete selector string (`FromStr` is
+    // infallible: bare IP → `Ip`, else `Name`). `None` leaves `config.exit_node` at its default
+    // (no exit node = direct egress).
     if super::tun_exit::suppressed(prefs) {
         // TEMPORARY (see `super::tun_exit`): saved prefs or a policy combine an exit node with TUN
         // mode. Bring the node up WITHOUT the exit node rather than route through it unsafely;
         // `status` carries the matching health warning.
         tracing::warn!("{}", super::tun_exit::HEALTH_WARNING);
     }
-    if let Some(s) = super::tun_exit::engine_exit_node(prefs) {
+    let has_exit_node = if super::tun_exit::engine_auto_exit_node(prefs).is_some() {
+        config.exit_node = Some(tailscale::ExitNodeSelector::StableId(
+            tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+        ));
+        true
+    } else if let Some(s) = super::tun_exit::engine_exit_node(prefs) {
         let sel: tailscale::ExitNodeSelector = s.parse().unwrap();
         config.exit_node = Some(sel);
-
+        true
+    } else {
+        false
+    };
+    if has_exit_node {
         // LEAK-SAFETY POSTURE (tsd-iqq.3). Only netstack mode reaches this point while TUN mode
         // is kept from the exit node above:
         //
@@ -1087,6 +1097,55 @@ mod tests {
         })
         .await;
         assert!(on.exit_node_allow_lan_access);
+    }
+
+    #[tokio::test]
+    async fn auto_exit_node_seeds_unresolved_blackhole_selector_until_resolved() {
+        // Go `ipn/prefs.go:106-108,1194-1201`: when `AutoExitNode` is set, the engine must start
+        // fail-closed (`UnresolvedExitNodeID = "auto:any"`) so traffic cannot leak to the local
+        // network before the suggestion loop picks an actual exit node.
+        let cfg = config_for_prefs(&Prefs {
+            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            ..Prefs::default()
+        })
+        .await;
+        assert_eq!(
+            cfg.exit_node,
+            Some(tailscale::ExitNodeSelector::StableId(
+                tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string())
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_exit_node_on_tun_is_suppressed_with_health_warning() {
+        // Under the daemon-wide temporary TUN exit-node policy (`super::super::tun_exit`), saved
+        // prefs that combine TUN + auto exit node still boot, with the exit node omitted from the
+        // engine config and the health warning reported.
+        let prefs = Prefs {
+            tun_enabled: true,
+            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            ..Prefs::default()
+        };
+        assert!(super::super::tun_exit::suppressed(&prefs));
+        assert_eq!(super::super::tun_exit::engine_auto_exit_node(&prefs), None);
+        assert_eq!(
+            super::super::tun_exit::health_warning(&prefs),
+            Some(super::super::tun_exit::HEALTH_WARNING)
+        );
+        let cfg = config_for_prefs(&prefs).await;
+        assert_eq!(cfg.exit_node, None);
+
+        // Auto mode on the netstack is unaffected and passes the unresolved sentinel.
+        let netstack = Prefs {
+            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            ..Prefs::default()
+        };
+        assert!(!super::super::tun_exit::suppressed(&netstack));
+        assert_eq!(
+            super::super::tun_exit::engine_auto_exit_node(&netstack),
+            Some(crate::prefs::ANY_EXIT_NODE)
+        );
     }
 
     #[tokio::test]

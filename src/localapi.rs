@@ -2111,6 +2111,10 @@ pub struct PrefsView {
     /// The configured exit-node selector (IP or MagicDNS name), or `None` if no exit node is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<String>,
+    /// Automatic exit-node selection expression (Go `Prefs.AutoExitNode`, `ipn/prefs.go:118`),
+    /// e.g. `Some("any")` for `--exit-node=auto:any`. Omitted on the wire when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_exit_node: Option<String>,
     /// Whether this node advertises itself as an exit node.
     pub advertise_exit_node: bool,
     /// Subnet routes (CIDRs) this node advertises to the tailnet.
@@ -2170,6 +2174,19 @@ pub struct PrefsView {
     /// Whether a peer using this node as an exit node may reach this node's local LAN (Go
     /// `Prefs.ExitNodeAllowLANAccess`).
     pub exit_node_allow_lan_access: bool,
+}
+
+impl PrefsView {
+    /// Return the effective `--exit-node` value (`"auto:<expr>"` when `auto_exit_node` is set,
+    /// matching Go `cmd/tailscale/cli/get.go:137-145`, else the concrete `exit_node` selector).
+    pub fn effective_exit_node(&self) -> Option<String> {
+        if let Some(expr) = self.auto_exit_node.as_deref()
+            && !expr.is_empty()
+        {
+            return Some(crate::prefs::format_auto_exit_node_string(expr));
+        }
+        self.exit_node.clone()
+    }
 }
 
 /// The node's serve configuration (the TCP-forward subset of Go `ipn.ServeConfig`), carried by
@@ -4090,10 +4107,33 @@ mod tests {
             ..PrefsView::default()
         });
         let json = serde_json::to_string(&resp).unwrap();
+        assert!(
+            !json.contains("auto_exit_node"),
+            "unset auto_exit_node must be omitted on the wire: {json}"
+        );
         match serde_json::from_str::<Response>(&json).unwrap() {
             Response::Prefs(v) => {
                 assert_eq!(v.advertise_routes, vec!["10.0.0.0/8".to_string()]);
                 assert!(v.accept_routes);
+                assert_eq!(v.auto_exit_node, None);
+            }
+            other => panic!("expected Prefs, got {other:?}"),
+        }
+
+        // `auto_exit_node` round-trips on the wire and formats as `auto:<expr>` (Go `get.go:138-140`).
+        let auto_resp = Response::Prefs(PrefsView {
+            auto_exit_node: Some("any".into()),
+            ..PrefsView::default()
+        });
+        let auto_json = serde_json::to_string(&auto_resp).unwrap();
+        assert!(
+            auto_json.contains(r#""auto_exit_node":"any""#),
+            "set auto_exit_node must serialize on the wire: {auto_json}"
+        );
+        match serde_json::from_str::<Response>(&auto_json).unwrap() {
+            Response::Prefs(v) => {
+                assert_eq!(v.auto_exit_node.as_deref(), Some("any"));
+                assert_eq!(v.effective_exit_node().as_deref(), Some("auto:any"));
             }
             other => panic!("expected Prefs, got {other:?}"),
         }
