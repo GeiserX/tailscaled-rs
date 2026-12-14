@@ -172,7 +172,7 @@ async fn check_key_file_readable_inner(key_path: &Path, #[cfg(unix)] euid: u32) 
     // Mirror `load_or_init`: mandatory `mk_state_dir` preparation runs before reading the key,
     // even when an existing key file is readable.
     let prep_path = key_path.to_path_buf();
-    let prep = tokio::task::spawn_blocking(move || {
+    let plan = tokio::task::spawn_blocking(move || {
         check_key_dir_prep(
             &prep_path,
             #[cfg(unix)]
@@ -182,22 +182,45 @@ async fn check_key_file_readable_inner(key_path: &Path, #[cfg(unix)] euid: u32) 
     .await
     .map_err(|e| std::io::Error::other(e.to_string()))
     .and_then(|r| r);
-    if let Err(e) = prep {
-        tracing::error!(
-            error = %e,
-            path = %key_path.display(),
-            "checking key file state directory preparation during preflight"
-        );
-        return Err(anyhow!(
-            "load key file {}: {:?}",
-            key_path.display(),
-            tailscale::Error::KeyFileWrite
-        ));
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                path = %key_path.display(),
+                "checking key file state directory preparation during preflight"
+            );
+            return Err(anyhow!(
+                "load key file {}: {:?}",
+                key_path.display(),
+                tailscale::Error::KeyFileWrite
+            ));
+        }
+    };
+
+    if plan == StateDirPlan::WillCreate0700 {
+        // Parent does not exist yet: `mk_state_dir` will create it at 0700 owned by this euid,
+        // so the missing key file is creatable without touching disk during preflight.
+        return Ok(());
     }
 
     let bytes = match tokio::fs::read(key_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            if plan == StateDirPlan::WillRepairTo0700 {
+                // `mk_state_dir` will chmod this `tailscale` directory to 0700 (owner rwx, and
+                // permitted for this euid), making it openable, writable, and searchable before
+                // `write_atomic` creates the key file.
+                if key_path.file_name().is_none() {
+                    return Err(anyhow!(
+                        "load key file {}: {:?}",
+                        key_path.display(),
+                        tailscale::Error::KeyFileWrite
+                    ));
+                }
+                return Ok(());
+            }
             let path = key_path.to_path_buf();
             let creatable = tokio::task::spawn_blocking(move || check_key_dir_creatable(&path))
                 .await
@@ -245,6 +268,20 @@ async fn check_key_file_readable_inner(key_path: &Path, #[cfg(unix)] euid: u32) 
     Ok(())
 }
 
+/// Post-`mk_state_dir` state of `key_path`'s parent directory, evaluated read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateDirPlan {
+    /// Parent is missing; its nearest existing ancestor permits creating subdirectories, so
+    /// `mk_state_dir` will create the missing path at `0700` owned by this euid.
+    WillCreate0700,
+    /// Parent exists as a `tailscale` directory with mode != `0700` and this euid can chmod it
+    /// to `0700` (owner rwx / root).
+    #[cfg(unix)]
+    WillRepairTo0700,
+    /// Parent exists and `mk_state_dir` will leave its mode unchanged.
+    ExistingUnchanged,
+}
+
 /// Outcome of the engine's `ensure_state_dir_perms` (`paths/paths_unix.go:74-91`) chmod check
 /// on an existing directory.
 #[cfg(unix)]
@@ -281,16 +318,75 @@ fn classify_state_dir_chmod(
     }
 }
 
+#[cfg(unix)]
+fn faccess_euid(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "key file parent directory contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `AT_FDCWD` / `AT_EACCESS` are
+    // standard POSIX flags for checking effective-UID access without modifying the filesystem.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Read-only check of the mandatory `mk_state_dir` step (`paths/paths.go:147-152`,
 /// `paths/paths_unix.go:74-91`) that `load_or_init` runs before reading or creating `key_path`.
-fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Result<()> {
+fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Result<StateDirPlan> {
     let parent = key_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let meta = match std::fs::metadata(parent) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if key_path.file_name().is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} has no file name", key_path.display()),
+                ));
+            }
+            // Walk up to the nearest existing ancestor; `mk_state_dir` will create the missing
+            // directories at 0700 if that ancestor is a directory permitting subdirectory creation.
+            let mut cur = parent;
+            loop {
+                let next = match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    Some(_) if cur != Path::new(".") => Path::new("."),
+                    _ => return Err(e),
+                };
+                match std::fs::metadata(next) {
+                    Ok(ancestor_meta) => {
+                        if !ancestor_meta.is_dir() {
+                            return Err(std::io::Error::other(format!(
+                                "expected {} to be a directory",
+                                next.display()
+                            )));
+                        }
+                        #[cfg(unix)]
+                        faccess_euid(next, libc::W_OK | libc::X_OK)?;
+                        #[cfg(not(unix))]
+                        if ancestor_meta.permissions().readonly() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!("{} is read-only", next.display()),
+                            ));
+                        }
+                        return Ok(StateDirPlan::WillCreate0700);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cur = next;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         Err(e) => return Err(e),
     };
     if !meta.is_dir() {
@@ -302,10 +398,8 @@ fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if classify_state_dir_chmod(euid, meta.uid(), meta.mode(), parent.file_name())
-            == StateDirChmod::Denied
-        {
-            return Err(std::io::Error::new(
+        match classify_state_dir_chmod(euid, meta.uid(), meta.mode(), parent.file_name()) {
+            StateDirChmod::Denied => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
                     "{} has mode {:04o} and is not owned by euid {}; chmod 0700 would fail",
@@ -313,10 +407,15 @@ fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Resul
                     meta.mode() & 0o777,
                     euid
                 ),
-            ));
+            )),
+            StateDirChmod::RepairedTo0700 => Ok(StateDirPlan::WillRepairTo0700),
+            StateDirChmod::Unchanged => Ok(StateDirPlan::ExistingUnchanged),
         }
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        Ok(StateDirPlan::ExistingUnchanged)
+    }
 }
 
 /// Verify without creating anything that `key_path`'s parent directory exists and allows the
@@ -341,26 +440,7 @@ fn check_key_dir_creatable(key_path: &Path) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt as _;
-        let c_path = std::ffi::CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "key file parent directory contains interior NUL byte",
-            )
-        })?;
-        // SAFETY: `c_path` is a valid NUL-terminated path and `AT_FDCWD` / `AT_EACCESS` are
-        // standard POSIX flags for checking effective-UID access without modifying the filesystem.
-        let rc = unsafe {
-            libc::faccessat(
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-                libc::R_OK | libc::W_OK | libc::X_OK,
-                libc::AT_EACCESS,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        faccess_euid(parent, libc::R_OK | libc::W_OK | libc::X_OK)?;
         // Mirror `write_atomic`, which opens the parent directory before creating the temp file.
         let _dir = std::fs::File::open(parent)?;
     }
@@ -1310,6 +1390,78 @@ mod tests {
             "preflight must never chmod the directory"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_allows_repairable_tailscale_and_missing_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-repair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Owned `tailscale` dir at mode 0300 with missing key: `mk_state_dir` will chmod it to
+        // 0700 before `write_atomic` opens it, so preflight must accept it without modifying it.
+        let ts_dir = dir.join("tailscale");
+        std::fs::create_dir(&ts_dir).unwrap();
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let ts_key = ts_dir.join("node.key");
+        check_key_file_readable(&ts_key)
+            .await
+            .expect("owned 0300 tailscale dir with missing key must pass preflight");
+        assert_eq!(
+            std::fs::metadata(&ts_dir).unwrap().permissions().mode() & 0o777,
+            0o300,
+            "preflight must not chmod the tailscale dir"
+        );
+        assert!(
+            !ts_key.exists(),
+            "preflight must not create the missing key file"
+        );
+
+        // Ordinary dir at mode 0300 with missing key: `mk_state_dir` leaves its mode alone, so
+        // `write_atomic` will fail to open it and preflight must reject with KeyFileWrite.
+        let ord_dir = dir.join("ordinary");
+        std::fs::create_dir(&ord_dir).unwrap();
+        std::fs::set_permissions(&ord_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err = check_key_file_readable(&ord_dir.join("node.key"))
+            .await
+            .expect_err("ordinary 0300 dir with missing key must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        // Missing parent under a writable dir: `mk_state_dir` will create it at 0700 owned by us.
+        let missing_parent = dir.join("missing").join("nested");
+        let missing_key = missing_parent.join("node.key");
+        check_key_file_readable(&missing_key)
+            .await
+            .expect("missing parent under writable dir must pass preflight");
+        assert!(
+            !missing_parent.exists(),
+            "preflight must not create missing parent dirs"
+        );
+
+        // Missing parent under a read-only (0500) ancestor: `mk_state_dir` cannot create it.
+        let ro_ancestor = dir.join("ro-ancestor");
+        std::fs::create_dir(&ro_ancestor).unwrap();
+        std::fs::set_permissions(&ro_ancestor, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = check_key_file_readable(&ro_ancestor.join("child").join("node.key"))
+            .await
+            .expect_err("missing parent under 0500 ancestor must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ord_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ro_ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
