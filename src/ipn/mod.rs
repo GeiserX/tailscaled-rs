@@ -2625,10 +2625,17 @@ pub async fn build_device(
 ) -> Result<tailscale::Device> {
     if !pending.wait_before_build.is_empty() {
         for mut rx in pending.wait_before_build.iter().cloned() {
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async move {
+            if tokio::time::timeout(SHUTDOWN_TIMEOUT, async move {
                 while rx.changed().await.is_ok() {}
             })
-            .await;
+            .await
+            .is_err()
+            {
+                tracing::warn!(
+                    path = %pending.cache_dir.display(),
+                    "a build from before the logout is still running; starting anyway"
+                );
+            }
         }
         if let Err(e) = tokio::fs::remove_dir_all(&pending.cache_dir).await
             && e.kind() != std::io::ErrorKind::NotFound
@@ -6195,8 +6202,21 @@ impl Backend {
             let current_wipe = *self.cache_wipe_epoch.get(&pending_profile).unwrap_or(&0);
             let active_on_same_profile =
                 self.device.is_some() && self.current_profile == pending_profile;
+            // A post-wipe build for this profile that is still in flight owns the directory now:
+            // it re-clears it itself once this orphan settles, or it already gave up waiting
+            // (`SHUTDOWN_TIMEOUT`) and its own engine is writing there. Removing the directory
+            // after this orphan's shutdown would wipe that newer login's cache.
+            let post_wipe_build_in_flight = self
+                .in_flight_builds
+                .get(&pending_profile)
+                .is_some_and(|builds| {
+                    builds
+                        .iter()
+                        .any(|(epoch, rx)| *epoch == current_wipe && rx.has_changed().is_ok())
+                });
             let stale_cache_dir = (current_wipe != pending_cache_wipe_epoch
-                && !active_on_same_profile)
+                && !active_on_same_profile
+                && !post_wipe_build_in_flight)
                 .then_some(pending_cache_dir);
             return Ok(device.ok().map(|dev| OrphanDevice {
                 device: std::sync::Arc::new(dev),
@@ -20119,6 +20139,57 @@ mod tests {
             !tokio::fs::try_exists(&cache_dir).await.unwrap(),
             "cache directory recreated by a pre-logout orphan must be removed after orphan shutdown"
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn pre_logout_orphan_never_wipes_the_cache_of_a_post_logout_build() {
+        let dir = writer_dir("logout-orphan-keeps-new-cache").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        // A pre-logout `up` builds off-lock, and a logout supersedes it.
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up before logout");
+        let old_built = build_device(&old, None).await;
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // A post-logout `up` begins. Its wait on the old build timed out, so its own engine is
+        // already writing the profile cache when the old build settles.
+        let new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+        tokio::fs::write(cache_dir.join("netmap.json"), b"fresh-netmap")
+            .await
+            .unwrap();
+
+        let orphan = be
+            .finish_up(old, old_built)
+            .await
+            .expect("superseded finish_up");
+        assert!(
+            orphan.is_some(),
+            "the post-logout up must have superseded the old build"
+        );
+        shutdown_orphan(orphan).await;
+
+        assert_eq!(
+            tokio::fs::read(cache_dir.join("netmap.json"))
+                .await
+                .unwrap(),
+            b"fresh-netmap",
+            "the old build's orphan shutdown must not remove the cache of the post-logout build"
+        );
+        drop(new);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
