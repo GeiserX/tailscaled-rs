@@ -125,10 +125,541 @@ pub(super) async fn build_config(
     // Start from the env-aware default so `TS_CONTROL_URL` (and the other `TS_*` vars) are
     // honored, then fold in the persisted node key — `default_with_key_file` does the same
     // `load_key_file` but over the plain (non-env) default, which would silently ignore the env.
-    let mut config = tailscale::Config::default_from_env();
-    config.key_state = tailscale::config::load_key_file(key_path, Default::default())
+    let key_state = tailscale::config::load_key_file(key_path, Default::default())
         .await
         .map_err(|e| anyhow!("load key file {}: {e:?}", key_path.display()))?;
+    build_config_with_key(prefs, key_state, listen_port, serve)
+}
+
+/// Read-only check that `key_path` is either absent in a directory where the engine can create it
+/// (the real loader mints a fresh key) or parses in either the current (`PersistState`) or legacy
+/// (`NodeState`) on-disk key-file format, AND that the engine's mandatory `mk_state_dir`
+/// preparation (`paths.MkStateDir` / `ensureStateDirPermsUnix`, Go v1.106.0
+/// `paths/paths.go:147-152`, `paths/paths_unix.go:74-91`) will succeed. Never creates, migrates,
+/// renames, or chmods anything, so it is safe to run before the node-key writer barrier.
+///
+/// Mirrors `tailscale::config::load_key_file` (`BadFormatBehavior::Error`) and Go v1.106.0
+/// `initMachineKeyLocked` (`ipn/ipnlocal/local.go:4826-4850`) / `loadSavedPrefs`
+/// (`ipn/ipnlocal/profiles.go:669-698`): a missing key is accepted only when the parent directory
+/// can hold the new key file, while an unreadable, malformed, or uncreatable key fails with the
+/// same error `build_config` returns.
+pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    // SAFETY: `geteuid` and `getegid` have no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    check_key_file_readable_inner(
+        key_path,
+        #[cfg(unix)]
+        euid,
+        #[cfg(unix)]
+        egid,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+}
+
+async fn check_key_file_readable_inner(
+    key_path: &Path,
+    #[cfg(unix)] euid: u32,
+    #[cfg(unix)] egid: u32,
+    #[cfg(unix)] caps: Option<FsCaps>,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum KeyFile {
+        Old {
+            #[allow(dead_code)]
+            key_state: tailscale::keys::NodeState,
+        },
+        New {
+            #[allow(dead_code)]
+            key_state: tailscale::keys::PersistState,
+        },
+    }
+
+    // Mirror `load_or_init`: mandatory `mk_state_dir` preparation runs before reading the key,
+    // even when an existing key file is readable.
+    let prep_path = key_path.to_path_buf();
+    let plan = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let caps = caps.unwrap_or_else(|| FsCaps::for_current_process(euid));
+        check_key_dir_prep(
+            &prep_path,
+            #[cfg(unix)]
+            euid,
+            #[cfg(unix)]
+            egid,
+            #[cfg(unix)]
+            caps,
+        )
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|r| r);
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                path = %key_path.display(),
+                "checking key file state directory preparation during preflight"
+            );
+            return Err(anyhow!(
+                "load key file {}: {:?}",
+                key_path.display(),
+                tailscale::Error::KeyFileWrite
+            ));
+        }
+    };
+
+    if plan == StateDirPlan::WillCreate0700 {
+        // Parent does not exist yet: `mk_state_dir` will create it at 0700 owned by this euid,
+        // so the missing key file is creatable without touching disk during preflight.
+        return Ok(());
+    }
+
+    // A `tailscale` directory the loader would repair but that lacks search permission today
+    // cannot be looked into without changing it, so the key read fails and the preflight refuses.
+    // That is a safe refusal: the device stays installed, and the operator can fix the mode.
+    let bytes = match tokio::fs::read(key_path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            if let StateDirPlan::WillRepairTo0700 { can_create } = plan {
+                // `mk_state_dir` will chmod this `tailscale` directory to 0700 before
+                // `write_atomic` opens it and creates the key file. Only proceed when the process
+                // retains read + write + search access under 0700 (owner or CAP_DAC_OVERRIDE).
+                if !can_create || key_path.file_name().is_none() {
+                    if !can_create {
+                        tracing::error!(
+                            path = %key_path.display(),
+                            "planned 0700 repair on state directory leaves no write access to create missing key"
+                        );
+                    }
+                    return Err(anyhow!(
+                        "load key file {}: {:?}",
+                        key_path.display(),
+                        tailscale::Error::KeyFileWrite
+                    ));
+                }
+                return Ok(());
+            }
+            let path = key_path.to_path_buf();
+            let creatable = tokio::task::spawn_blocking(move || check_key_dir_creatable(&path))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|r| r);
+            if let Err(e) = creatable {
+                tracing::error!(
+                    error = %e,
+                    path = %key_path.display(),
+                    "checking key file parent directory during preflight"
+                );
+                return Err(anyhow!(
+                    "load key file {}: {:?}",
+                    key_path.display(),
+                    tailscale::Error::KeyFileWrite
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                path = %key_path.display(),
+                "reading key file during preflight"
+            );
+            return Err(anyhow!(
+                "load key file {}: {:?}",
+                key_path.display(),
+                tailscale::Error::KeyFileRead
+            ));
+        }
+    };
+    if let Err(e) = serde_json::from_slice::<KeyFile>(&bytes) {
+        tracing::error!(
+            error = %e,
+            path = %key_path.display(),
+            "parsing key file during preflight"
+        );
+        return Err(anyhow!(
+            "load key file {}: {:?}",
+            key_path.display(),
+            tailscale::Error::KeyFileRead
+        ));
+    }
+    Ok(())
+}
+
+/// Mode `ensure_state_dir_perms` (Go v1.106.0 `paths/paths_unix.go:74-91`, pinned engine
+/// `src/state_file.rs:34-51`) sets on an existing `tailscale` directory.
+#[cfg(unix)]
+const STATE_DIR_REPAIR_MODE: u32 = 0o700;
+
+/// Post-`mk_state_dir` state of `key_path`'s parent directory, evaluated read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateDirPlan {
+    /// Parent is missing; its nearest existing ancestor permits creating subdirectories, so
+    /// `mk_state_dir` will create the missing path at `0700` owned by this euid.
+    WillCreate0700,
+    /// Parent exists as a `tailscale` directory with mode != `0700`, `chmod(0700)` will succeed,
+    /// and this process retains search access afterwards. `can_create` is true only when this
+    /// process also retains read + write + search access to open the directory and create a
+    /// missing key file (`write_atomic`).
+    #[cfg(unix)]
+    WillRepairTo0700 { can_create: bool },
+    /// Parent exists and `mk_state_dir` will leave its mode unchanged.
+    ExistingUnchanged,
+}
+
+/// Effective filesystem capabilities of the daemon process.
+///
+/// On Linux these come from `CapEff:` in `/proc/self/status`, not from `euid == 0`: a root daemon
+/// whose unit clears its capability bounding set has none of them, while a non-root daemon may
+/// hold `CAP_FOWNER` without DAC bypass. Elsewhere all three follow `euid == 0`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FsCaps {
+    fowner: bool,
+    dac_override: bool,
+    dac_read_search: bool,
+}
+
+#[cfg(unix)]
+impl FsCaps {
+    fn for_current_process(euid: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = euid;
+            std::fs::read_to_string("/proc/self/status")
+                .map(|status| Self {
+                    fowner: status_cap_eff_has_bit(&status, CAP_FOWNER),
+                    dac_override: status_cap_eff_has_bit(&status, CAP_DAC_OVERRIDE),
+                    dac_read_search: status_cap_eff_has_bit(&status, CAP_DAC_READ_SEARCH),
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let root = euid == 0;
+            Self {
+                fowner: root,
+                dac_override: root,
+                dac_read_search: root,
+            }
+        }
+    }
+}
+
+/// Directory access rights a process retains after `chmod` to a predicted mode.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirAccess {
+    read: bool,
+    write: bool,
+    search: bool,
+}
+
+/// Compute directory access under `predicted_mode` for `(euid, egid)` against `(st_uid, st_gid)`
+/// and effective DAC capabilities (`CAP_DAC_OVERRIDE` grants r/w/x; `CAP_DAC_READ_SEARCH` grants
+/// r/x only).
+#[cfg(unix)]
+fn post_chmod_dir_access(
+    euid: u32,
+    egid: u32,
+    st_uid: u32,
+    st_gid: u32,
+    predicted_mode: u32,
+    caps: FsCaps,
+) -> DirAccess {
+    let class_bits = if euid == st_uid {
+        (predicted_mode >> 6) & 0o7
+    } else if egid == st_gid {
+        (predicted_mode >> 3) & 0o7
+    } else {
+        predicted_mode & 0o7
+    };
+    DirAccess {
+        read: (class_bits & 0o4 != 0) || caps.dac_override || caps.dac_read_search,
+        write: (class_bits & 0o2 != 0) || caps.dac_override,
+        search: (class_bits & 0o1 != 0) || caps.dac_override || caps.dac_read_search,
+    }
+}
+
+/// Outcome of the engine's `ensure_state_dir_perms` (`paths/paths_unix.go:74-91`) chmod check
+/// on an existing directory, including whether this process keeps access under the resulting
+/// `0700` mode.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateDirChmod {
+    /// Directory is not named `tailscale`, or is already `0700`; mode is left unchanged.
+    Unchanged,
+    /// Directory is named `tailscale` with mode != `0700`, `chmod(0700)` succeeds, and this
+    /// process retains read, write, and search access (owner or `CAP_DAC_OVERRIDE`).
+    RepairedTo0700,
+    /// Directory is named `tailscale` with mode != `0700`, `chmod(0700)` succeeds, and this
+    /// process retains search/read access (`CAP_DAC_READ_SEARCH`) but cannot write to create a
+    /// missing key.
+    RepairedReadOnlyTo0700,
+    /// Directory is named `tailscale` with mode != `0700` and `chmod(0700)` would fail with EPERM.
+    Denied,
+    /// Directory is named `tailscale` with mode != `0700`, `chmod(0700)` would succeed via
+    /// `CAP_FOWNER`, and the resulting `0700` mode would strip this process's search access.
+    LosesAccess,
+}
+
+/// Pure decision helper mirroring `ensure_state_dir_perms` (Go v1.106.0 `paths/paths_unix.go:74-91`,
+/// pinned engine `src/state_file.rs:34-51`): only a directory whose base name is exactly
+/// `tailscale` and whose mode differs from `0700` is chmodded, `chmod` succeeds only for the
+/// directory's owner or a process with `CAP_FOWNER`, and after `chmod(0700)` a non-owner keeps
+/// directory access only via `CAP_DAC_OVERRIDE` (rwx) or `CAP_DAC_READ_SEARCH` (rx only).
+#[cfg(unix)]
+fn classify_state_dir_chmod(
+    euid: u32,
+    egid: u32,
+    st_uid: u32,
+    st_gid: u32,
+    caps: FsCaps,
+    mode: u32,
+    dir_name: Option<&std::ffi::OsStr>,
+) -> StateDirChmod {
+    if dir_name != Some(std::ffi::OsStr::new("tailscale")) {
+        return StateDirChmod::Unchanged;
+    }
+    if mode & 0o777 == STATE_DIR_REPAIR_MODE {
+        return StateDirChmod::Unchanged;
+    }
+    if euid != st_uid && !caps.fowner {
+        return StateDirChmod::Denied;
+    }
+    let access = post_chmod_dir_access(euid, egid, st_uid, st_gid, STATE_DIR_REPAIR_MODE, caps);
+    if !access.search {
+        StateDirChmod::LosesAccess
+    } else if access.read && access.write {
+        StateDirChmod::RepairedTo0700
+    } else {
+        StateDirChmod::RepairedReadOnlyTo0700
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CAP_DAC_OVERRIDE: u32 = 1;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CAP_DAC_READ_SEARCH: u32 = 2;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CAP_FOWNER: u32 = 3;
+
+/// Whether capability `bit` is set in the `CapEff:` line of a Linux `/proc/<pid>/status`.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_cap_eff_has_bit(status: &str, bit: u32) -> bool {
+    bit < u64::BITS
+        && status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+            .is_some_and(|caps| caps & (1u64 << bit) != 0)
+}
+
+#[cfg(unix)]
+fn faccess_euid(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "key file parent directory contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `AT_FDCWD` / `AT_EACCESS` are
+    // standard POSIX flags for checking effective-UID access without modifying the filesystem.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A path that `metadata` reports missing may still be a symlink whose target is gone.
+/// `create_dir_all` then fails with EEXIST on the link instead of creating a directory, so the
+/// preflight must refuse it.
+fn refuse_dangling_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(std::io::Error::other(format!(
+            "{} is a symlink to a missing target",
+            path.display()
+        ))),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Read-only check of the mandatory `mk_state_dir` step (`paths/paths.go:147-152`,
+/// `paths/paths_unix.go:74-91`) that `load_or_init` runs before reading or creating `key_path`.
+fn check_key_dir_prep(
+    key_path: &Path,
+    #[cfg(unix)] euid: u32,
+    #[cfg(unix)] egid: u32,
+    #[cfg(unix)] caps: FsCaps,
+) -> std::io::Result<StateDirPlan> {
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let meta = match std::fs::metadata(parent) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            refuse_dangling_symlink(parent)?;
+            if key_path.file_name().is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} has no file name", key_path.display()),
+                ));
+            }
+            // Walk up to the nearest existing ancestor; `mk_state_dir` will create the missing
+            // directories at 0700 if that ancestor is a directory permitting subdirectory creation.
+            let mut cur = parent;
+            loop {
+                let next = match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    Some(_) if cur != Path::new(".") => Path::new("."),
+                    _ => return Err(e),
+                };
+                match std::fs::metadata(next) {
+                    Ok(ancestor_meta) => {
+                        if !ancestor_meta.is_dir() {
+                            return Err(std::io::Error::other(format!(
+                                "expected {} to be a directory",
+                                next.display()
+                            )));
+                        }
+                        #[cfg(unix)]
+                        faccess_euid(next, libc::W_OK | libc::X_OK)?;
+                        #[cfg(not(unix))]
+                        if ancestor_meta.permissions().readonly() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!("{} is read-only", next.display()),
+                            ));
+                        }
+                        return Ok(StateDirPlan::WillCreate0700);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        refuse_dangling_symlink(next)?;
+                        cur = next;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "expected {} to be a directory",
+            parent.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match classify_state_dir_chmod(
+            euid,
+            egid,
+            meta.uid(),
+            meta.gid(),
+            caps,
+            meta.mode(),
+            parent.file_name(),
+        ) {
+            StateDirChmod::Denied => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} has mode {:04o}, is not owned by euid {} and this process may not change \
+                     another user's file mode; chmod 0700 would fail",
+                    parent.display(),
+                    meta.mode() & 0o777,
+                    euid
+                ),
+            )),
+            StateDirChmod::LosesAccess => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} has mode {:04o} and is owned by uid {}; chmod 0700 via CAP_FOWNER would \
+                     strip euid {}'s access without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH",
+                    parent.display(),
+                    meta.mode() & 0o777,
+                    meta.uid(),
+                    euid
+                ),
+            )),
+            StateDirChmod::RepairedTo0700 => {
+                Ok(StateDirPlan::WillRepairTo0700 { can_create: true })
+            }
+            StateDirChmod::RepairedReadOnlyTo0700 => {
+                Ok(StateDirPlan::WillRepairTo0700 { can_create: false })
+            }
+            StateDirChmod::Unchanged => Ok(StateDirPlan::ExistingUnchanged),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(StateDirPlan::ExistingUnchanged)
+    }
+}
+
+/// Verify without creating anything that `key_path`'s parent directory exists and allows the
+/// engine's `write_atomic` to open the directory and create a temporary file in it.
+fn check_key_dir_creatable(key_path: &Path) -> std::io::Result<()> {
+    if key_path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", key_path.display()),
+        ));
+    }
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let meta = std::fs::metadata(parent)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "expected {} to be a directory",
+            parent.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        faccess_euid(parent, libc::R_OK | libc::W_OK | libc::X_OK)?;
+        // Mirror `write_atomic`, which opens the parent directory before creating the temp file.
+        let _dir = std::fs::File::open(parent)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", parent.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
+/// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
+/// legacy one with a rename, and that rename could land over a key the node-key writer has just
+/// saved.
+pub(super) fn build_config_with_key(
+    prefs: &Prefs,
+    key_state: tailscale::keys::PersistState,
+    listen_port: Option<u16>,
+    serve: &ServeConfig,
+) -> Result<tailscale::Config> {
+    let mut config = tailscale::Config::default_from_env();
+    config.key_state = key_state;
     config.requested_hostname = prefs.hostname.clone();
     // Ephemeral defaults to `false` (persistent), matching Go `tailscaled` — a persistent node keeps
     // its registration across reboots and resumes from its key alone. The operator opts INTO an
@@ -902,5 +1433,429 @@ mod tests {
         );
         assert_ne!(cfg3.peerapi_port, Some(port));
         let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_rejects_missing_key_in_uncreatable_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-perms-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("node.key");
+
+        // A missing key in a writable, readable, searchable directory is accepted without creating it.
+        check_key_file_readable(&key_path)
+            .await
+            .expect("missing key in 0700 dir must pass");
+        assert!(!key_path.exists(), "preflight must not create the key file");
+
+        // Mode 0300 (writable + searchable, not readable): the engine's write_atomic opens the
+        // parent directory before creating the temp file and fails with EACCES.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err = check_key_file_readable(&key_path)
+            .await
+            .expect_err("missing key in 0300 dir must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        // Mode 0500 (readable + searchable, not writable): creating the temp file fails with EACCES.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = check_key_file_readable(&key_path)
+            .await
+            .expect_err("missing key in 0500 dir must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_state_dir_chmod_matches_mk_state_dir_rules() {
+        let ts = Some(std::ffi::OsStr::new("tailscale"));
+        let other = Some(std::ffi::OsStr::new("other"));
+        let none = FsCaps::default();
+        let fowner_only = FsCaps {
+            fowner: true,
+            ..FsCaps::default()
+        };
+        let fowner_and_dac_override = FsCaps {
+            fowner: true,
+            dac_override: true,
+            dac_read_search: false,
+        };
+        let fowner_and_dac_read_search = FsCaps {
+            fowner: true,
+            dac_override: false,
+            dac_read_search: true,
+        };
+        let dac_only = FsCaps {
+            fowner: false,
+            dac_override: true,
+            dac_read_search: true,
+        };
+
+        // Non-owned `tailscale` dir with mode != 0700: chmod(0700) fails with EPERM without CAP_FOWNER.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 2000, 1000, none, 0o040_770, ts),
+            StateDirChmod::Denied
+        );
+        // The owner can chmod the `tailscale` dir to 0700 and keeps full owner rwx access.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 1000, 1000, none, 0o040_770, ts),
+            StateDirChmod::RepairedTo0700
+        );
+        // Foreign-owned 0770 `tailscale` dir (even with matching group): CAP_FOWNER alone can
+        // chmod to 0700, which strips group access and leaves the daemon unable to traverse it.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 2000, 1000, fowner_only, 0o040_770, ts),
+            StateDirChmod::LosesAccess
+        );
+        assert_eq!(
+            classify_state_dir_chmod(0, 0, 2000, 0, fowner_only, 0o040_770, ts),
+            StateDirChmod::LosesAccess
+        );
+        // CAP_FOWNER + CAP_DAC_OVERRIDE keeps full rwx access after chmod(0700).
+        assert_eq!(
+            classify_state_dir_chmod(
+                1000,
+                1000,
+                2000,
+                1000,
+                fowner_and_dac_override,
+                0o040_770,
+                ts
+            ),
+            StateDirChmod::RepairedTo0700
+        );
+        assert_eq!(
+            classify_state_dir_chmod(0, 0, 2000, 0, fowner_and_dac_override, 0o040_770, ts),
+            StateDirChmod::RepairedTo0700
+        );
+        // CAP_FOWNER + CAP_DAC_READ_SEARCH keeps search/read (existing key), not write (missing key).
+        assert_eq!(
+            classify_state_dir_chmod(
+                1000,
+                1000,
+                2000,
+                1000,
+                fowner_and_dac_read_search,
+                0o040_770,
+                ts
+            ),
+            StateDirChmod::RepairedReadOnlyTo0700
+        );
+        // uid 0 alone is not chmod authority: root without CAP_FOWNER gets EPERM on Linux.
+        assert_eq!(
+            classify_state_dir_chmod(0, 0, 2000, 0, dac_only, 0o040_770, ts),
+            StateDirChmod::Denied
+        );
+        // `tailscale` dir already 0700 needs no chmod, even if owned by another user.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 2000, 1000, none, 0o040_700, ts),
+            StateDirChmod::Unchanged
+        );
+        // Any other directory name is never chmodded by `mk_state_dir`.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 2000, 1000, none, 0o040_770, other),
+            StateDirChmod::Unchanged
+        );
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 2000, 1000, none, 0o040_770, None),
+            StateDirChmod::Unchanged
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_cap_eff_has_fowner_reads_bit_3() {
+        let status =
+            |caps: &str| format!("Name:\ttailnetd\nCapPrm:\t000001ffffffffff\nCapEff:\t{caps}\n");
+        let fowner = |status: &str| status_cap_eff_has_bit(status, CAP_FOWNER);
+        // Root under a unit with an empty capability bounding set.
+        assert!(!fowner(&status("0000000000000000")));
+        assert!(fowner(&status("0000000000000008")));
+        assert!(fowner(&status("000001ffffffffff")));
+        // CAP_NET_ADMIN only.
+        assert!(!fowner(&status("0000000000001000")));
+        // An unreadable status grants nothing.
+        assert!(!fowner("Name:\ttailnetd\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_cap_eff_has_bit_reads_dac_caps() {
+        let status = |caps: &str| format!("Name:\ttailnetd\nCapEff:\t{caps}\n");
+        // Bit 1 = CAP_DAC_OVERRIDE (0x2), bit 2 = CAP_DAC_READ_SEARCH (0x4), bit 3 = CAP_FOWNER (0x8).
+        let dac_override_only = status("0000000000000002");
+        assert!(status_cap_eff_has_bit(&dac_override_only, CAP_DAC_OVERRIDE));
+        assert!(!status_cap_eff_has_bit(
+            &dac_override_only,
+            CAP_DAC_READ_SEARCH
+        ));
+        assert!(!status_cap_eff_has_bit(&dac_override_only, CAP_FOWNER));
+
+        let dac_read_search_only = status("0000000000000004");
+        assert!(!status_cap_eff_has_bit(
+            &dac_read_search_only,
+            CAP_DAC_OVERRIDE
+        ));
+        assert!(status_cap_eff_has_bit(
+            &dac_read_search_only,
+            CAP_DAC_READ_SEARCH
+        ));
+        assert!(!status_cap_eff_has_bit(&dac_read_search_only, CAP_FOWNER));
+
+        assert!(!status_cap_eff_has_bit(&status("ffffffffffffffff"), 64));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_checks_state_dir_prep_for_existing_key() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-prep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Non-directory parent: `mk_state_dir` fails with `KeyFileWrite` before reading.
+        let not_a_dir = dir.join("not-a-dir");
+        std::fs::write(&not_a_dir, b"file").unwrap();
+        let err = check_key_file_readable(&not_a_dir.join("node.key"))
+            .await
+            .expect_err("non-directory parent must fail preflight");
+        assert!(
+            format!("{err:#}").contains("KeyFileWrite"),
+            "expected KeyFileWrite, got: {err:#}"
+        );
+
+        // Existing valid readable key in a `0700` `tailscale` dir passes.
+        let ts_dir = dir.join("tailscale");
+        std::fs::create_dir(&ts_dir).unwrap();
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key_path = ts_dir.join("node.key");
+        tailscale::config::load_key_file(&key_path, Default::default())
+            .await
+            .unwrap();
+        check_key_file_readable(&key_path)
+            .await
+            .expect("existing key in 0700 tailscale dir must pass");
+
+        // Existing valid readable key in a `0770` `tailscale` dir not owned by this euid must
+        // fail with `KeyFileWrite` before teardown, because `mk_state_dir` cannot chmod it.
+        // Without root we cannot chown the tempdir, so pass a distinct non-root euid.
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let ts_meta = std::fs::metadata(&ts_dir).unwrap();
+        let owner_uid = ts_meta.uid();
+        let owner_gid = ts_meta.gid();
+        let other_euid = if owner_uid == 1 {
+            2
+        } else {
+            owner_uid.wrapping_add(1).max(1)
+        };
+        let err = check_key_file_readable_inner(&key_path, other_euid, owner_gid, None)
+            .await
+            .expect_err("non-owned 0770 tailscale dir must fail preflight even with readable key");
+        assert!(
+            format!("{err:#}").contains("KeyFileWrite"),
+            "expected KeyFileWrite, got: {err:#}"
+        );
+
+        // Foreign-owned `0770` `tailscale` dir with `CAP_FOWNER` but no DAC bypass: chmod 0700
+        // would succeed and strip group access, so preflight must refuse even with a readable key.
+        let fowner_only = FsCaps {
+            fowner: true,
+            ..FsCaps::default()
+        };
+        let err =
+            check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(fowner_only))
+                .await
+                .expect_err("CAP_FOWNER without DAC caps must fail preflight on foreign 0770 dir");
+        assert!(
+            format!("{err:#}").contains("KeyFileWrite"),
+            "expected KeyFileWrite, got: {err:#}"
+        );
+
+        // Foreign-owned `0770` `tailscale` dir with `CAP_FOWNER` + `CAP_DAC_OVERRIDE`: passes for
+        // both existing and missing keys.
+        let fowner_dac_override = FsCaps {
+            fowner: true,
+            dac_override: true,
+            dac_read_search: false,
+        };
+        check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(fowner_dac_override))
+            .await
+            .expect("CAP_FOWNER + CAP_DAC_OVERRIDE must pass preflight for existing key");
+
+        // Foreign-owned `0770` `tailscale` dir with `CAP_FOWNER` + `CAP_DAC_READ_SEARCH`: passes
+        // for an existing key (search + read), but refuses a missing key (no write to create).
+        let fowner_dac_read_search = FsCaps {
+            fowner: true,
+            dac_override: false,
+            dac_read_search: true,
+        };
+        check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            owner_gid,
+            Some(fowner_dac_read_search),
+        )
+        .await
+        .expect("CAP_FOWNER + CAP_DAC_READ_SEARCH must pass preflight for existing key");
+        let missing_key = ts_dir.join("missing.key");
+        let err = check_key_file_readable_inner(
+            &missing_key,
+            other_euid,
+            owner_gid,
+            Some(fowner_dac_read_search),
+        )
+        .await
+        .expect_err("CAP_FOWNER + CAP_DAC_READ_SEARCH must refuse missing key on foreign 0770 dir");
+        assert!(
+            format!("{err:#}").contains("KeyFileWrite"),
+            "expected KeyFileWrite, got: {err:#}"
+        );
+        check_key_file_readable_inner(
+            &missing_key,
+            other_euid,
+            owner_gid,
+            Some(fowner_dac_override),
+        )
+        .await
+        .expect("CAP_FOWNER + CAP_DAC_OVERRIDE must pass preflight for missing key");
+
+        // Owner euid on the same `0770` `tailscale` dir passes WITHOUT chmodding during preflight.
+        check_key_file_readable_inner(&key_path, owner_uid, owner_gid, None)
+            .await
+            .expect("owned 0770 tailscale dir with readable key must pass");
+        assert_eq!(
+            std::fs::metadata(&ts_dir).unwrap().permissions().mode() & 0o777,
+            0o770,
+            "preflight must never chmod the directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_allows_repairable_tailscale_and_missing_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-repair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Owned `tailscale` dir at mode 0300 with missing key: `mk_state_dir` will chmod it to
+        // 0700 before `write_atomic` opens it, so preflight must accept it without modifying it.
+        let ts_dir = dir.join("tailscale");
+        std::fs::create_dir(&ts_dir).unwrap();
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let ts_key = ts_dir.join("node.key");
+        check_key_file_readable(&ts_key)
+            .await
+            .expect("owned 0300 tailscale dir with missing key must pass preflight");
+        assert_eq!(
+            std::fs::metadata(&ts_dir).unwrap().permissions().mode() & 0o777,
+            0o300,
+            "preflight must not chmod the tailscale dir"
+        );
+        assert!(
+            !ts_key.exists(),
+            "preflight must not create the missing key file"
+        );
+
+        // Ordinary dir at mode 0300 with missing key: `mk_state_dir` leaves its mode alone, so
+        // `write_atomic` will fail to open it and preflight must reject with KeyFileWrite.
+        let ord_dir = dir.join("ordinary");
+        std::fs::create_dir(&ord_dir).unwrap();
+        std::fs::set_permissions(&ord_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err = check_key_file_readable(&ord_dir.join("node.key"))
+            .await
+            .expect_err("ordinary 0300 dir with missing key must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        // Missing parent under a writable dir: `mk_state_dir` will create it at 0700 owned by us.
+        let missing_parent = dir.join("missing").join("nested");
+        let missing_key = missing_parent.join("node.key");
+        check_key_file_readable(&missing_key)
+            .await
+            .expect("missing parent under writable dir must pass preflight");
+        assert!(
+            !missing_parent.exists(),
+            "preflight must not create missing parent dirs"
+        );
+
+        // Missing parent under a read-only (0500) ancestor: `mk_state_dir` cannot create it.
+        let ro_ancestor = dir.join("ro-ancestor");
+        std::fs::create_dir(&ro_ancestor).unwrap();
+        std::fs::set_permissions(&ro_ancestor, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = check_key_file_readable(&ro_ancestor.join("child").join("node.key"))
+            .await
+            .expect_err("missing parent under 0500 ancestor must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ord_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ro_ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_rejects_dangling_symlink_in_parent_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-dangling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The state dir is a symlink whose target is gone (an unmounted volume, say). The
+        // engine's `create_dir_all` hits EEXIST on the link, finds no directory behind it and
+        // fails with KeyFileWrite, so the preflight must refuse it before teardown.
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("gone"), &dangling).unwrap();
+        let err = check_key_file_readable(&dangling.join("node.key"))
+            .await
+            .expect_err("dangling symlink as the key's parent must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        // The same link further up the missing chain.
+        let err = check_key_file_readable(&dangling.join("sub").join("node.key"))
+            .await
+            .expect_err("dangling symlink as an ancestor must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+        assert!(
+            !dir.join("gone").exists(),
+            "preflight must not create the link target"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -320,10 +320,33 @@ fn main() -> Result<()> {
     // fix it on the far side of the tailnet. Absent file, or a platform with none: nothing happens.
     let applied_env = tailscaled_rs::envknob::apply_disk_config();
 
-    run(applied_env)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    block_on_with_bounded_exit(runtime, run(applied_env), EXIT_BLOCKING_GRACE)
 }
 
-#[tokio::main]
+/// How long the daemon waits, once it has shut down, for blocking jobs still in flight (a key or
+/// state save stalled in `fsync`) before the process exits. Dropping a Tokio runtime waits for every
+/// started blocking job without limit, so a stalled disk would hold the exit forever although the
+/// backend already gave up on the job. The saves replace their file by a rename, so a job cut off
+/// at exit leaves the old file or the new one, never a mix. Logout and force-reauth do not pass
+/// through here and keep waiting for their saves.
+const EXIT_BLOCKING_GRACE: Duration = Duration::from_secs(5);
+
+/// Run `fut` to completion on `runtime`, then shut the runtime down waiting at most `grace` for
+/// blocking jobs that are still running (see [`EXIT_BLOCKING_GRACE`]).
+fn block_on_with_bounded_exit<F: std::future::Future>(
+    runtime: tokio::runtime::Runtime,
+    fut: F,
+    grace: Duration,
+) -> F::Output {
+    let out = runtime.block_on(fut);
+    runtime.shutdown_timeout(grace);
+    out
+}
+
 async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // Parse flags FIRST: clap handles `--help`/`--version` (print + exit 0) and rejects unknown
     // flags before we touch the experiment gate or any state, matching how Go `tailscaled` parses its
@@ -1754,6 +1777,40 @@ fn verbose_to_level(level: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blocking job stuck at exit (a save stalled in `fsync`) must not hold the process: the
+    /// runtime is shut down with a bounded wait instead of the unbounded wait of a plain drop.
+    #[test]
+    fn exit_does_not_wait_for_a_stuck_blocking_job() {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let out = block_on_with_bounded_exit(
+                runtime,
+                async move {
+                    // Started, then never finishes on its own: `stuck` waits for `release`.
+                    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = started_tx.send(());
+                        let _ = stuck.recv();
+                    });
+                    started_rx.await.unwrap();
+                    7
+                },
+                Duration::from_millis(50),
+            );
+            let _ = done_tx.send(out);
+        });
+        // With a plain runtime drop this never arrives while the job is stuck.
+        let out = done_rx.recv_timeout(Duration::from_secs(30));
+        drop(release);
+        assert_eq!(out, Ok(7), "exit waited for the stuck blocking job");
+    }
 
     #[test]
     fn syspolicy_file_defaults_to_the_unix_admin_config_path() {
