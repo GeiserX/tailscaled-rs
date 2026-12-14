@@ -465,13 +465,6 @@ fn status_cap_eff_has_bit(status: &str, bit: u32) -> bool {
             .is_some_and(|caps| caps & (1u64 << bit) != 0)
 }
 
-/// `CAP_FOWNER` (bit 3) in the `CapEff:` line of a Linux `/proc/<pid>/status`.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn status_cap_eff_has_fowner(status: &str) -> bool {
-    status_cap_eff_has_bit(status, CAP_FOWNER)
-}
-
 #[cfg(unix)]
 fn faccess_euid(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -1587,14 +1580,15 @@ mod tests {
     fn status_cap_eff_has_fowner_reads_bit_3() {
         let status =
             |caps: &str| format!("Name:\ttailnetd\nCapPrm:\t000001ffffffffff\nCapEff:\t{caps}\n");
+        let fowner = |status: &str| status_cap_eff_has_bit(status, CAP_FOWNER);
         // Root under a unit with an empty capability bounding set.
-        assert!(!status_cap_eff_has_fowner(&status("0000000000000000")));
-        assert!(status_cap_eff_has_fowner(&status("0000000000000008")));
-        assert!(status_cap_eff_has_fowner(&status("000001ffffffffff")));
+        assert!(!fowner(&status("0000000000000000")));
+        assert!(fowner(&status("0000000000000008")));
+        assert!(fowner(&status("000001ffffffffff")));
         // CAP_NET_ADMIN only.
-        assert!(!status_cap_eff_has_fowner(&status("0000000000001000")));
+        assert!(!fowner(&status("0000000000001000")));
         // An unreadable status grants nothing.
-        assert!(!status_cap_eff_has_fowner("Name:\ttailnetd\n"));
+        assert!(!fowner("Name:\ttailnetd\n"));
     }
 
     #[cfg(unix)]
