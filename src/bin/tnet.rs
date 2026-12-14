@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -35,624 +35,627 @@ struct Cli {
     command: Command,
 }
 
-// NB: neither `Cli` nor `Command` derives `Debug`. That is deliberate — it keeps the parsed
-// `authkey` off any accidental `{:?}` / debug-log path. Keep it that way (the secret is held in a
-// `SecretString` once resolved; see `resolve_authkey`).
+// NB: neither `Cli`, `Command`, `UpArgs`, nor `SetArgs` derives `Debug`. That is deliberate — it
+// keeps the parsed `authkey` off any accidental `{:?}` / debug-log path. Keep it that way (the
+// secret is held in a `SecretString` once resolved; see `resolve_authkey`).
 //
-// `large_enum_variant` is allowed: `Up` carries the full `tailscale up` flag surface (~40 optional
-// fields) so it dwarfs small variants like `Status`. This is a clap-`Subcommand` enum constructed
-// exactly once per process at argv-parse time and immediately destructured, so the per-variant stack
-// size is irrelevant here — boxing the variant would only fight clap's derive for no real benefit
-// (same rationale as the `#[allow(clippy::too_many_arguments)]` on `run_up`, which mirrors this
-// surface).
+// `UpArgs` and `SetArgs` are extracted into boxed `clap::Args` structs so clap's derived
+// `Command::augment_subcommands` builds each large flag set in its own stack frame instead of
+// overflowing the 2 MiB debug test-thread stack.
+#[derive(Args)]
+struct UpArgs {
+    /// Pre-auth key for non-interactive registration, or `file:<path>` to read the key from a
+    /// file. Exposes a bare key in argv/shell history; prefer `file:`, `--authkey-file` or the
+    /// `TS_AUTH_KEY` env var. Precedence: `--authkey-file` > `--authkey` > `$TS_AUTH_KEY`.
+    /// (INSECURE: visible in `ps`/shell history — prefer --authkey-file or $TS_AUTH_KEY.)
+    //
+    // `--auth-key` is Go's canonical spelling: `up.go` registers the flag under that name and
+    // `cli.go`'s `CleanUpArgs` rewrites `--authkey` to it, so both spellings work upstream and
+    // both must work here. The `file:` prefix comes with the flag (Go `resolveValueFromFile`,
+    // reached through `upArgsT.getAuthKey`) and is resolved in `resolve_authkey`, so it is
+    // honoured under either spelling exactly as it is upstream.
+    #[arg(long, visible_alias = "auth-key", conflicts_with = "authkey_file")]
+    authkey: Option<String>,
+    /// Read the pre-auth key from a file (avoids argv/shell-history exposure). Takes precedence
+    /// over `--authkey`; if neither is given, falls back to `$TS_AUTH_KEY`.
+    #[arg(long, value_name = "PATH")]
+    authkey_file: Option<PathBuf>,
+    /// Requested hostname.
+    #[arg(long)]
+    hostname: Option<String>,
+    /// Control server URL override (e.g. a self-hosted Headscale). Applied to the engine on
+    /// `up`; a malformed URL fails loudly rather than silently using the default. Changing it on
+    /// a node that is already running requires `--force-reauth` (switching control servers is a
+    /// fresh registration, not an in-place tweak) — the daemon refuses the change otherwise.
+    //
+    // `--login-server` is Go's name for this flag (`up.go` `newUpFlagSet`, mapped to
+    // `Prefs.ControlURL`) and the name `tnet login` already takes, so `up` was the odd one out.
+    // A pure alias: same value, same pref, same "can't change --login-server without
+    // --force-reauth" refusal, which this daemon already enforces on `--control-url`.
+    #[arg(long, visible_alias = "login-server")]
+    control_url: Option<String>,
+    /// Enable kernel-TUN mode (`TransportMode::Tun`) instead of the userspace netstack. Requires
+    /// a daemon built with the `tun` feature and run as root; the daemon fails loudly otherwise.
+    /// Mutually exclusive with `--no-tun`; omitting both leaves the persisted setting unchanged.
+    #[arg(long, conflicts_with = "no_tun")]
+    tun: bool,
+    /// Disable kernel-TUN mode, forcing the userspace netstack. Mutually exclusive with `--tun`;
+    /// omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_tun: bool,
+    /// Desired TUN interface name (e.g. `tailscale0`); only meaningful with `--tun`.
+    #[arg(long, value_name = "NAME")]
+    tun_name: Option<String>,
+    /// TUN interface MTU (Tailscale's overlay MTU is 1280); only meaningful with `--tun`.
+    #[arg(long, value_name = "MTU")]
+    tun_mtu: Option<u16>,
+    /// Route this node's outbound traffic through a peer exit node, named by its tailnet IP or
+    /// MagicDNS name (e.g. `100.64.0.9` or `exit-1`). Mutually exclusive with
+    /// `--clear-exit-node`; omitting both leaves the persisted exit-node setting unchanged.
+    /// (Automatic selection — Go's `--exit-node auto:any` — is not supported by this build; pass
+    /// a concrete exit node.)
+    #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
+    exit_node: Option<String>,
+    /// Stop routing through any exit node (clears the exit-node setting). Use this instead of an
+    /// empty `--exit-node`, which clap can't tell apart from the flag being unset. Mutually
+    /// exclusive with `--exit-node`.
+    #[arg(long)]
+    clear_exit_node: bool,
+    /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
+    /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
+    /// persisted setting unchanged.
+    #[arg(long, conflicts_with = "no_advertise_exit_node")]
+    advertise_exit_node: bool,
+    /// Stop offering this node as an exit node. Mutually exclusive with
+    /// `--advertise-exit-node`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_advertise_exit_node: bool,
+    /// Advertise these subnet routes (comma-separated CIDRs, e.g.
+    /// `192.168.1.0/24,10.0.0.0/8`) so other tailnet nodes can reach those subnets through this
+    /// node. Replaces the whole advertised set. Use `--clear-advertise-routes` to advertise
+    /// none; passing neither leaves the persisted set unchanged.
+    #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
+    advertise_routes: Vec<String>,
+    /// Stop advertising any subnet routes (clears the advertised set). Use this instead of an
+    /// empty `--advertise-routes`, since clap can't distinguish "advertise none" from the flag
+    /// being unset.
+    // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
+    // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
+    #[arg(long = "clear-advertise-routes", alias = "advertise-routes-clear")]
+    advertise_routes_clear: bool,
+    /// Advertise these ACL tags (comma-separated `tag:<name>`, e.g. `tag:server,tag:ci`) at
+    /// registration (Go `--advertise-tags`). The `tag:` prefix may be omitted on a value with no
+    /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Use
+    /// `--clear-advertise-tags` to request none; passing neither leaves the persisted set
+    /// unchanged.
+    #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
+    advertise_tags: Vec<String>,
+    /// Stop advertising any ACL tags (clears the set). Use this instead of an empty
+    /// `--advertise-tags`, since clap can't distinguish "request none" from the flag being unset.
+    #[arg(long = "clear-advertise-tags")]
+    advertise_tags_clear: bool,
+    /// Accept (and route to) subnet routes advertised by peers (Go `tailscale up
+    /// --accept-routes`). Mutually exclusive with `--no-accept-routes`; omitting both leaves the
+    /// persisted setting unchanged.
+    #[arg(long, conflicts_with = "no_accept_routes")]
+    accept_routes: bool,
+    /// Stop accepting subnet routes advertised by peers. Mutually exclusive with
+    /// `--accept-routes`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_accept_routes: bool,
+    /// Accept the tailnet's MagicDNS configuration (Go `tailscale up --accept-dns`; on by
+    /// default). Mutually exclusive with `--no-accept-dns`; omitting both leaves the persisted
+    /// setting unchanged.
+    #[arg(long, conflicts_with = "no_accept_dns")]
+    accept_dns: bool,
+    /// Ignore the tailnet's MagicDNS configuration (keep the system resolver). Mutually exclusive
+    /// with `--accept-dns`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_accept_dns: bool,
+    /// Block incoming connections from other nodes (Go `tailscale up --shields-up`). Mutually
+    /// exclusive with `--no-shields-up`; omitting both leaves the persisted setting unchanged.
+    #[arg(long, conflicts_with = "no_shields_up")]
+    shields_up: bool,
+    /// Allow incoming connections from other nodes (default). Mutually exclusive with
+    /// `--shields-up`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_shields_up: bool,
+    /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
+    /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
+    /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
+    #[arg(long, conflicts_with = "no_ssh")]
+    ssh: bool,
+    /// Stop running the Tailscale SSH server on this node. Mutually exclusive with `--ssh`;
+    /// omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_ssh: bool,
+    /// Unix username allowed to operate this daemon without sudo (Go `tailscale up --operator`).
+    /// Pass an EMPTY value (`--operator=`) to remove the operator, exactly as Go does; omitting
+    /// the flag leaves the setting unchanged. NOTE: this daemon only RECORDS the operator today —
+    /// LocalAPI writes are still gated purely on the peer UID (root or the daemon's owner;
+    /// THREAT_MODEL §4.1), so naming an operator grants that user nothing yet.
+    #[arg(long, value_name = "USER")]
+    operator: Option<String>,
+    /// Let peers using this node as their exit node also reach this node's local LAN (Go
+    /// `tailscale up --exit-node-allow-lan-access`). Mutually exclusive with
+    /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged. NOTE: this
+    /// is an OS-router route-shaping pref; it is recorded but has no effect in this build's
+    /// userspace-netstack data path (Go documents the same no-op on router-less platforms).
+    #[arg(long, conflicts_with = "no_exit_node_allow_lan_access")]
+    exit_node_allow_lan_access: bool,
+    /// Stop allowing exit-node clients to reach this node's local LAN. Mutually exclusive with
+    /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_exit_node_allow_lan_access: bool,
+    /// Advertise this node as an app connector (Go `tailscale up --advertise-connector`). This
+    /// reaches the control plane (`Hostinfo.AppConnector`) at registration and on every map
+    /// poll. It advertises the ROLE only — this build implements no app-connector data path, so
+    /// the node serves no connector traffic and never LEARNS a route: control-pushed connector
+    /// domains are not observed, no DNS lookup is watched, and nothing is added to
+    /// `--advertise-routes`. `tnet appc-routes` therefore reports the count of routes you set
+    /// yourself and refuses the learned-route shapes, rather than reporting an empty map.
+    /// Mutually exclusive with `--no-advertise-connector`;
+    /// omitting both leaves the setting unchanged.
+    #[arg(long, conflicts_with = "no_advertise_connector")]
+    advertise_connector: bool,
+    /// Stop advertising this node as an app connector. Mutually exclusive with
+    /// `--advertise-connector`; omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_advertise_connector: bool,
+    /// Allow the management plane to gather device-posture information (Go `tailscale up
+    /// --report-posture`). Recorded only: posture is a control-to-node pull this build does not
+    /// answer, so control never collects anything. Mutually exclusive with
+    /// `--no-report-posture`; omitting both leaves the setting unchanged.
+    #[arg(long, conflicts_with = "no_report_posture")]
+    report_posture: bool,
+    /// Stop allowing device-posture collection. Mutually exclusive with `--report-posture`;
+    /// omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_report_posture: bool,
+    /// Reset every setting this command does not mention back to its default (Go `tailscale up
+    /// --reset`). By default `tnet up` refuses to silently revert a non-default setting you did
+    /// not re-mention (it tells you to re-state it or pass `--reset`); `--reset` is how you opt
+    /// into "anything I didn't mention goes back to default". This is the only form of `up` that
+    /// is a true wholesale replace rather than a patch of just the flags you passed.
+    #[arg(long)]
+    reset: bool,
+    /// Force re-authentication: discard this node's key and register fresh, surfacing a new login
+    /// URL (Go `tailscale up --force-reauth`). WARNING: this may bring the Tailscale connection
+    /// down while it re-registers, so do NOT run it remotely over SSH/RDP — you may lock yourself
+    /// out. It changes no settings (your prefs are kept); it only forces a new login.
+    #[arg(long)]
+    force_reauth: bool,
+    /// Register as an ephemeral node: control garbage-collects it shortly after it disconnects
+    /// (Go `tailscale up --ephemeral`). Useful for short-lived CI jobs / containers. WARNING: an
+    /// ephemeral node will NOT rejoin after a reboot without a fresh auth key (control will have
+    /// GC'd it). Mutually exclusive with `--no-ephemeral`; omitting both leaves the setting
+    /// unchanged. The default for a fresh node is PERSISTENT (survives reboots).
+    #[arg(long, conflicts_with = "no_ephemeral")]
+    ephemeral: bool,
+    /// Register as a persistent node (the default): keeps its registration across reboots and
+    /// resumes from its key alone. Mutually exclusive with `--ephemeral`; omitting both leaves the
+    /// setting unchanged.
+    #[arg(long)]
+    no_ephemeral: bool,
+    /// Wait up to this Go duration (e.g. `30s`, `1m30s`, `500ms`) for the node to reach the
+    /// Running state after bringing it up, then exit (Go v1.106.0 `cmd/tailscale/cli/up.go:137`).
+    /// On timeout, exits non-zero. Omitted = don't wait (return as soon as the daemon accepts
+    /// the up); `0`, `0s`, or a negative duration = wait forever. Handy in scripts as
+    /// `tnet up --authkey <KEY> --timeout 30s && start-my-service`. For an interactive
+    /// (no-authkey) up the wait includes time spent obtaining the login URL and waiting for
+    /// authorization.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        allow_hyphen_values = true,
+        value_parser = parse_go_duration
+    )]
+    timeout: Option<i64>,
+    /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
+    /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
+    /// very session (it re-registers the node), so it is refused unless you pass
+    /// `--accept-risk=lose-ssh` (or `--accept-risk=all`). Unlike Go's interactive y/N prompt, this
+    /// daemon CLI refuses non-interactively — pass the flag to override.
+    #[arg(long, value_name = "RISK")]
+    accept_risk: Option<String>,
+    /// OAuth client ID for generating an auth key via workload-identity federation (Go
+    /// `tailscale up --client-id`). Used with `--client-secret`, or with `--id-token`/`--audience`
+    /// for the OIDC-exchange path. Registration-time only — NOT a stored pref. Requires a daemon
+    /// built with the `identity-federation` feature.
+    #[arg(long, value_name = "ID")]
+    client_id: Option<String>,
+    /// OAuth client secret for generating an auth key (Go `tailscale up --client-secret`). If the
+    /// value begins with `file:`, the rest is a path to a file containing the secret (avoids
+    /// argv/shell-history exposure — preferred for the bare value, which IS visible in `ps`).
+    /// Registration-time only — NOT a stored pref. Requires the `identity-federation` daemon
+    /// feature. Held in memory as a zeroizing secret and never logged.
+    #[arg(long, value_name = "SECRET|file:PATH")]
+    client_secret: Option<String>,
+    /// IdP-issued OIDC ID token to exchange with control for an auth key via workload-identity
+    /// federation (Go `tailscale up --id-token`). `file:PATH` reads it from a file. Used with
+    /// `--client-id`; mutually exclusive with `--audience`. Registration-time only — NOT a stored
+    /// pref. Requires the `identity-federation` daemon feature. Treated as a secret (bearer token).
+    #[arg(long, value_name = "TOKEN|file:PATH")]
+    id_token: Option<String>,
+    /// Audience for requesting an OIDC ID token from the ambient workload identity (GitHub
+    /// Actions / GCP / AWS), to exchange for an auth key (Go `tailscale up --audience`). Used with
+    /// `--client-id`; mutually exclusive with `--id-token`. Registration-time only — NOT a stored
+    /// pref. Requires the `identity-federation` daemon feature.
+    #[arg(long, value_name = "AUDIENCE")]
+    audience: Option<String>,
+    /// Emit machine-readable JSON instead of the human-readable output (Go `tailscale up
+    /// --json`). WARNING: the format is subject to change — Go labels it the same way, so do not
+    /// treat the shape as a stable interface. With `--json`, every human line (the `ok:` line, the
+    /// "To authenticate…" auth-URL block, the timeout/revert-guide text) is suppressed and the only
+    /// thing written is one JSON object: `{AuthURL, BackendState, Error}`, with empty fields
+    /// omitted (matching Go's `,omitempty`). NOTE: this fork emits NO `QR` field — Go gates QR
+    /// behind a build tag (`HasQRCodes`) and a QR encoder, which this fork does not carry; the
+    /// omission is the same honest reduced scope as a Go build without `HasQRCodes` (the field is
+    /// simply absent), not a stub.
+    #[arg(long)]
+    json: bool,
+    /// Install host routes to other Tailscale nodes (Go `up --host-routes`, hidden there too).
+    /// Accepted and inert: Go has required this to be `true` since Tailscale 1.67, and this
+    /// build's userspace netstack installs no host routes at all, so the only value Go allows is
+    /// the state this daemon is always in. `--host-routes=false` is refused with Go's own
+    /// message, at the exit status Go's flag parser refuses it with — see
+    /// [`check_ported_up_flags`].
+    //
+    // Go types it as a `notFalseVar`, a bool flag whose `Set` accepts only "true". `num_args =
+    // 0..=1` + `require_equals` reproduces that shape: bare `--host-routes` is the flag's
+    // presence (Go's `IsBoolFlag`, which never consumes the next argument), and a value can only
+    // arrive as `--host-routes=<v>`, which is the only form Go's flag package passes to `Set`.
+    #[arg(
+        long,
+        hide = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "true"
+    )]
+    host_routes: Option<String>,
+    /// NOT a `tnet up` flag, carried only so a ported command line reaches a refusal that names
+    /// where profile naming lives (`tnet set --nickname`) instead of clap's "unexpected
+    /// argument". Go does not register `--nickname` on `up` either — `up.go`'s shared flag set
+    /// gates it on `cmd == "login"` — so `up` is not the place this fork is missing it. The
+    /// refusal keeps the exit status Go's flag parser gives an unregistered flag (2), so only
+    /// the sentence differs. See [`check_ported_up_flags`].
+    #[arg(long, hide = true, value_name = "NAME")]
+    nickname: Option<String>,
+}
+
+#[derive(Args)]
+struct SetArgs {
+    /// Requested hostname. Omit to leave the persisted hostname unchanged.
+    #[arg(long)]
+    hostname: Option<String>,
+    /// Accept (and route to) subnet routes advertised by peers. Mutually exclusive with
+    /// `--no-accept-routes`; omitting both leaves the persisted setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_accept_routes"
+    )]
+    accept_routes: Option<bool>,
+    /// Stop accepting subnet routes advertised by peers. Mutually exclusive with
+    /// `--accept-routes`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_accept_routes: bool,
+    /// Accept the tailnet's MagicDNS configuration (Go `tailscale set --accept-dns`). Mutually
+    /// exclusive with `--no-accept-dns`; omitting both leaves the persisted setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_accept_dns"
+    )]
+    accept_dns: Option<bool>,
+    /// Ignore the tailnet's MagicDNS configuration (keep the system resolver). Mutually exclusive
+    /// with `--accept-dns`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_accept_dns: bool,
+    /// Block incoming connections from other nodes. Mutually exclusive with `--no-shields-up`;
+    /// omitting both leaves the persisted setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_shields_up"
+    )]
+    shields_up: Option<bool>,
+    /// Allow incoming connections from other nodes (default). Mutually exclusive with
+    /// `--shields-up`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_shields_up: bool,
+    /// Route this node's outbound traffic through a peer exit node, named by its tailnet IP or
+    /// MagicDNS name (e.g. `100.64.0.9` or `exit-1`). Applied live on a running node — no
+    /// reconnect. Mutually exclusive with `--clear-exit-node`; omitting both leaves the persisted
+    /// exit-node setting unchanged.
+    #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
+    exit_node: Option<String>,
+    /// Stop routing through any exit node. Equivalent to `--exit-node=`.
+    #[arg(long)]
+    clear_exit_node: bool,
+    /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
+    /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
+    /// persisted setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_advertise_exit_node"
+    )]
+    advertise_exit_node: Option<bool>,
+    /// Stop offering this node as an exit node. Mutually exclusive with
+    /// `--advertise-exit-node`; omitting both leaves the persisted setting unchanged.
+    #[arg(long)]
+    no_advertise_exit_node: bool,
+    /// Advertise these subnet routes (comma-separated CIDRs, e.g.
+    /// `192.168.1.0/24,10.0.0.0/8`) so other tailnet nodes can reach those subnets through this
+    /// node. Replaces the whole advertised set. Use `--clear-advertise-routes` to advertise
+    /// none; passing neither leaves the persisted set unchanged.
+    #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
+    advertise_routes: Vec<String>,
+    /// Stop advertising any subnet routes. Equivalent to `--advertise-routes=`.
+    // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
+    // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
+    #[arg(long = "clear-advertise-routes", alias = "advertise-routes-clear")]
+    advertise_routes_clear: bool,
+    /// Advertise these ACL tags (comma-separated `tag:<name>`, e.g. `tag:server,tag:ci`) at
+    /// registration (Go `--advertise-tags`). The `tag:` prefix may be omitted on a value with no
+    /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Use
+    /// `--clear-advertise-tags` to request none; passing neither leaves the persisted set
+    /// unchanged.
+    #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
+    advertise_tags: Vec<String>,
+    /// Stop advertising any ACL tags. Equivalent to `--advertise-tags=`.
+    #[arg(long = "clear-advertise-tags")]
+    advertise_tags_clear: bool,
+    /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
+    /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
+    /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_ssh"
+    )]
+    ssh: Option<bool>,
+    /// Stop running the Tailscale SSH server on this node. Mutually exclusive with `--ssh`;
+    /// omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_ssh: bool,
+    /// Advertise this node as an app connector (Go `tailscale set --advertise-connector`). This
+    /// reaches the control plane (`Hostinfo.AppConnector`), which is a construction-time engine
+    /// setting — so on a RUNNING node this rebuilds the device (a brief reconnect). It advertises
+    /// the ROLE only; this build implements no app-connector data path, so the node never learns
+    /// a route for a connector domain and `tnet appc-routes` has only the routes you set yourself
+    /// to report. Mutually exclusive with
+    /// `--no-advertise-connector`; omitting both leaves the setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_advertise_connector"
+    )]
+    advertise_connector: Option<bool>,
+    /// Stop advertising this node as an app connector. Mutually exclusive with
+    /// `--advertise-connector`; omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_advertise_connector: bool,
+    /// Tell the admin console this node accepts remote update triggers (Go `tailscale set
+    /// --auto-update`). This reaches control (`Hostinfo.AllowsUpdate`), so on a RUNNING node it
+    /// rebuilds the device (a brief reconnect). It advertises the opt-in ONLY: this daemon runs
+    /// no background updater — `tnet update` is manual — so the claim is that an operator will
+    /// apply a triggered update here. REFUSED where even that is impossible: on an installation
+    /// `tnet update --yes` could never update (a package manager owns the binary, or this host
+    /// has no published release artifact), the daemon rejects the opt-in rather than advertise a
+    /// promise it cannot keep. `--no-auto-update` is always accepted.
+    /// Mutually exclusive with `--no-auto-update`; omitting both leaves the setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_auto_update"
+    )]
+    auto_update: Option<bool>,
+    /// Decline admin-console-triggered auto-updates. Distinct from never having stated a
+    /// preference (Go's `opt.Bool` tri-state). Mutually exclusive with `--auto-update`; omitting
+    /// both leaves the setting unchanged.
+    #[arg(long)]
+    no_auto_update: bool,
+    /// Enable background checks for available updates (Go `tailscale set --update-check`; on by
+    /// default). Recorded only: this daemon runs no background check loop — use `tnet update`.
+    /// Mutually exclusive with `--no-update-check`; omitting both leaves the setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_update_check"
+    )]
+    update_check: Option<bool>,
+    /// Disable background update checks. Mutually exclusive with `--update-check`; omitting both
+    /// leaves the setting unchanged.
+    #[arg(long)]
+    no_update_check: bool,
+    /// Unix username allowed to operate this daemon without sudo (Go `tailscale set
+    /// --operator`). Pass an EMPTY value (`--operator=`) to remove the operator, as Go does;
+    /// omitting the flag leaves the setting unchanged. NOTE: only RECORDED today — LocalAPI
+    /// writes are still gated purely on the peer UID (root or the daemon's owner; THREAT_MODEL
+    /// §4.1), so naming an operator grants that user nothing yet.
+    #[arg(long, value_name = "USER")]
+    operator: Option<String>,
+    /// Nickname for this login profile (Go `tailscale set --nickname` / `Prefs.ProfileName`).
+    /// Pass an EMPTY value (`--nickname=`) to clear it; omitting the flag leaves it unchanged.
+    /// Client-local — never advertised to control — but not cosmetic: as in Go it RENAMES the
+    /// current login profile, so this is the name `tnet switch --list` shows and the one
+    /// `tnet switch <name>` resolves against. (Distinct from `--hostname`, which is the name
+    /// this node REQUESTS from the tailnet.)
+    #[arg(long, value_name = "NAME")]
+    nickname: Option<String>,
+    /// Allow the management plane to gather device-posture information (Go `tailscale set
+    /// --report-posture`). Recorded only: posture is a control-to-node pull this build does not
+    /// answer. Mutually exclusive with `--no-report-posture`; omitting both leaves it unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_report_posture"
+    )]
+    report_posture: Option<bool>,
+    /// Stop allowing device-posture collection. Mutually exclusive with `--report-posture`;
+    /// omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_report_posture: bool,
+    /// Run the local web management client (Go `tailscale set --webclient`, served on port 5252).
+    /// Recorded only: this build ships no web client, so nothing is served. Mutually exclusive
+    /// with `--no-webclient`; omitting both leaves the setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_webclient"
+    )]
+    webclient: Option<bool>,
+    /// Do not run the local web management client. Mutually exclusive with `--webclient`;
+    /// omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_webclient: bool,
+    /// Let peers using this node as their exit node also reach this node's local LAN (Go
+    /// `tailscale set --exit-node-allow-lan-access`). Recorded only: an OS-router route-shaping
+    /// pref with no effect on this build's userspace-netstack data path. Mutually exclusive with
+    /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_exit_node_allow_lan_access"
+    )]
+    exit_node_allow_lan_access: Option<bool>,
+    /// Stop allowing exit-node clients to reach this node's local LAN. Mutually exclusive with
+    /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
+    #[arg(long)]
+    no_exit_node_allow_lan_access: bool,
+    /// PARTLY SUPPORTED (Go `--relay-server-port`): the UDP port a peer-relay server binds on
+    /// all interfaces (`0` = pick a random unused port), or an EMPTY value
+    /// (`--relay-server-port=`) to disable relay-server functionality. This build runs no peer
+    /// relay, so only the empty (disable) value is honoured — it asks for the state this daemon
+    /// is always in. A port is parsed exactly as Go parses it and then REFUSED by name: see
+    /// [`check_unmodelled_set_flags`] and engine ask #34.
+    #[arg(long, value_name = "PORT")]
+    relay_server_port: Option<String>,
+    /// PARTLY SUPPORTED (Go `--relay-server-static-endpoints`): static `IP:port` endpoints to
+    /// advertise as candidates for relay connections (comma-separated, e.g.
+    /// `[2001:db8::1]:40000,192.0.2.1:40000`), or an EMPTY value to advertise none. As with
+    /// `--relay-server-port`, only the empty (advertise-none) value is honoured; a list is
+    /// parsed as Go parses it and then REFUSED by name.
+    #[arg(long, value_name = "IP:PORT,...")]
+    relay_server_static_endpoints: Option<String>,
+    /// NOT SUPPORTED by this build, by choice (Go `--remote-config`): delegate FULL remote
+    /// control of this node's prefs and LocalAPI to the tailnet admin, bypassing Tailscale's
+    /// per-feature double opt-in. Refused by name — this fork's authorization model is local
+    /// (THREAT_MODEL §4.1) and the control plane is not trusted to rewrite prefs or drive the
+    /// LocalAPI. Go's own off spelling, `--remote-config=false`, is accepted: it is what this
+    /// build always does, and `--no-remote-config` is this fork's spelling of it.
+    //
+    // `hide` mirrors Go, which registers both this and `--sync` with its `hidden` prefix — a
+    // faithful port keeps them off `--help` and lets the refusal do the explaining. Go registers
+    // both with `flag.BoolVar`, so a value can only arrive as `--remote-config=<v>`
+    // (`IsBoolFlag` never consumes the following argument) and its spellings are
+    // `strconv.ParseBool`'s: `num_args = 0..=1` + `require_equals` + `parse_go_bool` is that
+    // grammar, and it is what lets a command line ported from Go reach the refusal below
+    // instead of clap's "unexpected value".
+    #[arg(
+        long,
+        hide = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_remote_config"
+    )]
+    remote_config: Option<bool>,
+    /// Do not delegate remote control of this node to the tailnet admin — this fork's spelling
+    /// of Go's `--remote-config=false`, which is accepted under Go's spelling too. Accepted: it
+    /// is what this build always does.
+    #[arg(long, hide = true)]
+    no_remote_config: bool,
+    /// Actively sync configuration from the control plane (Go `--sync`, default true). Accepted:
+    /// it is what this build always does while up. Same `flag.BoolVar` grammar as
+    /// `--remote-config` above, so Go's `--sync=true` reaches the same acceptance and Go's
+    /// `--sync=false` the refusal below.
+    #[arg(
+        long,
+        hide = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        conflicts_with = "no_sync"
+    )]
+    sync: Option<bool>,
+    /// NOT SUPPORTED by this build (Go `--sync=false`, which is accepted here as a spelling and
+    /// refused just the same): stop syncing configuration from the control plane, Go's kill
+    /// switch for exercising netmap caching and offline operation. Refused by name — the pinned
+    /// engine offers no way to stop the map poll while staying up (engine ask #34).
+    #[arg(long, hide = true)]
+    no_sync: bool,
+    /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`), e.g. `lose-ssh`
+    /// or `all`. On `set` the enforced risk is `lose-ssh`: toggling the Tailscale SSH server
+    /// (`--ssh`/`--no-ssh`) over a Tailscale SSH session reroutes/drops that session, so it is
+    /// refused unless you pass `--accept-risk=lose-ssh`.
+    #[arg(long, value_name = "RISK")]
+    accept_risk: Option<String>,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Bring the node up and connect to the tailnet.
-    Up {
-        /// Pre-auth key for non-interactive registration, or `file:<path>` to read the key from a
-        /// file. Exposes a bare key in argv/shell history; prefer `file:`, `--authkey-file` or the
-        /// `TS_AUTH_KEY` env var. Precedence: `--authkey-file` > `--authkey` > `$TS_AUTH_KEY`.
-        /// (INSECURE: visible in `ps`/shell history — prefer --authkey-file or $TS_AUTH_KEY.)
-        //
-        // `--auth-key` is Go's canonical spelling: `up.go` registers the flag under that name and
-        // `cli.go`'s `CleanUpArgs` rewrites `--authkey` to it, so both spellings work upstream and
-        // both must work here. The `file:` prefix comes with the flag (Go `resolveValueFromFile`,
-        // reached through `upArgsT.getAuthKey`) and is resolved in `resolve_authkey`, so it is
-        // honoured under either spelling exactly as it is upstream.
-        #[arg(long, visible_alias = "auth-key", conflicts_with = "authkey_file")]
-        authkey: Option<String>,
-        /// Read the pre-auth key from a file (avoids argv/shell-history exposure). Takes precedence
-        /// over `--authkey`; if neither is given, falls back to `$TS_AUTH_KEY`.
-        #[arg(long, value_name = "PATH")]
-        authkey_file: Option<PathBuf>,
-        /// Requested hostname.
-        #[arg(long)]
-        hostname: Option<String>,
-        /// Control server URL override (e.g. a self-hosted Headscale). Applied to the engine on
-        /// `up`; a malformed URL fails loudly rather than silently using the default. Changing it on
-        /// a node that is already running requires `--force-reauth` (switching control servers is a
-        /// fresh registration, not an in-place tweak) — the daemon refuses the change otherwise.
-        //
-        // `--login-server` is Go's name for this flag (`up.go` `newUpFlagSet`, mapped to
-        // `Prefs.ControlURL`) and the name `tnet login` already takes, so `up` was the odd one out.
-        // A pure alias: same value, same pref, same "can't change --login-server without
-        // --force-reauth" refusal, which this daemon already enforces on `--control-url`.
-        #[arg(long, visible_alias = "login-server")]
-        control_url: Option<String>,
-        /// Enable kernel-TUN mode (`TransportMode::Tun`) instead of the userspace netstack. Requires
-        /// a daemon built with the `tun` feature and run as root; the daemon fails loudly otherwise.
-        /// Mutually exclusive with `--no-tun`; omitting both leaves the persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_tun")]
-        tun: bool,
-        /// Disable kernel-TUN mode, forcing the userspace netstack. Mutually exclusive with `--tun`;
-        /// omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_tun: bool,
-        /// Desired TUN interface name (e.g. `tailscale0`); only meaningful with `--tun`.
-        #[arg(long, value_name = "NAME")]
-        tun_name: Option<String>,
-        /// TUN interface MTU (Tailscale's overlay MTU is 1280); only meaningful with `--tun`.
-        #[arg(long, value_name = "MTU")]
-        tun_mtu: Option<u16>,
-        /// Route this node's outbound traffic through a peer exit node, named by its tailnet IP or
-        /// MagicDNS name (e.g. `100.64.0.9` or `exit-1`). Mutually exclusive with
-        /// `--clear-exit-node`; omitting both leaves the persisted exit-node setting unchanged.
-        /// (Automatic selection — Go's `--exit-node auto:any` — is not supported by this build; pass
-        /// a concrete exit node.)
-        #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
-        exit_node: Option<String>,
-        /// Stop routing through any exit node (clears the exit-node setting). Use this instead of an
-        /// empty `--exit-node`, which clap can't tell apart from the flag being unset. Mutually
-        /// exclusive with `--exit-node`.
-        #[arg(long)]
-        clear_exit_node: bool,
-        /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
-        /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
-        /// persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_advertise_exit_node")]
-        advertise_exit_node: bool,
-        /// Stop offering this node as an exit node. Mutually exclusive with
-        /// `--advertise-exit-node`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_advertise_exit_node: bool,
-        /// Advertise these subnet routes (comma-separated CIDRs, e.g.
-        /// `192.168.1.0/24,10.0.0.0/8`) so other tailnet nodes can reach those subnets through this
-        /// node. Replaces the whole advertised set. Use `--clear-advertise-routes` to advertise
-        /// none; passing neither leaves the persisted set unchanged.
-        #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
-        advertise_routes: Vec<String>,
-        /// Stop advertising any subnet routes (clears the advertised set). Use this instead of an
-        /// empty `--advertise-routes`, since clap can't distinguish "advertise none" from the flag
-        /// being unset.
-        // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
-        // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
-        #[arg(long = "clear-advertise-routes", alias = "advertise-routes-clear")]
-        advertise_routes_clear: bool,
-        /// Advertise these ACL tags (comma-separated `tag:<name>`, e.g. `tag:server,tag:ci`) at
-        /// registration (Go `--advertise-tags`). The `tag:` prefix may be omitted on a value with no
-        /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Use
-        /// `--clear-advertise-tags` to request none; passing neither leaves the persisted set
-        /// unchanged.
-        #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
-        advertise_tags: Vec<String>,
-        /// Stop advertising any ACL tags (clears the set). Use this instead of an empty
-        /// `--advertise-tags`, since clap can't distinguish "request none" from the flag being unset.
-        #[arg(long = "clear-advertise-tags")]
-        advertise_tags_clear: bool,
-        /// Accept (and route to) subnet routes advertised by peers (Go `tailscale up
-        /// --accept-routes`). Mutually exclusive with `--no-accept-routes`; omitting both leaves the
-        /// persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_accept_routes")]
-        accept_routes: bool,
-        /// Stop accepting subnet routes advertised by peers. Mutually exclusive with
-        /// `--accept-routes`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_accept_routes: bool,
-        /// Accept the tailnet's MagicDNS configuration (Go `tailscale up --accept-dns`; on by
-        /// default). Mutually exclusive with `--no-accept-dns`; omitting both leaves the persisted
-        /// setting unchanged.
-        #[arg(long, conflicts_with = "no_accept_dns")]
-        accept_dns: bool,
-        /// Ignore the tailnet's MagicDNS configuration (keep the system resolver). Mutually exclusive
-        /// with `--accept-dns`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_accept_dns: bool,
-        /// Block incoming connections from other nodes (Go `tailscale up --shields-up`). Mutually
-        /// exclusive with `--no-shields-up`; omitting both leaves the persisted setting unchanged.
-        #[arg(long, conflicts_with = "no_shields_up")]
-        shields_up: bool,
-        /// Allow incoming connections from other nodes (default). Mutually exclusive with
-        /// `--shields-up`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_shields_up: bool,
-        /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
-        /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
-        /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_ssh")]
-        ssh: bool,
-        /// Stop running the Tailscale SSH server on this node. Mutually exclusive with `--ssh`;
-        /// omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_ssh: bool,
-        /// Unix username allowed to operate this daemon without sudo (Go `tailscale up --operator`).
-        /// Pass an EMPTY value (`--operator=`) to remove the operator, exactly as Go does; omitting
-        /// the flag leaves the setting unchanged. NOTE: this daemon only RECORDS the operator today —
-        /// LocalAPI writes are still gated purely on the peer UID (root or the daemon's owner;
-        /// THREAT_MODEL §4.1), so naming an operator grants that user nothing yet.
-        #[arg(long, value_name = "USER")]
-        operator: Option<String>,
-        /// Let peers using this node as their exit node also reach this node's local LAN (Go
-        /// `tailscale up --exit-node-allow-lan-access`). Mutually exclusive with
-        /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged. NOTE: this
-        /// is an OS-router route-shaping pref; it is recorded but has no effect in this build's
-        /// userspace-netstack data path (Go documents the same no-op on router-less platforms).
-        #[arg(long, conflicts_with = "no_exit_node_allow_lan_access")]
-        exit_node_allow_lan_access: bool,
-        /// Stop allowing exit-node clients to reach this node's local LAN. Mutually exclusive with
-        /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_exit_node_allow_lan_access: bool,
-        /// Advertise this node as an app connector (Go `tailscale up --advertise-connector`). This
-        /// reaches the control plane (`Hostinfo.AppConnector`) at registration and on every map
-        /// poll. It advertises the ROLE only — this build implements no app-connector data path, so
-        /// the node serves no connector traffic and never LEARNS a route: control-pushed connector
-        /// domains are not observed, no DNS lookup is watched, and nothing is added to
-        /// `--advertise-routes`. `tnet appc-routes` therefore reports the count of routes you set
-        /// yourself and refuses the learned-route shapes, rather than reporting an empty map.
-        /// Mutually exclusive with `--no-advertise-connector`;
-        /// omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_advertise_connector")]
-        advertise_connector: bool,
-        /// Stop advertising this node as an app connector. Mutually exclusive with
-        /// `--advertise-connector`; omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_advertise_connector: bool,
-        /// Allow the management plane to gather device-posture information (Go `tailscale up
-        /// --report-posture`). Recorded only: posture is a control-to-node pull this build does not
-        /// answer, so control never collects anything. Mutually exclusive with
-        /// `--no-report-posture`; omitting both leaves the setting unchanged.
-        #[arg(long, conflicts_with = "no_report_posture")]
-        report_posture: bool,
-        /// Stop allowing device-posture collection. Mutually exclusive with `--report-posture`;
-        /// omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_report_posture: bool,
-        /// Reset every setting this command does not mention back to its default (Go `tailscale up
-        /// --reset`). By default `tnet up` refuses to silently revert a non-default setting you did
-        /// not re-mention (it tells you to re-state it or pass `--reset`); `--reset` is how you opt
-        /// into "anything I didn't mention goes back to default". This is the only form of `up` that
-        /// is a true wholesale replace rather than a patch of just the flags you passed.
-        #[arg(long)]
-        reset: bool,
-        /// Force re-authentication: discard this node's key and register fresh, surfacing a new login
-        /// URL (Go `tailscale up --force-reauth`). WARNING: this may bring the Tailscale connection
-        /// down while it re-registers, so do NOT run it remotely over SSH/RDP — you may lock yourself
-        /// out. It changes no settings (your prefs are kept); it only forces a new login.
-        #[arg(long)]
-        force_reauth: bool,
-        /// Register as an ephemeral node: control garbage-collects it shortly after it disconnects
-        /// (Go `tailscale up --ephemeral`). Useful for short-lived CI jobs / containers. WARNING: an
-        /// ephemeral node will NOT rejoin after a reboot without a fresh auth key (control will have
-        /// GC'd it). Mutually exclusive with `--no-ephemeral`; omitting both leaves the setting
-        /// unchanged. The default for a fresh node is PERSISTENT (survives reboots).
-        #[arg(long, conflicts_with = "no_ephemeral")]
-        ephemeral: bool,
-        /// Register as a persistent node (the default): keeps its registration across reboots and
-        /// resumes from its key alone. Mutually exclusive with `--ephemeral`; omitting both leaves the
-        /// setting unchanged.
-        #[arg(long)]
-        no_ephemeral: bool,
-        /// Wait up to this Go duration (e.g. `30s`, `1m30s`, `500ms`) for the node to reach the
-        /// Running state after bringing it up, then exit (Go v1.106.0 `cmd/tailscale/cli/up.go:137`).
-        /// On timeout, exits non-zero. Omitted = don't wait (return as soon as the daemon accepts
-        /// the up); `0`, `0s`, or a negative duration = wait forever. Handy in scripts as
-        /// `tnet up --authkey <KEY> --timeout 30s && start-my-service`. For an interactive
-        /// (no-authkey) up the wait includes time spent obtaining the login URL and waiting for
-        /// authorization.
-        #[arg(
-            long,
-            value_name = "DURATION",
-            allow_hyphen_values = true,
-            value_parser = parse_go_duration
-        )]
-        timeout: Option<i64>,
-        /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
-        /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
-        /// very session (it re-registers the node), so it is refused unless you pass
-        /// `--accept-risk=lose-ssh` (or `--accept-risk=all`). Unlike Go's interactive y/N prompt, this
-        /// daemon CLI refuses non-interactively — pass the flag to override.
-        #[arg(long, value_name = "RISK")]
-        accept_risk: Option<String>,
-        /// OAuth client ID for generating an auth key via workload-identity federation (Go
-        /// `tailscale up --client-id`). Used with `--client-secret`, or with `--id-token`/`--audience`
-        /// for the OIDC-exchange path. Registration-time only — NOT a stored pref. Requires a daemon
-        /// built with the `identity-federation` feature.
-        #[arg(long, value_name = "ID")]
-        client_id: Option<String>,
-        /// OAuth client secret for generating an auth key (Go `tailscale up --client-secret`). If the
-        /// value begins with `file:`, the rest is a path to a file containing the secret (avoids
-        /// argv/shell-history exposure — preferred for the bare value, which IS visible in `ps`).
-        /// Registration-time only — NOT a stored pref. Requires the `identity-federation` daemon
-        /// feature. Held in memory as a zeroizing secret and never logged.
-        #[arg(long, value_name = "SECRET|file:PATH")]
-        client_secret: Option<String>,
-        /// IdP-issued OIDC ID token to exchange with control for an auth key via workload-identity
-        /// federation (Go `tailscale up --id-token`). `file:PATH` reads it from a file. Used with
-        /// `--client-id`; mutually exclusive with `--audience`. Registration-time only — NOT a stored
-        /// pref. Requires the `identity-federation` daemon feature. Treated as a secret (bearer token).
-        #[arg(long, value_name = "TOKEN|file:PATH")]
-        id_token: Option<String>,
-        /// Audience for requesting an OIDC ID token from the ambient workload identity (GitHub
-        /// Actions / GCP / AWS), to exchange for an auth key (Go `tailscale up --audience`). Used with
-        /// `--client-id`; mutually exclusive with `--id-token`. Registration-time only — NOT a stored
-        /// pref. Requires the `identity-federation` daemon feature.
-        #[arg(long, value_name = "AUDIENCE")]
-        audience: Option<String>,
-        /// Emit machine-readable JSON instead of the human-readable output (Go `tailscale up
-        /// --json`). WARNING: the format is subject to change — Go labels it the same way, so do not
-        /// treat the shape as a stable interface. With `--json`, every human line (the `ok:` line, the
-        /// "To authenticate…" auth-URL block, the timeout/revert-guide text) is suppressed and the only
-        /// thing written is one JSON object: `{AuthURL, BackendState, Error}`, with empty fields
-        /// omitted (matching Go's `,omitempty`). NOTE: this fork emits NO `QR` field — Go gates QR
-        /// behind a build tag (`HasQRCodes`) and a QR encoder, which this fork does not carry; the
-        /// omission is the same honest reduced scope as a Go build without `HasQRCodes` (the field is
-        /// simply absent), not a stub.
-        #[arg(long)]
-        json: bool,
-        /// Install host routes to other Tailscale nodes (Go `up --host-routes`, hidden there too).
-        /// Accepted and inert: Go has required this to be `true` since Tailscale 1.67, and this
-        /// build's userspace netstack installs no host routes at all, so the only value Go allows is
-        /// the state this daemon is always in. `--host-routes=false` is refused with Go's own
-        /// message, at the exit status Go's flag parser refuses it with — see
-        /// [`check_ported_up_flags`].
-        //
-        // Go types it as a `notFalseVar`, a bool flag whose `Set` accepts only "true". `num_args =
-        // 0..=1` + `require_equals` reproduces that shape: bare `--host-routes` is the flag's
-        // presence (Go's `IsBoolFlag`, which never consumes the next argument), and a value can only
-        // arrive as `--host-routes=<v>`, which is the only form Go's flag package passes to `Set`.
-        #[arg(
-            long,
-            hide = true,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "true"
-        )]
-        host_routes: Option<String>,
-        /// NOT a `tnet up` flag, carried only so a ported command line reaches a refusal that names
-        /// where profile naming lives (`tnet set --nickname`) instead of clap's "unexpected
-        /// argument". Go does not register `--nickname` on `up` either — `up.go`'s shared flag set
-        /// gates it on `cmd == "login"` — so `up` is not the place this fork is missing it. The
-        /// refusal keeps the exit status Go's flag parser gives an unregistered flag (2), so only
-        /// the sentence differs. See [`check_ported_up_flags`].
-        #[arg(long, hide = true, value_name = "NAME")]
-        nickname: Option<String>,
-    },
+    Up(Box<UpArgs>),
     /// Tweak individual prefs on an already-configured node, without an up/down cycle (the analogue
     /// of Go's `tailscale set`). This never (re)authenticates and never changes whether the node is
     /// up — it only patches the prefs you name and reconciles the running engine. The exit-node
     /// change applies live (no reconnect); the others take effect on a running device or persist for
     /// the next `up` if the node is down. Omitting a flag leaves that pref unchanged; pass no flags
     /// and the daemon reports "no preferences specified".
-    Set {
-        /// Requested hostname. Omit to leave the persisted hostname unchanged.
-        #[arg(long)]
-        hostname: Option<String>,
-        /// Accept (and route to) subnet routes advertised by peers. Mutually exclusive with
-        /// `--no-accept-routes`; omitting both leaves the persisted setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_accept_routes"
-        )]
-        accept_routes: Option<bool>,
-        /// Stop accepting subnet routes advertised by peers. Mutually exclusive with
-        /// `--accept-routes`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_accept_routes: bool,
-        /// Accept the tailnet's MagicDNS configuration (Go `tailscale set --accept-dns`). Mutually
-        /// exclusive with `--no-accept-dns`; omitting both leaves the persisted setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_accept_dns"
-        )]
-        accept_dns: Option<bool>,
-        /// Ignore the tailnet's MagicDNS configuration (keep the system resolver). Mutually exclusive
-        /// with `--accept-dns`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_accept_dns: bool,
-        /// Block incoming connections from other nodes. Mutually exclusive with `--no-shields-up`;
-        /// omitting both leaves the persisted setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_shields_up"
-        )]
-        shields_up: Option<bool>,
-        /// Allow incoming connections from other nodes (default). Mutually exclusive with
-        /// `--shields-up`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_shields_up: bool,
-        /// Route this node's outbound traffic through a peer exit node, named by its tailnet IP or
-        /// MagicDNS name (e.g. `100.64.0.9` or `exit-1`). Applied live on a running node — no
-        /// reconnect. Mutually exclusive with `--clear-exit-node`; omitting both leaves the persisted
-        /// exit-node setting unchanged.
-        #[arg(long, value_name = "IP|NAME", conflicts_with = "clear_exit_node")]
-        exit_node: Option<String>,
-        /// Stop routing through any exit node. Equivalent to `--exit-node=`.
-        #[arg(long)]
-        clear_exit_node: bool,
-        /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
-        /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
-        /// persisted setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_advertise_exit_node"
-        )]
-        advertise_exit_node: Option<bool>,
-        /// Stop offering this node as an exit node. Mutually exclusive with
-        /// `--advertise-exit-node`; omitting both leaves the persisted setting unchanged.
-        #[arg(long)]
-        no_advertise_exit_node: bool,
-        /// Advertise these subnet routes (comma-separated CIDRs, e.g.
-        /// `192.168.1.0/24,10.0.0.0/8`) so other tailnet nodes can reach those subnets through this
-        /// node. Replaces the whole advertised set. Use `--clear-advertise-routes` to advertise
-        /// none; passing neither leaves the persisted set unchanged.
-        #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
-        advertise_routes: Vec<String>,
-        /// Stop advertising any subnet routes. Equivalent to `--advertise-routes=`.
-        // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
-        // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
-        #[arg(long = "clear-advertise-routes", alias = "advertise-routes-clear")]
-        advertise_routes_clear: bool,
-        /// Advertise these ACL tags (comma-separated `tag:<name>`, e.g. `tag:server,tag:ci`) at
-        /// registration (Go `--advertise-tags`). The `tag:` prefix may be omitted on a value with no
-        /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Use
-        /// `--clear-advertise-tags` to request none; passing neither leaves the persisted set
-        /// unchanged.
-        #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
-        advertise_tags: Vec<String>,
-        /// Stop advertising any ACL tags. Equivalent to `--advertise-tags=`.
-        #[arg(long = "clear-advertise-tags")]
-        advertise_tags_clear: bool,
-        /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
-        /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
-        /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_ssh"
-        )]
-        ssh: Option<bool>,
-        /// Stop running the Tailscale SSH server on this node. Mutually exclusive with `--ssh`;
-        /// omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_ssh: bool,
-        /// Advertise this node as an app connector (Go `tailscale set --advertise-connector`). This
-        /// reaches the control plane (`Hostinfo.AppConnector`), which is a construction-time engine
-        /// setting — so on a RUNNING node this rebuilds the device (a brief reconnect). It advertises
-        /// the ROLE only; this build implements no app-connector data path, so the node never learns
-        /// a route for a connector domain and `tnet appc-routes` has only the routes you set yourself
-        /// to report. Mutually exclusive with
-        /// `--no-advertise-connector`; omitting both leaves the setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_advertise_connector"
-        )]
-        advertise_connector: Option<bool>,
-        /// Stop advertising this node as an app connector. Mutually exclusive with
-        /// `--advertise-connector`; omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_advertise_connector: bool,
-        /// Tell the admin console this node accepts remote update triggers (Go `tailscale set
-        /// --auto-update`). This reaches control (`Hostinfo.AllowsUpdate`), so on a RUNNING node it
-        /// rebuilds the device (a brief reconnect). It advertises the opt-in ONLY: this daemon runs
-        /// no background updater — `tnet update` is manual — so the claim is that an operator will
-        /// apply a triggered update here. REFUSED where even that is impossible: on an installation
-        /// `tnet update --yes` could never update (a package manager owns the binary, or this host
-        /// has no published release artifact), the daemon rejects the opt-in rather than advertise a
-        /// promise it cannot keep. `--no-auto-update` is always accepted.
-        /// Mutually exclusive with `--no-auto-update`; omitting both leaves the setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_auto_update"
-        )]
-        auto_update: Option<bool>,
-        /// Decline admin-console-triggered auto-updates. Distinct from never having stated a
-        /// preference (Go's `opt.Bool` tri-state). Mutually exclusive with `--auto-update`; omitting
-        /// both leaves the setting unchanged.
-        #[arg(long)]
-        no_auto_update: bool,
-        /// Enable background checks for available updates (Go `tailscale set --update-check`; on by
-        /// default). Recorded only: this daemon runs no background check loop — use `tnet update`.
-        /// Mutually exclusive with `--no-update-check`; omitting both leaves the setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_update_check"
-        )]
-        update_check: Option<bool>,
-        /// Disable background update checks. Mutually exclusive with `--update-check`; omitting both
-        /// leaves the setting unchanged.
-        #[arg(long)]
-        no_update_check: bool,
-        /// Unix username allowed to operate this daemon without sudo (Go `tailscale set
-        /// --operator`). Pass an EMPTY value (`--operator=`) to remove the operator, as Go does;
-        /// omitting the flag leaves the setting unchanged. NOTE: only RECORDED today — LocalAPI
-        /// writes are still gated purely on the peer UID (root or the daemon's owner; THREAT_MODEL
-        /// §4.1), so naming an operator grants that user nothing yet.
-        #[arg(long, value_name = "USER")]
-        operator: Option<String>,
-        /// Nickname for this login profile (Go `tailscale set --nickname` / `Prefs.ProfileName`).
-        /// Pass an EMPTY value (`--nickname=`) to clear it; omitting the flag leaves it unchanged.
-        /// Client-local — never advertised to control — but not cosmetic: as in Go it RENAMES the
-        /// current login profile, so this is the name `tnet switch --list` shows and the one
-        /// `tnet switch <name>` resolves against. (Distinct from `--hostname`, which is the name
-        /// this node REQUESTS from the tailnet.)
-        #[arg(long, value_name = "NAME")]
-        nickname: Option<String>,
-        /// Allow the management plane to gather device-posture information (Go `tailscale set
-        /// --report-posture`). Recorded only: posture is a control-to-node pull this build does not
-        /// answer. Mutually exclusive with `--no-report-posture`; omitting both leaves it unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_report_posture"
-        )]
-        report_posture: Option<bool>,
-        /// Stop allowing device-posture collection. Mutually exclusive with `--report-posture`;
-        /// omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_report_posture: bool,
-        /// Run the local web management client (Go `tailscale set --webclient`, served on port 5252).
-        /// Recorded only: this build ships no web client, so nothing is served. Mutually exclusive
-        /// with `--no-webclient`; omitting both leaves the setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_webclient"
-        )]
-        webclient: Option<bool>,
-        /// Do not run the local web management client. Mutually exclusive with `--webclient`;
-        /// omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_webclient: bool,
-        /// Let peers using this node as their exit node also reach this node's local LAN (Go
-        /// `tailscale set --exit-node-allow-lan-access`). Recorded only: an OS-router route-shaping
-        /// pref with no effect on this build's userspace-netstack data path. Mutually exclusive with
-        /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_exit_node_allow_lan_access"
-        )]
-        exit_node_allow_lan_access: Option<bool>,
-        /// Stop allowing exit-node clients to reach this node's local LAN. Mutually exclusive with
-        /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
-        #[arg(long)]
-        no_exit_node_allow_lan_access: bool,
-        /// PARTLY SUPPORTED (Go `--relay-server-port`): the UDP port a peer-relay server binds on
-        /// all interfaces (`0` = pick a random unused port), or an EMPTY value
-        /// (`--relay-server-port=`) to disable relay-server functionality. This build runs no peer
-        /// relay, so only the empty (disable) value is honoured — it asks for the state this daemon
-        /// is always in. A port is parsed exactly as Go parses it and then REFUSED by name: see
-        /// [`check_unmodelled_set_flags`] and engine ask #34.
-        #[arg(long, value_name = "PORT")]
-        relay_server_port: Option<String>,
-        /// PARTLY SUPPORTED (Go `--relay-server-static-endpoints`): static `IP:port` endpoints to
-        /// advertise as candidates for relay connections (comma-separated, e.g.
-        /// `[2001:db8::1]:40000,192.0.2.1:40000`), or an EMPTY value to advertise none. As with
-        /// `--relay-server-port`, only the empty (advertise-none) value is honoured; a list is
-        /// parsed as Go parses it and then REFUSED by name.
-        #[arg(long, value_name = "IP:PORT,...")]
-        relay_server_static_endpoints: Option<String>,
-        /// NOT SUPPORTED by this build, by choice (Go `--remote-config`): delegate FULL remote
-        /// control of this node's prefs and LocalAPI to the tailnet admin, bypassing Tailscale's
-        /// per-feature double opt-in. Refused by name — this fork's authorization model is local
-        /// (THREAT_MODEL §4.1) and the control plane is not trusted to rewrite prefs or drive the
-        /// LocalAPI. Go's own off spelling, `--remote-config=false`, is accepted: it is what this
-        /// build always does, and `--no-remote-config` is this fork's spelling of it.
-        //
-        // `hide` mirrors Go, which registers both this and `--sync` with its `hidden` prefix — a
-        // faithful port keeps them off `--help` and lets the refusal do the explaining. Go registers
-        // both with `flag.BoolVar`, so a value can only arrive as `--remote-config=<v>`
-        // (`IsBoolFlag` never consumes the following argument) and its spellings are
-        // `strconv.ParseBool`'s: `num_args = 0..=1` + `require_equals` + `parse_go_bool` is that
-        // grammar, and it is what lets a command line ported from Go reach the refusal below
-        // instead of clap's "unexpected value".
-        #[arg(
-            long,
-            hide = true,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_remote_config"
-        )]
-        remote_config: Option<bool>,
-        /// Do not delegate remote control of this node to the tailnet admin — this fork's spelling
-        /// of Go's `--remote-config=false`, which is accepted under Go's spelling too. Accepted: it
-        /// is what this build always does.
-        #[arg(long, hide = true)]
-        no_remote_config: bool,
-        /// Actively sync configuration from the control plane (Go `--sync`, default true). Accepted:
-        /// it is what this build always does while up. Same `flag.BoolVar` grammar as
-        /// `--remote-config` above, so Go's `--sync=true` reaches the same acceptance and Go's
-        /// `--sync=false` the refusal below.
-        #[arg(
-            long,
-            hide = true,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "BOOL",
-            value_parser = parse_go_bool,
-            conflicts_with = "no_sync"
-        )]
-        sync: Option<bool>,
-        /// NOT SUPPORTED by this build (Go `--sync=false`, which is accepted here as a spelling and
-        /// refused just the same): stop syncing configuration from the control plane, Go's kill
-        /// switch for exercising netmap caching and offline operation. Refused by name — the pinned
-        /// engine offers no way to stop the map poll while staying up (engine ask #34).
-        #[arg(long, hide = true)]
-        no_sync: bool,
-        /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`), e.g. `lose-ssh`
-        /// or `all`. On `set` the enforced risk is `lose-ssh`: toggling the Tailscale SSH server
-        /// (`--ssh`/`--no-ssh`) over a Tailscale SSH session reroutes/drops that session, so it is
-        /// refused unless you pass `--accept-risk=lose-ssh`.
-        #[arg(long, value_name = "RISK")]
-        accept_risk: Option<String>,
-    },
+    Set(Box<SetArgs>),
     /// Disconnect the node without logging out (Go `tailscale down`): clears `WantRunning` while
     /// keeping the node registration, so a later `up` resumes the same node. Unlike `logout`, the
     /// node key survives. Refuses a disconnect that would drop the Tailscale SSH session it was
@@ -3153,52 +3156,53 @@ async fn main() -> Result<()> {
     let _ = HINT_SOCKET.set(socket.clone());
 
     let result = match cli.command {
-        Command::Up {
-            authkey,
-            authkey_file,
-            hostname,
-            control_url,
-            tun,
-            no_tun,
-            tun_name,
-            tun_mtu,
-            exit_node,
-            clear_exit_node,
-            advertise_exit_node,
-            no_advertise_exit_node,
-            advertise_routes,
-            advertise_routes_clear,
-            advertise_tags,
-            advertise_tags_clear,
-            accept_routes,
-            no_accept_routes,
-            accept_dns,
-            no_accept_dns,
-            shields_up,
-            no_shields_up,
-            ssh,
-            no_ssh,
-            operator,
-            exit_node_allow_lan_access,
-            no_exit_node_allow_lan_access,
-            advertise_connector,
-            no_advertise_connector,
-            report_posture,
-            no_report_posture,
-            reset,
-            force_reauth,
-            ephemeral,
-            no_ephemeral,
-            timeout,
-            accept_risk,
-            client_id,
-            client_secret,
-            id_token,
-            audience,
-            json,
-            host_routes,
-            nickname,
-        } => {
+        Command::Up(up) => {
+            let UpArgs {
+                authkey,
+                authkey_file,
+                hostname,
+                control_url,
+                tun,
+                no_tun,
+                tun_name,
+                tun_mtu,
+                exit_node,
+                clear_exit_node,
+                advertise_exit_node,
+                no_advertise_exit_node,
+                advertise_routes,
+                advertise_routes_clear,
+                advertise_tags,
+                advertise_tags_clear,
+                accept_routes,
+                no_accept_routes,
+                accept_dns,
+                no_accept_dns,
+                shields_up,
+                no_shields_up,
+                ssh,
+                no_ssh,
+                operator,
+                exit_node_allow_lan_access,
+                no_exit_node_allow_lan_access,
+                advertise_connector,
+                no_advertise_connector,
+                report_posture,
+                no_report_posture,
+                reset,
+                force_reauth,
+                ephemeral,
+                no_ephemeral,
+                timeout,
+                accept_risk,
+                client_id,
+                client_secret,
+                id_token,
+                audience,
+                json,
+                host_routes,
+                nickname,
+            } = *up;
             // Resolve the newer pref flags into their wire sentinels HERE and pass them as one named
             // struct (see `UpPrefFlags`): `run_up`'s positional list is long enough that another four
             // bare `Option<bool>`s would be a transposition waiting to happen.
@@ -3256,46 +3260,47 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Command::Set {
-            hostname,
-            accept_routes,
-            no_accept_routes,
-            accept_dns,
-            no_accept_dns,
-            shields_up,
-            no_shields_up,
-            exit_node,
-            clear_exit_node,
-            advertise_exit_node,
-            no_advertise_exit_node,
-            advertise_routes,
-            advertise_routes_clear,
-            advertise_tags,
-            advertise_tags_clear,
-            ssh,
-            no_ssh,
-            advertise_connector,
-            no_advertise_connector,
-            auto_update,
-            no_auto_update,
-            update_check,
-            no_update_check,
-            operator,
-            nickname,
-            report_posture,
-            no_report_posture,
-            webclient,
-            no_webclient,
-            exit_node_allow_lan_access,
-            no_exit_node_allow_lan_access,
-            relay_server_port,
-            relay_server_static_endpoints,
-            remote_config,
-            no_remote_config,
-            sync,
-            no_sync,
-            accept_risk,
-        } => {
+        Command::Set(set) => {
+            let SetArgs {
+                hostname,
+                accept_routes,
+                no_accept_routes,
+                accept_dns,
+                no_accept_dns,
+                shields_up,
+                no_shields_up,
+                exit_node,
+                clear_exit_node,
+                advertise_exit_node,
+                no_advertise_exit_node,
+                advertise_routes,
+                advertise_routes_clear,
+                advertise_tags,
+                advertise_tags_clear,
+                ssh,
+                no_ssh,
+                advertise_connector,
+                no_advertise_connector,
+                auto_update,
+                no_auto_update,
+                update_check,
+                no_update_check,
+                operator,
+                nickname,
+                report_posture,
+                no_report_posture,
+                webclient,
+                no_webclient,
+                exit_node_allow_lan_access,
+                no_exit_node_allow_lan_access,
+                relay_server_port,
+                relay_server_static_endpoints,
+                remote_config,
+                no_remote_config,
+                sync,
+                no_sync,
+                accept_risk,
+            } = *set;
             // Same grouping as the `up` arm above (see `SetPrefFlags`): resolve the eight newer pref
             // flags into wire sentinels by NAME here, rather than growing `run_set`'s positional list
             // by another fourteen booleans.
@@ -20123,16 +20128,17 @@ mod tests {
             "false\n"
         );
 
-        let Command::Set {
-            accept_dns,
-            accept_routes,
-            ..
-        } = Cli::try_parse_from(["tnet", "set", out.trim()])
+        let Command::Set(set) = Cli::try_parse_from(["tnet", "set", out.trim()])
             .unwrap()
             .command
         else {
             panic!("expected set")
         };
+        let SetArgs {
+            accept_dns,
+            accept_routes,
+            ..
+        } = *set;
         assert_eq!(accept_dns, Some(false));
         assert_eq!(accept_routes, None);
     }
@@ -20162,7 +20168,14 @@ mod tests {
             get_settings(&view).len() - 1
         );
         assert!(!line.contains("--tun"));
-        let Command::Set {
+        let Command::Set(set) =
+            Cli::try_parse_from(["tnet", "set"].into_iter().chain(line.split_whitespace()))
+                .unwrap()
+                .command
+        else {
+            panic!("expected set")
+        };
+        let SetArgs {
             hostname,
             accept_routes,
             accept_dns,
@@ -20171,12 +20184,7 @@ mod tests {
             advertise_routes,
             advertise_tags,
             ..
-        } = Cli::try_parse_from(["tnet", "set"].into_iter().chain(line.split_whitespace()))
-            .unwrap()
-            .command
-        else {
-            panic!("expected set")
-        };
+        } = *set;
         assert_eq!(hostname, view.hostname);
         assert_eq!(accept_routes, Some(true));
         assert_eq!(accept_dns, Some(false));
@@ -20194,16 +20202,18 @@ mod tests {
             (&["--no-accept-dns"], Some(false)),
             (&[], None),
         ] {
-            let Command::Set {
-                accept_dns,
-                no_accept_dns,
-                ..
-            } = Cli::try_parse_from(["tnet", "set"].into_iter().chain(args.iter().copied()))
-                .unwrap()
-                .command
+            let Command::Set(set) =
+                Cli::try_parse_from(["tnet", "set"].into_iter().chain(args.iter().copied()))
+                    .unwrap()
+                    .command
             else {
                 panic!("expected set")
             };
+            let SetArgs {
+                accept_dns,
+                no_accept_dns,
+                ..
+            } = *set;
             assert_eq!(
                 resolve_go_bool_tristate(accept_dns, no_accept_dns),
                 expected
@@ -25233,7 +25243,7 @@ mod tests {
         // fire-and-return default — no wait).
         let up_timeout_of = |argv: &[&str]| -> Option<i64> {
             match Cli::try_parse_from(argv).expect("parses").command {
-                Command::Up { timeout, .. } => timeout,
+                Command::Up(up) => up.timeout,
                 _ => panic!("expected Command::Up from {argv:?}"),
             }
         };
@@ -25268,7 +25278,7 @@ mod tests {
         // since `run_up` keys its output mode on this exact field.
         let up_json_of = |argv: &[&str]| -> bool {
             match Cli::try_parse_from(argv).expect("parses").command {
-                Command::Up { json, .. } => json,
+                Command::Up(up) => up.json,
                 _ => panic!("expected Command::Up from {argv:?}"),
             }
         };
@@ -25656,16 +25666,17 @@ mod tests {
         .expect("parses")
         .command
         {
-            Command::Up {
-                operator,
-                exit_node_allow_lan_access,
-                no_exit_node_allow_lan_access,
-                advertise_connector,
-                no_advertise_connector,
-                report_posture,
-                no_report_posture,
-                ..
-            } => {
+            Command::Up(up) => {
+                let UpArgs {
+                    operator,
+                    exit_node_allow_lan_access,
+                    no_exit_node_allow_lan_access,
+                    advertise_connector,
+                    no_advertise_connector,
+                    report_posture,
+                    no_report_posture,
+                    ..
+                } = *up;
                 assert_eq!(
                     resolve_clearable_string(operator),
                     Some(Some("alice".to_string()))
@@ -25687,16 +25698,17 @@ mod tests {
         }
         // A bare `up` mentions none of them → every sentinel is "unchanged".
         match Cli::try_parse_from(["tnet", "up"]).expect("parses").command {
-            Command::Up {
-                operator,
-                exit_node_allow_lan_access,
-                no_exit_node_allow_lan_access,
-                advertise_connector,
-                no_advertise_connector,
-                report_posture,
-                no_report_posture,
-                ..
-            } => {
+            Command::Up(up) => {
+                let UpArgs {
+                    operator,
+                    exit_node_allow_lan_access,
+                    no_exit_node_allow_lan_access,
+                    advertise_connector,
+                    no_advertise_connector,
+                    report_posture,
+                    no_report_posture,
+                    ..
+                } = *up;
                 assert_eq!(resolve_clearable_string(operator), None);
                 assert_eq!(
                     resolve_tristate(exit_node_allow_lan_access, no_exit_node_allow_lan_access),
@@ -25715,8 +25727,8 @@ mod tests {
             .expect("parses")
             .command
         {
-            Command::Up { operator, .. } => {
-                assert_eq!(resolve_clearable_string(operator), Some(None))
+            Command::Up(up) => {
+                assert_eq!(resolve_clearable_string(up.operator), Some(None))
             }
             _ => panic!("expected Command::Up"),
         }
@@ -25760,23 +25772,24 @@ mod tests {
         .expect("parses")
         .command
         {
-            Command::Set {
-                advertise_connector,
-                no_advertise_connector,
-                auto_update,
-                no_auto_update,
-                update_check,
-                no_update_check,
-                operator,
-                nickname,
-                report_posture,
-                no_report_posture,
-                webclient,
-                no_webclient,
-                exit_node_allow_lan_access,
-                no_exit_node_allow_lan_access,
-                ..
-            } => {
+            Command::Set(set) => {
+                let SetArgs {
+                    advertise_connector,
+                    no_advertise_connector,
+                    auto_update,
+                    no_auto_update,
+                    update_check,
+                    no_update_check,
+                    operator,
+                    nickname,
+                    report_posture,
+                    no_report_posture,
+                    webclient,
+                    no_webclient,
+                    exit_node_allow_lan_access,
+                    no_exit_node_allow_lan_access,
+                    ..
+                } = *set;
                 assert_eq!(
                     resolve_go_bool_tristate(advertise_connector, no_advertise_connector),
                     Some(true)
@@ -25844,20 +25857,23 @@ mod tests {
             .unwrap_or_else(|e| panic!("{argv:?} should parse: {e}"))
             .command
         {
-            Command::Set {
-                relay_server_port,
-                relay_server_static_endpoints,
-                remote_config,
-                no_remote_config,
-                sync,
-                no_sync,
-                ..
-            } => UnmodelledSetFlags {
-                relay_server_port,
-                relay_server_static_endpoints,
-                remote_config: resolve_go_bool_tristate(remote_config, no_remote_config),
-                sync: resolve_go_bool_tristate(sync, no_sync),
-            },
+            Command::Set(set) => {
+                let SetArgs {
+                    relay_server_port,
+                    relay_server_static_endpoints,
+                    remote_config,
+                    no_remote_config,
+                    sync,
+                    no_sync,
+                    ..
+                } = *set;
+                UnmodelledSetFlags {
+                    relay_server_port,
+                    relay_server_static_endpoints,
+                    remote_config: resolve_go_bool_tristate(remote_config, no_remote_config),
+                    sync: resolve_go_bool_tristate(sync, no_sync),
+                }
+            }
             _ => panic!("expected Command::Set"),
         }
     }
@@ -26199,14 +26215,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("`tnet up {argv:?}` should parse: {e}"))
             .command
         {
-            Command::Up {
-                host_routes,
-                nickname,
-                ..
-            } => PortedUpFlags {
-                host_routes,
-                nickname,
-            },
+            Command::Up(up) => {
+                let UpArgs {
+                    host_routes,
+                    nickname,
+                    ..
+                } = *up;
+                PortedUpFlags {
+                    host_routes,
+                    nickname,
+                }
+            }
             _ => panic!("expected Command::Up"),
         }
     }
@@ -26216,11 +26235,7 @@ mod tests {
         // `--auth-key` and `--login-server` are Go's names for two flags this fork already had, so
         // they are ALIASES: one flag, two spellings, identical behaviour. A ported command line that
         // uses Go's names must set exactly what the fork's names set.
-        let Command::Up {
-            authkey,
-            control_url,
-            ..
-        } = Cli::try_parse_from([
+        let Command::Up(up) = Cli::try_parse_from([
             "tnet",
             "up",
             "--auth-key",
@@ -26233,6 +26248,11 @@ mod tests {
         else {
             panic!("expected Command::Up")
         };
+        let UpArgs {
+            authkey,
+            control_url,
+            ..
+        } = *up;
         assert_eq!(authkey.as_deref(), Some("tskey-auth-example"));
         assert_eq!(
             control_url.as_deref(),
@@ -26707,18 +26727,18 @@ mod tests {
             .expect("parses")
             .command
         {
-            Command::Up { accept_risk, .. } => assert_eq!(accept_risk.as_deref(), Some("lose-ssh")),
+            Command::Up(up) => assert_eq!(up.accept_risk.as_deref(), Some("lose-ssh")),
             _ => panic!("expected Command::Up"),
         }
         match Cli::try_parse_from(["tnet", "up"]).expect("parses").command {
-            Command::Up { accept_risk, .. } => assert_eq!(accept_risk, None),
+            Command::Up(up) => assert_eq!(up.accept_risk, None),
             _ => panic!("expected Command::Up"),
         }
         match Cli::try_parse_from(["tnet", "set", "--accept-risk", "all"])
             .expect("parses")
             .command
         {
-            Command::Set { accept_risk, .. } => assert_eq!(accept_risk.as_deref(), Some("all")),
+            Command::Set(set) => assert_eq!(set.accept_risk.as_deref(), Some("all")),
             _ => panic!("expected Command::Set"),
         }
     }
