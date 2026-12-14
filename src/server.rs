@@ -283,6 +283,10 @@ pub async fn serve(
             return Err(err);
         }
     }
+    backend
+        .lock()
+        .await
+        .set_localapi_socket_path(socket_path.to_path_buf());
     tracing::info!(socket = %socket_path.display(), "LocalAPI listening");
 
     // Build the auth policy ONCE (it captures the daemon's effective uid); reused for every peer.
@@ -5008,6 +5012,147 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_cfg(&backend).await, tcp_cfg(9000, "127.0.0.1:6000"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn set_serve_config_refuses_targeting_the_localapi_socket() {
+        // Go `ipn/ipnlocal/serve.go:389-391,933-947,1941-1971`: SetServeConfig refuses any
+        // `unix:` target (Web proxy, TCP forward, or Foreground) that points at the LocalAPI
+        // socket, directly or via symlink.
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-serve-localapi-refusal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("tailnetd.sock");
+        let link = dir.join("alias.sock");
+        let other = dir.join("other.sock");
+        let _other_listener = tokio::net::UnixListener::bind(&other).unwrap();
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.set_netmap_name_for_test("node.tail.ts.net");
+        let backend = Arc::new(Mutex::new(be));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_be = Arc::clone(&backend);
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move {
+            serve(&server_sock, server_be, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+        // Wait for the server to bind the socket.
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock.exists(), "LocalAPI socket should be bound");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+
+        let send_one = |req: &Request| {
+            let sock = sock.clone();
+            let line = serde_json::to_vec(req).unwrap();
+            async move {
+                let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+                stream.write_all(&line).await.unwrap();
+                stream.write_all(b"\n").await.unwrap();
+                stream.flush().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut buf = String::new();
+                reader.read_line(&mut buf).await.unwrap();
+                serde_json::from_str::<Response>(buf.trim()).unwrap()
+            }
+        };
+
+        // 1. Direct TCP forward to `unix:<socket>` is refused.
+        let tcp_direct = tcp_cfg(9000, &format!("unix:{}", sock.display()));
+        match send_one(&Request::SetServeConfig {
+            config: tcp_direct,
+            if_match: None,
+        })
+        .await
+        {
+            Response::Error { message } => assert_eq!(
+                message,
+                "serving to the tailscaled socket is prohibited for security reasons"
+            ),
+            other => panic!("expected refusal for direct TCP unix target, got {other:?}"),
+        }
+
+        // 2. Symlink to the LocalAPI socket is also refused.
+        let tcp_symlink = tcp_cfg(9000, &format!("unix:{}", link.display()));
+        match send_one(&Request::SetServeConfig {
+            config: tcp_symlink,
+            if_match: None,
+        })
+        .await
+        {
+            Response::Error { message } => assert_eq!(
+                message,
+                "serving to the tailscaled socket is prohibited for security reasons"
+            ),
+            other => panic!("expected refusal for symlink TCP unix target, got {other:?}"),
+        }
+
+        // 3. Foreground Web proxy targeting `unix:<socket>` is refused.
+        let mut fg_inner = crate::localapi::ServeConfig::default();
+        fg_inner.tcp.insert(
+            "443".into(),
+            crate::localapi::TcpPortHandler {
+                https: true,
+                ..Default::default()
+            },
+        );
+        fg_inner.web.insert(
+            "node.tail.ts.net:443".into(),
+            crate::localapi::WebServerConfig {
+                handlers: std::collections::BTreeMap::from([(
+                    "/".into(),
+                    crate::localapi::HttpHandler {
+                        proxy: format!("unix:{}", sock.display()),
+                        ..Default::default()
+                    },
+                )]),
+            },
+        );
+        let mut fg_outer = crate::localapi::ServeConfig::default();
+        fg_outer.foreground.insert("sess-1".into(), fg_inner);
+        match send_one(&Request::SetServeConfig {
+            config: fg_outer,
+            if_match: None,
+        })
+        .await
+        {
+            Response::Error { message } => assert_eq!(
+                message,
+                "serving to the tailscaled socket is prohibited for security reasons"
+            ),
+            other => panic!("expected refusal for foreground web unix target, got {other:?}"),
+        }
+
+        // 4. A different unix socket is NOT refused by this check. (The engine may still refuse a
+        // `unix:` TCP forward it cannot dial; that is a different refusal.)
+        let tcp_other = tcp_cfg(9000, &format!("unix:{}", other.display()));
+        match send_one(&Request::SetServeConfig {
+            config: tcp_other,
+            if_match: None,
+        })
+        .await
+        {
+            Response::Ok { .. } => {}
+            Response::Error { message } => assert_ne!(
+                message, "serving to the tailscaled socket is prohibited for security reasons",
+                "a different unix socket must not hit the LocalAPI-socket refusal"
+            ),
+            other => panic!("unexpected reply for another unix target: {other:?}"),
+        }
+
+        let _ = tx.send(());
+        server_task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

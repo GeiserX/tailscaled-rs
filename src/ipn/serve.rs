@@ -707,6 +707,69 @@ pub fn serve_config_etag(cfg: &ServeConfig) -> String {
         .collect()
 }
 
+/// Whether `cfg` (including any `Foreground` entries) configures any `unix:` serve target that
+/// refers to the same file as `localapi_socket` — Go `serveTargetsTailscaledSocket` +
+/// `isTailscaledSocket` (`ipn/ipnlocal/serve.go:933-947,1941-1971`).
+///
+/// Uses file identity (`stat` dev + ino on Unix, following symlinks like Go's `os.Stat` +
+/// `os.SameFile`) so symlinks, relative paths and `..` segments cannot bypass the check.
+pub fn targets_localapi_socket(cfg: &ServeConfig, localapi_socket: &Path) -> bool {
+    if localapi_socket.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(sock_meta) = std::fs::metadata(localapi_socket) else {
+        return false;
+    };
+    let is_prohibited = |target: &str| -> bool {
+        let Some(p) = target.strip_prefix("unix:") else {
+            return false;
+        };
+        let Ok(target_meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        same_file(&target_meta, &sock_meta)
+    };
+    fn check(cfg: &ServeConfig, is_prohibited: &dyn Fn(&str) -> bool) -> bool {
+        for wc in cfg.web.values() {
+            for h in wc.handlers.values() {
+                if is_prohibited(&h.proxy) {
+                    return true;
+                }
+            }
+        }
+        for h in cfg.tcp.values() {
+            if is_prohibited(&h.tcp_forward) {
+                return true;
+            }
+            for m in h.mounts.values() {
+                if let crate::localapi::WebMount::Proxy { to } = m
+                    && is_prohibited(to)
+                {
+                    return true;
+                }
+            }
+        }
+        for fg in cfg.foreground.values() {
+            if check(fg, is_prohibited) {
+                return true;
+            }
+        }
+        false
+    }
+    check(cfg, &is_prohibited)
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The set of tailnet ports with Funnel enabled, parsed from the `host:port` keys of
 /// [`allow_funnel`](crate::localapi::ServeConfig::allow_funnel) whose value is `true`. The port is the
 /// substring after the LAST `:` (a MagicDNS host has no colon, so this is unambiguous). A
@@ -940,6 +1003,59 @@ mod tests {
 
     use super::*;
     use crate::ipn::profile::DEFAULT_PROFILE_ID;
+
+    #[cfg(unix)]
+    #[test]
+    fn localapi_socket_identity_follows_relative_and_dotdot_paths_and_legacy_mounts() {
+        // Go `isTailscaledSocket` (`ipn/ipnlocal/serve.go:933-947`) compares `os.Stat` identity, so
+        // a `..` segment or a symlinked directory cannot hide the socket; a missing target or an
+        // unknown socket path refuses nothing.
+        let dir = std::env::temp_dir().join(format!("tailnetd-sock-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // Identity is all the check reads, so a plain file stands in for the bound socket.
+        let sock = dir.join("tailnetd.sock");
+        std::fs::write(&sock, b"").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("dirlink")).unwrap();
+        let tcp = |target: String| {
+            let mut c = ServeConfig::default();
+            set_tcp_forward(&mut c, 9000, target);
+            c
+        };
+        let dotdot = format!("unix:{}/sub/../tailnetd.sock", dir.display());
+        assert!(targets_localapi_socket(&tcp(dotdot), &sock));
+        let via_dir_link = format!("unix:{}/dirlink/tailnetd.sock", dir.display());
+        assert!(targets_localapi_socket(&tcp(via_dir_link), &sock));
+        // A legacy `Mounts` proxy is a target too.
+        let mut legacy = ServeConfig::default();
+        legacy.tcp.insert(
+            "443".into(),
+            crate::localapi::TcpPortHandler {
+                https: true,
+                mounts: std::collections::BTreeMap::from([(
+                    "/".into(),
+                    crate::localapi::WebMount::Proxy {
+                        to: format!("unix:{}", sock.display()),
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        assert!(targets_localapi_socket(&legacy, &sock));
+        // Not refused: a missing file, a non-`unix:` target, an unknown or vanished socket path.
+        let direct = tcp(format!("unix:{}", sock.display()));
+        assert!(!targets_localapi_socket(
+            &tcp(format!("unix:{}/missing.sock", dir.display())),
+            &sock
+        ));
+        assert!(!targets_localapi_socket(
+            &tcp(sock.display().to_string()),
+            &sock
+        ));
+        assert!(!targets_localapi_socket(&direct, Path::new("")));
+        assert!(!targets_localapi_socket(&direct, &dir.join("gone.sock")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn wire_shape_matches_go() {
