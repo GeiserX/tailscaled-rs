@@ -2252,4 +2252,31 @@ mod tests {
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
+
+    #[tokio::test]
+    async fn etag_is_stable_across_load_and_save_including_legacy_files() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-serve-etag-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        // A hand-edited or legacy file with extra whitespace and a stale Foreground block that
+        // `load` normalizes away must hash identically before and after `save`.
+        let raw = r#"{
+            "TCP": { "8443": { "TCPForward": "127.0.0.1:5000" } },
+            "Foreground": { "dead-session": { "TCP": { "9000": { "TCPForward": "127.0.0.1:6000" } } } }
+        }"#;
+        tokio::fs::write(config_path(&dir, DEFAULT_PROFILE_ID), raw)
+            .await
+            .unwrap();
+
+        let loaded = load(&dir, DEFAULT_PROFILE_ID).await;
+        let tag_before_save = serve_config_etag(&loaded);
+        assert_eq!(tag_before_save.len(), 64);
+
+        save(&loaded, &dir, DEFAULT_PROFILE_ID).await.unwrap();
+        let reloaded = load(&dir, DEFAULT_PROFILE_ID).await;
+        assert_eq!(serve_config_etag(&reloaded), tag_before_save);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

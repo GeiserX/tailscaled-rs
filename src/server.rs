@@ -3730,10 +3730,11 @@ async fn dispatch_with_operator_match(
             let be = backend.lock().await;
             be.bugreport(note.as_deref(), probe.as_ref())
         }
-        // `serve status` (Go GetServeConfig): read the persisted serve config under a brief lock.
+        // `serve status` (Go GetServeConfig, `ipn/localapi/serve.go:27-44`): read the persisted
+        // serve config and its authoritative ETag under one brief lock.
         Request::GetServeConfig => {
-            let cfg = { backend.lock().await.serve_config().await };
-            Response::ServeConfig(cfg)
+            let (config, etag) = { backend.lock().await.serve_config_with_etag().await };
+            Response::ServeConfig { config, etag }
         }
         // `serve tcp|https|http` / `serve reset` (Go SetServeConfig): persist the new config and
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
@@ -4765,7 +4766,8 @@ mod tests {
 
     async fn get_cfg(backend: &Arc<Mutex<Backend>>) -> crate::localapi::ServeConfig {
         let mut conn = fg_connect(backend);
-        let Response::ServeConfig(cfg) = conn.send(&Request::GetServeConfig).await else {
+        let Response::ServeConfig { config: cfg, .. } = conn.send(&Request::GetServeConfig).await
+        else {
             panic!("GetServeConfig answers ServeConfig");
         };
         conn.hang_up().await;
@@ -4943,6 +4945,55 @@ mod tests {
             Response::Error { message } => Err(message),
             other => panic!("unexpected reply {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn get_serve_config_wire_reply_carries_authoritative_etag() {
+        // Go `ipn/localapi/serve.go:32-44,65-70`: GET serve-config returns the config together with
+        // its authoritative ETag, which SetServeConfig accepts when fresh and rejects when stale.
+        let (dir, backend) = fg_backend("etag-wire").await;
+        let mut conn = fg_connect(&backend);
+        let reply = conn.send(&Request::GetServeConfig).await;
+        conn.hang_up().await;
+        let wire = serde_json::to_value(&reply).unwrap();
+        let expected =
+            crate::ipn::serve::serve_config_etag(&crate::localapi::ServeConfig::default());
+        let tag1 = wire
+            .get("etag")
+            .and_then(|v| v.as_str())
+            .expect("GetServeConfig wire reply must include etag")
+            .to_string();
+        assert_eq!(tag1, expected);
+
+        // Set A with the returned tag succeeds.
+        assert_eq!(
+            tagged_set(&backend, tcp_cfg(9000, "127.0.0.1:6000"), &tag1).await,
+            Ok(())
+        );
+        // Set B with the now-stale tag fails with etag mismatch and does not overwrite A.
+        let err = tagged_set(&backend, tcp_cfg(9001, "127.0.0.1:6001"), &tag1)
+            .await
+            .unwrap_err();
+        assert!(err.contains("etag mismatch"), "{err}");
+
+        // A fresh GetServeConfig returns A and a new ETag; Set B with the new ETag succeeds.
+        let mut conn = fg_connect(&backend);
+        let Response::ServeConfig {
+            config: live,
+            etag: tag2,
+        } = conn.send(&Request::GetServeConfig).await
+        else {
+            panic!("GetServeConfig must answer ServeConfig");
+        };
+        conn.hang_up().await;
+        assert!(live.tcp.contains_key("9000"));
+        assert!(!live.tcp.contains_key("9001"));
+        assert_ne!(tag2, tag1);
+        assert_eq!(
+            tagged_set(&backend, tcp_cfg(9001, "127.0.0.1:6001"), &tag2).await,
+            Ok(())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
