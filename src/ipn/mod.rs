@@ -17622,8 +17622,16 @@ mod tests {
         held.entered().await;
         held.release();
         assert!(held.finished().await);
-        // Give the writer one turn to clear `pending_saves` after the save future resolves.
-        tokio::task::yield_now().await;
+        // `held.finished()` signals just before the blocking job returns, so wait with a bounded
+        // deadline for the writer task to observe completion and clear `pending_saves`.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while be.has_pending_key_write(&be.key_path) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "idle feed after a completed save must clear its pending write before deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(
             !be.has_pending_key_write(&be.key_path),
             "idle feed after a completed save must not report a pending write"
