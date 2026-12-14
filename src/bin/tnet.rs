@@ -1087,6 +1087,13 @@ enum Command {
     /// Print open-source license information (Go `tailscale licenses`). Local-only — contacts no
     /// daemon. This fork's own license + where to find the dependency licenses.
     Licenses,
+    /// Generate shell tab-completion scripts (Go `tailscale completion <shell>`,
+    /// `cmd/tailscale/cli/ffcomplete/complete.go:98` and `scripts.go:31-85`). Local-only — contacts
+    /// no daemon.
+    Completion {
+        #[command(subcommand)]
+        shell: CompletionCmd,
+    },
     /// Serve a local web UI showing this node's status (Go `tailscale web`). Runs an HTTP server
     /// until interrupted (Ctrl-C); each page load reflects the live status. Bound to localhost by
     /// default (`--listen localhost:8088`, matching Go), so it is not reachable from the network.
@@ -2038,6 +2045,46 @@ struct ServeFlags {
     /// `funnel` this position also takes the legacy `on`/`off` of `funnel <port> on|off`.
     #[arg(value_name = "OFF")]
     off: Option<String>,
+}
+
+/// `tnet completion` shells (Go `scriptCmds`, `cmd/tailscale/cli/ffcomplete/scripts.go:31-85`).
+#[derive(Subcommand, Clone, Copy)]
+enum CompletionCmd {
+    /// Generate bash shell completion script.
+    Bash(CompletionOpts),
+    /// Generate zsh shell completion script.
+    Zsh(CompletionOpts),
+    /// Generate fish shell completion script.
+    Fish(CompletionOpts),
+    /// Generate PowerShell completion script.
+    Powershell(CompletionOpts),
+}
+
+#[derive(clap::Args, Debug, Clone, Copy, Default)]
+struct CompletionOpts {
+    /// Suggest flag completions with subcommands (default true, Go `ffcomplete/complete.go:37`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "flags"
+    )]
+    flags: Option<bool>,
+    /// Include flag, subcommand, and other descriptions in completions (default true, Go
+    /// `ffcomplete/complete.go:38`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "descs"
+    )]
+    descs: Option<bool>,
 }
 
 /// `tnet metrics` subcommands. Bare `tnet metrics` prints to stdout; `print` is the explicit
@@ -3597,6 +3644,11 @@ async fn main() -> Result<()> {
         // `licenses` is purely local (Go contacts no daemon either) — print + return.
         Command::Licenses => {
             print!("{}", format_licenses());
+            Ok(())
+        }
+        // `completion` (Go `tailscale completion <shell>`): purely local script generation.
+        Command::Completion { shell } => {
+            print!("{}", generate_completion_script(shell));
             Ok(())
         }
         // `update` (Go `tailscale update`): version-check against GitHub Releases; report by default,
@@ -5928,6 +5980,100 @@ async fn run_switch(
             std::process::exit(1);
         }
     }
+}
+
+/// Generate a shell tab-completion script for `tnet` (Go `tailscale completion <shell>`,
+/// `cmd/tailscale/cli/ffcomplete/complete.go:98-131`, `scripts.go:31-85`).
+///
+/// The scripts come from `clap_complete` over the same clap definition the CLI parses with, so
+/// every subcommand and flag at every depth is covered and stays in step with the parser, and the
+/// quoting for each shell is clap's own. The scripts are static: every word they offer is a
+/// command or flag name or help text compiled into this binary, never a value read at completion
+/// time, so nothing a peer or control server names can reach the shell through them. Go's
+/// scripts also complete live values (peer names) through a hidden `__complete` verb; that
+/// dynamic half is not ported.
+///
+/// Go's `--flags=false` drops flag suggestions and `--descs=false` drops descriptions
+/// (`complete.go:35-40`). Both are applied to a copy of the command tree before generation:
+/// flags are hidden (`clap_complete` skips hidden arguments) and help texts are cleared.
+fn generate_completion_script(shell: CompletionCmd) -> String {
+    let (shell, opts) = match shell {
+        CompletionCmd::Bash(o) => (clap_complete::Shell::Bash, o),
+        CompletionCmd::Zsh(o) => (clap_complete::Shell::Zsh, o),
+        CompletionCmd::Fish(o) => (clap_complete::Shell::Fish, o),
+        CompletionCmd::Powershell(o) => (clap_complete::Shell::PowerShell, o),
+    };
+    let mut cmd = completion_command(
+        <Cli as clap::CommandFactory>::command(),
+        opts.flags.unwrap_or(true),
+        opts.descs.unwrap_or(true),
+    );
+    let mut out = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "tnet", &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Shape the command tree for [`generate_completion_script`]: clear every help text when `descs`
+/// is false, and drop every flag when `flags` is false (positional arguments stay, as in Go, where
+/// `--flags` only governs flags). Recurses through all subcommands.
+fn completion_command(cmd: clap::Command, flags: bool, descs: bool) -> clap::Command {
+    if !flags {
+        // `clap_complete`'s bash generator lists hidden flags too, so the flags are dropped by
+        // rebuilding the tree rather than hidden.
+        return completion_command_without_flags(&cmd, descs);
+    }
+    if descs {
+        return cmd;
+    }
+    let mut cmd = cmd.about(None::<&str>).long_about(None::<&str>);
+    let ids: Vec<clap::Id> = cmd.get_arguments().map(|a| a.get_id().clone()).collect();
+    for id in ids {
+        cmd = cmd.mut_arg(id, |a| a.help(None::<&str>).long_help(None::<&str>));
+    }
+    let names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for name in names {
+        cmd = cmd.mut_subcommand(name, |s| completion_command(s, true, false));
+    }
+    cmd
+}
+
+/// A copy of `src` with names, visible aliases, positional arguments (with the value hints and
+/// possible values completion uses) and, when `descs` is set, help texts — and no flags at all,
+/// not even the built-in `--help`/`--version`.
+fn completion_command_without_flags(src: &clap::Command, descs: bool) -> clap::Command {
+    let mut cmd = clap::Command::new(src.get_name().to_string())
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .hide(src.is_hide_set())
+        .visible_aliases(
+            src.get_visible_aliases()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+    if let Some(about) = src.get_about().filter(|_| descs) {
+        cmd = cmd.about(about.clone());
+    }
+    for a in src.get_arguments().filter(|a| a.is_positional()) {
+        let mut arg = clap::Arg::new(a.get_id().clone())
+            .value_parser(a.get_value_parser().clone())
+            .value_hint(a.get_value_hint())
+            .action(a.get_action().clone())
+            .hide(a.is_hide_set());
+        if let Some(n) = a.get_num_args() {
+            arg = arg.num_args(n);
+        }
+        if let Some(help) = a.get_help().filter(|_| descs) {
+            arg = arg.help(help.clone());
+        }
+        cmd = cmd.arg(arg);
+    }
+    for sub in src.get_subcommands() {
+        cmd = cmd.subcommand(completion_command_without_flags(sub, descs));
+    }
+    cmd
 }
 
 /// Render the `tnet licenses` notice (Go `tailscale licenses`). Local-only, pure → unit-testable.
