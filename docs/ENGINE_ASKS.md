@@ -2355,7 +2355,8 @@ it). An unresolved selector leaves the OS default route on the local network, so
 directly. The same gap exists for a concrete exit node that goes offline or leaves the netmap.
 
 The daemon refuses `--exit-node=auto:any` with `--tun` until this lands
-(`config::refuse_auto_exit_node_on_tun` in `src/ipn/config.rs`). The netstack is unaffected.
+(`tun_exit::check` / `tun_exit::check_up` in `src/ipn/tun_exit.rs`, with config construction
+suppressing the selector in `src/ipn/config.rs:684-695`). The netstack is unaffected.
 
 **Ask:** while `Env::exit_node` is `Some`, install the host `0.0.0.0/0` into the TUN even when the
 selector resolves to no peer or to a peer without a default route, and keep dropping that traffic

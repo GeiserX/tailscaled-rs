@@ -733,6 +733,9 @@ impl Config {
         }
         if let Some(exit) = &c.exit_node {
             prefs.exit_node = Some(exit.clone());
+            // A concrete `exitNode` in `--config` replaces any saved `auto:<expr>` selector so
+            // `build_config` does not keep prioritizing the stale auto expression.
+            prefs.auto_exit_node = None;
         }
         // Go: `if c.AdvertiseRoutes != nil { mp.AdvertiseRoutes = c.AdvertiseRoutes;
         // mp.AdvertiseRoutesSet = true }`. PRESENCE of the key is the switch, not non-emptiness —
@@ -1043,6 +1046,27 @@ mod tests {
         let mut p2 = Prefs::default();
         assert!(c2.apply_to_prefs(&mut p2).is_ok());
         assert_eq!(p2.exit_node.as_deref(), Some("exit-node.tailnet.ts.net"));
+    }
+
+    #[test]
+    fn apply_to_prefs_concrete_exit_node_clears_saved_auto_exit_node() {
+        let mut p = Prefs {
+            auto_exit_node: Some("any".to_string()),
+            ..Prefs::default()
+        };
+        // Absent `exitNode` leaves saved `auto_exit_node` intact.
+        let c_absent = cfg(r#"{"version":"alpha0","acceptRoutes":true}"#);
+        c_absent.apply_to_prefs(&mut p).unwrap();
+        assert_eq!(p.auto_exit_node.as_deref(), Some("any"));
+
+        // Explicit concrete `exitNode` replaces saved `auto_exit_node`.
+        let c_concrete = cfg(r#"{"version":"alpha0","exitNode":"100.64.0.9"}"#);
+        c_concrete.apply_to_prefs(&mut p).unwrap();
+        assert_eq!(p.exit_node.as_deref(), Some("100.64.0.9"));
+        assert_eq!(
+            p.auto_exit_node, None,
+            "concrete exitNode in config must clear saved auto_exit_node"
+        );
     }
 
     #[test]
