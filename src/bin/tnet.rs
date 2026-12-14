@@ -15099,6 +15099,28 @@ fn normalize_serve_target(target: &str) -> String {
     }
 }
 
+/// Refuse a `unix:` socket serve target before talking to the daemon. Go serves Unix domain
+/// sockets with a dial-time tailscaled-socket check (`ipn/ipnlocal/serve.go:701-705`,
+/// `ipn/ipnlocal/serve_unix_linux.go:22-41`), but neither this daemon's TCP-forward lane nor the
+/// engine dials Unix sockets yet (`ts_control/src/serve/ipn.rs:481-483,550-554`). Failing here
+/// avoids opening a foreground session and gives a clear error even before a LocalAPI round trip.
+///
+/// Only a bare `unix:` prefix is a socket, as in Go's `ExpandProxyTargetValue`
+/// (`ipn/serve.go:777-790`): `http://unix:3000` is a host named `unix`. `tcp://unix:...` is refused
+/// too, because `serve --tcp` drops a `tcp://` prefix before it stores the target.
+fn reject_unix_serve_target(target: &str) -> Result<()> {
+    let stripped = target.strip_prefix("tcp://").unwrap_or(target);
+    if stripped.starts_with("unix:") {
+        anyhow::bail!(
+            "unix: socket target {:?} is not supported by this build: neither the daemon's \
+             TCP-forward lane nor the engine dials Unix domain sockets. Use a TCP host:port \
+             target instead",
+            sanitize_for_terminal(target)
+        );
+    }
+    Ok(())
+}
+
 /// The redirect placeholder `to` carries, if it carries one this build cannot honour.
 ///
 /// `serve redirect` sends its target verbatim: the engine's `serve_redirect` writes one fixed
@@ -15269,10 +15291,13 @@ fn build_web_serve(
             text: body.to_string(),
             ..Default::default()
         },
-        None => HttpHandler {
-            proxy: normalize_serve_target(target),
-            ..Default::default()
-        },
+        None => {
+            reject_unix_serve_target(target)?;
+            HttpHandler {
+                proxy: normalize_serve_target(target),
+                ..Default::default()
+            }
+        }
     };
 
     // Accrete onto the port's existing handlers (migrating any legacy bodies), then add/replace ours.
@@ -16040,6 +16065,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
             "--set-path applies to --https / --http only: a raw-TCP serve has no URL paths to mount"
         );
     }
+    reject_unix_serve_target(target)?;
 
     // Every kind needs the node's MagicDNS name: it is the `Web`/`AllowFunnel` key's host half and
     // the SNI a TLS-terminated forward is issued for. Resolving it first also fails fast, before any
@@ -16193,6 +16219,10 @@ async fn run_serve(
     cmd: Option<ServeCmd>,
     flags: ServeFlags,
 ) -> Result<()> {
+    // Before any LocalAPI round trip (the web forms check again in `build_web_serve`).
+    if let Some(ServeCmd::Tcp { target, .. }) = &cmd {
+        reject_unix_serve_target(target)?;
+    }
     let Some(cmd) = cmd else {
         return run_serve_v2(socket, flags, false).await;
     };
@@ -16235,6 +16265,7 @@ async fn run_serve(
             target,
             set_path,
         } => {
+            reject_unix_serve_target(&target)?;
             let host = serve_host(socket).await?;
             let (cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
@@ -16258,6 +16289,7 @@ async fn run_serve(
             target,
             set_path,
         } => {
+            reject_unix_serve_target(&target)?;
             let host = serve_host(socket).await?;
             let (cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
@@ -22769,6 +22801,89 @@ mod tests {
             format_serve_status(&no_backend, None),
             "tcp :9002 ->  (TLS-terminated; NOT served — no backend)\n"
         );
+    }
+
+    #[test]
+    fn format_serve_status_flags_persisted_unix_tcp_forward_as_not_served() {
+        let mut unix_fwd = tailscaled_rs::localapi::ServeConfig::default();
+        unix_fwd.tcp.insert(
+            "5432".to_string(),
+            tailscaled_rs::localapi::TcpPortHandler {
+                tcp_forward: "unix:/run/pg.sock".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            format_serve_status(&unix_fwd, None),
+            "tcp :5432 -> unix:/run/pg.sock (NOT served — serve config not supported by this \
+             runtime: TCPForward to a unix: socket)\n"
+        );
+    }
+
+    #[test]
+    fn build_web_serve_rejects_unix_socket_target() {
+        let err = build_web_serve(
+            tailscaled_rs::localapi::ServeConfig::default(),
+            "host.ts.net",
+            443,
+            "unix:/run/app.sock",
+            None,
+            true,
+        )
+        .expect_err("unix: proxy target must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unix:") && msg.contains("TCP host:port"),
+            "{msg}"
+        );
+
+        // `text:unix:...` is a literal text body, not a unix socket target.
+        let ok = build_web_serve(
+            tailscaled_rs::localapi::ServeConfig::default(),
+            "host.ts.net",
+            443,
+            "text:unix:/not-a-socket",
+            None,
+            true,
+        )
+        .expect("text: body starting with unix: is allowed");
+        assert_eq!(
+            ok.web["host.ts.net:443"].handlers["/"].text,
+            "unix:/not-a-socket"
+        );
+    }
+
+    #[test]
+    fn reject_unix_serve_target_refuses_unix_schemes() {
+        for bad in [
+            "unix:/run/pg.sock",
+            "unix:relative.sock",
+            "unix:",
+            "tcp://unix:/run/pg.sock",
+        ] {
+            let Err(err) = reject_unix_serve_target(bad) else {
+                panic!("expected refusal for {bad:?}");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("unix:") && msg.contains("TCP host:port"),
+                "for {bad:?}: {msg}"
+            );
+        }
+        for good in [
+            "5432",
+            "127.0.0.1:5432",
+            "tcp://127.0.0.1:5432",
+            "http://127.0.0.1:3000",
+            "text:unix:/not-a-socket",
+            // A host named `unix`, not a socket (Go `ipn/serve.go:777-790` checks the bare prefix).
+            "http://unix:3000",
+            "https+insecure://unix:8443",
+        ] {
+            if let Err(e) = reject_unix_serve_target(good) {
+                panic!("expected {good:?} to pass, got {e:#}");
+            }
+        }
     }
 
     #[test]
