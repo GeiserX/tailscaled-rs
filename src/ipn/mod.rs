@@ -2698,12 +2698,14 @@ async fn build_device_with_wait_timeout(
                 match tokio::fs::remove_dir_all(&pending.cache_dir).await {
                     Ok(()) => state.dirty = false,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.dirty = false,
+                    // The previous registration's netmap cache and Tailnet-Lock chain must never
+                    // reach the new engine: refuse to start and leave the cache marked dirty so a
+                    // later `up` retries the clear.
                     Err(e) => {
-                        tracing::warn!(
-                            path = %pending.cache_dir.display(),
-                            error = %e,
-                            "failed to clear netmap-cache directory after pre-wipe build settled"
-                        );
+                        return Err(anyhow!(
+                            "failed to clear netmap-cache directory {} from before the logout: {e}",
+                            pending.cache_dir.display()
+                        ));
                     }
                 }
             }
@@ -20381,6 +20383,53 @@ mod tests {
             "stale pre-logout cache must be cleared even if an intervening post-logout build was cancelled"
         );
         let _ = be.finish_up(third, third_built).await;
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn post_logout_build_refuses_to_start_when_stale_cache_cannot_be_cleared() {
+        let dir = writer_dir("logout-uncleared-cache-refuses-start").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // Something recreated the cache path after the logout in a form the clear cannot remove
+        // (a plain file makes `remove_dir_all` fail with something other than NotFound).
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        tokio::fs::create_dir_all(cache_dir.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&cache_dir, b"stale").await.unwrap();
+
+        let first = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let err = build_device(&first, None)
+            .await
+            .err()
+            .expect("an uncleared pre-logout cache must stop the engine from starting");
+        assert!(
+            err.to_string()
+                .contains("failed to clear netmap-cache directory"),
+            "{err}"
+        );
+        drop(first);
+
+        // Once the path is fixed, the next `up` retries the clear and starts.
+        tokio::fs::remove_file(&cache_dir).await.unwrap();
+        let second = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("second begin_up");
+        let second_built = build_device(&second, None).await;
+        assert!(second_built.is_ok(), "{:?}", second_built.err());
+        let _ = be.finish_up(second, second_built).await;
         be.stop_device().await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
