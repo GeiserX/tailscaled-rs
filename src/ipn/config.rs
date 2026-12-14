@@ -133,8 +133,10 @@ pub(super) async fn build_config(
 
 /// Read-only check that `key_path` is either absent in a directory where the engine can create it
 /// (the real loader mints a fresh key) or parses in either the current (`PersistState`) or legacy
-/// (`NodeState`) on-disk key-file format. Never creates, migrates, renames, or chmods the file, so
-/// it is safe to run before the node-key writer barrier.
+/// (`NodeState`) on-disk key-file format, AND that the engine's mandatory `mk_state_dir`
+/// preparation (`paths.MkStateDir` / `ensureStateDirPermsUnix`, Go v1.106.0
+/// `paths/paths.go:147-152`, `paths/paths_unix.go:74-91`) will succeed. Never creates, migrates,
+/// renames, or chmods anything, so it is safe to run before the node-key writer barrier.
 ///
 /// Mirrors `tailscale::config::load_key_file` (`BadFormatBehavior::Error`) and Go v1.106.0
 /// `initMachineKeyLocked` (`ipn/ipnlocal/local.go:4826-4850`) / `loadSavedPrefs`
@@ -142,6 +144,18 @@ pub(super) async fn build_config(
 /// can hold the new key file, while an unreadable, malformed, or uncreatable key fails with the
 /// same error `build_config` returns.
 pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    check_key_file_readable_inner(
+        key_path,
+        #[cfg(unix)]
+        euid,
+    )
+    .await
+}
+
+async fn check_key_file_readable_inner(key_path: &Path, #[cfg(unix)] euid: u32) -> Result<()> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum KeyFile {
@@ -153,6 +167,32 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
             #[allow(dead_code)]
             key_state: tailscale::keys::PersistState,
         },
+    }
+
+    // Mirror `load_or_init`: mandatory `mk_state_dir` preparation runs before reading the key,
+    // even when an existing key file is readable.
+    let prep_path = key_path.to_path_buf();
+    let prep = tokio::task::spawn_blocking(move || {
+        check_key_dir_prep(
+            &prep_path,
+            #[cfg(unix)]
+            euid,
+        )
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|r| r);
+    if let Err(e) = prep {
+        tracing::error!(
+            error = %e,
+            path = %key_path.display(),
+            "checking key file state directory preparation during preflight"
+        );
+        return Err(anyhow!(
+            "load key file {}: {:?}",
+            key_path.display(),
+            tailscale::Error::KeyFileWrite
+        ));
     }
 
     let bytes = match tokio::fs::read(key_path).await {
@@ -201,6 +241,80 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
             key_path.display(),
             tailscale::Error::KeyFileRead
         ));
+    }
+    Ok(())
+}
+
+/// Outcome of the engine's `ensure_state_dir_perms` (`paths/paths_unix.go:74-91`) chmod check
+/// on an existing directory.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateDirChmod {
+    /// Directory is not named `tailscale`, or is already `0700`; mode is left unchanged.
+    Unchanged,
+    /// Directory is named `tailscale` with mode != `0700` and this `euid` can `chmod(0700)`.
+    RepairedTo0700,
+    /// Directory is named `tailscale` with mode != `0700` and `chmod(0700)` would fail with EPERM.
+    Denied,
+}
+
+/// Pure decision helper mirroring `ensure_state_dir_perms` (Go `paths/paths_unix.go:74-91`):
+/// only a directory whose base name is exactly `tailscale` and whose mode differs from `0700`
+/// is chmodded, and `chmod` requires `euid == st_uid` or `euid == 0`.
+#[cfg(unix)]
+fn classify_state_dir_chmod(
+    euid: u32,
+    st_uid: u32,
+    mode: u32,
+    dir_name: Option<&std::ffi::OsStr>,
+) -> StateDirChmod {
+    if dir_name != Some(std::ffi::OsStr::new("tailscale")) {
+        return StateDirChmod::Unchanged;
+    }
+    if mode & 0o777 == 0o700 {
+        return StateDirChmod::Unchanged;
+    }
+    if euid == st_uid || euid == 0 {
+        StateDirChmod::RepairedTo0700
+    } else {
+        StateDirChmod::Denied
+    }
+}
+
+/// Read-only check of the mandatory `mk_state_dir` step (`paths/paths.go:147-152`,
+/// `paths/paths_unix.go:74-91`) that `load_or_init` runs before reading or creating `key_path`.
+fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Result<()> {
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let meta = match std::fs::metadata(parent) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "expected {} to be a directory",
+            parent.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if classify_state_dir_chmod(euid, meta.uid(), meta.mode(), parent.file_name())
+            == StateDirChmod::Denied
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} has mode {:04o} and is not owned by euid {}; chmod 0700 would fail",
+                    parent.display(),
+                    meta.mode() & 0o777,
+                    euid
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -1089,6 +1203,113 @@ mod tests {
         assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
 
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_state_dir_chmod_matches_mk_state_dir_rules() {
+        let ts = Some(std::ffi::OsStr::new("tailscale"));
+        let other = Some(std::ffi::OsStr::new("other"));
+
+        // Non-owned `tailscale` dir with mode != 0700: chmod(0700) fails with EPERM for non-root.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 2000, 0o040_770, ts),
+            StateDirChmod::Denied
+        );
+        // Owner or root can chmod `tailscale` dir to 0700.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 1000, 0o040_770, ts),
+            StateDirChmod::RepairedTo0700
+        );
+        assert_eq!(
+            classify_state_dir_chmod(0, 2000, 0o040_770, ts),
+            StateDirChmod::RepairedTo0700
+        );
+        // `tailscale` dir already 0700 needs no chmod, even if owned by another user.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 2000, 0o040_700, ts),
+            StateDirChmod::Unchanged
+        );
+        // Any other directory name is never chmodded by `mk_state_dir`.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 2000, 0o040_770, other),
+            StateDirChmod::Unchanged
+        );
+        assert_eq!(
+            classify_state_dir_chmod(1000, 2000, 0o040_770, None),
+            StateDirChmod::Unchanged
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_checks_state_dir_prep_for_existing_key() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-prep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Non-directory parent: `mk_state_dir` fails with `KeyFileWrite` before reading.
+        let not_a_dir = dir.join("not-a-dir");
+        std::fs::write(&not_a_dir, b"file").unwrap();
+        let err = check_key_file_readable(&not_a_dir.join("node.key"))
+            .await
+            .expect_err("non-directory parent must fail preflight");
+        assert!(
+            format!("{err:#}").contains("KeyFileWrite"),
+            "expected KeyFileWrite, got: {err:#}"
+        );
+
+        // Existing valid readable key in a `0700` `tailscale` dir passes.
+        let ts_dir = dir.join("tailscale");
+        std::fs::create_dir(&ts_dir).unwrap();
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key_path = ts_dir.join("node.key");
+        tailscale::config::load_key_file(&key_path, Default::default())
+            .await
+            .unwrap();
+        check_key_file_readable(&key_path)
+            .await
+            .expect("existing key in 0700 tailscale dir must pass");
+
+        // Existing valid readable key in a `0770` `tailscale` dir not owned by this euid must
+        // fail with `KeyFileWrite` before teardown, because `mk_state_dir` cannot chmod it.
+        // Without root we cannot chown the tempdir, so pass a distinct non-root euid.
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let owner_uid = std::fs::metadata(&ts_dir).unwrap().uid();
+        let other_euid = if owner_uid == 1 {
+            2
+        } else {
+            owner_uid.wrapping_add(1).max(1)
+        };
+        let err = check_key_file_readable_inner(&key_path, other_euid)
+            .await
+            .expect_err("non-owned 0770 tailscale dir must fail preflight even with readable key");
+        assert!(
+            format!("{err:#}").contains("KeyFileWrite"),
+            "expected KeyFileWrite, got: {err:#}"
+        );
+
+        // Owner euid on the same `0770` `tailscale` dir passes WITHOUT chmodding during preflight.
+        check_key_file_readable_inner(&key_path, owner_uid)
+            .await
+            .expect("owned 0770 tailscale dir with readable key must pass");
+        assert_eq!(
+            std::fs::metadata(&ts_dir).unwrap().permissions().mode() & 0o777,
+            0o770,
+            "preflight must never chmod the directory"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
