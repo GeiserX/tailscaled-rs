@@ -431,6 +431,18 @@ impl KeyWriterFeed {
             }
         }
     }
+
+    /// Whether this writer's key feed is still open (meaning its device is still alive or held by
+    /// another request).
+    fn is_open(&self) -> bool {
+        let mut tmp = self
+            .rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        tmp.mark_unchanged();
+        tmp.has_changed().is_ok()
+    }
 }
 
 /// The writer slot for the live device's node key. [`Idle`](KeyWriter::Idle) when no writer is
@@ -454,10 +466,6 @@ enum KeyWriter {
         /// Live feed probes for this writer and any earlier writer it still waits on, ordered from
         /// oldest to newest.
         feeds: tokio::sync::watch::Receiver<Vec<KeyWriterFeed>>,
-        /// Set when teardown could not reclaim the `Arc<Device>` (another request still holds it),
-        /// so the engine's key feed stays open until that request ends. Kept on the running writer
-        /// so retries keep reporting the open feed instead of claiming a save is running.
-        held_open: bool,
     },
 }
 
@@ -5817,7 +5825,6 @@ impl Backend {
             paths,
             pending_saves,
             feeds,
-            held_open: false,
         };
     }
 
@@ -7980,10 +7987,8 @@ impl Backend {
                 }
                 None => {
                     // Another request (an in-flight Taildrop send) still holds the device. Its key
-                    // feed stays open until that request ends, so the writer cannot end either.
-                    if let KeyWriter::Running { held_open, .. } = &mut self.key_writer {
-                        *held_open = true;
-                    }
+                    // feed stays open until that request ends, so the writer cannot end either;
+                    // `join_key_writer` inspects the live feed state if teardown times out.
                     // Should not happen after the SSH task was aborted and awaited above (the backend
                     // is then the sole owner). Drop the last clone rather than leak — the engine's
                     // `Runtime::drop` tears down its actors — but flag the unexpected sharing.
@@ -8001,9 +8006,7 @@ impl Backend {
     async fn join_key_writer(&mut self, deadline: tokio::time::Instant) -> Result<KeyWriterStop> {
         match &mut self.key_writer {
             KeyWriter::Idle => Ok(KeyWriterStop::Clean),
-            KeyWriter::Running {
-                task, held_open, ..
-            } => {
+            KeyWriter::Running { task, feeds, .. } => {
                 match tokio::time::timeout_at(deadline, task).await {
                     Ok(Ok(KeyWriterOutcome::Clean)) => {
                         self.key_writer = KeyWriter::Idle;
@@ -8026,8 +8029,12 @@ impl Backend {
                             "the node-key writer failed; retry before changing this profile's key"
                         ))
                     }
-                    // Still running: keep it in its slot so a retry joins it.
-                    Err(_) if *held_open => Err(key_feed_held_open()),
+                    // Still running: keep it in its slot so a retry joins it. Determine the blocker
+                    // from live feed state so releasing the device or chaining a successor never
+                    // reports a stale reason.
+                    Err(_) if feeds.borrow().iter().any(KeyWriterFeed::is_open) => {
+                        Err(key_feed_held_open())
+                    }
                     Err(_) => Err(anyhow!("a node-key save is still running; retry shortly")),
                 }
             }
@@ -8042,11 +8049,9 @@ impl Backend {
     /// list, not for the live device's writer chained behind it, which ends only at teardown.
     async fn wait_key_writer_for_path(&mut self, path: &std::path::Path) -> Result<KeyWriterStop> {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
-        let (mut paths, held_open) = match &self.key_writer {
+        let (mut paths, feeds) = match &self.key_writer {
             KeyWriter::Idle => return Ok(KeyWriterStop::Clean),
-            KeyWriter::Running {
-                paths, held_open, ..
-            } => (paths.clone(), *held_open),
+            KeyWriter::Running { paths, feeds, .. } => (paths.clone(), feeds.clone()),
         };
         let gone = tokio::time::timeout_at(deadline, async {
             paths
@@ -8059,8 +8064,20 @@ impl Backend {
             Ok(true) => Ok(KeyWriterStop::Clean),
             // The writer ended with `path` still listed (its own path): join it for the outcome.
             Ok(false) => self.join_key_writer(deadline).await,
-            Err(_) if held_open => Err(key_feed_held_open()),
-            Err(_) => Err(anyhow!("a node-key save is still running; retry shortly")),
+            Err(_) => {
+                // Report the live blocker for the writer that still lists `path` (and any earlier
+                // writer it waits on), ignoring any live successor chained behind it.
+                let feeds = feeds.borrow();
+                let feed_open = feeds
+                    .iter()
+                    .rposition(|f| f.path == path)
+                    .is_some_and(|idx| feeds[..=idx].iter().any(KeyWriterFeed::is_open));
+                if feed_open {
+                    Err(key_feed_held_open())
+                } else {
+                    Err(anyhow!("a node-key save is still running; retry shortly"))
+                }
+            }
         }
     }
 
@@ -16829,7 +16846,6 @@ mod tests {
             paths: earlier_paths,
             pending_saves: earlier_pending,
             feeds: earlier_feeds,
-            held_open: false,
         };
         let calls = Calls::default();
         let (tx, rx) = tokio::sync::watch::channel(k1);
@@ -16897,7 +16913,6 @@ mod tests {
             paths: earlier_paths,
             pending_saves: earlier_pending,
             feeds: earlier_feeds,
-            held_open: false,
         };
         // The later writer's device goes away without a new key: its feed closes at once.
         let (tx, rx) = tokio::sync::watch::channel(k1);
@@ -17511,7 +17526,6 @@ mod tests {
             paths: paths_rx,
             pending_saves: pending_rx,
             feeds: feeds_rx,
-            held_open: false,
         };
 
         let phase = Arc::new(AtomicU8::new(0));
@@ -17556,7 +17570,8 @@ mod tests {
         }
         writer_thread.join().unwrap();
 
-        if let KeyWriter::Running { task, .. } = std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
+        if let KeyWriter::Running { task, .. } =
+            std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
         {
             task.abort();
         }
@@ -17803,9 +17818,6 @@ mod tests {
         be.start_key_writer(rx, |_, _| -> SaveFuture {
             panic!("no key changed, so save must not run")
         });
-        if let KeyWriter::Running { held_open, .. } = &mut be.key_writer {
-            *held_open = true;
-        }
 
         // First attempt and retry of logout while the other request still holds the device.
         for _ in 0..2 {
@@ -17842,6 +17854,154 @@ mod tests {
             .await,
         );
         assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn key_writer_timeout_reports_live_blocker_across_release_and_successor() {
+        // Case 1: another request initially holds the device (and its key feed) open while a save
+        // is also running. Once that request releases the device (closing the feed) while the save
+        // is still running, the next timeout must report the running save, not the stale open feed.
+        let dir = writer_dir("live-blocker-release").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("initial begin_up");
+        let built = build_device(&pending, None).await;
+        assert!(
+            be.finish_up(pending, built)
+                .expect("initial finish_up")
+                .is_none()
+        );
+        // Hold an extra Arc clone so teardown cannot reclaim the device.
+        let extra_device = be.device.clone().expect("device installed");
+        if let KeyWriter::Running { task, .. } =
+            std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
+        {
+            task.abort();
+        }
+        let k1 = tailscale::config::load_key_file(&be.key_path, Default::default())
+            .await
+            .unwrap();
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx, rx) = tokio::sync::watch::channel(k1.clone());
+        let (save, mut held) = held_save();
+        be.start_key_writer(rx, save);
+        tx.send(k2).unwrap();
+        held.entered().await;
+
+        // First teardown: extra device + open feed -> must report another request.
+        let mut fut = Box::pin(be.stop_device_checked());
+        stays_pending(&mut fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(fut)
+            .await
+            .expect_err("open feed + held save must time out");
+        assert!(format!("{err:#}").contains("another request"), "{err:#}");
+
+        // Release the other request (drop device clone and close the feed) while the save is still
+        // held: the next timeout must report the running save, not the closed feed.
+        drop(extra_device);
+        drop(tx);
+        let mut fut = Box::pin(be.stop_device_checked());
+        stays_pending(&mut fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(fut)
+            .await
+            .expect_err("held save after feed close must still time out");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("save is still running"), "{msg}");
+        assert!(!msg.contains("another request"), "{msg}");
+
+        held.release();
+        assert!(held.finished().await);
+        assert_eq!(
+            be.stop_device_checked().await.unwrap(),
+            KeyWriterStop::Clean
+        );
+
+        // Case 2: a successor writer chained behind a predecessor whose feed is still open must
+        // report the open feed on timeout (not a running save).
+        let earlier_path = dir.join("earlier.key");
+        let later_path = dir.join("later.key");
+        be.key_path = earlier_path.clone();
+        let (tx1, rx1) = tokio::sync::watch::channel(k1.clone());
+        be.start_key_writer(rx1, |_, _| -> SaveFuture {
+            panic!("no key changed on earlier writer")
+        });
+        be.key_path = later_path.clone();
+        let (tx2, rx2) = tokio::sync::watch::channel(k1.clone());
+        drop(tx2);
+        be.start_key_writer(rx2, |_, _| -> SaveFuture {
+            panic!("no key changed on later writer")
+        });
+
+        let mut fut = Box::pin(be.stop_device_checked());
+        stays_pending(&mut fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(fut)
+            .await
+            .expect_err("successor blocked on predecessor's open feed must time out");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("another request"), "{msg}");
+        assert!(!msg.contains("save is still running"), "{msg}");
+
+        // Path-specific wait on `earlier_path` must also report the open feed.
+        let mut fut = Box::pin(be.wait_key_writer_for_path(&earlier_path));
+        stays_pending(&mut fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(fut)
+            .await
+            .expect_err("path wait on open predecessor feed must time out");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("another request"), "{msg}");
+        assert!(!msg.contains("save is still running"), "{msg}");
+
+        drop(tx1);
+        assert_eq!(
+            be.stop_device_checked().await.unwrap(),
+            KeyWriterStop::Clean
+        );
+
+        // Case 3: path-specific wait on an earlier writer with a closed feed and a running save,
+        // while a live successor behind it has an open feed, must report the running save (not the
+        // live successor's open feed).
+        be.key_path = earlier_path.clone();
+        let (tx3, rx3) = tokio::sync::watch::channel(k1.clone());
+        let (save3, mut held3) = held_save();
+        be.start_key_writer(rx3, save3);
+        let k3 = throwaway_key(&dir, "k3.json").await;
+        tx3.send(k3).unwrap();
+        held3.entered().await;
+        drop(tx3);
+
+        be.key_path = later_path.clone();
+        let (tx4, rx4) = tokio::sync::watch::channel(k1);
+        be.start_key_writer(rx4, |_, _| -> SaveFuture {
+            panic!("no key changed on live successor")
+        });
+
+        let mut fut = Box::pin(be.wait_key_writer_for_path(&earlier_path));
+        stays_pending(&mut fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        let err = drive(fut)
+            .await
+            .expect_err("path wait on held earlier save must time out");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("save is still running"), "{msg}");
+        assert!(!msg.contains("another request"), "{msg}");
+
+        held3.release();
+        assert!(held3.finished().await);
+        drop(tx4);
+        assert_eq!(
+            be.stop_device_checked().await.unwrap(),
+            KeyWriterStop::Clean
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
