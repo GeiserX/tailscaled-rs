@@ -204,6 +204,9 @@ async fn check_key_file_readable_inner(key_path: &Path, #[cfg(unix)] euid: u32) 
         return Ok(());
     }
 
+    // A `tailscale` directory the loader would repair but that lacks search permission today
+    // cannot be looked into without changing it, so the key read fails and the preflight refuses.
+    // That is a safe refusal: the device stays installed, and the operator can fix the mode.
     let bytes = match tokio::fs::read(key_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -336,6 +339,19 @@ fn faccess_euid(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A path that `metadata` reports missing may still be a symlink whose target is gone.
+/// `create_dir_all` then fails with EEXIST on the link instead of creating a directory, so the
+/// preflight must refuse it.
+fn refuse_dangling_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(std::io::Error::other(format!(
+            "{} is a symlink to a missing target",
+            path.display()
+        ))),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Read-only check of the mandatory `mk_state_dir` step (`paths/paths.go:147-152`,
 /// `paths/paths_unix.go:74-91`) that `load_or_init` runs before reading or creating `key_path`.
 fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Result<StateDirPlan> {
@@ -346,6 +362,7 @@ fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Resul
     let meta = match std::fs::metadata(parent) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            refuse_dangling_symlink(parent)?;
             if key_path.file_name().is_none() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -381,6 +398,7 @@ fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Resul
                         return Ok(StateDirPlan::WillCreate0700);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        refuse_dangling_symlink(next)?;
                         cur = next;
                     }
                     Err(err) => return Err(err),
@@ -1462,6 +1480,39 @@ mod tests {
         std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&ord_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&ro_ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_rejects_dangling_symlink_in_parent_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-dangling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The state dir is a symlink whose target is gone (an unmounted volume, say). The
+        // engine's `create_dir_all` hits EEXIST on the link, finds no directory behind it and
+        // fails with KeyFileWrite, so the preflight must refuse it before teardown.
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("gone"), &dangling).unwrap();
+        let err = check_key_file_readable(&dangling.join("node.key"))
+            .await
+            .expect_err("dangling symlink as the key's parent must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+
+        // The same link further up the missing chain.
+        let err = check_key_file_readable(&dangling.join("sub").join("node.key"))
+            .await
+            .expect_err("dangling symlink as an ancestor must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+        assert!(
+            !dir.join("gone").exists(),
+            "preflight must not create the link target"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
