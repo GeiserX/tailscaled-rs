@@ -300,11 +300,13 @@ enum StateDirChmod {
 
 /// Pure decision helper mirroring `ensure_state_dir_perms` (Go `paths/paths_unix.go:74-91`):
 /// only a directory whose base name is exactly `tailscale` and whose mode differs from `0700`
-/// is chmodded, and `chmod` requires `euid == st_uid` or `euid == 0`.
+/// is chmodded, and `chmod` succeeds only for the directory's owner or a process that may change
+/// the mode of files it does not own (`fowner`, see [`has_fowner_authority`]).
 #[cfg(unix)]
 fn classify_state_dir_chmod(
     euid: u32,
     st_uid: u32,
+    fowner: bool,
     mode: u32,
     dir_name: Option<&std::ffi::OsStr>,
 ) -> StateDirChmod {
@@ -314,11 +316,41 @@ fn classify_state_dir_chmod(
     if mode & 0o777 == 0o700 {
         return StateDirChmod::Unchanged;
     }
-    if euid == st_uid || euid == 0 {
+    if euid == st_uid || fowner {
         StateDirChmod::RepairedTo0700
     } else {
         StateDirChmod::Denied
     }
+}
+
+/// Whether this process may chmod a file it does not own. Linux grants that through
+/// `CAP_FOWNER` in the effective capability set, not through uid 0: a root daemon whose unit clears
+/// its capability bounding set cannot chmod another user's directory. Elsewhere it is uid 0.
+#[cfg(unix)]
+fn has_fowner_authority(euid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = euid;
+        std::fs::read_to_string("/proc/self/status")
+            .map(|status| status_cap_eff_has_fowner(&status))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        euid == 0
+    }
+}
+
+/// `CAP_FOWNER` (bit 3) in the `CapEff:` line of a Linux `/proc/<pid>/status`.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_cap_eff_has_fowner(status: &str) -> bool {
+    const CAP_FOWNER: u32 = 3;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << CAP_FOWNER) != 0)
 }
 
 #[cfg(unix)]
@@ -416,11 +448,18 @@ fn check_key_dir_prep(key_path: &Path, #[cfg(unix)] euid: u32) -> std::io::Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        match classify_state_dir_chmod(euid, meta.uid(), meta.mode(), parent.file_name()) {
+        match classify_state_dir_chmod(
+            euid,
+            meta.uid(),
+            has_fowner_authority(euid),
+            meta.mode(),
+            parent.file_name(),
+        ) {
             StateDirChmod::Denied => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
-                    "{} has mode {:04o} and is not owned by euid {}; chmod 0700 would fail",
+                    "{} has mode {:04o}, is not owned by euid {} and this process may not change \
+                     another user's file mode; chmod 0700 would fail",
                     parent.display(),
                     meta.mode() & 0o777,
                     euid
@@ -1310,34 +1349,59 @@ mod tests {
         let ts = Some(std::ffi::OsStr::new("tailscale"));
         let other = Some(std::ffi::OsStr::new("other"));
 
-        // Non-owned `tailscale` dir with mode != 0700: chmod(0700) fails with EPERM for non-root.
+        // Non-owned `tailscale` dir with mode != 0700: chmod(0700) fails with EPERM without CAP_FOWNER.
         assert_eq!(
-            classify_state_dir_chmod(1000, 2000, 0o040_770, ts),
+            classify_state_dir_chmod(1000, 2000, false, 0o040_770, ts),
             StateDirChmod::Denied
         );
-        // Owner or root can chmod `tailscale` dir to 0700.
+        // The owner, or a process with CAP_FOWNER, can chmod the `tailscale` dir to 0700.
         assert_eq!(
-            classify_state_dir_chmod(1000, 1000, 0o040_770, ts),
+            classify_state_dir_chmod(1000, 1000, false, 0o040_770, ts),
             StateDirChmod::RepairedTo0700
         );
         assert_eq!(
-            classify_state_dir_chmod(0, 2000, 0o040_770, ts),
+            classify_state_dir_chmod(0, 2000, true, 0o040_770, ts),
+            StateDirChmod::RepairedTo0700
+        );
+        // uid 0 alone is not chmod authority: root without CAP_FOWNER gets EPERM on Linux.
+        assert_eq!(
+            classify_state_dir_chmod(0, 2000, false, 0o040_770, ts),
+            StateDirChmod::Denied
+        );
+        // CAP_FOWNER without uid 0 is.
+        assert_eq!(
+            classify_state_dir_chmod(1000, 2000, true, 0o040_770, ts),
             StateDirChmod::RepairedTo0700
         );
         // `tailscale` dir already 0700 needs no chmod, even if owned by another user.
         assert_eq!(
-            classify_state_dir_chmod(1000, 2000, 0o040_700, ts),
+            classify_state_dir_chmod(1000, 2000, false, 0o040_700, ts),
             StateDirChmod::Unchanged
         );
         // Any other directory name is never chmodded by `mk_state_dir`.
         assert_eq!(
-            classify_state_dir_chmod(1000, 2000, 0o040_770, other),
+            classify_state_dir_chmod(1000, 2000, false, 0o040_770, other),
             StateDirChmod::Unchanged
         );
         assert_eq!(
-            classify_state_dir_chmod(1000, 2000, 0o040_770, None),
+            classify_state_dir_chmod(1000, 2000, false, 0o040_770, None),
             StateDirChmod::Unchanged
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_cap_eff_has_fowner_reads_bit_3() {
+        let status =
+            |caps: &str| format!("Name:\ttailnetd\nCapPrm:\t000001ffffffffff\nCapEff:\t{caps}\n");
+        // Root under a unit with an empty capability bounding set.
+        assert!(!status_cap_eff_has_fowner(&status("0000000000000000")));
+        assert!(status_cap_eff_has_fowner(&status("0000000000000008")));
+        assert!(status_cap_eff_has_fowner(&status("000001ffffffffff")));
+        // CAP_NET_ADMIN only.
+        assert!(!status_cap_eff_has_fowner(&status("0000000000001000")));
+        // An unreadable status grants nothing.
+        assert!(!status_cap_eff_has_fowner("Name:\ttailnetd\n"));
     }
 
     #[cfg(unix)]
