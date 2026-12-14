@@ -15,6 +15,13 @@ on:
   # reopens the PR, and both start a real `pull_request` run.
   workflow_dispatch:
 
+# Collapse superseded runs of the same pull request. Pushes to main and dispatches are never
+# cancelled: only a newer push to the same PR branch replaces an older PR run. Non-PR runs get
+# their own group (the run id), because GitHub also replaces a *pending* run in a shared group.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # The engine requires this acknowledgement even to link against it in some paths.
@@ -100,10 +107,18 @@ jobs:
   # The smoke test for every change, engine bumps included: the real join, netmap and down flow of
   # tests/headscale_e2e.rs against a self-hosted Headscale, the loop in
   # test-support/headscale/README.md. The pre-auth key is minted inside this job from a throwaway
-  # control server and never read from a secret, so the job runs on every pull request, forks
+  # control server and never read from a secret, so the job can run on any pull request, forks
   # included. Headscale-green is not Tailscale-green; see docs/development.md.
   headscale-e2e:
     name: headscale e2e
+    # Runs on push to main, on manual dispatch, and on pull requests from batch trains (`batch/*`) and
+    # release PRs (`release-please--*`). An ordinary pull request skips it: the train that lands it runs
+    # this job first. A job skipped by `if:` still reports (as skipped, which counts as passing), so a
+    # required check never waits on a job that did not start.
+    if: >-
+      github.event_name != 'pull_request'
+      || startsWith(github.head_ref, 'batch/')
+      || startsWith(github.head_ref, 'release-please--')
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -173,6 +188,14 @@ jobs:
 
   coverage:
     name: coverage (codecov)
+    # Runs on push to main, on manual dispatch, and on pull requests from batch trains (`batch/*`) and
+    # release PRs (`release-please--*`). An ordinary pull request skips it: the train that lands it runs
+    # this job first. A job skipped by `if:` still reports (as skipped, which counts as passing), so a
+    # required check never waits on a job that did not start.
+    if: >-
+      github.event_name != 'pull_request'
+      || startsWith(github.head_ref, 'batch/')
+      || startsWith(github.head_ref, 'release-please--')
     runs-on: ubuntu-latest
     # Separate job: does NOT gate the `test` job above. The Codecov check is
     # informational (see codecov.yml) — 90% is the TARGET, not yet met, so a
