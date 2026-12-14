@@ -2307,6 +2307,46 @@ where
     }
 }
 
+/// Per-profile coordination for netmap-cache wipes, post-wipe build claims, and pre-wipe orphan
+/// cleanup.
+///
+/// The mutex is only held across brief state checks and `remove_dir_all` — never across
+/// `Device::new_with_secret`, `owned.shutdown`, or `wait_before_build`, and `Backend`'s lock is
+/// never acquired while holding this lock.
+#[derive(Default)]
+struct ProfileCacheCoordinator {
+    inner: tokio::sync::Mutex<ProfileCacheState>,
+}
+
+#[derive(Default)]
+struct ProfileCacheState {
+    /// Monotonic counter incremented whenever a logout, force-reauth, or profile deletion wipes
+    /// this profile's netmap-cache directory.
+    wipe_epoch: u64,
+    /// Receivers for builds that have already cleared and claimed `cache_dir` before calling
+    /// `Device::new_with_secret`, tagged with their `wipe_epoch`. Dropping `PendingUp` (on error
+    /// or cancellation) or finishing `shutdown_orphan` automatically closes the receiver.
+    active_claimers: Vec<(u64, tokio::sync::watch::Receiver<bool>)>,
+    /// Epoch of a device installed into `Backend::device` for this profile. Once installed, no
+    /// pre-wipe orphan from an older epoch may delete `cache_dir` (even after a later `down`).
+    installed_epoch: Option<u64>,
+    /// True after a wipe (or when a pre-wipe orphan skips removal while a post-wipe claimer is
+    /// still in flight) until a post-wipe build clears the directory or installs a device.
+    dirty: bool,
+}
+
+impl ProfileCacheState {
+    fn has_owner_at_current_epoch(&mut self) -> bool {
+        self.active_claimers
+            .retain(|(_, rx)| rx.has_changed().is_ok());
+        self.installed_epoch == Some(self.wipe_epoch)
+            || self
+                .active_claimers
+                .iter()
+                .any(|(epoch, _)| *epoch == self.wipe_epoch)
+    }
+}
+
 /// An in-progress bring-up handed between [`Backend::begin_up`] (locked, fast) and
 /// [`Backend::finish_up`] (locked, fast), across the unlocked [`build_device`] handshake.
 ///
@@ -2316,9 +2356,9 @@ where
 pub struct PendingUp {
     config: tailscale::Config,
     generation: u64,
-    profile: String,
     cache_dir: std::path::PathBuf,
     cache_wipe_epoch: u64,
+    cache_coord: std::sync::Arc<ProfileCacheCoordinator>,
     /// Pre-wipe builds for this profile that were still running when `begin_up` started.
     /// [`build_device`] awaits their completion off-lock and re-clears `cache_dir` before starting
     /// the new engine, so a superseded pre-logout runtime can never race on `cache_dir` with a
@@ -2332,11 +2372,13 @@ pub struct PendingUp {
 /// [`shutdown_orphan`].
 pub struct OrphanDevice {
     device: std::sync::Arc<tailscale::Device>,
-    /// Set when a logout, force-reauth, or profile deletion wiped this profile's cache while this
-    /// build was in flight. After `device.shutdown(...)` finishes (flushing and stopping any late
-    /// runtime writes), [`shutdown_orphan`] removes this directory so the next login starts clean.
-    stale_cache_dir: Option<std::path::PathBuf>,
-    /// Held until both `device.shutdown(...)` and any `stale_cache_dir` removal complete.
+    /// Profile netmap-cache directory, checked under [`cache_coord`] AFTER `device.shutdown(...)`
+    /// completes so a pre-wipe orphan removes stale files if no post-wipe build has claimed the
+    /// directory yet, and never deletes a post-wipe build's cache.
+    cache_dir: std::path::PathBuf,
+    cache_wipe_epoch: u64,
+    cache_coord: std::sync::Arc<ProfileCacheCoordinator>,
+    /// Held until both `device.shutdown(...)` and any stale cache removal complete.
     _in_flight_done: tokio::sync::watch::Sender<bool>,
 }
 
@@ -2623,11 +2665,20 @@ pub async fn build_device(
     pending: &PendingUp,
     authkey: Option<secrecy::SecretString>,
 ) -> Result<tailscale::Device> {
+    build_device_with_wait_timeout(pending, authkey, SHUTDOWN_TIMEOUT).await
+}
+
+async fn build_device_with_wait_timeout(
+    pending: &PendingUp,
+    authkey: Option<secrecy::SecretString>,
+    wait_timeout: Duration,
+) -> Result<tailscale::Device> {
     if !pending.wait_before_build.is_empty() {
         for mut rx in pending.wait_before_build.iter().cloned() {
-            if tokio::time::timeout(SHUTDOWN_TIMEOUT, async move {
-                while rx.changed().await.is_ok() {}
-            })
+            if tokio::time::timeout(
+                wait_timeout,
+                async move { while rx.changed().await.is_ok() {} },
+            )
             .await
             .is_err()
             {
@@ -2637,14 +2688,29 @@ pub async fn build_device(
                 );
             }
         }
-        if let Err(e) = tokio::fs::remove_dir_all(&pending.cache_dir).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %pending.cache_dir.display(),
-                error = %e,
-                "failed to clear netmap-cache directory after pre-wipe build settled"
-            );
+    }
+    {
+        let mut state = pending.cache_coord.inner.lock().await;
+        if state.wipe_epoch == pending.cache_wipe_epoch {
+            if !state.has_owner_at_current_epoch()
+                && (state.dirty || !pending.wait_before_build.is_empty())
+            {
+                match tokio::fs::remove_dir_all(&pending.cache_dir).await {
+                    Ok(()) => state.dirty = false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.dirty = false,
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %pending.cache_dir.display(),
+                            error = %e,
+                            "failed to clear netmap-cache directory after pre-wipe build settled"
+                        );
+                    }
+                }
+            }
+            state.active_claimers.push((
+                pending.cache_wipe_epoch,
+                pending._in_flight_done.subscribe(),
+            ));
         }
     }
     tailscale::Device::new_with_secret(&pending.config, authkey)
@@ -2670,7 +2736,9 @@ pub async fn build_device(
 pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
     if let Some(OrphanDevice {
         device,
-        stale_cache_dir,
+        cache_dir,
+        cache_wipe_epoch,
+        cache_coord,
         _in_flight_done,
     }) = orphan
     {
@@ -2690,15 +2758,27 @@ pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
                 );
             }
         }
-        if let Some(cache_dir) = stale_cache_dir
-            && let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
-            && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(
-                path = %cache_dir.display(),
-                error = %e,
-                "failed to clear netmap-cache directory recreated by superseded build"
-            );
+            let mut state = cache_coord.inner.lock().await;
+            if state.wipe_epoch != cache_wipe_epoch {
+                if state.has_owner_at_current_epoch() {
+                    // A post-wipe build or installed device owns the directory now; leave its
+                    // cache intact. If only an in-flight build owns it (not yet installed), mark
+                    // dirty so a later login still clears any late writes this orphan flushed if
+                    // that build fails or is cancelled.
+                    if state.installed_epoch != Some(state.wipe_epoch) {
+                        state.dirty = true;
+                    }
+                } else if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        path = %cache_dir.display(),
+                        error = %e,
+                        "failed to clear netmap-cache directory recreated by superseded build"
+                    );
+                }
+            }
         }
         drop(_in_flight_done);
     }
@@ -3547,11 +3627,10 @@ pub struct Backend {
     profile_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// Shared auto exit-node selection state between `Backend` and `suggested_exit_node_loop`.
     auto_exit_node_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
-    /// Per-profile counter incremented whenever a logout, force-reauth, or profile deletion wipes
-    /// that profile's netmap-cache directory. Lets a superseded off-lock `build_device` detect that
-    /// its cache was wiped while it was running and clean up any directory recreated during orphan
-    /// shutdown.
-    cache_wipe_epoch: std::collections::HashMap<String, u64>,
+    /// Per-profile coordinator for netmap-cache wipes, post-wipe build claims, and pre-wipe orphan
+    /// cleanup. Shared with off-lock `build_device` and `shutdown_orphan` so check-and-remove runs
+    /// atomically against post-wipe builds.
+    cache_coordinators: std::collections::HashMap<String, std::sync::Arc<ProfileCacheCoordinator>>,
     /// In-flight off-lock `build_device` + `shutdown_orphan` operations per profile, keyed with the
     /// `cache_wipe_epoch` they started under. A post-wipe `begin_up` attaches receivers for older
     /// epochs so `build_device` waits off-lock for pre-logout orphans to shut down before opening
@@ -3954,7 +4033,7 @@ impl Backend {
             auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
                 AutoExitNodeTracker::default(),
             )),
-            cache_wipe_epoch: std::collections::HashMap::new(),
+            cache_coordinators: std::collections::HashMap::new(),
             in_flight_builds: std::collections::HashMap::new(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
             // path, and every later mutation is tracked at its transition (see the field doc's
@@ -4705,12 +4784,17 @@ impl Backend {
                 )
             })?;
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, id);
-        match tokio::fs::remove_dir_all(&cache_dir).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow!("removing {}: {e}", cache_dir.display())),
+        let coord = self.profile_cache_coordinator(id);
+        {
+            let mut state = coord.inner.lock().await;
+            match tokio::fs::remove_dir_all(&cache_dir).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("removing {}: {e}", cache_dir.display())),
+            }
+            state.wipe_epoch += 1;
+            state.dirty = true;
         }
-        *self.cache_wipe_epoch.entry(id.to_string()).or_insert(0) += 1;
         let serve_path = serve::config_path(&self.state_dir, id);
         for p in [&prefs_path, &key_path, &serve_path] {
             match tokio::fs::remove_file(p).await {
@@ -6100,7 +6184,8 @@ impl Backend {
         self.bump_generation();
         let profile = self.current_profile.clone();
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &profile);
-        let cache_wipe_epoch = *self.cache_wipe_epoch.get(&profile).unwrap_or(&0);
+        let cache_coord = self.profile_cache_coordinator(&profile);
+        let cache_wipe_epoch = cache_coord.inner.lock().await.wipe_epoch;
         let entry = self.in_flight_builds.entry(profile.clone()).or_default();
         entry.retain(|(_, rx)| rx.has_changed().is_ok());
         let wait_before_build: Vec<_> = entry
@@ -6113,12 +6198,22 @@ impl Backend {
         Ok(PendingUp {
             config,
             generation: self.generation,
-            profile,
             cache_dir,
             cache_wipe_epoch,
+            cache_coord,
             wait_before_build,
             _in_flight_done: done_tx,
         })
+    }
+
+    fn profile_cache_coordinator(
+        &mut self,
+        profile: &str,
+    ) -> std::sync::Arc<ProfileCacheCoordinator> {
+        self.cache_coordinators
+            .entry(profile.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Compute the engine `ExitNodeSelector` implied by `prefs` (same rule as `ipn::config`).
@@ -6182,45 +6277,27 @@ impl Backend {
         let PendingUp {
             config: pending_config,
             generation: pending_generation,
-            profile: pending_profile,
             cache_dir: pending_cache_dir,
             cache_wipe_epoch: pending_cache_wipe_epoch,
+            cache_coord: pending_cache_coord,
             wait_before_build: _,
             _in_flight_done,
         } = pending;
         if pending_generation != self.generation {
             // Superseded by a later up/down while we were handshaking. The newer intent is
             // authoritative; hand any built device back (wrapped in `OrphanDevice` so the caller
-            // settles it off-lock) to be torn down. If a logout, force-reauth, or profile delete
-            // wiped this profile's cache while the build was in flight, instruct `shutdown_orphan`
-            // to remove any cache directory the orphan's runtime recreated before shutdown.
+            // settles it off-lock) to be torn down. `shutdown_orphan` checks `cache_coord` after
+            // `owned.shutdown(...)` finishes so the wipe decision has no TOCTOU window.
             tracing::debug!(
                 stale_generation = pending_generation,
                 current_generation = self.generation,
                 "discarding superseded up() result"
             );
-            let current_wipe = *self.cache_wipe_epoch.get(&pending_profile).unwrap_or(&0);
-            let active_on_same_profile =
-                self.device.is_some() && self.current_profile == pending_profile;
-            // A post-wipe build for this profile that is still in flight owns the directory now:
-            // it re-clears it itself once this orphan settles, or it already gave up waiting
-            // (`SHUTDOWN_TIMEOUT`) and its own engine is writing there. Removing the directory
-            // after this orphan's shutdown would wipe that newer login's cache.
-            let post_wipe_build_in_flight = self
-                .in_flight_builds
-                .get(&pending_profile)
-                .is_some_and(|builds| {
-                    builds
-                        .iter()
-                        .any(|(epoch, rx)| *epoch == current_wipe && rx.has_changed().is_ok())
-                });
-            let stale_cache_dir = (current_wipe != pending_cache_wipe_epoch
-                && !active_on_same_profile
-                && !post_wipe_build_in_flight)
-                .then_some(pending_cache_dir);
             return Ok(device.ok().map(|dev| OrphanDevice {
                 device: std::sync::Arc::new(dev),
-                stale_cache_dir,
+                cache_dir: pending_cache_dir,
+                cache_wipe_epoch: pending_cache_wipe_epoch,
+                cache_coord: pending_cache_coord,
                 _in_flight_done,
             }));
         }
@@ -6241,6 +6318,13 @@ impl Backend {
             );
         }
         self.device = Some(device.clone());
+        {
+            let mut state = pending_cache_coord.inner.lock().await;
+            if state.wipe_epoch == pending_cache_wipe_epoch {
+                state.installed_epoch = Some(pending_cache_wipe_epoch);
+                state.dirty = false;
+            }
+        }
         // Make the device-installed transition its OWN lifecycle wake edge. `begin_up` already bumped
         // the generation while `self.device` was STILL `None` (the device is built off-lock and only
         // installed here), so a `status --watch` parked on `watch_lifecycle()` could wake on THAT
@@ -6796,20 +6880,23 @@ impl Backend {
         // the directory lease removes any recreated cache after its orphan shutdown finishes — and
         // any new `up` waits for that shutdown before opening the cache directory.
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
-        match tokio::fs::remove_dir_all(&cache_dir).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(anyhow!(
-                    "could not clear the netmap cache at {}: {e}",
-                    cache_dir.display()
-                ));
+        let profile = self.current_profile.clone();
+        let coord = self.profile_cache_coordinator(&profile);
+        {
+            let mut state = coord.inner.lock().await;
+            match tokio::fs::remove_dir_all(&cache_dir).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(anyhow!(
+                        "could not clear the netmap cache at {}: {e}",
+                        cache_dir.display()
+                    ));
+                }
             }
+            state.wipe_epoch += 1;
+            state.dirty = true;
         }
-        *self
-            .cache_wipe_epoch
-            .entry(self.current_profile.clone())
-            .or_insert(0) += 1;
         match tokio::fs::remove_file(&self.key_path).await {
             // Key file removed, or it was already absent — either way no node key is on disk now, so
             // the cache is `false`. Set only AFTER a successful wipe (mirrors logout's wipe-before-
@@ -9338,7 +9425,7 @@ mod tests {
             auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
                 AutoExitNodeTracker::default(),
             )),
-            cache_wipe_epoch: std::collections::HashMap::new(),
+            cache_coordinators: std::collections::HashMap::new(),
             in_flight_builds: std::collections::HashMap::new(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
             // present drive the real wipe/build paths, which keep the cache consistent on their own.
@@ -20160,12 +20247,14 @@ mod tests {
             .await
             .expect("logout");
 
-        // A post-logout `up` begins. Its wait on the old build timed out, so its own engine is
-        // already writing the profile cache when the old build settles.
+        // A post-logout `up` begins. Its wait on the old build times out, so it claims the
+        // profile cache and its own engine is already writing there when the old build settles.
         let new = be
             .begin_up(UpOptions::default(), None)
             .await
             .expect("begin_up after logout");
+        let _new_built =
+            build_device_with_wait_timeout(&new, None, Duration::from_millis(20)).await;
         let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
         tokio::fs::create_dir_all(&cache_dir).await.unwrap();
         tokio::fs::write(cache_dir.join("netmap.json"), b"fresh-netmap")
@@ -20190,6 +20279,168 @@ mod tests {
             "the old build's orphan shutdown must not remove the cache of the post-logout build"
         );
         drop(new);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn pre_logout_orphan_settled_after_post_logout_start_keeps_new_cache() {
+        let dir = writer_dir("logout-orphan-toctou-keeps-new-cache").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up before logout");
+        let old_built = build_device(&old, None).await;
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // The old build passes `finish_up` BEFORE the post-logout `up` begins, then sits in
+        // off-lock `shutdown_orphan` while the post-logout build starts and writes fresh cache.
+        let orphan = be
+            .finish_up(old, old_built)
+            .await
+            .expect("superseded finish_up");
+        assert!(orphan.is_some());
+
+        let new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let new_built = build_device_with_wait_timeout(&new, None, Duration::from_millis(20)).await;
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+        tokio::fs::write(cache_dir.join("netmap.json"), b"fresh-netmap")
+            .await
+            .unwrap();
+        let _ = be.finish_up(new, new_built).await;
+
+        shutdown_orphan(orphan).await;
+
+        assert_eq!(
+            tokio::fs::read(cache_dir.join("netmap.json"))
+                .await
+                .unwrap(),
+            b"fresh-netmap",
+            "an orphan whose finish_up ran before the post-logout build started must still not wipe the new cache"
+        );
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_post_logout_build_does_not_leak_stale_cache_to_next_login() {
+        let dir = writer_dir("logout-cancelled-new-clears-stale-cache").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up before logout");
+        let old_built = build_device(&old, None).await;
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // A post-logout `begin_up` starts, then gets cancelled before running `build_device`.
+        let cancelled = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+        tokio::fs::write(cache_dir.join("netmap.json"), b"stale-netmap")
+            .await
+            .unwrap();
+
+        let orphan = be
+            .finish_up(old, old_built)
+            .await
+            .expect("superseded finish_up");
+        assert!(orphan.is_some());
+        shutdown_orphan(orphan).await;
+        drop(cancelled);
+
+        // The next login must not inherit the stale pre-logout cache.
+        let third = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("third begin_up");
+        let third_built = build_device(&third, None).await;
+        assert!(
+            !tokio::fs::try_exists(cache_dir.join("netmap.json"))
+                .await
+                .unwrap(),
+            "stale pre-logout cache must be cleared even if an intervening post-logout build was cancelled"
+        );
+        let _ = be.finish_up(third, third_built).await;
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn failed_post_logout_build_after_timeout_still_clears_stale_cache_for_next_login() {
+        let dir = writer_dir("logout-failed-after-timeout-clears-stale-cache").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up before logout");
+        let old_built = build_device(&old, None).await;
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+
+        // Post-logout build times out waiting for `old`, claims the cache dir, and is still
+        // running when `old` settles (so `old` skips `remove_dir_all` and marks the dir dirty).
+        let failed_new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+        let _ = build_device_with_wait_timeout(&failed_new, None, Duration::from_millis(20)).await;
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+        tokio::fs::write(cache_dir.join("netmap.json"), b"stale-netmap")
+            .await
+            .unwrap();
+
+        let orphan = be
+            .finish_up(old, old_built)
+            .await
+            .expect("superseded finish_up");
+        assert!(orphan.is_some());
+        shutdown_orphan(orphan).await;
+
+        // `failed_new` then fails before installing.
+        let _ = be
+            .finish_up(failed_new, Err(anyhow!("simulated handshake failure")))
+            .await;
+
+        // The next login sees the dirty flag with no live owner and clears the stale cache.
+        let third = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("third begin_up");
+        let third_built = build_device(&third, None).await;
+        assert!(
+            !tokio::fs::try_exists(cache_dir.join("netmap.json"))
+                .await
+                .unwrap(),
+            "stale cache left when a timed-out post-logout build failed must be cleared by the next login"
+        );
+        let _ = be.finish_up(third, third_built).await;
+        be.stop_device().await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
