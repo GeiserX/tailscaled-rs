@@ -1133,6 +1133,15 @@ mod tests {
             super::super::tun_exit::health_warning(&prefs),
             Some(super::super::tun_exit::HEALTH_WARNING)
         );
+        // And the engine config itself carries no exit node. A TUN config builds only with the
+        // `tun` feature, and on macOS only as root, as in
+        // `a_tun_node_never_hands_its_saved_exit_node_to_the_engine`.
+        #[cfg(feature = "tun")]
+        {
+            if !(super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0) {
+                assert_eq!(config_for_prefs(&prefs).await.exit_node, None);
+            }
+        }
 
         // Auto mode on the netstack is unaffected and passes the unresolved sentinel.
         let netstack = Prefs {
