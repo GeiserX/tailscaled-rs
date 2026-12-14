@@ -1490,8 +1490,19 @@ pub enum Response {
         checks: Vec<String>,
     },
     /// The node's serve configuration (reply to [`Request::GetServeConfig`]), rendered by
-    /// `tnet serve status`.
-    ServeConfig(ServeConfig),
+    /// `tnet serve status`. Carries Go's `Etag` header (`ipn/localapi/serve.go:32-44`) as a
+    /// sibling `etag` field while flattening the config fields at the top level so the wire stays
+    /// compatible with clients that read `TCP`/`Web`/`AllowFunnel`/`Foreground` directly.
+    ServeConfig {
+        /// The current serve configuration.
+        #[serde(flatten)]
+        config: ServeConfig,
+        /// Hex SHA-256 of the normalized serve config JSON (Go `generateServeConfigETag`,
+        /// `ipn/ipnlocal/serve.go:333-340`). Clients send it back in
+        /// [`Request::SetServeConfig::if_match`]. Empty when omitted by an older daemon.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        etag: String,
+    },
     /// The result of a [`Request::ReloadConfig`] — the faithful analogue of what Go's
     /// `LocalBackend.ReloadConfig` hands back to its CLI: a bare `ok` bool.
     ///
@@ -5847,6 +5858,40 @@ mod tests {
                 ping_type: Some(ref ty),
                 size: 128,
             } if ip == "100.64.0.2" && ty == "disco"
+        ));
+    }
+
+    #[test]
+    fn serve_config_response_wire_carries_etag_and_accepts_legacy_shape() {
+        let mut config = ServeConfig::default();
+        config.tcp.insert(
+            "443".into(),
+            TcpPortHandler {
+                tcp_forward: "127.0.0.1:8080".into(),
+                ..Default::default()
+            },
+        );
+        let resp = Response::ServeConfig {
+            config: config.clone(),
+            etag: "deadbeef".into(),
+        };
+        let wire: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(wire["kind"], "serve_config");
+        assert_eq!(wire["TCP"]["443"]["TCPForward"], "127.0.0.1:8080");
+        assert_eq!(wire["etag"], "deadbeef");
+
+        let back: Response = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            back,
+            Response::ServeConfig { config: c, etag } if c == config && etag == "deadbeef"
+        ));
+
+        // An older daemon reply without `etag` still deserializes cleanly with an empty tag.
+        let legacy = r#"{"kind":"serve_config","TCP":{"443":{"TCPForward":"127.0.0.1:8080"}}}"#;
+        let back: Response = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(
+            back,
+            Response::ServeConfig { config: c, etag } if c == config && etag.is_empty()
         ));
     }
 }
