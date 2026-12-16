@@ -179,25 +179,20 @@ struct UpArgs {
     /// THREAT_MODEL §4.1), so naming an operator grants that user nothing yet.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
-    /// Let peers using this node as their exit node also reach this node's local LAN (Go
+    /// Keep direct access to the local network while traffic goes through an exit node (Go
     /// `tailscale up --exit-node-allow-lan-access`). Mutually exclusive with
-    /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged. NOTE: this
-    /// is an OS-router route-shaping pref; it is recorded but has no effect in this build's
-    /// userspace-netstack data path (Go documents the same no-op on router-less platforms).
+    /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged. It shapes
+    /// the host routes, so it takes effect in TUN mode only.
     #[arg(long, conflicts_with = "no_exit_node_allow_lan_access")]
     exit_node_allow_lan_access: bool,
-    /// Stop allowing exit-node clients to reach this node's local LAN. Mutually exclusive with
+    /// Send local-network traffic through the exit node too. Mutually exclusive with
     /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
     #[arg(long)]
     no_exit_node_allow_lan_access: bool,
-    /// Advertise this node as an app connector (Go `tailscale up --advertise-connector`). This
-    /// reaches the control plane (`Hostinfo.AppConnector`) at registration and on every map
-    /// poll. It advertises the ROLE only — this build implements no app-connector data path, so
-    /// the node serves no connector traffic and never LEARNS a route: control-pushed connector
-    /// domains are not observed, no DNS lookup is watched, and nothing is added to
-    /// `--advertise-routes`. `tnet appc-routes` therefore reports the count of routes you set
-    /// yourself and refuses the learned-route shapes, rather than reporting an empty map.
-    /// Mutually exclusive with `--no-advertise-connector`;
+    /// Advertise this node as an app connector (Go `tailscale up --advertise-connector`).
+    /// REFUSED: this build implements no app-connector data path, and the engine will not tell
+    /// control that it runs one. `--no-advertise-connector` is accepted, and clears a profile an
+    /// older version saved with the flag on. Mutually exclusive with `--no-advertise-connector`;
     /// omitting both leaves the setting unchanged.
     #[arg(long, conflicts_with = "no_advertise_connector")]
     advertise_connector: bool,
@@ -448,12 +443,10 @@ struct SetArgs {
     /// omitting both leaves the setting unchanged.
     #[arg(long)]
     no_ssh: bool,
-    /// Advertise this node as an app connector (Go `tailscale set --advertise-connector`). This
-    /// reaches the control plane (`Hostinfo.AppConnector`), which is a construction-time engine
-    /// setting — so on a RUNNING node this rebuilds the device (a brief reconnect). It advertises
-    /// the ROLE only; this build implements no app-connector data path, so the node never learns
-    /// a route for a connector domain and `tnet appc-routes` has only the routes you set yourself
-    /// to report. Mutually exclusive with
+    /// Advertise this node as an app connector (Go `tailscale set --advertise-connector`).
+    /// REFUSED: this build implements no app-connector data path, and the engine will not tell
+    /// control that it runs one. `--advertise-connector=false` is accepted, and clears a profile
+    /// an older version saved with the flag on. Mutually exclusive with
     /// `--no-advertise-connector`; omitting both leaves the setting unchanged.
     #[arg(
         long,
@@ -559,10 +552,10 @@ struct SetArgs {
     /// omitting both leaves the setting unchanged.
     #[arg(long)]
     no_webclient: bool,
-    /// Let peers using this node as their exit node also reach this node's local LAN (Go
-    /// `tailscale set --exit-node-allow-lan-access`). Recorded only: an OS-router route-shaping
-    /// pref with no effect on this build's userspace-netstack data path. Mutually exclusive with
-    /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
+    /// Keep direct access to the local network while traffic goes through an exit node (Go
+    /// `tailscale set --exit-node-allow-lan-access`). It shapes the host routes, so it takes
+    /// effect in TUN mode only; a running node applies it without a reconnect. Mutually exclusive
+    /// with `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
     #[arg(
         long,
         num_args = 0..=1,

@@ -172,7 +172,8 @@ pub struct ConfigVAlpha {
     /// not silently dropped.
     pub advertise_services: Vec<String>,
     /// HONORED → [`Prefs::advertise_app_connector`]. Go `AppConnector` (`ipn.AppConnectorPrefs`) —
-    /// advertise this node as an app connector.
+    /// advertise this node as an app connector. `Advertise: true` is refused: the engine has no
+    /// app-connector data path and will not build such a device.
     pub app_connector: Option<AppConnectorPrefs>,
     /// WARNED. Go `NetfilterMode` ("on"/"off"/"nodivert"). Engine routing concern.
     pub netfilter_mode: Option<String>,
@@ -708,6 +709,15 @@ impl Config {
             )
         {
             bail!("config: AutoUpdate.Apply: {e}");
+        }
+        // The engine refuses to build a device that advertises an app connector
+        // (`ipn::APP_CONNECTOR_REFUSAL`), so the declarative ingress refuses `true` as `up` and `set`
+        // do, all or nothing, with the way out that works for a config file.
+        if c.app_connector.is_some_and(|a| a.advertise) {
+            bail!(
+                "config: AppConnector.Advertise: app connectors are not supported by this build; \
+                 set it to false or omit the AppConnector key"
+            );
         }
 
         // `Enabled` is special: Go ALWAYS masks `WantRunning` in from a config (`mp.WantRunning =
@@ -1533,10 +1543,16 @@ mod tests {
                 "allowLANWhileUsingExitNode":true,
                 "PostureChecking":true,
                 "RunWebClient":true,
-                "AppConnector":{"Advertise":true},
+                "AppConnector":{"Advertise":false},
                 "AutoUpdate":{"Check":true,"Apply":true}
             }"#);
-        let mut p = Prefs::default();
+        // `AppConnector.Advertise: true` is refused (the engine cannot build it, see
+        // `app_connector_is_refused_all_or_nothing`), so the key is mapped here with `false` over a
+        // saved `true`.
+        let mut p = Prefs {
+            advertise_app_connector: true,
+            ..Prefs::default()
+        };
         // The gate is handed in as "this installation can replace its own binary", so the opt-in
         // mapping is pinned on every host — the refusal it gets elsewhere is a property of the
         // machine, and it has its own test below.
@@ -1545,7 +1561,7 @@ mod tests {
         assert!(p.exit_node_allow_lan_access, "--exit-node-allow-lan-access");
         assert!(p.posture_checking, "--report-posture");
         assert!(p.run_web_client, "--webclient");
-        assert!(p.advertise_app_connector, "--advertise-connector");
+        assert!(!p.advertise_app_connector, "--advertise-connector");
         assert!(p.auto_update_check, "--update-check");
         assert_eq!(p.auto_update_apply, Some(true), "--auto-update");
         // None of them may still be claimed as "parsed but not honored" — a warning that lies is as
@@ -1633,6 +1649,35 @@ mod tests {
     ///
     /// Both outcomes are driven here, on any host, by handing the update provenance in: the refusal
     /// arm is the whole point of the rule, and it fires on no CI runner this project owns.
+    /// The engine refuses to build a device that advertises an app connector, so a config that asks
+    /// for one is refused whole, as `tnet up/set --advertise-connector` are, and `false` still maps.
+    #[test]
+    fn app_connector_is_refused_all_or_nothing() {
+        let c =
+            cfg(r#"{"version":"alpha0","Hostname":"node-a","AppConnector":{"Advertise":true}}"#);
+        let mut p = Prefs::default();
+        let err = c
+            .apply_to_prefs_gated(&mut p, None)
+            .expect_err("a config that advertises an app connector must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("AppConnector.Advertise"), "got {msg}");
+        assert!(
+            msg.contains("set it to false"),
+            "the config-file fix: {msg}"
+        );
+        assert!(!p.advertise_app_connector);
+        assert_eq!(p.hostname, None, "nothing may be applied when it bails");
+
+        let mut p = Prefs {
+            advertise_app_connector: true,
+            ..Prefs::default()
+        };
+        cfg(r#"{"version":"alpha0","AppConnector":{"Advertise":false}}"#)
+            .apply_to_prefs_gated(&mut p, None)
+            .expect("`Advertise: false` clears a saved app connector");
+        assert!(!p.advertise_app_connector);
+    }
+
     #[test]
     fn auto_update_opt_in_is_refused_when_the_installation_cannot_update() {
         use crate::ipn::selfupdate;
@@ -1741,7 +1786,7 @@ mod tests {
                 "AdvertiseExitNode":true,
                 "DisableSNAT":true,
                 "AdvertiseServices":["svc:web"],
-                "AppConnector":{"Advertise":true},
+                "AppConnector":{"Advertise":false},
                 "NetfilterMode":"nodivert",
                 "NoStatefulFiltering":true,
                 "PostureChecking":true,
@@ -1773,7 +1818,8 @@ mod tests {
         assert!(p.exit_node_allow_lan_access);
         assert_eq!(p.advertise_routes, vec!["192.0.2.0/24".to_string()]);
         assert!(p.advertise_exit_node);
-        assert!(p.advertise_app_connector);
+        // Honored, as `false`: `true` is refused (`app_connector_is_refused_all_or_nothing`).
+        assert!(!p.advertise_app_connector);
         assert!(p.posture_checking);
         assert!(p.ssh_enabled);
         assert!(p.run_web_client);

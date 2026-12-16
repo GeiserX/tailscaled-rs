@@ -51,18 +51,20 @@
 //! destination must see the exit's IP, never this host's real IP, and DNS must not leak either. That
 //! invariant is satisfied by **construction**, split across the two transport modes:
 //!
-//! - **TUN mode** is the only OS-wide mode. An exit node is **refused** there for now (see
-//!   [`tun_exit`]): at the current engine pin a TUN exit node can route the node's own WireGuard,
-//!   DERP and control traffic into the tunnel, let unmatched traffic go around it, and does not
-//!   route IPv6. Every edit that would combine them is refused, and saved prefs that combine them
-//!   keep the node up with no exit node and a health warning.
+//! - **TUN mode** is the only OS-wide mode. The engine owns the routing: it keeps the node's own
+//!   WireGuard, DERP and control sockets out of the tunnel, installs the default routes for IPv4
+//!   and IPv6 so unmatched traffic is dropped rather than sent around the exit node, and takes over
+//!   the OS resolver (all host DNS goes to the in-datapath MagicDNS responder, which forwards
+//!   recursive queries to the *exit node's* peerAPI DoH over the overlay). The daemon adds nothing
+//!   here; the engine's `ts_host_net` and `ts_netns` do it, and ONLY in TUN mode.
 //! - **Netstack mode** (default) touches neither the OS default route nor the OS resolver, so it has
 //!   no OS-level leak surface — but it is also *not* machine-wide egress (only traffic apps send
 //!   through the daemon uses the exit). [`build_config`](Backend::build_config) emits a `warn!` when
 //!   an exit node is set without TUN, so the "this isn't whole-machine egress" gap is never silent.
 //!
-//! Consequently no OS-wide exit configuration is reachable until the engine routes it safely: the
-//! only exit node the daemon runs is the netstack one, which touches no host route or resolver.
+//! Consequently the dangerous "OS-wide exit with traffic or DNS leaking" configuration is
+//! **unreachable**: OS-wide capture *is* TUN mode, and TUN mode *is* where the engine performs the
+//! route and DNS takeover. No per-OS routing or DNS subsystem is needed in the daemon.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -89,7 +91,6 @@ pub mod selfupdate;
 pub mod serve;
 mod state;
 pub mod syspolicy;
-mod tun_exit;
 
 // The reported [`State`] enum lives in [`state`] (with the pure state-derivation helpers) but is
 // part of `ipn`'s public surface — `crate::ipn::State` is referenced by `localapi` — so re-export
@@ -3143,6 +3144,8 @@ pub enum LiveSetOp {
     AdvertiseRoutes(Vec<ipnet::IpNet>),
     /// `set_advertise_exit_node` was issued with this value.
     AdvertiseExitNode(bool),
+    /// `set_exit_node_allow_lan_access` was issued with this value.
+    ExitNodeAllowLanAccess(bool),
 }
 
 /// What [`Backend::begin_set`] decided a `set` must do to reconcile the live engine with the
@@ -3155,14 +3158,15 @@ pub enum SetAction {
     PersistedOnly,
     /// Every changed pref is live-applicable and a device is up — the corresponding engine setters
     /// were issued LIVE under the brief `begin_set` lock (`set_exit_node` / `set_hostname` /
-    /// `set_accept_routes` / `set_advertise_routes` / `set_advertise_exit_node`). No rebuild, no
+    /// `set_accept_routes` / `set_accept_dns` / `set_advertise_routes` /
+    /// `set_advertise_exit_node` / `set_exit_node_allow_lan_access`). No rebuild, no
     /// reconnect; nothing further for the caller to do. The `Vec` records what was issued (in apply
     /// order) — a `set --exit-node X` is the common single-op case, but a multi-pref all-live `set`
     /// (e.g. `--hostname h --accept-routes`) issues several. Mirrors Go's `set` = one live
     /// `EditPrefs` (no reconnect).
     ///
     /// The `Vec` is EMPTY when the `set` named only CARRIED prefs (`--operator`, `--nickname`,
-    /// `--report-posture`, `--webclient`, `--update-check`, `--exit-node-allow-lan-access`): the
+    /// `--report-posture`, `--webclient`, `--update-check`): the
     /// pinned engine stores those but never acts on or advertises them, so the persist in `begin_set`
     /// is the whole job even on a running node — there is no setter to issue and no reason to force a
     /// reconnect. (`--nickname` also renames the login profile on disk, as Go's `profiles.go` does,
@@ -3302,6 +3306,41 @@ pub struct UpOptions {
 const TUN_SETTINGS_REFUSAL: &str = "up --tun: refused: the data path is a daemon launch setting, so \
                                     only root or the daemon's own user may change it";
 
+/// The refusal for advertising this node as an app connector.
+///
+/// Since v0.68.0 the engine refuses `Config::advertise_app_connector = true`
+/// (`ConfigError::AppConnectorUnsupported`): it has no app-connector data path, so it will not tell
+/// control that it runs one. `up` and `set` refuse the value before they change a pref or stop the
+/// running device, and `build_config` refuses a saved `true` (an older daemon accepted it), so a
+/// node is never torn down for a config the engine will not build. `false` is always accepted: it
+/// is the way out of a profile that saved `true`.
+pub(crate) const APP_CONNECTOR_REFUSAL: &str = "--advertise-connector: app connectors are not \
+                                                supported by this build; turn it off with `tnet \
+                                                set --advertise-connector=false`";
+
+/// The engine's host-route failure, as `status` reports it.
+///
+/// In TUN mode the engine applies host routes (the exit-node default routes among them) after a
+/// runtime setter such as `set_exit_node` has returned, so a host that refuses a route cannot fail
+/// the command. The engine keeps the previous routes, retries on the next update, and raises Go's
+/// legacy `router` warning with the bare error until an apply succeeds (Go v1.106.0
+/// `wgengine/userspace.go:916-918`, `health/health.go:167,182-194`). This is that warning's text.
+fn engine_router_warning(engine: &tailscale::HealthState) -> Option<String> {
+    engine
+        .warnings
+        .get(tailscale::health::codes::ROUTER)
+        .map(|w| w.text.clone())
+}
+
+/// Refuse a prefs posture that advertises an app connector (see [`APP_CONNECTOR_REFUSAL`]).
+/// `prospective` is the value the edit would leave behind.
+pub(super) fn check_app_connector(prospective: bool) -> Result<()> {
+    if prospective {
+        return Err(anyhow!(APP_CONNECTOR_REFUSAL));
+    }
+    Ok(())
+}
+
 impl UpOptions {
     /// Whether this `up` mentions any **pref** flag (anything that would change persisted prefs).
     /// `authkey` is deliberately NOT a pref (it authenticates; it does not alter prefs), so a plain
@@ -3342,10 +3381,11 @@ impl UpOptions {
 ///
 /// On a running node, most of these apply **live** (no reconnect, matching Go's `set` = one
 /// `EditPrefs`) via the engine's runtime setters: `exit_node`, `hostname`, `accept_routes`,
-/// `advertise_routes`, `advertise_exit_node`. `shields_up` (the immutable `Config.block_incoming`),
+/// `accept_dns`, `advertise_routes`, `advertise_exit_node`, `exit_node_allow_lan_access`.
+/// `shields_up` (the immutable `Config.block_incoming`),
 /// `ssh` (a device-lifecycle task), `advertise_tags` (registration-time `requested_tags`) and the two
 /// wire-advertised prefs `advertise_connector` / `auto_update` have no live setter and take the
-/// device-rebuild path (a brief reconnect). The remaining six are CARRIED prefs the engine never acts
+/// device-rebuild path (a brief reconnect). The remaining five are CARRIED prefs the engine never acts
 /// on, so they only persist — `nickname` additionally renaming the current login profile, the one
 /// local effect among them. See [`SetOptions::needs_rebuild`] and [`SetAction`].
 #[derive(Debug, Default, Clone)]
@@ -3412,8 +3452,10 @@ pub struct SetOptions {
     /// Local web client (Go `tailscale set --webclient`; `None` unchanged). A CARRIED pref — no
     /// engine reconcile (this daemon starts no web server).
     pub webclient: Option<bool>,
-    /// LAN access for peers using this node as an exit node (Go `tailscale set
-    /// --exit-node-allow-lan-access`; `None` unchanged). A CARRIED pref — no engine reconcile.
+    /// Keep local LAN subnets reachable directly while this node uses an exit node (Go `tailscale
+    /// set --exit-node-allow-lan-access`; `None` unchanged). Applied LIVE via
+    /// [`tailscale::Device::set_exit_node_allow_lan_access`], for both values: since engine v0.68.0
+    /// it changes the TUN exit-node routes (no reconnect).
     pub exit_node_allow_lan_access: Option<bool>,
 }
 
@@ -3450,11 +3492,11 @@ impl SetOptions {
     /// Three groups, and every `SetOptions` field is in exactly one:
     ///
     /// - **LIVE** — `exit_node`, `hostname`, `accept_routes`, `accept_dns`, `advertise_routes`,
-    ///   `advertise_exit_node`: each has an in-place engine setter, so naming only these applies with
-    ///   no reconnect.
+    ///   `advertise_exit_node`, `exit_node_allow_lan_access`: each has an in-place engine setter, so
+    ///   naming only these applies with no reconnect.
     /// - **REBUILD** — the five listed above.
-    /// - **CARRIED** — `update_check`, `operator`, `nickname`, `report_posture`, `webclient`,
-    ///   `exit_node_allow_lan_access`: the pinned engine stores these and never acts on or sends them
+    /// - **CARRIED** — `update_check`, `operator`, `nickname`, `report_posture`, `webclient`: the
+    ///   pinned engine stores these and never acts on or sends them
     ///   (its own `Config` field docs say so), so a live device holding the old copy behaves
     ///   identically to one holding the new one. There is nothing to reconcile — forcing a reconnect
     ///   for them would be a user-visible outage in exchange for no behavior change — so they neither
@@ -5326,7 +5368,8 @@ impl Backend {
     ///   prefs apply on the next `up`.
     /// - **Device up AND every changed pref is live-applicable** (`!opts.needs_rebuild()`) → apply
     ///   each named change **live** here via the engine's runtime setters (`set_exit_node` /
-    ///   `set_hostname` / `set_accept_routes` / `set_advertise_routes` / `set_advertise_exit_node`),
+    ///   `set_hostname` / `set_accept_routes` / `set_accept_dns` / `set_advertise_routes` /
+    ///   `set_advertise_exit_node` / `set_exit_node_allow_lan_access`),
     ///   then return [`SetAction::Live`] listing what was issued. No rebuild, no reconnect — the fast
     ///   path that is the whole point of `set`, matching Go's `set` = one live `EditPrefs`. The actor
     ///   messages are awaited under the lock; the device's `Arc` could in principle be cloned to hoist
@@ -5384,6 +5427,7 @@ impl Backend {
         let named_accept_dns = opts.accept_dns.is_some();
         let named_advertise_routes = opts.advertise_routes.is_some();
         let named_advertise_exit_node = opts.advertise_exit_node.is_some();
+        let named_exit_node_allow_lan_access = opts.exit_node_allow_lan_access.is_some();
         // The rebuild-only fields (no live setter), captured for the reconcile-decision log below —
         // these are what force the `SetAction::Rebuild` (brief-reconnect) path on a running node.
         let opts_shields_up_named = opts.shields_up.is_some();
@@ -5428,11 +5472,6 @@ impl Backend {
         // back, and the command reported success.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
-        // TEMPORARY (see [`tun_exit`]): `set` never changes TUN, so it is refused only when it
-        // selects an exit node on a TUN node. Clearing one (`--exit-node=`) is always allowed.
-        if let Some(Some(sel)) = opts.exit_node.as_ref() {
-            tun_exit::check(self.prefs.tun_enabled, Some(sel), true)?;
-        }
         // And RESOLVE a named `--exit-node` before persisting: the unsupported `auto:` form, then
         // the netmap-backed checks Go runs on the CLI argument (`exitNodeIPOfArg`). Same reason as
         // in `begin_up` — the engine's selector parse is infallible, so an unusable value persists
@@ -5477,6 +5516,14 @@ impl Backend {
         ) {
             return Err(anyhow!(e));
         }
+        // The engine refuses to build a device that advertises an app connector. On a running node
+        // the rebuild this pref selects would stop the healthy device and then fail to build its
+        // replacement, so refuse the value this `set` leaves behind before anything changes.
+        // `--advertise-connector=false` always passes: it clears a saved `true`.
+        check_app_connector(
+            opts.advertise_connector
+                .unwrap_or(self.prefs.advertise_app_connector),
+        )?;
 
         // The login-profile rename `--nickname` owes beyond the pref (see the `opts.nickname` arm
         // below): captured here as `Some(name)` / `Some(cleared)` and applied after the prefs persist.
@@ -5556,6 +5603,7 @@ impl Backend {
         if let Some(v) = opts.webclient {
             self.prefs.run_web_client = v;
         }
+        // LIVE (`set_exit_node_allow_lan_access` below):
         if let Some(v) = opts.exit_node_allow_lan_access {
             self.prefs.exit_node_allow_lan_access = v;
         }
@@ -5660,12 +5708,12 @@ impl Backend {
             // successful reconcile (same persisted-but-not-yet-live semantics as Go).
             Some(dev) => {
                 let mut ops = Vec::new();
-                // Order: exit_node, hostname, accept_routes, advertise_routes, advertise_exit_node.
+                // Order: exit_node, hostname, accept_routes, accept_dns, advertise_routes,
+                // advertise_exit_node, exit_node_allow_lan_access.
                 // The advertise pair composes engine-side (each setter re-reads the other's stored
                 // contribution behind a shared lock), so the relative order of the two is immaterial.
                 if named_exit_node {
-                    if let Some(expr) =
-                        tun_exit::engine_auto_exit_node(&self.prefs).map(str::to_string)
+                    if let Some(expr) = self.prefs.auto_exit_node.clone().filter(|e| !e.is_empty())
                     {
                         // Go `set --exit-node=auto:any` (`cmd/tailscale/cli/set.go:187-189`,
                         // `ipn/ipnlocal/local.go:3023-3066`): compute the best permitted exit node
@@ -5725,10 +5773,8 @@ impl Backend {
                         guard.link_refresh = None;
                         // `ExitNodeSelector` `FromStr` is infallible (bare IP → `Ip`, else `Name`;
                         // the `Err` is `Infallible`), the same total parse `build_config` relies on
-                        // — so `.unwrap()` cannot panic. `None` (cleared) clears the exit node;
-                        // `tun_exit::engine_exit_node` also ensures no TUN-mode exit node ever
-                        // reaches the live engine (even if policy re-applied one).
-                        let engine_exit = tun_exit::engine_exit_node(&self.prefs);
+                        // — so `.unwrap()` cannot panic. `None` (cleared) clears the exit node.
+                        let engine_exit = self.prefs.exit_node.as_deref();
                         let sel: Option<tailscale::ExitNodeSelector> =
                             engine_exit.map(|s| s.parse().unwrap());
                         dev.set_exit_node(sel)
@@ -5780,6 +5826,15 @@ impl Backend {
                         .await
                         .map_err(|e| anyhow!("set advertise-exit-node failed: {e:?}"))?;
                     ops.push(LiveSetOp::AdvertiseExitNode(self.prefs.advertise_exit_node));
+                }
+                if named_exit_node_allow_lan_access {
+                    // Since engine v0.68.0 this changes the TUN exit-node routes (local LAN subnets
+                    // stay direct or go through the exit node), so both values go to the engine.
+                    let allow = self.prefs.exit_node_allow_lan_access;
+                    dev.set_exit_node_allow_lan_access(allow)
+                        .await
+                        .map_err(|e| anyhow!("set exit-node-allow-lan-access failed: {e:?}"))?;
+                    ops.push(LiveSetOp::ExitNodeAllowLanAccess(allow));
                 }
                 // Live path: every changed pref applied in place via engine setters — NO reconnect.
                 // Record what was issued so the operator can see the set took the seamless path.
@@ -5923,19 +5978,6 @@ impl Backend {
         // recorded.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
-        // TEMPORARY (see [`tun_exit`]): refuse an `up` that selects an exit node in TUN mode, or turns
-        // TUN on while an exit node is set — before teardown/persist, so the live node is untouched.
-        // Judged on the prefs the `up` leaves behind (`--reset` returns both to their defaults),
-        // while allowing an inherited policy-pinned selector to be omitted by `build_config` in
-        // both reset and non-reset paths.
-        tun_exit::check_up(
-            &self.prefs,
-            opts.reset,
-            opts.preserve_tun_on_reset,
-            opts.tun,
-            opts.exit_node.as_ref().map(Option::as_deref),
-            syspolicy::exit_node_policy().pinned.is_some(),
-        )?;
         // And RESOLVE a named `--exit-node` before teardown/persist: reject the unsupported `auto:`
         // form (no auto-selection in this build), then check the value against the netmap the way Go
         // resolves the CLI argument before writing the pref (`exitNodeIPOfArg`). Both matter for the
@@ -5957,6 +5999,13 @@ impl Backend {
         // (see [`prospective_ssh`]): it returns `ssh_enabled` to its default before the overrides
         // land, so `up --reset` is the way back up on such a host.
         self.check_ssh_prefs_gated(opts.ssh, opts.reset, ssh_gate)?;
+        // The engine refuses to build a device that advertises an app connector. Judge the value
+        // this `up` leaves behind (`--reset` returns it to `false`), so a saved `true` from an
+        // older daemon is refused here too, with the way out, instead of after teardown.
+        check_app_connector(
+            opts.advertise_connector
+                .unwrap_or(!opts.reset && self.prefs.advertise_app_connector),
+        )?;
 
         // Tear down any existing device first so `up` is idempotent / reconfiguring.
         // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
@@ -6227,18 +6276,22 @@ impl Backend {
 
     /// Compute the engine `ExitNodeSelector` implied by `prefs` (same rule as `ipn::config`).
     fn desired_engine_exit_node(prefs: &Prefs) -> Option<tailscale::ExitNodeSelector> {
-        if tun_exit::engine_auto_exit_node(prefs).is_some() {
+        if prefs
+            .auto_exit_node
+            .as_deref()
+            .is_some_and(|e| !e.is_empty())
+        {
             Some(tailscale::ExitNodeSelector::StableId(
                 tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
             ))
         } else {
-            tun_exit::engine_exit_node(prefs).map(|s| s.parse().unwrap())
+            prefs.exit_node.as_deref().map(|s| s.parse().unwrap())
         }
     }
 
     /// Align `auto_exit_node_tracker` with the current `self.prefs`.
     async fn sync_auto_exit_node_tracker(&self) {
-        let active_auto = tun_exit::engine_auto_exit_node(&self.prefs).map(str::to_string);
+        let active_auto = self.prefs.auto_exit_node.clone().filter(|e| !e.is_empty());
         let mut guard = self.auto_exit_node_tracker.lock().await;
         guard.resolved_id = active_auto
             .as_ref()
@@ -7121,7 +7174,8 @@ impl Backend {
         // `Running`; the address fill-in below is best-effort on top of that.
         let device_state = self.device.as_ref().map(|dev| dev.device_state());
         // The daemon's own warnings; the netmap arm below adds Go's netmap-derived lines after them.
-        let mut health = self.health_warnings(device_state.as_ref());
+        let engine_health = self.device.as_ref().map(|dev| dev.health_state());
+        let mut health = self.health_warnings(device_state.as_ref(), engine_health.as_ref());
         let (state, auth_url, error) = match device_state {
             Some(ds) => state_from_device(ds),
             None => (self.derive_state(false), None, None),
@@ -7249,7 +7303,14 @@ impl Backend {
     }
 
     /// Use the same snapshot as the IPN state so recovery clears both together.
-    fn health_warnings(&self, state: Option<&tailscale::DeviceState>) -> Vec<String> {
+    ///
+    /// `engine` is the running device's health snapshot. Of its warnings only the host-route
+    /// failure is reported (see [`engine_router_warning`]); the daemon owns the rest of the list.
+    fn health_warnings(
+        &self,
+        state: Option<&tailscale::DeviceState>,
+        engine: Option<&tailscale::HealthState>,
+    ) -> Vec<String> {
         let mut health = Vec::new();
         // Go v1.106.0 ipn/ipnlocal/local.go:1912-1932,1954-1958,2002.
         if matches!(state, Some(tailscale::DeviceState::NodeRemoved)) {
@@ -7260,9 +7321,7 @@ impl Backend {
         if self.captive_portal_detected {
             health.push(captive::WARNABLE_TEXT.to_string());
         }
-        if let Some(w) = tun_exit::health_warning(&self.prefs) {
-            health.push(w.to_string());
-        }
+        health.extend(engine.and_then(engine_router_warning));
         health
     }
 
@@ -7839,7 +7898,8 @@ impl Backend {
     /// (Go `checkAutoUpdatePrefsLocked` → `feature.CanAutoUpdate()`, decided here by
     /// [`selfupdate::auto_update_refusal`]); (5) the advertised-route SET is one Go would send: every
     /// entry a masked CIDR, every 4via6 prefix decodable, and a default route present in both
-    /// families or in neither (Go `netutil.CalcAdvertiseRoutes`, via [`crate::routes`]). Go's
+    /// families or in neither (Go `netutil.CalcAdvertiseRoutes`, via [`crate::routes`]); (6) no app
+    /// connector, which the engine refuses to build ([`APP_CONNECTOR_REFUSAL`]). Go's
     /// operator/profile-name/config-lock/Funnel-shields rules reference prefs this fork does not
     /// model, so they are correctly N/A.
     ///
@@ -8031,21 +8091,7 @@ impl Backend {
             Some(Some(sel)) => Some(sel.as_str()),
             _ => None,
         };
-        // (1a) TEMPORARY (see [`tun_exit`]): the same TUN refusal `up`/`set` give, for a selector
-        // the request names (concrete or `auto:<expr>`) or a full `Prefs` that carries both.
-        let prospective_any_exit = prospective_exit_node.as_deref().or_else(|| {
-            prospective_auto_exit_node
-                .as_deref()
-                .filter(|e| !e.is_empty())
-        });
-        if let Err(e) = tun_exit::check(
-            base.tun_enabled,
-            prospective_any_exit,
-            named_exit_node.is_some() || full_prefs.is_some(),
-        ) {
-            errors.push(e.to_string());
-        }
-        // (1b) A concrete selector the request NAMES must RESOLVE against the netmap, exactly as
+        // (1) A concrete selector the request NAMES must RESOLVE against the netmap, exactly as
         // the real `up`/`set` paths resolve it (Go `exitNodeIPOfArg`). An `"auto:<expr>"` selector
         // is parsed via `parse_auto_exit_node_string` and skips concrete peer resolution (Go
         // `cmd/tailscale/cli/up.go:344-346`, `set.go:187-190`), whereas bare `"auto:"` falls
@@ -8110,6 +8156,11 @@ impl Backend {
             crate::routes::calc_advertise_routes(&prospective_routes, prospective_advertise_exit)
         {
             errors.extend(errs.iter().map(ToString::to_string));
+        }
+        // (6) an app connector, which the engine refuses to build (see [`APP_CONNECTOR_REFUSAL`]).
+        // The same rule `up` and `set` apply, judged on the posture this check describes.
+        if let Err(e) = check_app_connector(base.advertise_app_connector) {
+            errors.push(e.to_string());
         }
 
         if errors.is_empty() {
@@ -10411,14 +10462,14 @@ mod tests {
         );
         be.set_captive_portal_detected(true);
         assert_eq!(
-            be.health_warnings(Some(&D::NodeRemoved)),
+            be.health_warnings(Some(&D::NodeRemoved), None),
             [
                 "This device has been removed from the tailnet. Log in again to reconnect.",
                 captive::WARNABLE_TEXT,
             ]
         );
         assert_eq!(
-            be.health_warnings(Some(&D::Running)),
+            be.health_warnings(Some(&D::Running), None),
             [captive::WARNABLE_TEXT]
         );
     }
@@ -14589,19 +14640,59 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    // Exit nodes in TUN mode. Until engine v0.68.0 the daemon refused every edit that combined an
+    // exit node with TUN mode and kept a saved combination from the engine. The engine now keeps
+    // the node's own traffic out of the tunnel, routes IPv6 and LAN traffic, and blackholes an
+    // unresolved selector, so each test below fails if that refusal comes back.
+
+    fn tun_exit_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("tailnetd-tunexit-{tag}-{}", std::process::id()))
+    }
+
+    /// The selector the engine gets for a concrete exit node.
+    fn engine_ip(ip: &str) -> Option<tailscale::ExitNodeSelector> {
+        Some(tailscale::ExitNodeSelector::Ip(ip.parse().unwrap()))
+    }
+
+    /// The selector the engine gets for `auto:any` until a pick lands.
+    fn engine_unresolved() -> Option<tailscale::ExitNodeSelector> {
+        Some(tailscale::ExitNodeSelector::StableId(
+            tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+        ))
+    }
+
+    /// No health warning may say an exit node is not in use.
+    fn assert_no_exit_node_warning(be: &Backend) {
+        let warnings = be.health_warnings(None, None);
+        assert!(
+            !warnings.iter().any(|w| w.contains("exit node")),
+            "no exit-node health warning expected: {warnings:?}"
+        );
+    }
+
+    /// `begin_up` in a test may fail after the prefs are applied (no control server, and TUN needs
+    /// root on macOS). It must never fail because of the exit node.
+    fn assert_not_refused_for_exit_node(result: &Result<PendingUp>, what: &str) {
+        if let Err(e) = result {
+            let msg = format!("{e:#}");
+            assert!(
+                !(msg.contains("exit node") && msg.contains("TUN")),
+                "{what} must not be refused for combining an exit node with TUN mode: {msg}"
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn auto_exit_node_on_tun_is_refused_by_up_set_and_check_prefs_without_persisting() {
-        // On TUN an unresolved auto pick would leave the OS default route on the local network,
-        // where Go blackholes it (`ipn/ipnlocal/local.go:6953-6975`). Every edit path refuses it
-        // on the prefs it would leave behind, before anything is written.
-        let dir =
-            std::env::temp_dir().join(format!("tailnetd-autoexit-tun-{}", std::process::id()));
+    async fn auto_exit_node_on_tun_is_accepted_by_up_set_and_check_prefs() {
+        // The engine installs the TUN default route while `auto:any` is still unresolved, so the
+        // node blackholes until a pick lands, as Go does (`ipn/ipnlocal/local.go:6953-6975`).
+        let dir = tun_exit_dir("auto");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
 
         // `up --tun --exit-node=auto:any`.
-        let err = match be
+        let up = be
             .begin_up(
                 UpOptions {
                     exit_node: Some(Some("auto:any".to_string())),
@@ -14610,109 +14701,22 @@ mod tests {
                 },
                 None,
             )
-            .await
-        {
-            Ok(_) => panic!("up --tun --exit-node=auto:any must be refused"),
-            Err(e) => e,
-        };
-        assert_eq!(format!("{err:#}"), tun_exit::REFUSAL);
-        assert_eq!(be.prefs.auto_exit_node, None);
-        assert!(!dir.join("prefs.json").exists(), "nothing may be persisted");
-
-        // `up --tun` over a persisted auto pick.
-        be.prefs.auto_exit_node = Some(crate::prefs::ANY_EXIT_NODE.to_string());
-        assert!(
-            be.begin_up(
-                UpOptions {
-                    tun: Some(true),
-                    ..UpOptions::default()
-                },
-                None,
-            )
-            .await
-            .is_err()
+            .await;
+        assert_not_refused_for_exit_node(&up, "up --tun --exit-node=auto:any");
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(
+            be.prefs.auto_exit_node.as_deref(),
+            Some(crate::prefs::ANY_EXIT_NODE)
         );
-        assert!(!be.prefs.tun_enabled);
-
-        // `set --exit-node=auto:any` on a TUN node, and its `check-prefs` dry run.
-        be.prefs.auto_exit_node = None;
-        be.prefs.tun_enabled = true;
-        assert!(
-            be.begin_set(SetOptions {
-                exit_node: Some(Some("auto:any".to_string())),
-                ..SetOptions::default()
-            })
-            .await
-            .is_err()
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_unresolved()
         );
-        assert_eq!(be.prefs.auto_exit_node, None);
-        let dry = be
-            .check_prefs(Some(Some("auto:any".into())), None, None, None, None)
-            .await
-            .expect_err("check-prefs must report the TUN refusal");
-        assert!(format!("{dry:#}").contains(tun_exit::REFUSAL), "{dry:#}");
-        // Clearing the exit node on TUN is allowed.
-        be.begin_set(SetOptions {
-            exit_node: Some(None),
-            ..SetOptions::default()
-        })
-        .await
-        .expect("clearing the exit node on TUN is fine");
+        assert_no_exit_node_warning(&be);
 
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    // TEMPORARY rule (`tun_exit`): no exit node in TUN mode until the engine routes it safely.
-    // Each test below fails on code without the rule.
-
-    fn tun_exit_dir(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("tailnetd-tunexit-{tag}-{}", std::process::id()))
-    }
-
-    #[tokio::test]
-    async fn up_refuses_an_exit_node_on_a_tun_node_without_persisting() {
-        let dir = tun_exit_dir("up-exit");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let mut be = backend_for(&dir);
-        be.prefs.tun_enabled = true;
-        // By IP, by name, by stable node id, and `auto:any`: every selector form is refused, and
-        // before the netmap is asked (this node has none, which would refuse with a different
-        // message).
-        for sel in [
-            "100.64.0.9",
-            "exit-a.tail0123.ts.net",
-            "nAbCdEf1CNTRL",
-            "auto:any",
-        ] {
-            let err = match be
-                .begin_up(
-                    UpOptions {
-                        exit_node: Some(Some(sel.to_string())),
-                        ..UpOptions::default()
-                    },
-                    None,
-                )
-                .await
-            {
-                Ok(_) => panic!("up --exit-node {sel} must fail in TUN mode"),
-                Err(e) => e,
-            };
-            assert_eq!(format!("{err:#}"), tun_exit::REFUSAL, "{sel}");
-        }
-        assert!(be.prefs.exit_node.is_none());
-        assert!(!tokio::fs::try_exists(dir.join("prefs.json")).await.unwrap());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn up_refuses_turning_tun_on_while_an_exit_node_is_set() {
-        let dir = tun_exit_dir("up-tun");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let mut be = backend_for(&dir);
-        be.prefs.exit_node = Some("100.64.0.9".into());
-        let err = match be
+        // `up --tun` over a saved auto pick.
+        be.prefs.tun_enabled = false;
+        let up = be
             .begin_up(
                 UpOptions {
                     tun: Some(true),
@@ -14720,50 +14724,123 @@ mod tests {
                 },
                 None,
             )
-            .await
-        {
-            Ok(_) => panic!("up --tun must fail while an exit node is set"),
-            Err(e) => e,
-        };
-        assert_eq!(format!("{err:#}"), tun_exit::REFUSAL);
-        assert!(
-            !be.prefs.tun_enabled,
-            "the refused up must not have applied --tun"
+            .await;
+        assert_not_refused_for_exit_node(&up, "up --tun with a saved auto pick");
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(
+            be.prefs.auto_exit_node.as_deref(),
+            Some(crate::prefs::ANY_EXIT_NODE)
         );
-        assert!(!tokio::fs::try_exists(dir.join("prefs.json")).await.unwrap());
+
+        // `set --exit-node=auto:any` on a TUN node, and its `check-prefs` dry run.
+        be.prefs.auto_exit_node = None;
+        be.prefs.tun_enabled = true;
+        be.check_prefs(Some(Some("auto:any".into())), None, None, None, None)
+            .await
+            .expect("check-prefs must accept auto:any in TUN mode");
+        be.begin_set(SetOptions {
+            exit_node: Some(Some("auto:any".to_string())),
+            ..SetOptions::default()
+        })
+        .await
+        .expect("set --exit-node=auto:any must be accepted in TUN mode");
+        assert_eq!(
+            be.prefs.auto_exit_node.as_deref(),
+            Some(crate::prefs::ANY_EXIT_NODE)
+        );
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_unresolved()
+        );
+
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
-    async fn set_refuses_an_exit_node_on_a_tun_node_but_clearing_is_allowed() {
+    async fn up_accepts_an_exit_node_on_a_tun_node() {
+        let dir = tun_exit_dir("up-exit");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.tun_enabled = true;
+        // A concrete IP (accepted before the first netmap, as in Go) and `auto:any`.
+        for sel in ["100.64.0.9", "auto:any"] {
+            be.prefs.exit_node = None;
+            be.prefs.auto_exit_node = None;
+            let up = be
+                .begin_up(
+                    UpOptions {
+                        exit_node: Some(Some(sel.to_string())),
+                        ..UpOptions::default()
+                    },
+                    None,
+                )
+                .await;
+            assert_not_refused_for_exit_node(&up, &format!("up --exit-node={sel}"));
+            assert!(be.prefs.tun_enabled, "{sel}");
+            assert!(
+                be.prefs.exit_node.is_some() || be.prefs.auto_exit_node.is_some(),
+                "up --exit-node={sel} must store the exit node in TUN mode"
+            );
+        }
+        be.prefs.auto_exit_node = None;
+        be.prefs.exit_node = Some("100.64.0.9".into());
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_ip("100.64.0.9")
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn up_accepts_turning_tun_on_while_an_exit_node_is_set() {
+        let dir = tun_exit_dir("up-tun");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.exit_node = Some("100.64.0.9".into());
+        let up = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(true),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await;
+        assert_not_refused_for_exit_node(&up, "up --tun with a saved exit node");
+        assert!(be.prefs.tun_enabled, "up --tun must turn TUN on");
+        assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_ip("100.64.0.9")
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn set_accepts_an_exit_node_on_a_tun_node_and_clearing_still_works() {
         let dir = tun_exit_dir("set");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
         be.prefs.tun_enabled = true;
-        // `Request::Set` is the LocalAPI prefs edit; it lands here. Every selector form is refused
-        // in TUN mode without mutating prefs or persisting.
-        for sel in [
-            "100.64.0.9",
-            "exit-a.tail0123.ts.net",
-            "nAbCdEf1CNTRL",
-            "auto:any",
-        ] {
-            let err = be
-                .begin_set(SetOptions {
-                    exit_node: Some(Some(sel.into())),
-                    accept_routes: Some(true),
-                    ..SetOptions::default()
-                })
-                .await
-                .expect_err("set --exit-node must fail in TUN mode");
-            assert_eq!(format!("{err:#}"), tun_exit::REFUSAL, "{sel}");
-        }
-        assert!(be.prefs.exit_node.is_none() && !be.prefs.accept_routes);
-        assert!(!tokio::fs::try_exists(dir.join("prefs.json")).await.unwrap());
+        // `Request::Set` is the LocalAPI prefs edit; it lands here.
+        be.begin_set(SetOptions {
+            exit_node: Some(Some("100.64.0.9".into())),
+            accept_routes: Some(true),
+            ..SetOptions::default()
+        })
+        .await
+        .expect("set --exit-node must be accepted in TUN mode");
+        assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+        assert!(be.prefs.accept_routes);
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_ip("100.64.0.9")
+        );
+        assert_no_exit_node_warning(&be);
 
-        // The way out of a saved combination: clearing the exit node is never refused.
-        be.prefs.exit_node = Some("100.64.0.9".into());
         be.begin_set(SetOptions {
             exit_node: Some(None),
             ..SetOptions::default()
@@ -14771,11 +14848,12 @@ mod tests {
         .await
         .expect("clearing the exit node in TUN mode is allowed");
         assert!(be.prefs.exit_node.is_none());
+        assert_eq!(Backend::desired_engine_exit_node(&be.prefs), None);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]
-    fn check_prefs_reports_the_tun_exit_node_refusal() {
+    fn check_prefs_accepts_an_exit_node_on_a_tun_node() {
         let dir = tun_exit_dir("check");
         let mut be = backend_for(&dir);
         be.prefs.tun_enabled = true;
@@ -14785,35 +14863,6 @@ mod tests {
             exit_node_facts: &facts,
             auto_update_gate: None,
         };
-        let err = be
-            .check_prefs_gated(
-                Some(Some("100.64.0.7".into())),
-                None,
-                None,
-                None,
-                None,
-                env(),
-            )
-            .expect_err("the dry run must predict the refusal");
-        assert!(
-            format!("{err:#}").contains(tun_exit::REFUSAL),
-            "got {err:#}"
-        );
-        // A full `Prefs` carrying both is reported too.
-        let full = Prefs {
-            tun_enabled: true,
-            exit_node: Some("100.64.0.7".into()),
-            ..Prefs::default()
-        };
-        let err = be
-            .check_prefs_with_base_gated(Some(&full), None, None, None, None, None, env())
-            .expect_err("full prefs combining both must be reported");
-        assert!(
-            format!("{err:#}").contains(tun_exit::REFUSAL),
-            "got {err:#}"
-        );
-        // Netstack mode is unaffected.
-        be.prefs.tun_enabled = false;
         be.check_prefs_gated(
             Some(Some("100.64.0.7".into())),
             None,
@@ -14822,14 +14871,35 @@ mod tests {
             None,
             env(),
         )
-        .expect("an exit node in netstack mode passes");
+        .expect("a named exit node in TUN mode passes");
+        // A full `Prefs` carrying both passes too.
+        let full = Prefs {
+            tun_enabled: true,
+            exit_node: Some("100.64.0.7".into()),
+            ..Prefs::default()
+        };
+        be.check_prefs_with_base_gated(Some(&full), None, None, None, None, None, env())
+            .expect("full prefs combining TUN and an exit node pass");
+        // The advertise conflict still applies in TUN mode.
+        let err = be
+            .check_prefs_gated(
+                Some(Some("100.64.0.7".into())),
+                Some(true),
+                None,
+                None,
+                None,
+                env(),
+            )
+            .expect_err("using and advertising an exit node at once is still refused");
+        assert!(
+            format!("{err:#}").contains("Cannot advertise an exit node"),
+            "got {err:#}"
+        );
     }
 
     #[tokio::test]
-    async fn saved_prefs_combining_tun_and_an_exit_node_load_with_a_health_warning() {
-        // Startup and profile restore: the saved prefs are loaded as they are (the node still comes
-        // up), the engine never gets the exit node (`config::build_config` asks the same
-        // `tun_exit::engine_exit_node`), and `status` says why.
+    async fn saved_prefs_combining_tun_and_an_exit_node_hand_the_exit_node_to_the_engine() {
+        // Startup and profile restore: the saved exit node reaches the engine, with no warning.
         let dir = tun_exit_dir("load");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -14841,51 +14911,19 @@ mod tests {
         .save(&dir.join("prefs.json"))
         .await
         .unwrap();
-        let mut be = Backend::load(&dir).await.unwrap();
+        let be = Backend::load(&dir).await.unwrap();
+        assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert_eq!(tun_exit::engine_exit_node(&be.prefs), None);
-        assert!(
-            be.health_warnings(None)
-                .iter()
-                .any(|w| w == tun_exit::HEALTH_WARNING),
-            "status must warn that the saved exit node is not in use"
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_ip("100.64.0.9")
         );
-        // Clearing the exit node clears the health warning.
-        be.begin_set(SetOptions {
-            exit_node: Some(None),
-            ..SetOptions::default()
-        })
-        .await
-        .expect("clearing the exit node in TUN mode is allowed");
-        assert!(
-            !be.health_warnings(None)
-                .iter()
-                .any(|w| w == tun_exit::HEALTH_WARNING),
-            "clearing the exit node must clear the health warning"
-        );
-        // Re-arming the saved combination and disabling TUN also clears the warning and restores
-        // the exit node to the engine.
-        be.prefs.exit_node = Some("100.64.0.9".into());
-        assert!(
-            be.health_warnings(None)
-                .iter()
-                .any(|w| w == tun_exit::HEALTH_WARNING)
-        );
-        be.apply_tun_flag(&crate::tunflag::TunTransport::Netstack)
-            .await
-            .unwrap();
-        assert!(
-            !be.health_warnings(None)
-                .iter()
-                .any(|w| w == tun_exit::HEALTH_WARNING),
-            "disabling TUN must clear the health warning"
-        );
-        assert_eq!(tun_exit::engine_exit_node(&be.prefs), Some("100.64.0.9"));
+        assert_no_exit_node_warning(&be);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
-    async fn reload_config_and_profile_switch_keep_tun_exit_node_from_engine() {
+    async fn reload_config_and_profile_switch_hand_a_tun_exit_node_to_the_engine() {
         let dir = tun_exit_dir("reload-switch");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -14899,29 +14937,26 @@ mod tests {
         be.set_config_source(crate::conffile::ConfigSource::File(cfg_path));
         be.reload_config().await.unwrap();
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert_eq!(tun_exit::engine_exit_node(&be.prefs), None);
-        assert!(
-            be.health_warnings(None)
-                .iter()
-                .any(|w| w == tun_exit::HEALTH_WARNING),
-            "reload-config adding an exit node on a TUN node must warn and keep it from the engine"
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_ip("100.64.0.9")
         );
+        assert_no_exit_node_warning(&be);
 
-        // Switching to a saved profile that combines TUN and an exit node also suppresses it.
+        // Switching to a saved profile that combines TUN and an exit node keeps both.
         be.create_profile("tun-exit").await.unwrap();
         be.prefs.tun_enabled = true;
         be.prefs.exit_node = Some("100.64.0.10".into());
         be.persist_prefs().await.unwrap();
         be.switch_profile("default").await.unwrap();
         be.switch_profile("tun-exit").await.unwrap();
+        assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.10"));
-        assert_eq!(tun_exit::engine_exit_node(&be.prefs), None);
-        assert!(
-            be.health_warnings(None)
-                .iter()
-                .any(|w| w == tun_exit::HEALTH_WARNING),
-            "switching to a profile with TUN + exit node must warn and keep it from the engine"
+        assert_eq!(
+            Backend::desired_engine_exit_node(&be.prefs),
+            engine_ip("100.64.0.10")
         );
+        assert_no_exit_node_warning(&be);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -15603,7 +15638,7 @@ mod tests {
             "auto_update reaches Hostinfo.AllowsUpdate from an immutable Config → rebuild"
         );
 
-        // The six CARRIED prefs alone → NO rebuild: the pinned engine stores each and never acts on
+        // The five CARRIED prefs alone → NO rebuild: the pinned engine stores each and never acts on
         // or advertises it, so the persisted pref is the whole change and a reconnect would buy
         // nothing. Naming one must still make the request non-empty (the server would otherwise
         // reject it as "no preferences specified").
@@ -15614,9 +15649,6 @@ mod tests {
             ("nickname", |o| o.nickname = Some(Some("laptop".into()))),
             ("report_posture", |o| o.report_posture = Some(true)),
             ("webclient", |o| o.webclient = Some(true)),
-            ("exit_node_allow_lan_access", |o| {
-                o.exit_node_allow_lan_access = Some(true)
-            }),
         ];
         for (name, apply) in &carried {
             let mut opts = SetOptions::default();
@@ -15661,6 +15693,7 @@ mod tests {
             exit_node: _,
             advertise_exit_node: _,
             advertise_routes: _,
+            exit_node_allow_lan_access: _,
             // --- REBUILD (the engine ACTS on it with no live setter → MUST be in needs_rebuild()) ---
             shields_up: _,
             advertise_tags: _,
@@ -15679,7 +15712,6 @@ mod tests {
             nickname: _,
             report_posture: _,
             webclient: _,
-            exit_node_allow_lan_access: _,
         } = SetOptions::default();
 
         // Runtime half: a `set` naming ONLY a LIVE field must NOT need a rebuild; naming ONLY a
@@ -15698,6 +15730,9 @@ mod tests {
             }),
             ("advertise_routes", false, |o| {
                 o.advertise_routes = Some(vec!["10.0.0.0/8".into()])
+            }),
+            ("exit_node_allow_lan_access", false, |o| {
+                o.exit_node_allow_lan_access = Some(true)
             }),
             ("shields_up", true, |o| o.shields_up = Some(true)),
             ("advertise_tags", true, |o| {
@@ -15718,9 +15753,6 @@ mod tests {
             }),
             ("report_posture", false, |o| o.report_posture = Some(true)),
             ("webclient", false, |o| o.webclient = Some(true)),
-            ("exit_node_allow_lan_access", false, |o| {
-                o.exit_node_allow_lan_access = Some(true)
-            }),
         ];
         for (name, expect_rebuild, set_only) in &cases {
             let mut opts = SetOptions::default();
@@ -15821,7 +15853,8 @@ mod tests {
             UpOptions {
                 operator: Some(Some("alice".to_string())),
                 exit_node_allow_lan_access: Some(true),
-                advertise_connector: Some(true),
+                // `true` is refused (`up_and_set_refuse_an_app_connector_before_any_change`).
+                advertise_connector: Some(false),
                 report_posture: Some(true),
                 ..UpOptions::default()
             },
@@ -15831,7 +15864,7 @@ mod tests {
         .expect("begin_up");
         assert_eq!(be.prefs.operator_user.as_deref(), Some("alice"));
         assert!(be.prefs.exit_node_allow_lan_access);
-        assert!(be.prefs.advertise_app_connector);
+        assert!(!be.prefs.advertise_app_connector);
         assert!(be.prefs.posture_checking);
 
         // A bare `up` must not revert any of them (this daemon's `up` is a PATCH merge; the
@@ -15841,7 +15874,6 @@ mod tests {
             .expect("bare begin_up");
         assert_eq!(be.prefs.operator_user.as_deref(), Some("alice"));
         assert!(be.prefs.exit_node_allow_lan_access);
-        assert!(be.prefs.advertise_app_connector);
         assert!(be.prefs.posture_checking);
 
         // `--operator=` (the empty-value form Go clears with) removes the operator.
@@ -16378,6 +16410,185 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// A backend with a real netstack device installed. Its control server accepts the connection
+    /// and never answers, so the device stays `Connecting` with its actors up and its runtime
+    /// setters working. (A refused connection ends the engine's actors within a second.) Keep the
+    /// returned listener alive for the whole test.
+    async fn backend_with_running_device(
+        tag: &str,
+    ) -> (Backend, std::path::PathBuf, tokio::net::TcpListener) {
+        let dir = std::env::temp_dir().join(format!("tailnetd-live-{tag}-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some(format!("http://{}", control.local_addr().unwrap()));
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("initial begin_up");
+        let built = build_device(&pending, None).await;
+        assert!(
+            be.finish_up(pending, built)
+                .await
+                .expect("initial finish_up")
+                .is_none()
+        );
+        assert!(be.device.is_some(), "device installed");
+        (be, dir, control)
+    }
+
+    #[tokio::test]
+    async fn up_and_set_refuse_an_app_connector_before_any_change() {
+        // The engine refuses `advertise_app_connector = true` since v0.68.0. Without this refusal a
+        // `set --advertise-connector` on a running node saved `true`, chose a rebuild, stopped the
+        // healthy device and then failed to build its replacement.
+        let (mut be, dir, _control) = backend_with_running_device("appconn").await;
+        let device = std::sync::Arc::as_ptr(be.device.as_ref().unwrap());
+        let saved = tokio::fs::read(&be.prefs_path).await.unwrap();
+
+        let err = be
+            .begin_set(SetOptions {
+                advertise_connector: Some(true),
+                hostname: Some("renamed".into()),
+                ..SetOptions::default()
+            })
+            .await
+            .expect_err("set --advertise-connector must be refused");
+        assert_eq!(format!("{err:#}"), APP_CONNECTOR_REFUSAL);
+        let err = be
+            .begin_up(
+                UpOptions {
+                    advertise_connector: Some(true),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("up --advertise-connector must be refused");
+        assert_eq!(format!("{err:#}"), APP_CONNECTOR_REFUSAL);
+        // Nothing changed: not the prefs, not the file, not the running device.
+        assert!(!be.prefs.advertise_app_connector);
+        assert_ne!(be.prefs.hostname.as_deref(), Some("renamed"));
+        assert_eq!(tokio::fs::read(&be.prefs_path).await.unwrap(), saved);
+        assert_eq!(
+            std::sync::Arc::as_ptr(be.device.as_ref().expect("device kept")),
+            device
+        );
+        // The dry run says the same about a full prefs posture.
+        let full = Prefs {
+            advertise_app_connector: true,
+            ..be.prefs.clone()
+        };
+        let dry = be
+            .check_prefs_with_base(Some(&full), None, None, None, None, None)
+            .await
+            .expect_err("check-prefs must report the app connector");
+        assert!(
+            format!("{dry:#}").contains(APP_CONNECTOR_REFUSAL),
+            "{dry:#}"
+        );
+
+        // A profile an older daemon saved with `true`: a bare `up` is refused with the way out
+        // before the device is stopped, other edits are refused the same way, and
+        // `--advertise-connector=false` clears it.
+        be.prefs.advertise_app_connector = true;
+        let err = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .err()
+            .expect("a bare up over a saved app connector must be refused");
+        assert_eq!(format!("{err:#}"), APP_CONNECTOR_REFUSAL);
+        assert!(
+            be.device.is_some(),
+            "the refused up must not stop the device"
+        );
+        assert!(
+            be.begin_set(SetOptions {
+                hostname: Some("renamed".into()),
+                ..SetOptions::default()
+            })
+            .await
+            .is_err()
+        );
+        be.begin_set(SetOptions {
+            advertise_connector: Some(false),
+            ..SetOptions::default()
+        })
+        .await
+        .expect("--advertise-connector=false is the way out");
+        assert!(!be.prefs.advertise_app_connector);
+        assert!(
+            !Prefs::load(&be.prefs_path)
+                .await
+                .unwrap()
+                .advertise_app_connector
+        );
+
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn set_exit_node_allow_lan_access_reaches_the_running_device() {
+        // Since engine v0.68.0 the LAN-access preference changes the exit-node routes, so a `set`
+        // on a running node must hand it to the engine, both ways, without a rebuild.
+        let (mut be, dir, _control) = backend_with_running_device("lan").await;
+        let device = std::sync::Arc::as_ptr(be.device.as_ref().unwrap());
+        assert!(!be.device.as_ref().unwrap().exit_node_allow_lan_access());
+
+        for allow in [true, false] {
+            let outcome = be
+                .begin_set(SetOptions {
+                    exit_node_allow_lan_access: Some(allow),
+                    ..SetOptions::default()
+                })
+                .await
+                .expect("set --exit-node-allow-lan-access");
+            assert_eq!(
+                outcome.action,
+                SetAction::Live(vec![LiveSetOp::ExitNodeAllowLanAccess(allow)]),
+                "allow={allow}"
+            );
+            assert_eq!(be.prefs.exit_node_allow_lan_access, allow);
+            let dev = be.device.as_ref().expect("device kept");
+            assert_eq!(std::sync::Arc::as_ptr(dev), device, "no rebuild");
+            assert_eq!(dev.exit_node_allow_lan_access(), allow, "allow={allow}");
+        }
+
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn status_reports_the_engines_host_route_failure() {
+        // A TUN node's host routes, the exit-node default route among them, are applied after
+        // `set --exit-node` returns. When the host refuses one, the engine keeps the old routes and
+        // raises its `router` warning; `status` must show it. Other engine warnings stay out: the
+        // daemon reports its own.
+        let dir = std::env::temp_dir().join(format!("tailnetd-router-{}", std::process::id()));
+        let be = backend_for(&dir);
+        let engine: tailscale::HealthState = serde_json::from_str(
+            r#"{"Warnings":{
+                "router":{"WarnableCode":"router","Severity":"medium","Title":"",
+                          "Text":"add route 0.0.0.0/0: operation not permitted"},
+                "not-in-map-poll":{"WarnableCode":"not-in-map-poll","Severity":"low",
+                          "Title":"Not connected","Text":"Not in map poll"}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            be.health_warnings(None, Some(&engine)),
+            vec!["add route 0.0.0.0/0: operation not permitted".to_string()]
+        );
+        assert!(be.health_warnings(None, None).is_empty());
+        assert!(
+            be.health_warnings(None, Some(&tailscale::HealthState::default()))
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn begin_set_applies_the_go_parity_pref_flags() {
         // The eight Go `set` pref flags added alongside their engine `Config` fields, end to end
@@ -16390,8 +16601,12 @@ mod tests {
         // A baseline unnamed pref that must survive untouched.
         be.prefs.hostname = Some("baseline-host".to_string());
 
+        // An app connector the engine has never let this node run: `--advertise-connector=false`
+        // is the way out, and `true` is refused
+        // (`up_and_set_refuse_an_app_connector_before_any_change`).
+        be.prefs.advertise_app_connector = true;
         be.begin_set(SetOptions {
-            advertise_connector: Some(true),
+            advertise_connector: Some(false),
             // The DECLINE, not the opt-in: `--auto-update` claims `Hostinfo.AllowsUpdate` and is
             // refused on an installation that could never apply an update, which is a property of
             // whatever host runs this test (see
@@ -16410,7 +16625,7 @@ mod tests {
         .await
         .expect("begin_set");
 
-        assert!(be.prefs.advertise_app_connector);
+        assert!(!be.prefs.advertise_app_connector);
         assert_eq!(be.prefs.auto_update_apply, Some(false));
         assert!(!be.prefs.auto_update_check);
         assert_eq!(be.prefs.operator_user.as_deref(), Some("alice"));
@@ -16442,7 +16657,6 @@ mod tests {
         .expect("begin_set");
         assert_eq!(be.prefs.operator_user.as_deref(), Some("alice"));
         assert_eq!(be.prefs.node_nickname.as_deref(), Some("laptop"));
-        assert!(be.prefs.advertise_app_connector);
         assert_eq!(be.prefs.auto_update_apply, Some(false));
 
         // CLEAR: `--operator=` / `--nickname=` remove the value (Go's empty-value form).
@@ -16458,7 +16672,7 @@ mod tests {
 
         // The persist actually reached disk (a `set` is durable, not in-memory only).
         let persisted = Prefs::load(&be.prefs_path).await.expect("load prefs");
-        assert!(persisted.advertise_app_connector);
+        assert!(!persisted.advertise_app_connector);
         assert_eq!(persisted.auto_update_apply, Some(false));
         assert!(!persisted.auto_update_check);
         assert_eq!(persisted.operator_user, None);
@@ -19372,10 +19586,10 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// A non-owner `up --reset --exit-node` on a TUN node keeps TUN, so the exit node could not be
-    /// used: it is refused before anything is torn down or saved.
+    /// A non-owner `up --reset --exit-node` on a TUN node keeps TUN, and the exit node is used
+    /// there: the reset clears the other prefs and stores the exit node beside the kept TUN mode.
     #[tokio::test]
-    async fn non_owner_reset_with_exit_node_on_a_tun_node_is_refused() {
+    async fn non_owner_reset_with_exit_node_on_a_tun_node_keeps_tun_and_the_exit_node() {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-keep-tun-exit-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -19384,7 +19598,7 @@ mod tests {
         be.prefs.tun_enabled = true;
         be.prefs.hostname = Some("before".into());
 
-        let err = be
+        let up = be
             .begin_up(
                 UpOptions {
                     reset: true,
@@ -19394,16 +19608,14 @@ mod tests {
                 },
                 None,
             )
-            .await
-            .err()
-            .expect("an exit node in kept TUN mode must be refused");
-        assert!(
-            format!("{err:#}").contains(tun_exit::REFUSAL),
-            "expected the TUN exit-node refusal, got: {err:#}"
-        );
+            .await;
+        assert_not_refused_for_exit_node(&up, "a non-owner up --reset --exit-node on TUN");
         assert!(be.prefs.tun_enabled);
-        assert_eq!(be.prefs.exit_node, None);
-        assert_eq!(be.prefs.hostname.as_deref(), Some("before"));
+        assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+        assert_eq!(
+            be.prefs.hostname, None,
+            "the reset still clears other prefs"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

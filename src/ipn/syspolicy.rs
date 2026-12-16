@@ -1676,8 +1676,7 @@ fn apply_exit_node_policy(
         // deliberately invalid id until the pick resolves, so traffic blackholes rather than leaking
         // outside the policy (`ipn/ipnlocal/local.go:2400-2431`). The operator path now has the
         // expression (`--exit-node=auto:any`, `Prefs::auto_exit_node`), but this key is not wired
-        // to it yet, and on TUN exit nodes are temporarily blocked (see `super::tun_exit`). So the
-        // two cases are named separately and neither is applied.
+        // to it yet. So the two cases are named separately and neither is applied.
         let reason = if id.starts_with("auto:") {
             format!(
                 "{id:?}: automatic exit-node selection (`auto:`…) from policy is not applied by \
@@ -3159,17 +3158,21 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_exit_node_on_a_tun_node_is_kept_from_the_engine() {
-        // TEMPORARY rule (`tun_exit`): the administrator's pick is stored as the pref (policy wins),
-        // but on a TUN node the engine never gets it and `status` warns.
+    fn a_policy_exit_node_on_a_tun_node_reaches_the_engine() {
+        // The administrator's pick is stored as the pref (policy wins), and a TUN node hands it to
+        // the engine like a netstack node does. Until engine v0.68.0 TUN mode kept it out.
         let mut prefs = Prefs {
             tun_enabled: true,
             ..Prefs::default()
         };
         apply(r#"{"ExitNodeIP": "100.64.0.9"}"#, &mut prefs);
         assert_eq!(prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert_eq!(super::super::tun_exit::engine_exit_node(&prefs), None);
-        assert!(super::super::tun_exit::health_warning(&prefs).is_some());
+        assert_eq!(
+            super::super::Backend::desired_engine_exit_node(&prefs),
+            Some(tailscale::ExitNodeSelector::Ip(
+                "100.64.0.9".parse().unwrap()
+            ))
+        );
     }
 
     #[test]

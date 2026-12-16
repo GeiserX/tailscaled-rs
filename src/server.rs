@@ -2688,7 +2688,7 @@ async fn stream_epoch<W: BusWatcher>(
                     None
                 };
                 had_self |= self_change.is_some();
-                let Some(view) = project_notify(notify, self_change) else {
+                let Some(view) = project_notify(*notify, self_change) else {
                     // An all-empty Notify never occurs (the engine's bus skips empties), but if
                     // one ever arrived there is nothing to send — skip it rather than emit a
                     // meaningless frame.
@@ -2832,8 +2832,9 @@ impl BusWatcher for tailscale::IpnBusWatcher {
 /// One event from the inner [`stream_notify`] select loop.
 #[derive(Debug)]
 enum NotifyLoopEvent {
-    /// A live notification from the engine's IPN bus.
-    Notify(tailscale::Notify),
+    /// A live notification from the engine's IPN bus. Boxed: the engine's `Notify` is far larger
+    /// than every other variant.
+    Notify(Box<tailscale::Notify>),
     /// The engine's bus closed normally, or a lifecycle tick superseded this epoch without lag.
     Reattach,
     /// This watcher fell behind; the caller must drop the watcher and emit one terminal error
@@ -2882,7 +2883,7 @@ async fn next_notify_loop_event<W: BusWatcher>(
     tokio::select! {
         outcome = watcher.recv_bus() => {
             match outcome {
-                Ok(Some(notify)) => NotifyLoopEvent::Notify(notify),
+                Ok(Some(notify)) => NotifyLoopEvent::Notify(Box::new(notify)),
                 Ok(None) => NotifyLoopEvent::Reattach,
                 Err(message) => NotifyLoopEvent::Lagged(message),
             }
@@ -8734,7 +8735,8 @@ mod tests {
             let _ = stream_watch(&mut server_write, &watch_backend).await;
         });
 
-        // Frame 1: stopped TUN profile with a saved exit node carries the health warning.
+        // Frame 1: a stopped TUN profile with a saved exit node. Since engine v0.68.0 TUN mode
+        // uses the exit node, so no health warning says it is unused.
         let first_line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
             .await
             .unwrap()
@@ -8744,8 +8746,8 @@ mod tests {
         match first {
             Response::Status(s) => {
                 assert!(
-                    s.health.iter().any(|w| w.contains("TUN mode")),
-                    "expected TUN exit-node health warning, got {:?}",
+                    !s.health.iter().any(|w| w.contains("exit node")),
+                    "expected no exit-node health warning, got {:?}",
                     s.health
                 );
                 assert_eq!(s.prefs.exit_node.as_deref(), Some("100.64.0.9"));
@@ -8764,8 +8766,7 @@ mod tests {
             .unwrap();
         }
 
-        // Frame 2: the open watch stream refreshes promptly without a lifecycle change,
-        // and the health warning is gone.
+        // Frame 2: the open watch stream refreshes promptly without a lifecycle change.
         let second_line =
             tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
                 .await
@@ -8775,11 +8776,6 @@ mod tests {
         let second: Response = serde_json::from_str(&second_line).unwrap();
         match second {
             Response::Status(s) => {
-                assert!(
-                    !s.health.iter().any(|w| w.contains("TUN mode")),
-                    "expected TUN exit-node health warning to clear, got {:?}",
-                    s.health
-                );
                 assert_eq!(s.prefs.exit_node, None);
             }
             other => panic!("expected refreshed Status frame, got {other:?}"),

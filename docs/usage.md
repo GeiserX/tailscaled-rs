@@ -98,10 +98,11 @@ usage block Go's parser appends to both, for the same reason no other refusal he
 message already says what to run.
 
 `tnet set` (Go `tailscale set`) adjusts policy prefs on an already-running node. Changing
-`--exit-node`, `--hostname`, `--accept-routes`, `--advertise-routes`, or `--advertise-exit-node`
-applies **live** — in place, with no reconnect (matching Go's `set`). `--shields-up`, `--ssh`,
-`--advertise-tags`, `--advertise-connector` and `--auto-update` briefly rebuild the connection (they
-have no in-place engine setter, and the last two are re-advertised to control on every map request).
+`--exit-node`, `--hostname`, `--accept-routes`, `--advertise-routes`, `--advertise-exit-node` or
+`--exit-node-allow-lan-access` applies **live** — in place, with no reconnect (matching Go's `set`).
+`--shields-up`, `--ssh`, `--advertise-tags`, `--advertise-connector` and `--auto-update` briefly
+rebuild the connection (they have no in-place engine setter, and the last two are re-advertised to
+control on every map request).
 `--auto-update` is additionally **refused** on an installation that could never apply an update — one
 a package manager owns (`brew upgrade` is the update path there), or a platform with no published
 release artifact — because the pref is advertised to control as `Hostinfo.AllowsUpdate`, so accepting
@@ -114,8 +115,8 @@ installation, because the claim reaching control is the same one whether a comma
 That last part is a deliberate divergence, not a port: upstream's config loader does not run this
 check (see `Config::apply_to_prefs`), but a `--config` node is exactly the deployment with nobody
 reading command output, so the claim would otherwise be made silently and forever.
-`--operator`, `--report-posture`, `--webclient`, `--update-check` and
-`--exit-node-allow-lan-access` are **carried prefs**: they are persisted and reported (`tnet get`),
+`--operator`, `--report-posture`, `--webclient` and `--update-check` are **carried prefs**: they
+are persisted and reported (`tnet get`),
 but nothing in this build acts on them yet — each flag's `--help` says exactly what it does and does
 not do. `--nickname` is the exception among them: like Go, it also renames the current login profile,
 so the name you pick is what `tnet switch --list` shows and what `tnet switch <name>` resolves
@@ -169,16 +170,15 @@ bypassing the per-feature double opt-in, which this daemon's local authorization
 (`docs/THREAT_MODEL.md` §4.1) does not grant to the control plane. `--no-remote-config`, Go's
 default, is what this build always does.
 
-**App connector: the advertise half only.** `tnet up/set --advertise-connector` really does reach
-control — the engine sets `Hostinfo.AppConnector` from the pref at registration and on every map
-request, so the admin console sees the node offering the role. What this build does **not** have is
-the connector's data path: it never receives the connector domain list, never watches DNS lookups to
-learn a domain's addresses, and so never appends a learned route to `--advertise-routes`. An
-advertising node therefore serves no connector traffic. `tnet appc-routes` (Go `tailscale
-appc-routes`) reports exactly what follows from that — `not a connector` when the pref is off, and
-`-n`'s count of the routes you advertise — and refuses `--map`, `--all` and the default per-domain
-summary with that reason, rather than printing an empty map that would read as "learned nothing
-yet". Advertise the role only if something else in your tailnet is doing the connecting.
+**App connector: refused.** This build has no app-connector data path: it never receives the
+connector domain list, never watches DNS lookups to learn a domain's addresses, and so never appends
+a learned route to `--advertise-routes`. The engine therefore will not tell control that the node is
+a connector, and `tnet up/set --advertise-connector` is refused before anything changes, as is a
+config file's `"AppConnector": {"Advertise": true}`. A profile that an older version saved with the
+flag on is refused at `up` with the way out: `tnet set --advertise-connector=false`. `tnet
+appc-routes` (Go `tailscale appc-routes`) reports `not a connector`, `-n`'s count of the routes you
+advertise, and refuses `--map`, `--all` and the default per-domain summary with that reason, rather
+than printing an empty map that would read as "learned nothing yet".
 
 State (node keys + prefs) lives in `$XDG_STATE_HOME/tailnetd` (override with `TAILNETD_STATE_DIR`);
 the control socket is `<state-dir>/tailnetd.sock` (override with `TAILNETD_SOCKET`).
