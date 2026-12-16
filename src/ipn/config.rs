@@ -749,6 +749,12 @@ pub(super) fn build_config_with_key(
     //     and isn't implemented). They are set here anyway so the engine's pref state is the faithful
     //     mirror of Go's and a future consumer — in either layer — reads the operator's real intent
     //     instead of a default.
+    //
+    // The engine refuses `advertise_app_connector = true` (`ConfigError::AppConnectorUnsupported`).
+    // A saved `true` from an older daemon is refused here with the flag and the way out, rather
+    // than with the engine's error after the old device is gone: startup, reload and the rebuild
+    // preflight all build their config here first.
+    super::check_app_connector(prefs.advertise_app_connector)?;
     config.advertise_app_connector = prefs.advertise_app_connector;
     config.auto_update_apply = prefs.auto_update_apply;
     config.auto_update_check = prefs.auto_update_check;
@@ -756,6 +762,8 @@ pub(super) fn build_config_with_key(
     config.node_nickname = prefs.node_nickname.clone();
     config.posture_checking = prefs.posture_checking;
     config.run_web_client = prefs.run_web_client;
+    // Not carried: since engine v0.68.0 it shapes the TUN exit-node routes. Set here at
+    // construction; `set` changes it live (`Device::set_exit_node_allow_lan_access`).
     config.exit_node_allow_lan_access = prefs.exit_node_allow_lan_access;
     // Apply a custom control server when prefs carry one; this wins over `TS_CONTROL_URL` and
     // the engine default. A malformed URL fails loudly rather than silently falling back —
@@ -971,20 +979,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn advertise_connector_reaches_the_engine_config() {
-        // Go `tailscale up/set --advertise-connector` → `ipn.Prefs.AppConnector.Advertise`. WIRE
-        // pref: the engine folds it into `Hostinfo.AppConnector` at register + every map request.
+    async fn a_saved_app_connector_is_refused_with_the_way_out() {
+        // Go `tailscale up/set --advertise-connector` → `ipn.Prefs.AppConnector.Advertise`. The
+        // engine refuses `true` since v0.68.0, so a saved `true` must fail here, naming the flag
+        // and the command that clears it, not later inside `Device::new`.
         let off = config_for_prefs(&Prefs::default()).await;
         assert!(!off.advertise_app_connector, "default is not advertising");
-        let on = config_for_prefs(&Prefs {
-            advertise_app_connector: true,
-            ..Prefs::default()
-        })
-        .await;
-        assert!(
-            on.advertise_app_connector,
-            "the app-connector pref must reach Config.advertise_app_connector"
-        );
+        let key_path = std::env::temp_dir().join(format!(
+            "tailnetd-appconn-{}-{}.json",
+            std::process::id(),
+            line!()
+        ));
+        let err = build_config(
+            &Prefs {
+                advertise_app_connector: true,
+                ..Prefs::default()
+            },
+            &key_path,
+            None,
+            &ServeConfig::default(),
+        )
+        .await
+        .err()
+        .expect("a saved app connector must not reach the engine");
+        let _ = std::fs::remove_file(&key_path);
+        assert_eq!(format!("{err:#}"), super::super::APP_CONNECTOR_REFUSAL);
     }
 
     #[tokio::test]
@@ -1144,25 +1163,21 @@ mod tests {
 
     #[tokio::test]
     async fn wire_advertised_prefs_reach_the_control_config_register_and_map_requests_read() {
-        // The two prefs that genuinely cross the control wire must survive the LAST seam the daemon
+        // The pref that genuinely crosses the control wire must survive the LAST seam the daemon
         // can observe: `tailscale::Config` → `ts_control::Config`. That struct is exactly what the
-        // engine's registration (`ts_control/src/tokio/register.rs`, `app_connector:
-        // Some(config.advertise_app_connector)` / `allows_update: config.auto_update_apply ==
-        // Some(true)`) and every streaming map request (`ts_control/src/tokio/client.rs`,
-        // `.app_connector(...)` / `.allows_update(...)`) read when they build `HostInfo`. The
-        // MapRequest builder itself is private to the engine, so this is the furthest the daemon can
-        // assert — and it is the point where a dropped daemon→engine mapping would actually show up.
+        // engine's registration (`ts_control/src/tokio/register.rs`, `allows_update:
+        // config.auto_update_apply == Some(true)`) and every streaming map request
+        // (`ts_control/src/tokio/client.rs`, `.allows_update(...)`) read when they build `HostInfo`.
+        // The MapRequest builder itself is private to the engine, so this is the furthest the daemon
+        // can assert — and it is the point where a dropped daemon→engine mapping would actually show
+        // up. `--advertise-connector` no longer gets this far: `build_config` refuses it
+        // (`a_saved_app_connector_is_refused_with_the_way_out`).
         let advertising = config_for_prefs(&Prefs {
-            advertise_app_connector: true,
             auto_update_apply: Some(true),
             ..Prefs::default()
         })
         .await;
         let control: ts_control::Config = (&advertising).into();
-        assert!(
-            control.advertise_app_connector,
-            "--advertise-connector must reach the control config that fills HostInfo.AppConnector"
-        );
         assert_eq!(
             control.auto_update_apply,
             Some(true),

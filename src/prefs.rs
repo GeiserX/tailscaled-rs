@@ -238,16 +238,14 @@ pub struct Prefs {
     /// advertised in `Hostinfo`. Persisted and threaded through so the pref state is faithful; no
     /// web server is started.
     pub run_web_client: bool,
-    /// Whether a peer using this node as an exit node may also reach this node's local LAN (Go
+    /// Whether local LAN subnets stay directly reachable while this node uses an exit node (Go
     /// `tailscale up/set --exit-node-allow-lan-access` / `ipn.Prefs.ExitNodeAllowLANAccess`).
-    /// Default `false`. Maps to the engine `Config.exit_node_allow_lan_access`.
+    /// Default `false`. Maps to the engine `Config.exit_node_allow_lan_access` at construction and
+    /// to `Device::set_exit_node_allow_lan_access` on a running node.
     ///
-    /// **Carried pref.** In Go this is an OS-router route-shaping flag: it controls whether the host
-    /// router excludes local LAN ranges from the routes pulled through the tunnel. Go itself
-    /// documents it as having no effect on a platform with no host router — and this fork's default
-    /// data path is the userspace netstack, which has no host-route layer to shape. Persisted and
-    /// threaded through so a future host-route layer (or a downstream consumer) has its input; it is
-    /// never advertised to control.
+    /// It shapes the host routes: in TUN mode the engine (since v0.68.0) keeps local LAN ranges out
+    /// of the exit-node routes when it is `true`. The userspace netstack has no host routes to
+    /// shape, as Go documents for a platform with no host router. It is never advertised to control.
     pub exit_node_allow_lan_access: bool,
     /// Directory where inbound Taildrop files are received (Go `tailscale file`). `None` = Taildrop
     /// receiving is off (the engine refuses inbound transfers, fail-closed). When set, it maps to the
