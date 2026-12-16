@@ -27,7 +27,7 @@ The pin is the same `rev` on four lines in [`Cargo.toml`](../Cargo.toml): the fa
 engine crates the daemon names directly. The facade line is:
 
 ```toml
-tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "4fe08baa44ba5f4222750800f972ff5a7f7cb55b" }
+tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "d1428959511f901b123ab2244bb3fc3c30045d70" }
 ```
 
 and `ts_control`, `ts_capabilityversion` and `ts_tka` follow it with the same `rev`. Three things to
@@ -47,8 +47,8 @@ note:
 
 | Field                              | Value                                                                 |
 | ---------------------------------- | --------------------------------------------------------------------- |
-| Pinned engine `rev`                | `4fe08baa44ba5f4222750800f972ff5a7f7cb55b`                            |
-| Engine version at that rev         | `0.67.0` (tag `v0.67.0`)                                              |
+| Pinned engine `rev`                | `d1428959511f901b123ab2244bb3fc3c30045d70`                            |
+| Engine version at that rev         | `0.68.0` (tag `v0.68.0`)                                              |
 | Engine `CapabilityVersion::CURRENT`| `125` (see [§2](#2-capability-version-tracking-discipline))           |
 
 ### Step-by-step
@@ -189,7 +189,7 @@ in turn decides which response semantics to use.
 
 ### The current value
 
-As of the pinned engine rev (`4fe08baa`, engine `0.67.0`), the engine advertises:
+As of the pinned engine rev (`d1428959`, engine `0.68.0`), the engine advertises:
 
 ```rust
 /// The capability version this node declares to control.

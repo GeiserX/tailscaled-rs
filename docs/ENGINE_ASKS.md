@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `4fe08baa` (engine 0.67.0, tag `v0.67.0`, since 2026-12-13) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `d1428959` (engine 0.68.0, tag `v0.68.0`, since 2026-12-16) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -25,6 +25,17 @@ v0.40.0 header below, each clippy+test-verified.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
 
+> **Pin bump 4fe08baa (v0.67.0) → d1428959 (v0.68.0), 2026-12-16.** The daemon now accepts an
+> exit node in TUN mode, and `src/ipn/tun_exit.rs` is gone (see the next note). The engine keeps
+> the node's own WireGuard, DERP, control, netcheck and portmapper sockets out of the tunnel (new
+> `ts_netns` crate, #879, #904), puts Linux TUN routes in table 52 behind Go's policy rules (#884),
+> installs the TUN default route whenever an exit node is configured, so an unresolved or offline
+> exit node drops traffic instead of leaking it (#903, ask #48), and routes IPv6 and, unless LAN
+> access is allowed, the host's LAN through the exit node (#908). All host DNS goes through
+> MagicDNS when an exit node handles it (#872). The engine also rejects app-connector advertising
+> it cannot serve before it connects (#946); the daemon does not advertise one. Capability version
+> stays at 125.
+
 > **Pin bump 1eb09309 (v0.66.0) → 4fe08baa (v0.67.0), 2026-12-13.** No ask and no daemon code
 > change. While the node key is expired or control has removed the node, the engine now withdraws
 > the tunnel, routes and TUN host DNS, and restores them when a valid map returns (#864). Host DNS
@@ -34,7 +45,7 @@ v0.40.0 header below, each clippy+test-verified.
 > Dials honor the address family and reject placeholder IPs (#868), and never use a service or VIP
 > address as the source (#874). Capability version stays at 125.
 
-> **No exit node in TUN mode at this pin (2026-12-13).** At this pin a TUN-mode exit node can route
+> **No exit node in TUN mode at this pin (2026-12-13). Lifted by the v0.68.0 pin bump above.** At this pin a TUN-mode exit node can route
 > the node's own WireGuard, DERP and control traffic into the tunnel (the node goes offline), lets
 > traffic the split default route does not match go around the exit node, and does not route IPv6.
 > The daemon therefore refuses every exit-node selection in TUN mode (`src/ipn/tun_exit.rs`, one
@@ -2341,6 +2352,10 @@ persisted serve config onto the new shape and reports which of its handlers the 
 bump that pulls it carries the port.
 
 ## 48. A host default route for a configured but unresolved exit node — so TUN mode blackholes instead of leaking
+
+**✅ SHIPPED (engine v0.68.0, #903).** The engine installs the TUN default route whenever an exit
+node is configured, resolved or not, and #908 adds `::/0`. The pin bump to v0.68.0 dropped the
+daemon refusal and turned its tests into tests that the combination is accepted.
 
 **Why:** Go keeps traffic in the tunnel whenever an exit node is configured, whether or not it
 resolves to a peer. Its router config adds `0.0.0.0/0` and `::/0` when `ExitNodeID` or `ExitNodeIP`

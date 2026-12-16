@@ -681,18 +681,16 @@ pub(super) fn build_config_with_key(
     // node from the live netmap. Otherwise parse the concrete selector string (`FromStr` is
     // infallible: bare IP → `Ip`, else `Name`). `None` leaves `config.exit_node` at its default
     // (no exit node = direct egress).
-    if super::tun_exit::suppressed(prefs) {
-        // TEMPORARY (see `super::tun_exit`): saved prefs or a policy combine an exit node with TUN
-        // mode. Bring the node up WITHOUT the exit node rather than route through it unsafely;
-        // `status` carries the matching health warning.
-        tracing::warn!("{}", super::tun_exit::HEALTH_WARNING);
-    }
-    let has_exit_node = if super::tun_exit::engine_auto_exit_node(prefs).is_some() {
+    let has_exit_node = if prefs
+        .auto_exit_node
+        .as_deref()
+        .is_some_and(|e| !e.is_empty())
+    {
         config.exit_node = Some(tailscale::ExitNodeSelector::StableId(
             tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
         ));
         true
-    } else if let Some(s) = super::tun_exit::engine_exit_node(prefs) {
+    } else if let Some(s) = prefs.exit_node.as_deref() {
         let sel: tailscale::ExitNodeSelector = s.parse().unwrap();
         config.exit_node = Some(sel);
         true
@@ -1118,48 +1116,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_exit_node_on_tun_is_suppressed_with_health_warning() {
-        // Under the daemon-wide temporary TUN exit-node policy (`super::super::tun_exit`), saved
-        // prefs that combine TUN + auto exit node still boot, with the exit node omitted from the
-        // engine config and the health warning reported.
-        let prefs = Prefs {
-            tun_enabled: true,
-            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
-            ..Prefs::default()
-        };
-        assert!(super::super::tun_exit::suppressed(&prefs));
-        assert_eq!(super::super::tun_exit::engine_auto_exit_node(&prefs), None);
-        assert_eq!(
-            super::super::tun_exit::health_warning(&prefs),
-            Some(super::super::tun_exit::HEALTH_WARNING)
-        );
-        // And the engine config itself carries no exit node. A TUN config builds only with the
-        // `tun` feature, and on macOS only as root, as in
-        // `a_tun_node_never_hands_its_saved_exit_node_to_the_engine`.
+    async fn auto_exit_node_reaches_the_engine_in_tun_and_netstack_mode() {
+        // Since engine v0.68.0 a TUN node blackholes while `auto:any` is unresolved, so both modes
+        // hand the unresolved sentinel to the engine. A TUN config builds only with the `tun`
+        // feature, and on macOS only as root, as in
+        // `a_tun_node_hands_its_saved_exit_node_to_the_engine`.
+        let sentinel = Some(tailscale::ExitNodeSelector::StableId(
+            tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+        ));
         #[cfg(feature = "tun")]
         {
             if !(super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0) {
-                assert_eq!(config_for_prefs(&prefs).await.exit_node, None);
+                let tun = Prefs {
+                    tun_enabled: true,
+                    auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+                    ..Prefs::default()
+                };
+                assert_eq!(config_for_prefs(&tun).await.exit_node, sentinel);
             }
         }
-
-        // Auto mode on the netstack is unaffected and passes the unresolved sentinel.
         let netstack = Prefs {
             auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
             ..Prefs::default()
         };
-        assert!(!super::super::tun_exit::suppressed(&netstack));
-        assert_eq!(
-            super::super::tun_exit::engine_auto_exit_node(&netstack),
-            Some(crate::prefs::ANY_EXIT_NODE)
-        );
-        let cfg = config_for_prefs(&netstack).await;
-        assert_eq!(
-            cfg.exit_node,
-            Some(tailscale::ExitNodeSelector::StableId(
-                tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string())
-            ))
-        );
+        assert_eq!(config_for_prefs(&netstack).await.exit_node, sentinel);
     }
 
     #[tokio::test]
@@ -1294,8 +1274,8 @@ mod tests {
 
     #[cfg(feature = "tun")]
     #[tokio::test]
-    async fn a_tun_node_never_hands_its_saved_exit_node_to_the_engine() {
-        // TEMPORARY rule (`super::super::tun_exit`). Netstack keeps its exit node; TUN drops it.
+    async fn a_tun_node_hands_its_saved_exit_node_to_the_engine() {
+        // Both modes keep the saved exit node. Until engine v0.68.0 TUN mode dropped it.
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let key_path = std::env::temp_dir().join(format!(
@@ -1320,9 +1300,12 @@ mod tests {
         if super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0 {
             return; // macOS refuses TUN to non-root before the exit node matters.
         }
-        assert!(
-            result.unwrap().exit_node.is_none(),
-            "TUN mode must not get the exit node"
+        assert_eq!(
+            result.unwrap().exit_node,
+            Some(tailscale::ExitNodeSelector::Ip(
+                "100.64.0.9".parse().unwrap()
+            )),
+            "TUN mode must get the exit node"
         );
     }
 
