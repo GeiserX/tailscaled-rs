@@ -2824,6 +2824,19 @@ pub struct NotifyView {
     /// its size); serde encodes a `Box` exactly like its contents, so the wire is unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_status: Option<Box<StatusReport>>,
+    /// Structured health state of the backend (Go `Notify.Health`, `ipn/backend.go:512-515`,
+    /// `health/state.go:22-55`). Front-loaded when [`Request::Watch::initial_health`] is set
+    /// (`ipn/ipnlocal/local.go:4126-4128`) and emitted on subsequent frames whenever the visible
+    /// health state changes.
+    ///
+    /// Uses [`tailscale::HealthState`] directly so the JSON shape matches Go's
+    /// `{"Warnings": { ... } | null}` with `WarnableCode`, `Severity`, `Title`, `Text`,
+    /// `BrokenSince`, `Args`, `DependsOn`, `ImpactsConnectivity`, `PrimaryAction` and `ETag`.
+    /// When [`Request::Watch::health_actions`] is `false`, any `PrimaryAction` is appended to
+    /// `Text` and cleared, matching Go's `appendHealthActions`
+    /// (`ipn/ipnlocal/local.go:3974-3978,4217-4237`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<tailscale::HealthState>,
 }
 
 /// This node as a `watch` subscriber sees it: the body of [`NotifyView::self_change`], the wire
@@ -3810,6 +3823,62 @@ mod tests {
                 "{field} alone must not be refused"
             );
             assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn notify_health_state_frame_matches_go_shape() {
+        // Go ipn/backend.go:512-515, health/state.go:22-55.
+        let healthy = NotifyView {
+            health: Some(tailscale::HealthState::default()),
+            ..Default::default()
+        };
+        let healthy_wire = serde_json::to_string(&Response::Notify(healthy.clone())).unwrap();
+        assert_eq!(
+            healthy_wire,
+            r#"{"kind":"notify","health":{"Warnings":null}}"#
+        );
+        match serde_json::from_str::<Response>(&healthy_wire).unwrap() {
+            Response::Notify(back) => assert_eq!(back, healthy),
+            other => panic!("expected Notify, got {other:?}"),
+        }
+
+        let mut warnings = std::collections::BTreeMap::new();
+        warnings.insert(
+            "invalid-packet-filter".to_string(),
+            tailscale::UnhealthyState {
+                warnable_code: "invalid-packet-filter".into(),
+                severity: tailscale::Severity::High,
+                title: "Invalid packet filter".into(),
+                text: "Packet filter rejected".into(),
+                broken_since: None,
+                args: Default::default(),
+                depends_on: vec!["warming-up".into()],
+                impacts_connectivity: true,
+                primary_action: Some(tailscale::UnhealthyStateAction {
+                    url: "https://example.com/fix".into(),
+                    label: "Open admin".into(),
+                }),
+                etag: "abc123".into(),
+            },
+        );
+        let unhealthy = NotifyView {
+            health: Some(tailscale::HealthState { warnings }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&Response::Notify(unhealthy.clone())).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let entry = &val["health"]["Warnings"]["invalid-packet-filter"];
+        assert_eq!(entry["WarnableCode"], "invalid-packet-filter");
+        assert_eq!(entry["Severity"], "high");
+        assert_eq!(entry["Title"], "Invalid packet filter");
+        assert_eq!(entry["Text"], "Packet filter rejected");
+        assert_eq!(entry["ImpactsConnectivity"], true);
+        assert_eq!(entry["PrimaryAction"]["URL"], "https://example.com/fix");
+        assert_eq!(entry["PrimaryAction"]["Label"], "Open admin");
+        match serde_json::from_str::<Response>(&wire).unwrap() {
+            Response::Notify(back) => assert_eq!(back, unhealthy),
+            other => panic!("expected Notify, got {other:?}"),
         }
     }
 

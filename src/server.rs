@@ -1483,6 +1483,8 @@ async fn handle_conn_with_auth_and_timeout(
                                         peer_changes,
                                         peer_patches,
                                         suspend_when_behind,
+                                        initial_health,
+                                        health_actions,
                                         resume_notify,
                                     )
                                     .await
@@ -2101,6 +2103,8 @@ async fn stream_notify(
     peer_changes: bool,
     peer_patches: bool,
     suspend_when_behind: bool,
+    initial_health: bool,
+    health_actions: bool,
     resume_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     use tailscale::NotifyWatchOpt;
@@ -2152,6 +2156,10 @@ async fn stream_notify(
     // `suggested_exit_node` front-load (Go `NotifyInitialSuggestedExitNode`): owed until the first
     // epoch settles it, then never again. Go builds its initial notify once per subscription.
     let mut suggestion_pending = suggested_exit_node;
+    // `initial_health` front-load (Go `NotifyInitialHealthState`, `ipn/ipnlocal/local.go:4126-4128`)
+    // plus last-emitted health state for ongoing change detection.
+    let mut health_pending = initial_health;
+    let mut last_health: Option<tailscale::HealthState> = None;
 
     // `prefs` front-load: emit the current prefs (Go `NotifyInitialPrefs`) as the first frame. Done
     // once up front (daemon-built, not tied to a device epoch). A write error = client gone.
@@ -2183,6 +2191,8 @@ async fn stream_notify(
             suggested_rx.borrow_and_update();
             status_pending = initial_status;
             suggestion_pending = suggested_exit_node;
+            health_pending = initial_health;
+            last_health = None;
             if prefs
                 && !status_pending
                 && emit_prefs_frame(write_half, &mut session, backend)
@@ -2224,6 +2234,23 @@ async fn stream_notify(
                 .is_err()
             {
                 return Ok(()); // client hung up
+            }
+            // `initial_health` front-load on a device-less daemon (Go `NotifyInitialHealthState`,
+            // `ipn/ipnlocal/local.go:4126-4128`). Also emit a cleared health frame if a previous
+            // epoch had reported warnings and the device is now gone.
+            let cur_health = current_health_state(None, health_actions);
+            if std::mem::take(&mut health_pending)
+                || last_health.as_ref().is_some_and(|prev| prev != &cur_health)
+            {
+                last_health = Some(cur_health.clone());
+                if emit_health_frame(write_half, &mut session, cur_health)
+                    .await
+                    .is_err()
+                {
+                    return Ok(()); // client hung up
+                }
+            } else if last_health.is_none() {
+                last_health = Some(cur_health);
             }
             // No engine frame is coming, so a still-unsent session id goes out on its own now. A
             // no-op when the snapshot above already carried it.
@@ -2509,6 +2536,25 @@ async fn stream_notify(
             watcher
         };
 
+        // `initial_health` front-load (Go `NotifyInitialHealthState`,
+        // `ipn/ipnlocal/local.go:4126-4128`) or health delta on device reattach.
+        {
+            let cur_health = current_health_state(epoch_dev.upgrade().as_deref(), health_actions);
+            if std::mem::take(&mut health_pending)
+                || last_health.as_ref().is_some_and(|prev| prev != &cur_health)
+            {
+                last_health = Some(cur_health.clone());
+                if emit_health_frame(write_half, &mut session, cur_health)
+                    .await
+                    .is_err()
+                {
+                    return Ok(()); // client hung up
+                }
+            } else if last_health.is_none() {
+                last_health = Some(cur_health);
+            }
+        }
+
         // Stream this epoch's notifications until the bus closes or a lifecycle change supersedes
         // it (re-derive at the top), the watcher suspends, or the watch is over.
         let end = stream_epoch(
@@ -2526,6 +2572,8 @@ async fn stream_notify(
                 prefs,
                 policy,
                 suspend_when_behind,
+                health_actions,
+                last_health: &mut last_health,
                 resume: resume_notify.as_ref(),
             },
         )
@@ -2585,6 +2633,12 @@ struct EpochFeeds<'a> {
     prefs: bool,
     policy: bool,
     suspend_when_behind: bool,
+    /// Preserve `PrimaryAction` on structured health warnings (`NotifyHealthActions`,
+    /// Go `ipn/ipnlocal/local.go:3974-3978,4217-4237`).
+    health_actions: bool,
+    /// Last structured `HealthState` baseline for this watch session; when an engine bus event
+    /// coincides with a health change, a structured `NotifyView::health` frame is emitted.
+    last_health: &'a mut Option<tailscale::HealthState>,
     /// This session's `resume_ipn_bus` signal, when it has a session id.
     resume: Option<&'a Arc<tokio::sync::Notify>>,
 }
@@ -2646,6 +2700,8 @@ async fn stream_epoch<W: BusWatcher>(
         prefs,
         policy,
         suspend_when_behind,
+        health_actions,
+        last_health,
         resume,
     } = feeds;
     loop {
@@ -2717,6 +2773,21 @@ async fn stream_epoch<W: BusWatcher>(
                 };
                 if write_notify(write_half, session, view).await.is_err() {
                     return EpochEnd::Done; // client hung up
+                }
+                // Check non-blocking engine health after each bus event; emit a structured
+                // `NotifyView::health` frame whenever visible warnings changed
+                // (Go `ipn/backend.go:512-515`, `health/state.go:22-55`).
+                if let Some(dev) = epoch_dev.upgrade() {
+                    let cur_health = current_health_state(Some(&dev), health_actions);
+                    if last_health.as_ref().is_some_and(|prev| prev != &cur_health) {
+                        *last_health = Some(cur_health.clone());
+                        if emit_health_frame(write_half, session, cur_health)
+                            .await
+                            .is_err()
+                        {
+                            return EpochEnd::Done; // client hung up
+                        }
+                    }
                 }
             }
             // Prefs ticks (only armed when the `prefs` bit is set): emit a fresh prefs frame in
@@ -3015,6 +3086,51 @@ async fn flush_session_id(
     write_notify(write_half, session, crate::localapi::NotifyView::default()).await
 }
 
+/// Apply Go's `NotifyHealthActions` rule (`ipn/ipnlocal/local.go:3974-3978,4217-4237`):
+/// when `include_actions` is false, append each warning's `PrimaryAction` label and URL to its
+/// text (`"<text> <label>: <url>"`) and clear `primary_action`.
+fn apply_health_actions(
+    mut state: tailscale::HealthState,
+    include_actions: bool,
+) -> tailscale::HealthState {
+    if include_actions || state.warnings.is_empty() {
+        return state;
+    }
+    for warning in state.warnings.values_mut() {
+        if let Some(action) = warning.primary_action.take() {
+            warning.text = format!("{} {}: {}", warning.text, action.label, action.url);
+        }
+    }
+    state
+}
+
+/// Snapshot the engine's current structured [`tailscale::HealthState`] (non-blocking; empty when
+/// no device is attached) and apply Go's `NotifyHealthActions` transformation.
+fn current_health_state(
+    dev: Option<&tailscale::Device>,
+    include_actions: bool,
+) -> tailscale::HealthState {
+    let state = dev.map(tailscale::Device::health_state).unwrap_or_default();
+    apply_health_actions(state, include_actions)
+}
+
+/// Emit one structured `NotifyView::health` frame (Go `Notify.Health`, `ipn/backend.go:512-515`).
+async fn emit_health_frame(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    session: &mut NotifySession,
+    health: tailscale::HealthState,
+) -> Result<()> {
+    write_notify(
+        write_half,
+        session,
+        crate::localapi::NotifyView {
+            health: Some(health),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// Emit one `Response::Notify { prefs: Some(current prefs) }` frame (the daemon-built prefs feed).
 /// A brief await-free lock reads the projection; returns `Err` if the client hung up (so the caller
 /// returns `Ok(())` and ends the stream). Shared by the front-load + both prefs select arms.
@@ -3278,6 +3394,7 @@ fn project_notify(
         policy: None,
         suggested_exit_node: None,
         initial_status: None,
+        health: None,
     };
     // The engine never emits an all-`None` Notify, but guard the projection anyway: a frame with no
     // populated field carries nothing for a consumer to apply.
@@ -5896,6 +6013,8 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
+                false,
                 None,
             )
             .await
@@ -5982,6 +6101,8 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
+                false,
                 false,
                 false,
                 false,
@@ -7912,6 +8033,7 @@ mod tests {
         policy_rx: tokio::sync::watch::Receiver<()>,
         _sugg_tx: tokio::sync::watch::Sender<String>,
         suggested_rx: tokio::sync::watch::Receiver<String>,
+        last_health: Option<tailscale::HealthState>,
     }
 
     impl QuietFeeds {
@@ -7929,6 +8051,7 @@ mod tests {
                 policy_rx,
                 _sugg_tx,
                 suggested_rx,
+                last_health: None,
             }
         }
 
@@ -7941,6 +8064,8 @@ mod tests {
                 prefs: false,
                 policy: false,
                 suspend_when_behind: false,
+                health_actions: false,
+                last_health: &mut self.last_health,
                 resume: None,
             }
         }
@@ -9199,6 +9324,8 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
+                false,
                 Some(resume_notify),
             )
             .await
@@ -9248,6 +9375,130 @@ mod tests {
             ),
             other => panic!("expected Notify replay, got {other:?}"),
         }
+
+        watch_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `NotifyHealthActions`, `PrimaryAction` is appended to `Text` and cleared; with it,
+    /// `PrimaryAction` is preserved (Go `appendHealthActions`,
+    /// `ipn/ipnlocal/local.go:3974-3978,4217-4237`).
+    #[test]
+    fn apply_health_actions_folds_primary_action_unless_opted_in() {
+        let mut warnings = std::collections::BTreeMap::new();
+        warnings.insert(
+            "node-removed".to_string(),
+            tailscale::UnhealthyState {
+                warnable_code: "node-removed".into(),
+                severity: tailscale::Severity::High,
+                title: "Node removed".into(),
+                text: "This node was removed.".into(),
+                broken_since: None,
+                args: Default::default(),
+                depends_on: Vec::new(),
+                impacts_connectivity: true,
+                primary_action: Some(tailscale::UnhealthyStateAction {
+                    url: "https://login.tailscale.com/admin".into(),
+                    label: "Re-authenticate".into(),
+                }),
+                etag: String::new(),
+            },
+        );
+        let state = tailscale::HealthState { warnings };
+
+        let folded = apply_health_actions(state.clone(), false);
+        let w = &folded.warnings["node-removed"];
+        assert_eq!(w.primary_action, None);
+        assert_eq!(
+            w.text,
+            "This node was removed. Re-authenticate: https://login.tailscale.com/admin"
+        );
+
+        let kept = apply_health_actions(state, true);
+        let w = &kept.warnings["node-removed"];
+        assert_eq!(w.text, "This node was removed.");
+        assert_eq!(
+            w.primary_action.as_ref().map(|a| a.url.as_str()),
+            Some("https://login.tailscale.com/admin")
+        );
+    }
+
+    /// `initial_health: true` front-loads a structured `NotifyView::health` frame immediately on
+    /// subscribe and replays it after `ResumeIpnBus` (Go `NotifyInitialHealthState`,
+    /// `ipn/ipnlocal/local.go:4126-4128,4199-4208`).
+    #[tokio::test]
+    async fn initial_health_front_loads_structured_health_state_and_replays() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsd-watch-initial-health-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (mut write_half, reader, _peer) = probed_socket_pair();
+        let mut lines = reader.lines();
+
+        let session = NotifySession::new(true).unwrap();
+        let sid = session.pending_id().unwrap();
+        let resume_notify = {
+            let mut be = backend.lock().await;
+            let _ = be.register_watch_session(sid.clone());
+            be.register_watch_resume(sid.clone())
+        };
+
+        let watch_be = Arc::clone(&backend);
+        let watch_task = tokio::spawn(async move {
+            stream_notify(
+                &mut write_half,
+                &watch_be,
+                session,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                Some(resume_notify),
+            )
+            .await
+        });
+
+        let line1 = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("initial health frame should arrive promptly")
+            .unwrap()
+            .expect("frame 1");
+        let v1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(v1["kind"], "notify");
+        assert_eq!(v1["session_id"], sid);
+        assert_eq!(v1["health"], serde_json::json!({ "Warnings": null }));
+
+        let resp = dispatch(
+            crate::localapi::Request::ResumeIpnBus {
+                session: sid.clone(),
+            },
+            Access::ReadOnly,
+            None,
+            &backend,
+        )
+        .await;
+        assert!(matches!(resp, crate::localapi::Response::Ok { .. }));
+
+        let line2 = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("replayed health frame should arrive after ResumeIpnBus")
+            .unwrap()
+            .expect("frame 2");
+        let v2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(v2["kind"], "notify");
+        assert_eq!(v2["session_id"], sid);
+        assert_eq!(v2["health"], serde_json::json!({ "Warnings": null }));
 
         watch_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
