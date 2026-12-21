@@ -201,7 +201,8 @@ jobs:
   # The host side of TUN mode on a real Linux kernel: tests/tun_host_e2e.rs brings a node up in TUN
   # mode as root against a throwaway Headscale with MagicDNS on, then checks the interface address,
   # the table 52 routes and the systemd-resolved settings the engine programs, resolves the node's
-  # own name through the host resolver, and checks that shutdown removes all of it. The hosted
+  # own name through quad-100 (UDP, TCP and the host resolver), and checks that shutdown removes
+  # all of it. The hosted
   # runner gives passwordless sudo, /dev/net/tun and systemd-resolved, so nothing here needs a
   # self-hosted box. Same trigger as the headscale e2e job: main, dispatch, train tips and release
   # PRs, never an ordinary car. The workflow's concurrency group covers it.
@@ -262,10 +263,12 @@ jobs:
         env:
           TAILNETD_HS_URL: http://localhost:8080
         run: |
-          # Only the programmed-and-removed test, by exact name: the MagicDNS-through-TUN test
-          # waits on an engine fix (see its docs).
+          # Both live tests, by exact name. They are #[ignore] only because they need root and a
+          # control server; this job gives them both.
           sudo --preserve-env=TS_RS_EXPERIMENT,TAILNETD_HS_URL,TAILNETD_HS_AUTHKEY \
-            "$(cat tun-test-bin)" --ignored --exact tun_host_routes_and_dns_are_programmed_and_removed \
+            "$(cat tun-test-bin)" --ignored --exact \
+            tun_host_routes_and_dns_are_programmed_and_removed \
+            tun_host_magicdns_answers_through_the_tun \
             --nocapture --test-threads=1 2>&1 | tee tun-e2e.log
           # A skip passes the test, so it would hide a job that lost root, resolved or its key.
           if grep -q 'SKIP tun_host_' tun-e2e.log; then
@@ -273,6 +276,7 @@ jobs:
             exit 1
           fi
           grep -q 'test tun_host_routes_and_dns_are_programmed_and_removed ... ok' tun-e2e.log
+          grep -q 'test tun_host_magicdns_answers_through_the_tun ... ok' tun-e2e.log
 
       - name: Host and Headscale state
         if: failure()

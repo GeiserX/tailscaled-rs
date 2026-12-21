@@ -13,8 +13,15 @@
 //!    goes from systemd-resolved through the route into the TUN, and the engine answers it;
 //! 5. after shutdown the interface, its table 52 routes and rules and its resolver settings are gone.
 //!
-//! `tun_host_routes_and_dns_are_programmed_and_removed` covers 1-3 and 5, and CI runs it.
-//! `tun_host_magicdns_answers_through_the_tun` covers 4. It waits on an engine fix (see its docs).
+//! `tun_host_routes_and_dns_are_programmed_and_removed` covers 1-3 and 5.
+//! `tun_host_magicdns_answers_through_the_tun` covers 4, and also asks quad-100 directly over UDP
+//! and TCP. CI runs both.
+//!
+//! Host commands block until they finish, and a DNS query only gets its answer if the engine's
+//! tasks keep running meanwhile. So every command runs on tokio's blocking pool, on a
+//! multi-threaded runtime. On the default single-threaded test runtime a blocking `resolvectl
+//! query` starves the engine, and the query times out for a reason that has nothing to do with
+//! the data path.
 //!
 //! It needs root, a Linux host with systemd-resolved, a daemon built with `--features tun`, and a
 //! Headscale with MagicDNS on. It is `#[ignore]` and env-gated like `tests/headscale_e2e.rs`, and
@@ -60,6 +67,18 @@ fn host(cmd: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+/// [`host`] on tokio's blocking pool, so the engine's tasks keep running while it waits.
+async fn host_async(cmd: &str, args: &[&str]) -> (bool, String) {
+    let cmd = cmd.to_string();
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        host(&cmd, &args)
+    })
+    .await
+    .unwrap_or_else(|e| (false, format!("host command task failed: {e}")))
+}
+
 /// Polls a host command until `ok` accepts its output or `WAIT` runs out. Returns the last output.
 async fn host_until(
     cmd: &str,
@@ -68,7 +87,7 @@ async fn host_until(
 ) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let (status, out) = host(cmd, args);
+        let (status, out) = host_async(cmd, args).await;
         if ok(status, &out) {
             return Ok(out);
         }
@@ -83,7 +102,7 @@ async fn host_until(
 }
 
 /// Host state for a failed DNS check: which hop dropped the query.
-fn diagnose(fqdn: &str) -> String {
+async fn diagnose(fqdn: &str) -> String {
     let at_quad_100 = format!("@{QUAD_100}");
     let checks: [(&str, Vec<&str>); 7] = [
         // RX/TX counters: did the queries enter the TUN, and did anything come back?
@@ -105,11 +124,12 @@ fn diagnose(fqdn: &str) -> String {
             vec!["+time=2", "+tries=1", "+tcp", &at_quad_100, fqdn, "A"],
         ),
     ];
-    checks
-        .iter()
-        .map(|(cmd, args)| format!("--- {cmd} {}\n{}", args.join(" "), host(cmd, args).1))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut report = Vec::new();
+    for (cmd, args) in &checks {
+        let (_, out) = host_async(cmd, args).await;
+        report.push(format!("--- {cmd} {}\n{out}", args.join(" ")));
+    }
+    report.join("\n")
 }
 
 /// Whether `ip -o addr` output holds `addr` as an address (not as a prefix of a longer one).
@@ -264,7 +284,7 @@ where
 }
 
 /// Checks 1-3 and 5 of the module docs: what the engine programs on the host, and its removal.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires root, Linux with systemd-resolved, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
 async fn tun_host_routes_and_dns_are_programmed_and_removed() {
     let Some((url, key)) = live_env("tun_host_routes_and_dns_are_programmed_and_removed") else {
@@ -302,16 +322,13 @@ async fn tun_host_routes_and_dns_are_programmed_and_removed() {
     .await;
 }
 
-/// Check 4 of the module docs: the host resolver's query for the node's own name crosses the
-/// TUN and the engine answers it.
+/// Check 4 of the module docs: the node's own name resolves through the TUN.
 ///
-/// Not in CI yet. On a Linux runner the route and the resolver settings are right, but a query
-/// sent to 100.100.100.100 gets no answer over UDP or TCP. The interface counters show the
-/// kernel handed the engine one packet in a minute of queries, so the engine stops reading the
-/// TUN. CI's job runs only the test above, by name. Run this one by name to check an engine fix,
-/// then add it to the job.
-#[tokio::test]
-#[ignore = "engine gap: quad-100 does not answer through the kernel TUN on Linux yet; same requirements as the test above"]
+/// It asks quad-100 directly over UDP and over TCP, then through the host resolver
+/// (systemd-resolved, the link's DNS server, the table 52 route, the TUN). Each answer must be
+/// the node's tailnet IPv4. On failure it prints which hop dropped the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and dig, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
 async fn tun_host_magicdns_answers_through_the_tun() {
     let Some((url, key)) = live_env("tun_host_magicdns_answers_through_the_tun") else {
         return;
@@ -321,14 +338,36 @@ async fn tun_host_magicdns_answers_through_the_tun() {
             ok && out.contains(QUAD_100)
         })
         .await?;
-        host_until(
-            "resolvectl",
-            &["query", "--cache=no", "-4", &fqdn],
-            |ok, out| ok && has_address(&out.replace(':', " "), &self_ipv4),
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("{e}\n{}", diagnose(&fqdn)))
+        let at_quad_100 = format!("@{QUAD_100}");
+        let queries: [(&str, Vec<&str>); 3] = [
+            (
+                "dig",
+                vec!["+short", "+time=2", "+tries=1", &at_quad_100, &fqdn, "A"],
+            ),
+            (
+                "dig",
+                vec![
+                    "+short",
+                    "+time=2",
+                    "+tries=1",
+                    "+tcp",
+                    &at_quad_100,
+                    &fqdn,
+                    "A",
+                ],
+            ),
+            ("resolvectl", vec!["query", "--cache=no", "-4", &fqdn]),
+        ];
+        for (cmd, args) in &queries {
+            if let Err(e) = host_until(cmd, args, |ok, out| {
+                ok && has_address(&out.replace(':', " "), &self_ipv4)
+            })
+            .await
+            {
+                return Err(format!("{e}\n{}", diagnose(&fqdn).await));
+            }
+        }
+        Ok(())
     })
     .await;
 }
