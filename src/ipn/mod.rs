@@ -3318,18 +3318,75 @@ pub(crate) const APP_CONNECTOR_REFUSAL: &str = "--advertise-connector: app conne
                                                 supported by this build; turn it off with `tnet \
                                                 set --advertise-connector=false`";
 
-/// The engine's host-route failure, as `status` reports it.
+/// Go `health.IPNStateWarnable`'s text (`health/warnings.go:82-90`). Go raises it whenever
+/// `WantRunning` is false (`health/health.go:1155-1162`).
+pub(crate) const WARN_TAILSCALE_STOPPED: &str = "Tailscale is stopped.";
+
+/// Go `healthmsg.TailscaleSSHOnBut` (`health/healthmsg/healthmsg.go:12`).
+const TAILSCALE_SSH_ON_BUT: &str = "Tailscale SSH enabled, but ";
+
+/// Go `nodecap.Admin` (`tailcfg/nodecap/nodecap.go:33`).
+const NODE_CAP_ADMIN: &str = "https://tailscale.com/cap/is-admin";
+
+/// The engine's health warnings, as Go's `Tracker.Strings` lists them (`health/health.go:999-1046`).
 ///
-/// In TUN mode the engine applies host routes (the exit-node default routes among them) after a
-/// runtime setter such as `set_exit_node` has returned, so a host that refuses a route cannot fail
-/// the command. The engine keeps the previous routes, retries on the next update, and raises Go's
-/// legacy `router` warning with the bare error until an apply succeeds (Go v1.106.0
-/// `wgengine/userspace.go:916-918`, `health/health.go:167,182-194`). This is that warning's text.
-fn engine_router_warning(engine: &tailscale::HealthState) -> Option<String> {
+/// The engine's snapshot already drops warnings that are not visible yet (Go `TimeToVisible`, for
+/// example 8 minutes for `not-in-map-poll`) and warnings a broken dependency suppresses. The one
+/// dependency it cannot see is `wantrunning-false`: the daemon owns `WantRunning`, not the engine.
+/// So while the node is stopped, the warnings that depend on it are dropped here, as Go's
+/// `isEffectivelyHealthyLocked` does (`health/health.go:1021`; the removal warning is one of them).
+fn engine_health_texts(
+    engine: &tailscale::HealthState,
+    want_running: bool,
+) -> impl Iterator<Item = String> + '_ {
     engine
         .warnings
-        .get(tailscale::health::codes::ROUTER)
+        .values()
+        .filter(move |w| {
+            want_running
+                || !w
+                    .depends_on
+                    .iter()
+                    .any(|c| c == tailscale::health::codes::WANT_RUNNING_FALSE)
+        })
         .map(|w| w.text.clone())
+}
+
+/// Go `LocalBackend.sshOnButUnusableHealthCheckMessageLocked` (`ipn/ipnlocal/local.go:5381-5407`),
+/// for a node that runs the SSH server and has a netmap whose SSH policy has no rules.
+///
+/// `is_admin` is Go's `nm.HasCap(nodecap.Admin)`. `default_control` is Go's
+/// `isDefaultServerLocked` (`local.go:5409-5415`): the control URL is Tailscale's own.
+fn ssh_on_but_unusable_message(is_admin: bool, default_control: bool) -> String {
+    let access = "access controls don't allow anyone to access this device. ";
+    let advice = if !is_admin {
+        "Ask your admin to update your tailnet's ACLs to allow access."
+    } else if !default_control {
+        "Update your tailnet's ACLs to allow access."
+    } else {
+        "Update your tailnet's ACLs at https://tailscale.com/s/ssh-policy"
+    };
+    format!("{TAILSCALE_SSH_ON_BUT}{access}{advice}")
+}
+
+/// Go `isDefaultServerLocked` (`ipn/ipnlocal/local.go:5409-5415`, `ipn/prefs.go:52-54,802-815`):
+/// no control URL, or one of the two names of Tailscale's own control server.
+fn is_default_control_url(url: Option<&str>) -> bool {
+    match url {
+        None | Some("") => true,
+        Some(u) => control_url::LOGIN_SERVER_SYNONYMS.contains(&u),
+    }
+}
+
+/// Go `NetworkMap.HasCap` for the self node (`types/netmap/netmap.go:34,211-213`): `AllCaps` is
+/// the self node's `Capabilities` plus its `CapMap` keys.
+fn self_node_is_admin(node: &tailscale::NodeInfo) -> bool {
+    caps_include_admin(node.cap_map.keys().chain(&node.extra.capabilities))
+}
+
+/// Whether `caps` holds Go's `nodecap.Admin`.
+fn caps_include_admin<'a>(mut caps: impl Iterator<Item = &'a String>) -> bool {
+    caps.any(|c| c == NODE_CAP_ADMIN)
 }
 
 /// Refuse a prefs posture that advertises an app connector (see [`APP_CONNECTOR_REFUSAL`]).
@@ -7173,9 +7230,10 @@ impl Backend {
         // URL. `DeviceState::Running` already means "registered, netmap live", so it maps straight to
         // `Running`; the address fill-in below is best-effort on top of that.
         let device_state = self.device.as_ref().map(|dev| dev.device_state());
-        // The daemon's own warnings; the netmap arm below adds Go's netmap-derived lines after them.
+        // The tracker's warnings (daemon and engine, both non-blocking); the netmap arm below adds
+        // Go's SSH and netmap-derived lines after them.
         let engine_health = self.device.as_ref().map(|dev| dev.health_state());
-        let mut health = self.health_warnings(device_state.as_ref(), engine_health.as_ref());
+        let mut health = self.health_warnings(engine_health.as_ref());
         let (state, auth_url, error) = match device_state {
             Some(ds) => state_from_device(ds),
             None => (self.derive_state(false), None, None),
@@ -7211,6 +7269,8 @@ impl Backend {
             (State::Running, Some(dev)) => {
                 match tokio::time::timeout(STATUS_QUERY_TIMEOUT, dev.status()).await {
                     Ok(Ok(s)) => {
+                        // Go appends the SSH line before the netmap lines (local.go:1574-1591).
+                        health.extend(self.ssh_on_but_unusable_health(dev).await);
                         health = status_health(health, Some(&s), self.prefs.accept_routes);
                         let (self_ipv4, self_name, self_ipv6) = match &s.self_node {
                             Some(n) => {
@@ -7296,33 +7356,75 @@ impl Backend {
             // `stream_watch` hot path fires on EVERY engine state transition, where this fact never
             // changes (it only moves on key persist/wipe — see the `has_node_key` field invariant).
             have_node_key: self.has_node_key,
-            // Go `ipnstate.Status.Health`: the daemon's warnings (`health_warnings`), then the
-            // accept-routes line when a netmap has peers advertising routes (`status_health`).
+            // Go `ipnstate.Status.Health`: the tracker's warnings, daemon and engine
+            // (`health_warnings`), then the SSH line and the accept-routes line (`status_health`).
             health,
         }
     }
 
-    /// Use the same snapshot as the IPN state so recovery clears both together.
+    /// The health tracker's warnings, Go `s.Health = b.health.Strings()`
+    /// (`ipn/ipnlocal/local.go:1569`).
     ///
-    /// `engine` is the running device's health snapshot. Of its warnings only the host-route
-    /// failure is reported (see [`engine_router_warning`]); the daemon owns the rest of the list.
-    fn health_warnings(
-        &self,
-        state: Option<&tailscale::DeviceState>,
-        engine: Option<&tailscale::HealthState>,
-    ) -> Vec<String> {
+    /// Go keeps one tracker. Here the warnings come from two places: the daemon raises
+    /// `wantrunning-false` ([`WARN_TAILSCALE_STOPPED`]) and the captive-portal warning, and the
+    /// engine raises the rest ([`engine_health_texts`]): the removal warning, an invalid packet
+    /// filter, a lost map poll, router and DNS failures. The removal warning follows the engine's
+    /// removed flag, so it stays while control offers a login URL and clears with the next netmap
+    /// (`local.go:1912-1932,1954-1958,2002`). `engine` is `None` when no device is running.
+    ///
+    /// Go lists the tracker's warnings in map order, so the order here is not a parity point.
+    fn health_warnings(&self, engine: Option<&tailscale::HealthState>) -> Vec<String> {
+        let want_running = self.prefs.want_running;
         let mut health = Vec::new();
-        // Go v1.106.0 ipn/ipnlocal/local.go:1912-1932,1954-1958,2002.
-        if matches!(state, Some(tailscale::DeviceState::NodeRemoved)) {
-            health.push(
-                "This device has been removed from the tailnet. Log in again to reconnect.".into(),
-            );
+        // Go health/health.go:1155-1162: raised whenever WantRunning is false.
+        if !want_running {
+            health.push(WARN_TAILSCALE_STOPPED.to_string());
         }
         if self.captive_portal_detected {
             health.push(captive::WARNABLE_TEXT.to_string());
         }
-        health.extend(engine.and_then(engine_router_warning));
+        if let Some(engine) = engine {
+            health.extend(engine_health_texts(engine, want_running));
+        }
         health
+    }
+
+    /// Go's SSH-on-but-unusable line (`ipn/ipnlocal/local.go:1574-1576,5381-5407`), or `None`.
+    ///
+    /// Go checks only a node that runs the SSH server and has a netmap, and says nothing when the
+    /// SSH policy has rules. Called only in `Running`, where the netmap exists. The policy and the
+    /// self node are engine round trips, bounded by [`STATUS_QUERY_TIMEOUT`] like `status`'s netmap
+    /// query; an error or a timeout reports nothing, since it does not show the policy is empty.
+    ///
+    /// Go also returns "development SSH policy in use" when `TS_SSH_POLICY_FILE` or
+    /// `TS_DEBUG_SSH_IGNORE_TAILNET_POLICY` is set. This daemon has neither knob, so that branch
+    /// cannot happen here.
+    async fn ssh_on_but_unusable_health(&self, dev: &tailscale::Device) -> Option<String> {
+        if !cfg!(feature = "ssh") || !self.prefs.ssh_enabled {
+            return None;
+        }
+        let probe = async {
+            let policy = dev.ssh_policy().await?;
+            if policy.is_some_and(|p| !p.rules.is_empty()) {
+                return Ok(None);
+            }
+            Ok::<_, tailscale::Error>(Some(self_node_is_admin(&dev.self_node().await?)))
+        };
+        match tokio::time::timeout(STATUS_QUERY_TIMEOUT, probe).await {
+            Ok(Ok(Some(is_admin))) => Some(ssh_on_but_unusable_message(
+                is_admin,
+                is_default_control_url(self.prefs.control_url.as_deref()),
+            )),
+            Ok(Ok(None)) => None,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "ssh health: no policy or self node");
+                None
+            }
+            Err(_elapsed) => {
+                tracing::debug!("ssh health: policy query exceeded {STATUS_QUERY_TIMEOUT:?}");
+                None
+            }
+        }
     }
 
     /// Go `LocalBackend.shouldRunCaptivePortalDetection`: may captive-portal detection run at all?
@@ -9268,10 +9370,11 @@ mod tests {
         assert_eq!(status_health(Vec::new(), None, false), Vec::<String>::new());
     }
 
-    /// The engine's own `Status.health` is not merged here yet: that waits on the engine's
-    /// disconnect grace period. This pins the current split.
+    /// The engine's warnings reach `status` through `health_warnings` (its non-blocking
+    /// `health_state`, read in every state). `status_health` must not add the netmap query's copy
+    /// of them (`Status.health`) a second time.
     #[test]
-    fn status_health_does_not_yet_carry_engine_health() {
+    fn status_health_does_not_add_the_engine_list_twice() {
         let mut s = route_test_status(Vec::new());
         s.health = vec!["engine warning".to_string()];
         assert_eq!(
@@ -10451,26 +10554,139 @@ mod tests {
         );
     }
 
+    /// The engine's removal warning, as its `health_state` reports it while the removed flag is
+    /// set (`ts_runtime` `NODE_REMOVED_WARNABLE`, Go `ipn/ipnlocal/local.go:1913-1920`).
+    fn engine_removed_health() -> tailscale::HealthState {
+        serde_json::from_str(
+            r#"{"Warnings":{"node-removed":{"WarnableCode":"node-removed","Severity":"high",
+                "Title":"Device removed",
+                "Text":"This device has been removed from the tailnet. Log in again to reconnect.",
+                "DependsOn":["wantrunning-false","warming-up"],"ImpactsConnectivity":true}}}"#,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn removal_warning_clears_on_recovery_without_clearing_a_portal() {
+    async fn removal_warning_follows_the_engine_flag_without_clearing_a_portal() {
         use tailscale::DeviceState as D;
         let dir = std::env::temp_dir().join(format!("tailnetd-removed-{}", std::process::id()));
         let mut be = backend_for(&dir);
+        be.prefs.want_running = true;
         assert_eq!(
             notify_state_from_device(D::NodeRemoved),
             ("NeedsLogin".to_string(), None)
         );
         be.set_captive_portal_detected(true);
+        // The engine keeps the flag, and so the warning, while control offers a login URL; the
+        // daemon no longer reads removal from the device state, which moves on to `NeedsLogin`.
         assert_eq!(
-            be.health_warnings(Some(&D::NodeRemoved), None),
+            be.health_warnings(Some(&engine_removed_health())),
             [
-                "This device has been removed from the tailnet. Log in again to reconnect.",
                 captive::WARNABLE_TEXT,
+                "This device has been removed from the tailnet. Log in again to reconnect.",
             ]
         );
+        // The next netmap clears the flag (Go local.go:2002): the portal warning stays.
         assert_eq!(
-            be.health_warnings(Some(&D::Running), None),
+            be.health_warnings(Some(&tailscale::HealthState::default())),
             [captive::WARNABLE_TEXT]
+        );
+    }
+
+    /// Go raises `wantrunning-false` ("Tailscale is stopped.") whenever `WantRunning` is false
+    /// (`health/health.go:1155-1162`, `health/warnings.go:82-90`), and a warning that depends on it
+    /// is then effectively healthy (`health/health.go:1021`), as the removal warning does.
+    #[test]
+    fn a_stopped_node_reports_tailscale_is_stopped_and_hides_its_dependents() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-stopped-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.prefs.want_running = false;
+        assert_eq!(be.health_warnings(None), [WARN_TAILSCALE_STOPPED]);
+        assert_eq!(WARN_TAILSCALE_STOPPED, "Tailscale is stopped.");
+        assert_eq!(
+            be.health_warnings(Some(&engine_removed_health())),
+            [WARN_TAILSCALE_STOPPED],
+            "the removal warning depends on wantrunning-false"
+        );
+        // A warning with no such dependency (Go's legacy `router`, health.go:167) still shows.
+        let router: tailscale::HealthState = serde_json::from_str(
+            r#"{"Warnings":{"router":{"WarnableCode":"router","Severity":"medium","Title":"",
+                "Text":"add route 0.0.0.0/0: operation not permitted"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            be.health_warnings(Some(&router)),
+            [
+                WARN_TAILSCALE_STOPPED,
+                "add route 0.0.0.0/0: operation not permitted"
+            ]
+        );
+        // Running again: the stopped line goes and the dependent warning comes back.
+        be.prefs.want_running = true;
+        assert!(be.health_warnings(None).is_empty());
+        assert_eq!(
+            be.health_warnings(Some(&engine_removed_health())),
+            ["This device has been removed from the tailnet. Log in again to reconnect."]
+        );
+    }
+
+    /// Go `sshOnButUnusableHealthCheckMessageLocked`'s three texts (`ipn/ipnlocal/local.go:5398-5406`,
+    /// `health/healthmsg/healthmsg.go:12`).
+    #[test]
+    fn ssh_on_but_unusable_message_matches_go() {
+        assert_eq!(
+            ssh_on_but_unusable_message(false, true),
+            "Tailscale SSH enabled, but access controls don't allow anyone to access this device. \
+             Ask your admin to update your tailnet's ACLs to allow access."
+        );
+        assert_eq!(
+            ssh_on_but_unusable_message(false, false),
+            ssh_on_but_unusable_message(false, true),
+            "a non-admin gets the same text on any control server"
+        );
+        assert_eq!(
+            ssh_on_but_unusable_message(true, false),
+            "Tailscale SSH enabled, but access controls don't allow anyone to access this device. \
+             Update your tailnet's ACLs to allow access."
+        );
+        assert_eq!(
+            ssh_on_but_unusable_message(true, true),
+            "Tailscale SSH enabled, but access controls don't allow anyone to access this device. \
+             Update your tailnet's ACLs at https://tailscale.com/s/ssh-policy"
+        );
+    }
+
+    /// Go `isDefaultServerLocked` (`ipn/ipnlocal/local.go:5409-5415`) and `HasCap(nodecap.Admin)`
+    /// (`types/netmap/netmap.go:34,211-213`, `tailcfg/nodecap/nodecap.go:33`).
+    #[test]
+    fn ssh_health_inputs_match_go() {
+        assert!(is_default_control_url(None));
+        assert!(is_default_control_url(Some("")));
+        assert!(is_default_control_url(Some("https://login.tailscale.com")));
+        assert!(is_default_control_url(Some(
+            "https://controlplane.tailscale.com"
+        )));
+        assert!(!is_default_control_url(Some("https://headscale.example")));
+
+        let admin = NODE_CAP_ADMIN.to_string();
+        let other = "https://tailscale.com/cap/ssh".to_string();
+        assert!(caps_include_admin([&other, &admin].into_iter()));
+        assert!(!caps_include_admin([&other].into_iter()));
+        assert!(!caps_include_admin(std::iter::empty()));
+    }
+
+    /// With the `ssh` pref off Go adds no SSH line (`local.go:5385-5387`), whatever the policy.
+    #[tokio::test]
+    async fn no_ssh_line_without_the_ssh_pref() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ssh-health-{}", std::process::id()));
+        let be = backend_for(&dir);
+        assert!(!be.prefs.ssh_enabled);
+        assert!(
+            be.status()
+                .await
+                .health
+                .iter()
+                .all(|w| !w.starts_with(TAILSCALE_SSH_ON_BUT))
         );
     }
 
@@ -10481,6 +10697,8 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-captive-health-{}", std::process::id()));
         let mut be = backend_for(&dir);
+        // A stopped node also reports "Tailscale is stopped."; this test is about the portal.
+        be.prefs.want_running = true;
 
         assert!(
             be.status().await.health.is_empty(),
@@ -14663,7 +14881,7 @@ mod tests {
 
     /// No health warning may say an exit node is not in use.
     fn assert_no_exit_node_warning(be: &Backend) {
-        let warnings = be.health_warnings(None, None);
+        let warnings = be.health_warnings(None);
         assert!(
             !warnings.iter().any(|w| w.contains("exit node")),
             "no exit-node health warning expected: {warnings:?}"
@@ -16562,29 +16780,40 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_the_engines_host_route_failure() {
-        // A TUN node's host routes, the exit-node default route among them, are applied after
-        // `set --exit-node` returns. When the host refuses one, the engine keeps the old routes and
-        // raises its `router` warning; `status` must show it. Other engine warnings stay out: the
-        // daemon reports its own.
+    fn status_reports_the_engines_health_list() {
+        // Go `s.Health = b.health.Strings()` (`ipn/ipnlocal/local.go:1569`): every visible engine
+        // warning reaches `status`, not only the host-route failure. A TUN node's host routes are
+        // applied after `set --exit-node` returns, so a refused route shows only here (Go legacy
+        // `router`, `health/health.go:167,182-194`); an invalid packet filter (`local.go:3554-3559`)
+        // and a lost map poll (`health/warnings.go:123-133`) must show too.
         let dir = std::env::temp_dir().join(format!("tailnetd-router-{}", std::process::id()));
-        let be = backend_for(&dir);
+        let mut be = backend_for(&dir);
+        be.prefs.want_running = true;
         let engine: tailscale::HealthState = serde_json::from_str(
             r#"{"Warnings":{
                 "router":{"WarnableCode":"router","Severity":"medium","Title":"",
                           "Text":"add route 0.0.0.0/0: operation not permitted"},
+                "invalid-packet-filter":{"WarnableCode":"invalid-packet-filter","Severity":"high",
+                          "Title":"Invalid packet filter","Text":"invalid packet filter"},
                 "not-in-map-poll":{"WarnableCode":"not-in-map-poll","Severity":"low",
-                          "Title":"Not connected","Text":"Not in map poll"}
+                          "Title":"Not connected","Text":"Not in map poll",
+                          "DependsOn":["network-status","wantrunning-false","warming-up"]}
             }}"#,
         )
         .unwrap();
+        let mut got = be.health_warnings(Some(&engine));
+        got.sort();
         assert_eq!(
-            be.health_warnings(None, Some(&engine)),
-            vec!["add route 0.0.0.0/0: operation not permitted".to_string()]
+            got,
+            vec![
+                "Not in map poll".to_string(),
+                "add route 0.0.0.0/0: operation not permitted".to_string(),
+                "invalid packet filter".to_string(),
+            ]
         );
-        assert!(be.health_warnings(None, None).is_empty());
+        assert!(be.health_warnings(None).is_empty());
         assert!(
-            be.health_warnings(None, Some(&tailscale::HealthState::default()))
+            be.health_warnings(Some(&tailscale::HealthState::default()))
                 .is_empty()
         );
     }

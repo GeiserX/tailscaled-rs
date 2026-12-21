@@ -31,7 +31,7 @@
 /// The two default Tailscale control-server URLs Go treats as interchangeable
 /// (`ipn.IsLoginServerSynonym`). Switching between these — or between either and the daemon's
 /// "no override" default (`None`) — is not a control-server change.
-const LOGIN_SERVER_SYNONYMS: [&str; 2] = [
+pub(super) const LOGIN_SERVER_SYNONYMS: [&str; 2] = [
     "https://login.tailscale.com",
     "https://controlplane.tailscale.com",
 ];
