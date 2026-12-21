@@ -2149,7 +2149,7 @@ impl PrefsView {
 /// [`mounts`](TcpPortHandler::mounts) fields are RETAINED for read-compat with serve-config files this
 /// fork already wrote (Stage A is additive — the translation reads both; Stage B moves the CLI to
 /// write only the `Web` map). Go's [`foreground`](ServeConfig::foreground) map is modelled too, but
-/// it is never persisted: see that field. Go's `Services` remains unmodeled (out of scope).
+/// it is never persisted: see that field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServeConfig {
     /// Per-tailnet-port handler, keyed by the tailnet listen port AS A STRING. The key is a string
@@ -2187,6 +2187,21 @@ pub struct ServeConfig {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub web: std::collections::BTreeMap<String, WebServerConfig>,
+    /// Go ipn/serve.go:63-65. Each service owns a separate VIP and port namespace.
+    #[serde(
+        default,
+        rename = "Services",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub services: std::collections::BTreeMap<String, ServiceConfig>,
+    /// Local equivalent of Go's AdvertiseServices preference (ipn/ipnlocal/serve.go:529-559).
+    /// Persist exceptions alongside the handlers so one ETag covers both changes.
+    #[serde(
+        default,
+        rename = "DrainedServices",
+        skip_serializing_if = "std::collections::BTreeSet::is_empty"
+    )]
+    pub drained_services: std::collections::BTreeSet<String>,
     /// Foreground serves, keyed by the IPN-bus session id of the watch that owns each one (Go
     /// `ipn.ServeConfig.Foreground`, `map[string]*ServeConfig`, `ipn/serve.go:71-77`). A foreground
     /// `tnet serve`/`funnel` (no `--bg`) opens a watch, reads its
@@ -2202,6 +2217,29 @@ pub struct ServeConfig {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub foreground: std::collections::BTreeMap<String, ServeConfig>,
+}
+
+/// Go ipn.ServiceConfig (ipn/serve.go:35-51). No nested foreground or Funnel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Port numbers use string keys for the same reason as ServeConfig::tcp.
+    #[serde(
+        default,
+        rename = "TCP",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub tcp: std::collections::BTreeMap<String, TcpPortHandler>,
+    /// Service FQDN and port to HTTP handlers.
+    #[serde(
+        default,
+        rename = "Web",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub web: std::collections::BTreeMap<String, WebServerConfig>,
+    /// Preserve L3 intent on decode so it can be explicitly refused.
+    #[serde(default, rename = "Tun", skip_serializing_if = "core::ops::Not::not")]
+    pub tun: bool,
 }
 
 /// One served tailnet port (Go `ipn.TCPPortHandler`); only `tcp_forward` is served by this build.

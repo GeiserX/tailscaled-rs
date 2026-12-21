@@ -1407,7 +1407,7 @@ enum Command {
     /// exit.
     ///
     /// DEVIATIONS from Go, each of which fails loudly rather than silently doing nothing:
-    /// `--service`, `--tun`, `--accept-app-caps` and `--proxy-protocol` are parsed (so the error
+    /// `--tun`, `--accept-app-caps` and `--proxy-protocol` are parsed (so the error
     /// names the gap instead of clap rejecting an "unexpected argument") but refused — see the
     /// per-flag help. As in Go, a foreground serve belongs to this command's IPN-bus session: the
     /// daemon removes it when the session ends, even if `tnet` is killed.
@@ -1443,9 +1443,7 @@ enum Command {
     /// A Tailscale Service is a virtual service with its own IP addresses; which Services this node
     /// can reach is decided by the tailnet's ACLs. `list` shows the ones currently available here.
     ///
-    /// This is the READ half of Services. Hosting one (`serve --service=svc:<name>`) still needs a
-    /// `Services` map in the LocalAPI `ServeConfig` this build does not carry, and is refused by
-    /// name rather than silently ignored — see `tnet serve --help`.
+    /// Host a service using `serve --service=svc:<name>` on a tagged node.
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
@@ -1858,6 +1856,20 @@ enum DebugCmd {
 /// `tnet serve` subcommands. Mirrors the TCP-forward subset of Go `tailscale serve`.
 #[derive(Subcommand)]
 enum ServeCmd {
+    /// Stop accepting new connections, keeping the service configuration.
+    Drain { service: String },
+    /// Remove all handlers for a service and stop advertising it.
+    Clear { service: String },
+    /// Resume advertising a drained service.
+    Advertise { service: String },
+    /// Print declarative service configuration to stdout.
+    GetConfig(ServiceSelection),
+    /// Replace one service or all service configurations from a JSON file.
+    SetConfig {
+        file: PathBuf,
+        #[command(flatten)]
+        selection: ServiceSelection,
+    },
     /// Forward a tailnet TCP port to a local address (Go `serve --tcp <port> <target>`). Inbound
     /// connections on tailnet `<PORT>` are spliced to `<TARGET>` (`host:port`, or a bare port meaning
     /// `127.0.0.1:<port>`).
@@ -1947,7 +1959,7 @@ enum FunnelCmd {
 /// The Go v1.100.0 `serve`/`funnel` flag grammar (`cmd/tailscale/cli/serve_v2.go`), shared verbatim
 /// by both commands exactly as Go shares it: `tnet <serve|funnel> [flags] <target> [off]`.
 ///
-/// Four of these flags are accepted by the parser but REFUSED at runtime
+/// Three of these flags are accepted by the parser but REFUSED at runtime
 /// ([`check_serve_flags`]). That is deliberate: a script written against Go gets an error naming
 /// the missing capability instead of clap's opaque "unexpected argument", and the grammar stays a
 /// superset so the same command line keeps working the day the gap closes. Go's OWN refusals for
@@ -1997,11 +2009,8 @@ struct ServeFlags {
     /// with several mounts on one port the longest-matching prefix wins (unmatched = 404).
     #[arg(long = "set-path", value_name = "MOUNT")]
     set_path: Option<String>,
-    /// NOT SUPPORTED by this build (Go `--service=svc:<name>`): attach the serve to a Tailscale
-    /// Service (VIP) rather than to this node. Refused rather than ignored — the LocalAPI
-    /// `ServeConfig` here carries no `Services` map, and Services are a control-plane + netmap
-    /// feature the pinned engine does not surface. Go's own two refusals for the flag (with
-    /// `funnel`, and with a foreground serve) still come first, in Go's words.
+    /// Host a service on its own VIP (svc:<name>). Requires a tagged node and userspace
+    /// networking. Defaults to --bg. TLS requires a build with ACME and a service certificate.
     #[arg(long, value_name = "SERVICE")]
     service: Option<String>,
     /// NOT SUPPORTED by this build (Go `--tun`): serve on the kernel TUN interface instead of the
@@ -2010,7 +2019,7 @@ struct ServeFlags {
     /// Go models `--tun` as a fifth serve type ([`ServeKind::Tun`]), mutually exclusive with the
     /// four port flags and legal only alongside `--service`. Without a service, the refusal a `tnet`
     /// command line reaches is Go's own `tun mode is only supported for services`; WITH one, Go
-    /// would have accepted the pair, so what lands is this build's `--service` gap.
+    /// accept the pair, but the engine cannot forward at L3.
     #[arg(long)]
     tun: bool,
     /// NOT SUPPORTED by this build (Go `--proxy-protocol=1|2`): prepend a PROXY-protocol header to
@@ -2035,8 +2044,7 @@ struct ServeFlags {
     /// ([`parse_accept_app_caps`]).
     #[arg(long = "accept-app-caps", value_name = "CAPS")]
     accept_app_caps: Vec<String>,
-    /// Accepted and ignored (Go `--yes`): pre-approve Go's interactive funnel confirmation. This
-    /// CLI never prompts, so the flag is a no-op kept so Go-shaped scripts run unedited.
+    /// Confirm removal of multiple service mounts with one `off` command.
     #[arg(long)]
     yes: bool,
     /// What to serve: a proxy backend (`host:port`, a bare port for `127.0.0.1:<port>`, or a
@@ -15406,7 +15414,7 @@ enum ServeKind {
     /// `--tun`: Go's `serveTypeTUN`, a port-less fifth serve type that forwards ALL traffic for a
     /// Service to the local machine. Modelled here for the same reason Go models it — it is one of
     /// the mutually exclusive listener choices — but never written: Go itself refuses it without
-    /// `--service` (`tun mode is only supported for services`), and this build has no Services.
+    /// `--service` (`tun mode is only supported for services`), and the engine lacks L3 forwarding.
     Tun,
 }
 
@@ -15706,15 +15714,14 @@ fn check_serve_flags(flags: &ServeFlags, funnel: bool) -> Result<(ServeKind, u16
     // Go validates --accept-app-caps inside the flag's `Set`, i.e. before every other check.
     let app_caps = parse_accept_app_caps(&flags.accept_app_caps)?;
 
-    if flags.service.is_some() {
+    if let Some(name) = &flags.service {
         if funnel {
             anyhow::bail!("--service flag is not supported with funnel");
         }
         if !serve_background(flags) {
             anyhow::bail!("--service flag is only compatible with background mode");
         }
-        // Go has nothing else to say about --service until it has talked to the daemon, so this
-        // build's own refusal for it waits below, behind the rest of Go's checks.
+        check_service_name(name)?;
     }
 
     // `mount, err := cleanURLPath(e.setPath)`, which Go runs BEFORE it resolves the listener. The
@@ -15753,10 +15760,6 @@ fn check_serve_flags(flags: &ServeFlags, funnel: bool) -> Result<(ServeKind, u16
         }
     }
 
-    // Go: `!forService && srvType == serveTypeTUN`. The `--service` half of the condition is real
-    // here now that this build's `--service` refusal runs after this point: `--tun --service=…`
-    // is a shape Go accepts, so it must reach the build gap rather than a sentence saying a service
-    // is what it is missing.
     if kind == ServeKind::Tun && flags.service.is_none() {
         // `errors.New`, unprefixed, printed bare by Go's `main` — see [`ServeBareError`].
         return Err(ServeBareError::new("tun mode is only supported for services").into());
@@ -15764,14 +15767,8 @@ fn check_serve_flags(flags: &ServeFlags, funnel: bool) -> Result<(ServeKind, u16
 
     // Everything above is Go's. From here down the command line is one Go would have ACCEPTED, and
     // each refusal names the capability this build lacks.
-    if let Some(service) = &flags.service {
-        anyhow::bail!(
-            "--service={} is not supported by this build: Tailscale Services (VIP) are a control \
-             plane + netmap feature the pinned engine does not surface, and this LocalAPI \
-             ServeConfig carries no `Services` map to write. Serve on the node itself instead \
-             (drop --service)",
-            sanitize_for_terminal(service)
-        );
+    if kind == ServeKind::Tun {
+        anyhow::bail!("--tun is not supported by this build for services");
     }
     if let Some(version) = proxy_protocol {
         anyhow::bail!(
@@ -16000,6 +15997,9 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         ),
     };
     let off = trailing_off || flags.target.as_deref() == Some("off");
+    if let Some(name) = &flags.service {
+        return run_serve_service(socket, &flags, name, kind, port, off).await;
+    }
 
     if off {
         if flags.set_path.is_some() {
@@ -16199,6 +16199,462 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
     }
 }
 
+/// Go cmd/tailscale/cli/serve_v2.go:305-330,787-818,849-864.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct ServiceSelection {
+    /// Select every hosted service.
+    #[arg(long)]
+    all: bool,
+    /// Select a single service, such as svc:web.
+    #[arg(long)]
+    service: Option<String>,
+}
+
+impl ServiceSelection {
+    fn name(&self) -> Result<Option<&str>> {
+        if let Some(name) = &self.service {
+            check_service_name(name)?;
+        }
+        Ok(self.service.as_deref())
+    }
+}
+
+fn check_service_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        ts_control::validate_service_name(name).is_some(),
+        "invalid service name: {name:?}"
+    );
+    Ok(())
+}
+
+use tailscaled_rs::localapi::{ServeConfig as NodeServeConfig, ServiceConfig as HostedService};
+
+// Go ipn/serve.go:428-465,497-512. A service has its own port namespace.
+fn set_service_port(
+    service: &mut HostedService,
+    host: &str,
+    port: u16,
+    kind: ServeKind,
+    target: &str,
+    mount: Option<&str>,
+) -> Result<()> {
+    use tailscaled_rs::localapi::{HttpHandler, TcpPortHandler};
+    reject_unix_serve_target(target)?;
+    let mut h = TcpPortHandler::default();
+    if kind.is_web() {
+        h.https = kind == ServeKind::Https;
+        h.http = !h.https;
+        let handler = if let Some(text) = target.strip_prefix("text:") {
+            anyhow::ensure!(!text.is_empty(), "text cannot be empty");
+            HttpHandler {
+                text: text.into(),
+                ..Default::default()
+            }
+        } else {
+            let mut proxy = normalize_serve_target(target);
+            if !proxy.contains("://") {
+                proxy.insert_str(0, "http://");
+            }
+            HttpHandler {
+                proxy,
+                ..Default::default()
+            }
+        };
+        let mount = clean_url_path(mount.unwrap_or("/"))?;
+        let handlers = &mut service
+            .web
+            .entry(format!("{host}:{port}"))
+            .or_default()
+            .handlers;
+        handlers.retain(|k, _| k.trim_end_matches('/') != mount.trim_end_matches('/'));
+        handlers.insert(mount, handler);
+    } else {
+        anyhow::ensure!(
+            mount.is_none(),
+            "--set-path applies to --https / --http only"
+        );
+        h.tcp_forward = normalize_tcp_serve_target(target);
+        if kind == ServeKind::TlsTerminatedTcp {
+            h.terminate_tls = host.to_owned();
+        }
+    }
+    service.tcp.insert(port.to_string(), h);
+    Ok(())
+}
+
+// Go ipn/serve.go:566-607. Removing a service port never touches the node.
+fn remove_service_port(
+    cfg: &mut NodeServeConfig,
+    name: &str,
+    port: u16,
+    kind: ServeKind,
+    mount: Option<&str>,
+    yes: bool,
+) -> Result<()> {
+    // Go cmd/tailscale/cli/serve_v2.go:1548-1621.
+    let service = cfg
+        .services
+        .get_mut(name)
+        .context("service does not exist")?;
+    let h = service
+        .tcp
+        .get(&port.to_string())
+        .context("serve config does not exist")?;
+    anyhow::ensure!(
+        kind.is_web() == (h.http || h.https),
+        "wrong handler type for service port {port}"
+    );
+    let suffix = format!(":{port}");
+    if kind.is_web() {
+        let Some((_, web)) = service
+            .web
+            .iter_mut()
+            .find(|(key, _)| key.ends_with(&suffix))
+        else {
+            anyhow::bail!("no web handler for {name} on port {port}");
+        };
+        if let Some(mount) = mount.filter(|m| !m.is_empty()) {
+            let mount = clean_url_path(mount)?;
+            web.handlers
+                .remove(&mount)
+                .context("handler does not exist")?;
+            if !web.handlers.is_empty() {
+                return Ok(());
+            }
+        } else {
+            anyhow::ensure!(
+                yes || web.handlers.len() <= 1,
+                "pass --yes to remove multiple service handlers"
+            );
+        }
+    }
+    service.tcp.remove(&port.to_string());
+    service.web.retain(|key, _| !key.ends_with(&suffix));
+    if service.tcp.is_empty() {
+        cfg.services.remove(name);
+        cfg.drained_services.remove(name);
+    }
+    Ok(())
+}
+
+async fn write_services(
+    socket: &std::path::Path,
+    cfg: NodeServeConfig,
+    if_match: Option<String>,
+) -> Result<()> {
+    // Older daemons ignore unknown config fields. Verify the result before claiming success.
+    let expected = cfg.services.clone();
+    let drained = cfg.drained_services.clone();
+    send_ok_or_die(
+        socket,
+        Request::SetServeConfig {
+            config: cfg,
+            if_match,
+        },
+    )
+    .await?;
+    let actual = get_serve_config(socket).await?;
+    anyhow::ensure!(
+        actual.services == expected && actual.drained_services == drained,
+        "daemon did not retain the service config (concurrent change or daemon upgrade required)"
+    );
+    Ok(())
+}
+
+// Go cmd/tailscale/cli/serve_v2.go:400-411,478-536.
+async fn run_serve_service(
+    socket: &std::path::Path,
+    flags: &ServeFlags,
+    name: &str,
+    kind: ServeKind,
+    port: u16,
+    off: bool,
+) -> Result<()> {
+    let (mut cfg, etag) = get_serve_config_with_etag(socket).await?;
+    let if_match = serve_tag(&cfg, etag);
+    if off {
+        remove_service_port(
+            &mut cfg,
+            name,
+            port,
+            kind,
+            flags.set_path.as_deref(),
+            flags.yes,
+        )?;
+    } else {
+        let target = flags.target.as_deref().context("serve needs a target")?;
+        let host = if kind == ServeKind::Tcp {
+            String::new()
+        } else {
+            tailscaled_rs::ipn::serve::service_host(name, &serve_host(socket).await?)?
+        };
+        set_service_port(
+            cfg.services.entry(name.into()).or_default(),
+            &host,
+            port,
+            kind,
+            target,
+            flags.set_path.as_deref(),
+        )?;
+        cfg.drained_services.remove(name);
+    }
+    write_services(socket, cfg, if_match).await?;
+    println!("updated service {name} on port {port}");
+    Ok(())
+}
+
+// Go cmd/tailscale/cli/serve_v2.go:612-667. The pin advertises through a
+// listener, so advertising a service with no configured ports is unavailable.
+fn edit_service(cfg: &mut NodeServeConfig, cmd: &ServeCmd) -> Result<()> {
+    match cmd {
+        ServeCmd::Clear { service } => {
+            check_service_name(service)?;
+            cfg.services.remove(service);
+            cfg.drained_services.remove(service);
+        }
+        ServeCmd::Drain { service } => {
+            check_service_name(service)?;
+            if cfg.services.contains_key(service) {
+                cfg.drained_services.insert(service.clone());
+            }
+        }
+        ServeCmd::Advertise { service } => {
+            check_service_name(service)?;
+            anyhow::ensure!(
+                cfg.services.get(service).is_some_and(|s| !s.tcp.is_empty()),
+                "configure a port for {service} before advertising it"
+            );
+            cfg.drained_services.remove(service);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+// Go ipn/conffile/serveconf.go:31-73,193-302. The declarative format is
+// deliberately distinct from the raw, PascalCase serve config.
+const SERVICES_VERSION: &str = "0.0.1";
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServicesFile {
+    version: String,
+    #[serde(default)]
+    services: std::collections::BTreeMap<String, ServiceDetails>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceDetails {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    version: String,
+    endpoints: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    advertised: Option<bool>,
+}
+
+fn service_range(value: &str) -> Result<std::ops::RangeInclusive<u16>> {
+    let (first, last) = value.split_once('-').unwrap_or((value, value));
+    let (first, last) = (first.parse::<u16>()?, last.parse::<u16>()?);
+    anyhow::ensure!(first != 0 && first <= last, "invalid service port range");
+    Ok(first..=last)
+}
+
+// Go cmd/tailscale/cli/serve_v2.go:916-970. Zip equal-length inclusive ranges
+// so a range ending at 65535 cannot wrap back to zero.
+fn service_from_details(details: ServiceDetails, host: &str) -> Result<HostedService> {
+    let mut service = HostedService::default();
+    for (source, target) in details.endpoints {
+        anyhow::ensure!(
+            target != "TUN",
+            "TUN service forwarding is not supported by this build"
+        );
+        let ports = service_range(
+            source
+                .strip_prefix("tcp:")
+                .context("source ports must be TCP")?,
+        )?;
+        let (proto, dest) = target
+            .split_once("://")
+            .context("expected protocol://host:port")?;
+        let kind = match proto {
+            "tcp" => ServeKind::Tcp,
+            "tls-terminated-tcp" => ServeKind::TlsTerminatedTcp,
+            "http" => ServeKind::Http,
+            "https" => ServeKind::Https,
+            _ => anyhow::bail!("unsupported service protocol {proto:?}"),
+        };
+        reject_unix_serve_target(dest)?;
+        let (addr, range) = dest
+            .rsplit_once(':')
+            .context("expected service destination host:port")?;
+        anyhow::ensure!(
+            !addr.is_empty() && !addr.contains(['/', '?', '#', '@']),
+            "invalid service destination"
+        );
+        let destinations = service_range(range)?;
+        anyhow::ensure!(
+            ports.len() == destinations.len(),
+            "source and destination port ranges must be of equal size"
+        );
+        for (port, to) in ports.zip(destinations) {
+            anyhow::ensure!(
+                !service.tcp.contains_key(&port.to_string()),
+                "overlapping service port ranges"
+            );
+            let target = if kind.is_web() {
+                format!("{proto}://{addr}:{to}")
+            } else {
+                format!("{addr}:{to}")
+            };
+            set_service_port(&mut service, host, port, kind, &target, None)?;
+        }
+    }
+    Ok(service)
+}
+
+fn apply_service_file(
+    cfg: &mut NodeServeConfig,
+    name: Option<&str>,
+    node: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut next = NodeServeConfig::default();
+    if let Some(version) = raw.get("version") {
+        anyhow::ensure!(
+            version == SERVICES_VERSION,
+            "unsupported service config version"
+        );
+        let services = if let Some(name) = name {
+            std::collections::BTreeMap::from([(
+                name.to_owned(),
+                serde_json::from_slice::<ServiceDetails>(bytes)?,
+            )])
+        } else {
+            serde_json::from_slice::<ServicesFile>(bytes)?.services
+        };
+        for (key, details) in services {
+            anyhow::ensure!(
+                name.is_some() || details.version.is_empty(),
+                "services cannot be versioned separately"
+            );
+            let host = tailscaled_rs::ipn::serve::service_host(&key, node)?;
+            if details.advertised == Some(false) {
+                next.drained_services.insert(key.clone());
+            }
+            next.services
+                .insert(key, service_from_details(details, &host)?);
+        }
+    } else {
+        // Go serve_v2.go:886-915. Do not mistake an unversioned declarative
+        // document for an empty raw config and clear every existing service.
+        anyhow::ensure!(
+            raw.get("services").is_none()
+                && raw.get("endpoints").is_none()
+                && raw.get("Services").is_some(),
+            "missing required service config version"
+        );
+        let legacy: NodeServeConfig = serde_json::from_slice(bytes)?;
+        eprintln!(
+            "warning: applying only Services from legacy serve config. Use serve get-config to migrate."
+        );
+        for (key, svc) in legacy.services {
+            if name.is_none_or(|n| n == key) {
+                check_service_name(&key)?;
+                if legacy.drained_services.contains(&key) {
+                    next.drained_services.insert(key.clone());
+                }
+                next.services.insert(key, svc);
+            }
+        }
+        anyhow::ensure!(
+            name.is_none() || !next.services.is_empty(),
+            "service not found in legacy config"
+        );
+    }
+    if let Some(name) = name {
+        cfg.drained_services.remove(name);
+        cfg.services.extend(next.services);
+        cfg.drained_services.extend(next.drained_services);
+    } else {
+        cfg.services = next.services;
+        cfg.drained_services = next.drained_services;
+    }
+    Ok(())
+}
+
+// Go cmd/tailscale/cli/serve_v2.go:669-818. Refuse exports that would discard
+// additional mounts or silently turn a text response into a proxy.
+fn export_service_file(cfg: &NodeServeConfig, name: Option<&str>) -> Result<String> {
+    let mut file = ServicesFile {
+        version: SERVICES_VERSION.into(),
+        services: Default::default(),
+    };
+    for (key, svc) in &cfg.services {
+        if name.is_some_and(|n| key != n) {
+            continue;
+        }
+        let mut details = ServiceDetails {
+            version: if name.is_some() {
+                SERVICES_VERSION.into()
+            } else {
+                String::new()
+            },
+            endpoints: Default::default(),
+            advertised: cfg.drained_services.contains(key).then_some(false),
+        };
+        for (port, h) in &svc.tcp {
+            let target = if h.https || h.http {
+                let web = svc
+                    .web
+                    .iter()
+                    .find(|(hp, _)| hp.ends_with(&format!(":{port}")))
+                    .context("missing service Web handler")?
+                    .1;
+                let root = web.handlers.get("/").context("root handler not set")?;
+                anyhow::ensure!(
+                    web.handlers.len() == 1 && !root.proxy.is_empty(),
+                    "service export requires one root proxy"
+                );
+                let (proto, dst) = root
+                    .proxy
+                    .split_once("://")
+                    .unwrap_or(("http", &root.proxy));
+                anyhow::ensure!(
+                    !dst.contains('/')
+                        && dst
+                            .rsplit_once(':')
+                            .is_some_and(|(_, port)| port.parse::<u16>().is_ok()),
+                    "service export requires a proxy host and port"
+                );
+                if h.https != (proto == "https") {
+                    eprintln!(
+                        "warning: the declarative format uses the backend protocol for both sides. Reimporting {key:?} on port {port:?} will change the listener protocol. Use serve status --json to preserve both."
+                    );
+                }
+                format!("{proto}://{dst}")
+            } else {
+                let proto = if h.terminate_tls.is_empty() {
+                    "tcp"
+                } else {
+                    "tls-terminated-tcp"
+                };
+                format!("{proto}://{}", h.tcp_forward)
+            };
+            details.endpoints.insert(format!("tcp:{port}"), target);
+        }
+        if name.is_some() {
+            return Ok(serde_json::to_string_pretty(&details)?);
+        }
+        file.services.insert(key.clone(), details);
+    }
+    if name.is_some() {
+        return Ok("{}".into());
+    }
+    Ok(serde_json::to_string_pretty(&file)?)
+}
+
 /// Drive `tnet serve`: the Go v1.100.0 flag grammar when no sub-verb is given, or one of this
 /// fork's positional sub-verbs (`tcp`/`https`/`http`/`redirect`) plus `status`/`reset`.
 ///
@@ -16222,6 +16678,30 @@ async fn run_serve(
     let get_cfg = || get_serve_config_with_etag(socket);
     match cmd {
         ServeCmd::Status { json } => run_serve_status(socket, json).await,
+        ServeCmd::GetConfig(selection) => {
+            let name = selection.name()?;
+            println!(
+                "{}",
+                export_service_file(&get_serve_config(socket).await?, name)?
+            );
+            Ok(())
+        }
+        ServeCmd::SetConfig { file, selection } => {
+            let name = selection.name()?;
+            let bytes = tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("reading {}", file.display()))?;
+            let (mut cfg, etag) = get_cfg().await?;
+            let if_match = serve_tag(&cfg, etag);
+            apply_service_file(&mut cfg, name, &serve_host(socket).await?, &bytes)?;
+            write_services(socket, cfg, if_match).await
+        }
+        ServeCmd::Drain { .. } | ServeCmd::Clear { .. } | ServeCmd::Advertise { .. } => {
+            let (mut cfg, etag) = get_cfg().await?;
+            let if_match = serve_tag(&cfg, etag);
+            edit_service(&mut cfg, &cmd)?;
+            write_services(socket, cfg, if_match).await
+        }
         ServeCmd::Tcp { port, target } => {
             let (mut cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
@@ -16568,17 +17048,41 @@ fn engine_refusals(
 /// the node is up.
 fn format_serve_status(cfg: &tailscaled_rs::localapi::ServeConfig, name: Option<&str>) -> String {
     use tailscaled_rs::localapi::WebMount;
-    // Go's `isServeConfigEmpty` (cmd/tailscale/cli/serve_status.go) is empty iff `len(TCP)==0 &&
-    // len(Web)==0 && len(Services)==0 && len(AllowFunnel)==0`. This wire model carries `tcp` + `web`
-    // + `allow_funnel` (no `Services` — see the ServeConfig DTO + bead tsd-6p4); checking those three
-    // is exhaustive over everything this build can represent (a funnel-only or Web-only config is
-    // correctly NOT empty). ⚠️ If `Services` is ever added, this `&&` MUST extend or a service-only
-    // config would silently print "No serve config". Message matches Go's exact `No serve config`.
-    if cfg.tcp.is_empty() && cfg.web.is_empty() && cfg.allow_funnel.is_empty() {
+    if cfg.tcp.is_empty()
+        && cfg.web.is_empty()
+        && cfg.allow_funnel.is_empty()
+        && cfg.services.is_empty()
+    {
         return "No serve config\n".to_string();
     }
     let refusals = engine_refusals(cfg, name);
     let mut out = String::new();
+    for (service, config) in &cfg.services {
+        let state = if cfg.drained_services.contains(service) {
+            "drained"
+        } else {
+            "configured"
+        };
+        out.push_str(&format!("{} ({state})\n", sanitize_for_terminal(service)));
+        for (port, h) in &config.tcp {
+            let kind = tailscaled_rs::ipn::serve::serve_type(h);
+            out.push_str(&format!(
+                "  {kind} :{} {}\n",
+                sanitize_for_terminal(port),
+                sanitize_for_terminal(&h.tcp_forward)
+            ));
+        }
+        for (hp, web) in &config.web {
+            for (mount, handler) in &web.handlers {
+                out.push_str(&format!(
+                    "  {}{} -> {}\n",
+                    sanitize_for_terminal(hp),
+                    sanitize_for_terminal(mount),
+                    web_handler_desc(handler)
+                ));
+            }
+        }
+    }
     for (port, h) in &cfg.tcp {
         let refusal = port
             .parse::<u16>()
@@ -23304,7 +23808,195 @@ mod tests {
         .await
         .expect("run_serve_v2 must finish");
         result.unwrap();
+        // A service on the same port belongs to a different namespace. Verify
+        // both the outgoing write and the read-back against an older daemon.
+        for retained in [true, false] {
+            let daemon = async {
+                let mut raw = json!({"kind":"serve_config","TCP":{"80":{"TCPForward":"localhost:81"}},"etag":"source"});
+                reply(&listener, raw.clone()).await;
+                let set = reply(&listener, json!({"kind":"ok","message":"saved"})).await;
+                assert_eq!(set["if_match"], "source");
+                assert_eq!(set["config"]["TCP"], raw["TCP"]);
+                assert_eq!(
+                    set["config"]["Services"]["svc:db"]["TCP"]["80"]["TCPForward"],
+                    "localhost:82"
+                );
+                if retained {
+                    raw["Services"] = set["config"]["Services"].clone();
+                }
+                reply(&listener, raw).await;
+            };
+            let (_, flags) = parse_serve(&["--service=svc:db", "--tcp=80", "localhost:82"]);
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(run_serve_v2(&socket, flags, false), daemon)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), retained, "{result:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn serve_service_lifecycle_and_port_isolation() {
+        let mut cfg = NodeServeConfig::default();
+        tailscaled_rs::ipn::serve::set_tcp_forward(&mut cfg, 443, "localhost:3000".into());
+        let node = cfg.clone();
+        let name = "svc:web";
+        let host = "web.example.ts.net";
+        let service = cfg.services.entry(name.into()).or_default();
+        set_service_port(service, host, 443, ServeKind::Https, "8000", None).unwrap();
+        set_service_port(
+            service,
+            host,
+            443,
+            ServeKind::Https,
+            "text:hello",
+            Some("/hello"),
+        )
+        .unwrap();
+        set_service_port(
+            service,
+            host,
+            8443,
+            ServeKind::TlsTerminatedTcp,
+            "tcp://localhost:3001",
+            None,
+        )
+        .unwrap();
+        assert_eq!(service.tcp["8443"].terminate_tls, host);
+        assert_eq!(
+            service.web["web.example.ts.net:443"].handlers["/"].proxy,
+            "http://127.0.0.1:8000"
+        );
+        assert!(format_serve_status(&cfg, None).contains("svc:web"));
+        let original = cfg.clone();
+        for verb in ["drain", "advertise", "clear"] {
+            let cmd = parse_serve(&[verb, name]).0.unwrap();
+            edit_service(&mut cfg, &cmd).unwrap();
+            match verb {
+                "drain" => {
+                    assert!(cfg.drained_services.contains(name));
+                    assert_eq!(cfg.services, original.services);
+                }
+                "advertise" => {
+                    assert_eq!(cfg, original);
+                    assert!(
+                        remove_service_port(&mut cfg, name, 443, ServeKind::Tcp, None, true)
+                            .is_err()
+                    );
+                    assert!(
+                        remove_service_port(&mut cfg, name, 443, ServeKind::Https, None, false)
+                            .is_err()
+                    );
+                    remove_service_port(
+                        &mut cfg,
+                        name,
+                        443,
+                        ServeKind::Https,
+                        Some("/hello"),
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        cfg.services[name].web["web.example.ts.net:443"]
+                            .handlers
+                            .len(),
+                        1
+                    );
+                    remove_service_port(&mut cfg, name, 443, ServeKind::Https, None, false)
+                        .unwrap();
+                    assert!(cfg.services[name].web.is_empty());
+                    assert_eq!(cfg.services[name].tcp.len(), 1);
+                }
+                _ => assert_eq!(cfg, node),
+            }
+        }
+        let (_, flags) = parse_serve(&["--service=bad", "--tcp=80", "8000"]);
+        assert!(check_serve_flags(&flags, false).is_err());
+        assert!(matches!(
+            parse_serve(&["get-config", "--all"]).0,
+            Some(ServeCmd::GetConfig(_))
+        ));
+        assert!(matches!(
+            parse_serve(&["set-config", "config.json", "--service=svc:web"]).0,
+            Some(ServeCmd::SetConfig { .. })
+        ));
+        for args in [
+            vec!["tnet", "serve", "get-config"],
+            vec!["tnet", "serve", "get-config", "--all", "--service=svc:web"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn serve_service_file_roundtrip_and_scope() {
+        let node = "host.example.ts.net";
+        let mut cfg = NodeServeConfig::default();
+        tailscaled_rs::ipn::serve::set_tcp_forward(&mut cfg, 443, "localhost:3000".into());
+        let original = cfg.clone();
+        let all=br#"{"version":"0.0.1","services":{"svc:web":{"endpoints":{"tcp:443":"https://localhost:8443","tcp:80":"http://localhost:8080"}},"svc:db":{"advertised":false,"endpoints":{"tcp:65534-65535":"tcp://[::1]:6000-6001"}}}}"#;
+        apply_service_file(&mut cfg, None, node, all).unwrap();
+        assert!(cfg.drained_services.contains("svc:db"));
+        assert_eq!(
+            cfg.services["svc:db"].tcp["65535"].tcp_forward,
+            "[::1]:6001"
+        );
+        let export = export_service_file(&cfg, None).unwrap();
+        let mut copy = original.clone();
+        apply_service_file(&mut copy, None, node, export.as_bytes()).unwrap();
+        assert_eq!(copy, cfg);
+        let single = export_service_file(&cfg, Some("svc:db")).unwrap();
+        apply_service_file(
+            &mut cfg,
+            Some("svc:db"),
+            node,
+            br#"{"version":"0.0.1","endpoints":{"tcp:123":"tls-terminated-tcp://localhost:1234"}}"#,
+        )
+        .unwrap();
+        assert!(!cfg.drained_services.contains("svc:db"));
+        assert_eq!(
+            cfg.services["svc:db"].tcp["123"].terminate_tls,
+            "db.example.ts.net"
+        );
+        assert_eq!(cfg.services["svc:web"], copy.services["svc:web"]);
+        apply_service_file(&mut cfg, Some("svc:db"), node, single.as_bytes()).unwrap();
+        assert_eq!(cfg, copy);
+        apply_service_file(
+            &mut cfg,
+            None,
+            node,
+            br#"{"version":"0.0.1","services":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg, original);
+        let legacy = serde_json::to_vec(&copy).unwrap();
+        apply_service_file(&mut cfg, Some("svc:web"), node, &legacy).unwrap();
+        assert_eq!(cfg.services.len(), 1);
+        assert_eq!(cfg.tcp, original.tcp);
+    }
+
+    #[test]
+    fn serve_service_bad_file_is_atomic() {
+        let mut cfg = NodeServeConfig::default();
+        cfg.services
+            .insert("svc:old".into(), HostedService::default());
+        let old = cfg.clone();
+        for file in [
+            r#"{"services":{}}"#,
+            r#"{"version":"1.0","services":{}}"#,
+            r#"{"version":"0.0.1","services":{"svc:app":{"endpoints":{"tcp:100-101":"tcp://localhost:3000"}}}}"#,
+            r#"{"version":"0.0.1","services":{"svc:app":{"endpoints":{"tcp:100-101":"tcp://localhost:3000-3001","tcp:101":"tcp://localhost:3002"}}}}"#,
+            r#"{"version":"0.0.1","services":{"svc:app":{"endpoints":{"*":"TUN"}}}}"#,
+            r#"{"version":"0.0.1","services":{"svc:app":{"extra":true,"endpoints":{}}}}"#,
+        ] {
+            assert!(
+                apply_service_file(&mut cfg, None, "host.example.ts.net", file.as_bytes()).is_err(),
+                "{file}"
+            );
+            assert_eq!(cfg, old);
+        }
     }
 
     #[test]
@@ -23601,17 +24293,16 @@ mod tests {
     }
 
     #[test]
-    fn gos_checks_all_run_before_this_builds_service_gap() {
+    fn service_flags_respect_go_validation_order() {
         // runServeCombined's order is: the two --service refusals, cleanURLPath, then
         // srvTypeAndPortFromFlags. A command line Go would have rejected must be rejected here for
-        // Go's reason, even when --service is also on it — otherwise the build gap masks the typo
-        // that is actually wrong with the line.
+        // Go's reason, including when --service is also set.
         let (_, flags) = parse_serve(&["--service=svc:web", "--bg", "--tcp=70000", "3000"]);
         let err =
             check_serve_flags(&flags, false).expect_err("70000 is not a port, service or not");
         assert_eq!(
             err.downcast_ref::<ServeUsageError>()
-                .unwrap_or_else(|| panic!("Go reports the port here, not the gap: {err}"))
+                .unwrap_or_else(|| panic!("Go reports the port here: {err}"))
                 .go_stderr(),
             "error: port number 70000 is too high for https flag\n\ntry `tnet serve --help` for \
              usage info\n"
@@ -23627,7 +24318,7 @@ mod tests {
             err,
             r#"failed to clean the mount point: invalid mount point "/a/../b""#
         );
-        // Same, ahead of the --service gap.
+        // The same ordering applies on a service.
         let (_, flags) = parse_serve(&["--service=svc:web", "--bg", "--set-path=//foo", "3000"]);
         let err = check_serve_flags(&flags, false)
             .expect_err("Go cleans the mount point before it looks at the service")
@@ -23649,22 +24340,12 @@ mod tests {
             );
         }
 
-        // Only once every check of Go's has passed does the build gap land — and it lands for
-        // `--tun --service=…` too, which Go accepts (its tun refusal is `!forService && …`).
         for argv in [
             vec!["--service=svc:web", "--bg", "--tcp=2222", "3000"],
             vec!["--service=svc:web", "--bg", "--set-path=/api", "3000"],
-            vec!["--service=svc:web", "--bg", "--tun"],
         ] {
             let (_, flags) = parse_serve(&argv);
-            let err = check_serve_flags(&flags, false)
-                .expect_err("this build has no Services")
-                .to_string();
-            assert!(err.contains("--service=svc:web"), "{argv:?}: {err}");
-            assert!(
-                err.contains("not supported by this build"),
-                "{argv:?}: {err}"
-            );
+            check_serve_flags(&flags, false).unwrap();
         }
     }
 
@@ -23761,15 +24442,12 @@ mod tests {
             "--service flag is only compatible with background mode"
         );
 
-        // Without --bg, Go flips the default to the background for a service serve, so that refusal
-        // does NOT fire and the build gap is what is reported.
         let (_, flags) = parse_serve(&["--service=svc:web", "3000"]);
-        assert!(serve_background(&flags), "--service defaults to --bg in Go");
-        let err = check_serve_flags(&flags, false)
-            .expect_err("this build has no Services")
-            .to_string();
-        assert!(err.contains("--service=svc:web"), "{err}");
-        assert!(err.contains("not supported by this build"), "{err}");
+        assert!(serve_background(&flags));
+        assert_eq!(
+            check_serve_flags(&flags, false).unwrap(),
+            (ServeKind::Https, 443)
+        );
     }
 
     #[test]
@@ -23845,7 +24523,7 @@ mod tests {
         // Each flag, in the shape Go itself would have accepted, so the refusal that lands is this
         // build's own and names the missing capability rather than a syntax error.
         for (argv, needle) in [
-            (vec!["--service=svc:web", "x"], "--service=svc:web"),
+            (vec!["--service=svc:web", "--tun"], "--tun"),
             (
                 vec!["--tcp=2222", "--proxy-protocol=1", "x"],
                 "--proxy-protocol=1",
@@ -23865,7 +24543,7 @@ mod tests {
                 "the message must say it is a build gap, not a syntax error: {err}"
             );
         }
-        // Everything this build DOES honor passes, `--yes` (an accepted no-op) included.
+        // Supported flags include --yes.
         let (_, flags) = parse_serve(&["--bg", "--yes", "--set-path=/api", "3000"]);
         assert_eq!(
             check_serve_flags(&flags, false).unwrap(),

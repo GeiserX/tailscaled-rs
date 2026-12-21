@@ -19,13 +19,19 @@
 //!   [`ServeConfigError`](tailscale::ServeConfigError), never served differently and never dropped
 //!   quietly. TLS is fail-closed: without an issuable cert (the engine's `acme` feature off, or a
 //!   control plane that 501s on `set-dns`) nothing binds.
+//! - **Services** bind separate VIP listeners through [`tailscale::Device::listen_service`].
+//!   The daemon handles their TCP and HTTP streams and delegates TLS to the engine.
 //! - **Funnel** is armed by the funnel lane through the engine's `listen_funnel`, not through the
 //!   stored Serve config.
 
+use anyhow::{Context as _, ensure};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub use crate::localapi::{
-    HttpHandler, RedirectSpec, ServeConfig, TcpPortHandler, WebMount, WebServerConfig,
+    HttpHandler, RedirectSpec, ServeConfig, ServiceConfig, TcpPortHandler, WebMount,
+    WebServerConfig,
 };
 
 /// Whether a handler is a web entry served via engine delegation (the [`build_web_serve_state`]
@@ -492,15 +498,7 @@ pub fn serve_type(h: &TcpPortHandler) -> ServeType {
 /// The serve-type rule then compares each incoming BACKGROUND port with whatever serves it now,
 /// foreground first (Go `FindTCP`, `ipn/serve.go:908-914`).
 ///
-/// # What of Go's function is NOT ported, and why
-///
-/// Go validates two more things; neither has state to run against in this daemon, so porting
-/// them would be dead code, not parity:
-///
-/// - **The per-service serve-type rule** (`… is already serving %q for %s`) and the **Service TUN
-///   exclusivity** rules (`cannot configure TUN mode in combination with TCP or web handlers for %s`
-///   and its two update-time variants) — both need `ServeConfig.Services`, and this fork's Tailscale
-///   Services support is read-only (no `ServeConfig` field, nothing to write a service handler with).
+/// Service ports are compared within the same VIP only (Go ipn/ipnlocal/serve.go:2030-2065).
 pub fn validate_serve_config_update(
     existing: &ServeConfig,
     incoming: &ServeConfig,
@@ -555,6 +553,21 @@ pub fn validate_serve_config_update(
             }
         }
     }
+    for (name, service) in &incoming.services {
+        if let Some(old) = existing.services.get(name) {
+            for (port, handler) in &service.tcp {
+                if let Some(previous) = old.tcp.get(port)
+                    && serve_type(previous) != serve_type(handler)
+                {
+                    return Err(format!(
+                        "want to serve \"{}\", but port {port} is already serving \"{}\" for {name}",
+                        serve_type(handler),
+                        serve_type(previous)
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -591,6 +604,8 @@ fn background(cfg: &ServeConfig) -> ServeConfig {
         tcp: cfg.tcp.clone(),
         web: cfg.web.clone(),
         allow_funnel: cfg.allow_funnel.clone(),
+        services: cfg.services.clone(),
+        drained_services: cfg.drained_services.clone(),
         foreground: Default::default(),
     }
 }
@@ -624,6 +639,7 @@ pub fn effective(cfg: &ServeConfig) -> ServeConfig {
 pub fn has_path_handler(cfg: &ServeConfig) -> bool {
     cfg.web
         .values()
+        .chain(cfg.services.values().flat_map(|s| s.web.values()))
         .any(|w| w.handlers.values().any(|h| !h.path.is_empty()))
         || cfg.foreground.values().any(has_path_handler)
 }
@@ -633,15 +649,20 @@ pub fn has_path_handler(cfg: &ServeConfig) -> bool {
 /// legacy per-port mounts included.
 pub fn is_serving_unix_any(cfg: &ServeConfig) -> bool {
     let unix = |s: &str| s.starts_with("unix:");
-    cfg.tcp.values().any(|h| {
-        unix(&h.tcp_forward)
-            || h.mounts
-                .values()
-                .any(|m| matches!(m, WebMount::Proxy { to } if unix(to)))
-    }) || cfg
-        .web
+    cfg.tcp
         .values()
-        .any(|w| w.handlers.values().any(|h| unix(&h.proxy)))
+        .chain(cfg.services.values().flat_map(|s| s.tcp.values()))
+        .any(|h| {
+            unix(&h.tcp_forward)
+                || h.mounts
+                    .values()
+                    .any(|m| matches!(m, WebMount::Proxy { to } if unix(to)))
+        })
+        || cfg
+            .web
+            .values()
+            .chain(cfg.services.values().flat_map(|s| s.web.values()))
+            .any(|w| w.handlers.values().any(|h| unix(&h.proxy)))
         || cfg.foreground.values().any(is_serving_unix_any)
 }
 
@@ -753,14 +774,22 @@ pub fn targets_localapi_socket(cfg: &ServeConfig, localapi_socket: &Path) -> boo
         same_file(&target_meta, &sock_meta)
     };
     fn check(cfg: &ServeConfig, is_prohibited: &dyn Fn(&str) -> bool) -> bool {
-        for wc in cfg.web.values() {
+        for wc in cfg
+            .web
+            .values()
+            .chain(cfg.services.values().flat_map(|s| s.web.values()))
+        {
             for h in wc.handlers.values() {
                 if is_prohibited(&h.proxy) {
                     return true;
                 }
             }
         }
-        for h in cfg.tcp.values() {
+        for h in cfg
+            .tcp
+            .values()
+            .chain(cfg.services.values().flat_map(|s| s.tcp.values()))
+        {
             if is_prohibited(&h.tcp_forward) {
                 return true;
             }
@@ -939,6 +968,518 @@ pub async fn save(cfg: &ServeConfig, state_dir: &Path, profile_id: &str) -> std:
     crate::prefs::atomic_write(&path, &bytes).await
 }
 
+/// Go tailcfg/tailcfg.go:1062-1070, ipn/serve.go:497-512.
+pub fn service_host(name: &str, node: &str) -> anyhow::Result<String> {
+    let label = ts_control::validate_service_name(name)
+        .context("invalid service name, expected svc:<dns-label>")?;
+    Ok(match node.trim_end_matches('.').split_once('.') {
+        Some((_, suffix)) => format!("{label}.{suffix}"),
+        None => label.to_owned(),
+    })
+}
+
+// Go ipn/ipnlocal/serve.go:611-647,671-705. Each plan belongs to exactly one VIP.
+struct Endpoint {
+    mode: tailscale::ServiceMode,
+    tls: bool,
+    target: ServiceTarget,
+}
+
+enum ServiceTarget {
+    Tcp(String),
+    Web(WebServerConfig),
+}
+
+fn service_plan(service: &ServiceConfig, host: &str) -> anyhow::Result<Vec<Endpoint>> {
+    ensure!(
+        !service.tun,
+        "TUN service forwarding is not supported by this build"
+    );
+    let mut plan = Vec::new();
+    let mut web_count = 0;
+    for (key, h) in &service.tcp {
+        let port = key.parse::<u16>()?;
+        ensure!(
+            port != 0 && key == &port.to_string(),
+            "invalid service port {key:?}"
+        );
+        ensure!(
+            h.proxy_protocol == 0
+                && h.text.is_none()
+                && h.redirect.is_none()
+                && h.mounts.is_empty(),
+            "unsupported service TCP handler on port {port}"
+        );
+        let (mode, target) = if h.http || h.https {
+            ensure!(
+                h.http != h.https && h.terminate_tls.is_empty() && h.tcp_forward.is_empty(),
+                "conflicting service handlers on port {port}"
+            );
+            let web = service
+                .web
+                .get(&format!("{host}:{port}"))
+                .context("missing Web handlers for the service FQDN and port")?;
+            ensure!(!web.handlers.is_empty(), "empty service Web handlers");
+            for (mount, handler) in &web.handlers {
+                ensure!(
+                    mount.starts_with('/')
+                        && !mount.contains("//")
+                        && !mount.split('/').any(|s| matches!(s, "." | "..")),
+                    "invalid service mount {mount:?}"
+                );
+                ensure!(
+                    handler.path.is_empty()
+                        && handler.redirect.is_empty()
+                        && (handler.text.is_empty() != handler.proxy.is_empty()),
+                    "expected a service proxy or text handler"
+                );
+                if !handler.proxy.is_empty() {
+                    service_backend(&handler.proxy)?;
+                }
+            }
+            web_count += 1;
+            (
+                tailscale::ServiceMode::Http { port },
+                ServiceTarget::Web(web.clone()),
+            )
+        } else {
+            ensure!(
+                h.terminate_tls.is_empty() || h.terminate_tls == host,
+                "service TLS name must match {host}"
+            );
+            let addr = h.tcp_forward.parse::<hyper::http::uri::Authority>()?;
+            ensure!(
+                !addr.host().is_empty()
+                    && !h.tcp_forward.starts_with("unix:")
+                    && !h.tcp_forward.contains('@')
+                    && addr.port_u16().is_some_and(|p| p != 0),
+                "expected service TCP target host:port"
+            );
+            (
+                tailscale::ServiceMode::Tcp { port },
+                ServiceTarget::Tcp(h.tcp_forward.clone()),
+            )
+        };
+        plan.push(Endpoint {
+            mode,
+            tls: h.https || !h.terminate_tls.is_empty(),
+            target,
+        });
+    }
+    ensure!(service.web.len() == web_count, "orphan service Web entry");
+    Ok(plan)
+}
+
+// Go cmd/tailscale/cli/serve_v2.go:400-411,478-489. Allow drain and removal even
+// after a transport or tag change. The engine checks the tags again on every bind.
+pub(super) async fn validate_services(
+    old: &ServeConfig,
+    cfg: &ServeConfig,
+    node: &str,
+    tun: bool,
+    device: Option<&tailscale::Device>,
+) -> anyhow::Result<()> {
+    ensure!(
+        cfg.foreground
+            .values()
+            .all(|f| f.services.is_empty() && f.drained_services.is_empty()),
+        "services require background mode"
+    );
+    ensure!(
+        cfg.drained_services
+            .iter()
+            .all(|n| cfg.services.contains_key(n)),
+        "cannot drain an unknown service"
+    );
+    let mut activating = false;
+    for (name, service) in &cfg.services {
+        let host = service_host(name, node)?;
+        if old.services.get(name) != Some(service)
+            || (old.drained_services.contains(name) && !cfg.drained_services.contains(name))
+        {
+            let plan = service_plan(service, &host)?;
+            if !cfg.drained_services.contains(name) && !plan.is_empty() {
+                ensure!(
+                    cfg!(feature = "acme") || !plan.iter().any(|ep| ep.tls),
+                    "TLS service hosting requires a daemon built with ACME support"
+                );
+                activating = true;
+            }
+        }
+    }
+    if activating {
+        ensure!(
+            !tun,
+            "service hosting requires userspace networking, not TUN mode"
+        );
+        if let Some(dev) = device {
+            let me = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.self_node()).await??;
+            ensure!(!me.tags.is_empty(), "service hosts must be tagged nodes");
+        }
+    }
+    Ok(())
+}
+
+/// Go tsnet/tsnet.go:1836-1936,1983-2076. Start all ports concurrently.
+/// Control may wait for the full port set before assigning any of their VIPs.
+/// The supervisor aborts and joins these tasks on reconfigure, drain or stop.
+pub(super) fn arm_services(
+    cfg: &ServeConfig,
+    device: &Arc<tailscale::Device>,
+    loops: &mut tokio::task::JoinSet<()>,
+) {
+    for (name, service) in &cfg.services {
+        if cfg.drained_services.contains(name) {
+            continue;
+        }
+        // The first network map may still be in flight at startup. Group by the
+        // stored name, then verify it against the live suffix before serving.
+        let host = service
+            .web
+            .keys()
+            .next()
+            .and_then(|hp| hp.rsplit_once(':').map(|(h, _)| h))
+            .or_else(|| {
+                service
+                    .tcp
+                    .values()
+                    .map(|h| h.terminate_tls.as_str())
+                    .find(|h| !h.is_empty())
+            })
+            .unwrap_or_default();
+        match service_plan(service, host) {
+            Ok(plan) => {
+                for endpoint in plan {
+                    loops.spawn(run_service(
+                        device.clone(),
+                        name.clone(),
+                        host.to_owned(),
+                        endpoint,
+                    ));
+                }
+            }
+            Err(error) => tracing::warn!(%name, %error, "serve: cannot arm service"),
+        }
+    }
+}
+
+const VIP_WAIT: Duration = Duration::from_secs(30);
+
+// Timeout owns the future so it releases the engine advertisement guard
+// before the next attempt, including when the supervisor cancels the wait.
+async fn wait_for_vip<T>(
+    listen: impl Future<Output = Result<T, tailscale::ServiceError>>,
+) -> anyhow::Result<T> {
+    Ok(tokio::time::timeout(VIP_WAIT, listen)
+        .await
+        .context("timed out waiting for a service VIP")??)
+}
+
+async fn run_service(
+    device: Arc<tailscale::Device>,
+    name: String,
+    host: String,
+    endpoint: Endpoint,
+) {
+    let port = endpoint.mode.port();
+    if endpoint.tls && !cfg!(feature = "acme") {
+        tracing::warn!(%name, port, "serve: TLS services require ACME support");
+        return;
+    }
+    let endpoint = Arc::new(endpoint);
+    let limit = Arc::new(tokio::sync::Semaphore::new(super::MAX_SERVE_CONNECTIONS));
+    loop {
+        let result: anyhow::Result<()> = async {
+            let listener = wait_for_vip(device.listen_service(&name, endpoint.mode)).await?;
+            if !host.is_empty() {
+                let node =
+                    tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, device.self_node()).await??;
+                ensure!(
+                    host == ts_control::service_fqdn(&node, &name),
+                    "service DNS name changed"
+                );
+            }
+            let tls = if endpoint.tls {
+                Some(
+                    device
+                        .listen_tls(&tailscale::ServeConfig {
+                            name: host.clone(),
+                            port,
+                            target: tailscale::ServeTarget::Accept,
+                        })
+                        .await?,
+                )
+            } else {
+                None
+            };
+            loop {
+                let stream = listener.accept().await?;
+                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let (tls, host, endpoint) = (tls.clone(), host.clone(), endpoint.clone());
+                // A drain closes just the listener. Accepted streams own no Device or
+                // advertisement and have the same lifetime bound as plain serve TCP.
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let peer = stream.remote_addr().ip();
+                    let serve = async {
+                        if let Some(tls) = tls {
+                            let stream = tls.accept(stream).await?;
+                            ensure!(
+                                stream
+                                    .get_ref()
+                                    .1
+                                    .server_name()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&host)),
+                                "unexpected service SNI"
+                            );
+                            service_connection(stream, endpoint, peer).await
+                        } else {
+                            service_connection(stream, endpoint, peer).await
+                        }
+                    };
+                    if let Ok(Err(error)) = tokio::time::timeout(super::SPLICE_TIMEOUT, serve).await
+                    {
+                        tracing::debug!(port, %error, "serve: service connection closed");
+                    }
+                });
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%name, port, %error, "serve: service unavailable, retrying");
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+// Go ipn/ipnlocal/serve.go:895-930,1480-1509. An unqualified backend uses HTTP.
+fn service_backend(raw: &str) -> anyhow::Result<url::Url> {
+    let url = if raw.contains("://") {
+        url::Url::parse(raw)?
+    } else if raw.parse::<u16>().is_ok() {
+        url::Url::parse(&format!("http://127.0.0.1:{raw}"))?
+    } else {
+        url::Url::parse(&format!("http://{raw}"))?
+    };
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && !raw.starts_with("unix:")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port_or_known_default() != Some(0)
+            && url.fragment().is_none()
+            && url.query().is_none(),
+        "expected an HTTP or HTTPS service backend"
+    );
+    Ok(url)
+}
+
+use http_body_util::BodyExt as _;
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    header,
+};
+use hyper_util::rt::TokioIo;
+type WebResponse = Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
+
+fn reply(status: u16, body: String) -> WebResponse {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(
+            http_body_util::Full::new(Bytes::from(body))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .expect("static status and headers")
+}
+
+async fn service_connection<S>(
+    mut stream: S,
+    endpoint: Arc<Endpoint>,
+    peer: std::net::IpAddr,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    if let ServiceTarget::Tcp(target) = &endpoint.target {
+        let mut local = tokio::net::TcpStream::connect(target).await?;
+        tokio::io::copy_bidirectional(&mut stream, &mut local).await?;
+        return Ok(());
+    }
+    let service = hyper::service::service_fn(move |req| {
+        let endpoint = endpoint.clone();
+        async move {
+            let ServiceTarget::Web(web) = &endpoint.target else {
+                unreachable!()
+            };
+            let response = match service_request(req, web, endpoint.tls, peer).await {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::debug!(%error, "service backend failed");
+                    reply(502, "Bad Gateway".into())
+                }
+            };
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await?;
+    Ok(())
+}
+
+// Go ipn/ipnlocal/serve.go:854-890,1297-1311. Match a whole path segment.
+// Refuse ambiguous escaped separators and traversal before choosing a backend.
+fn service_mount<'a>(web: &'a WebServerConfig, path: &str) -> Option<(&'a str, &'a HttpHandler)> {
+    let lower = path.to_ascii_lowercase();
+    if !path.starts_with('/')
+        || path.contains(['\\'])
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower
+            .replace("%2e", ".")
+            .split('/')
+            .any(|s| matches!(s, "." | ".."))
+    {
+        return None;
+    }
+    web.handlers
+        .iter()
+        .filter(|(mount, _)| {
+            let prefix = mount.trim_end_matches('/');
+            path.strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        })
+        .max_by_key(|(mount, _)| (mount.as_str() == path, mount.len()))
+        .map(|(mount, h)| (mount.as_str(), h))
+}
+
+// Go httputil.ReverseProxy and ipn/ipnlocal/serve.go:989-1016,1149-1207,1226-1229.
+// Never forward caller-provided identity, including underscore variants.
+fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
+    let mut remove = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|s| s.trim().parse::<header::HeaderName>().ok())
+        .collect::<Vec<_>>();
+    for key in headers.keys() {
+        let k = key.as_str().replace('_', "-");
+        if matches!(
+            k.as_str(),
+            "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        ) || (request
+            && (k.starts_with("tailscale-") || k.starts_with("x-forwarded-") || k == "forwarded"))
+        {
+            remove.push(key.clone());
+        }
+    }
+    for key in remove {
+        headers.remove(key);
+    }
+}
+
+async fn service_request(
+    mut req: Request<Incoming>,
+    web: &WebServerConfig,
+    tls: bool,
+    peer: std::net::IpAddr,
+) -> anyhow::Result<WebResponse> {
+    if req.method() == hyper::Method::CONNECT || req.headers().contains_key(header::UPGRADE) {
+        return Ok(reply(501, "Unsupported upgrade".into()));
+    }
+    let Some((mount, handler)) = service_mount(web, req.uri().path()) else {
+        return Ok(reply(404, "Not Found".into()));
+    };
+    if !handler.text.is_empty() {
+        return Ok(reply(200, handler.text.clone()));
+    }
+    let backend = service_backend(&handler.proxy)?;
+    let path = req
+        .uri()
+        .path()
+        .strip_prefix(mount.trim_end_matches('/'))
+        .unwrap();
+    let mut target = backend.path().trim_end_matches('/').to_owned();
+    target.push_str(path);
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(query) = req.uri().query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    *req.uri_mut() = target.parse()?;
+    clean_headers(req.headers_mut(), true);
+    if let Some(host) = req.headers().get(header::HOST).cloned() {
+        req.headers_mut().insert("x-forwarded-host", host);
+    }
+    req.headers_mut()
+        .insert("x-forwarded-for", peer.to_string().parse()?);
+    if tls {
+        req.headers_mut().insert(
+            "x-forwarded-proto",
+            header::HeaderValue::from_static("https"),
+        );
+    }
+    let host = backend.host_str().unwrap().trim_matches(['[', ']']);
+    let socket =
+        tokio::net::TcpStream::connect((host, backend.port_or_known_default().unwrap())).await?;
+    if backend.scheme() == "https" {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Use the same explicit ring provider as crate::httpclient.
+        #[allow(deprecated)]
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+        send_to_service(tls.connect(host.to_owned().try_into()?, socket).await?, req).await
+    } else {
+        send_to_service(socket, req).await
+    }
+}
+
+async fn send_to_service<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<WebResponse>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(super::SPLICE_TIMEOUT, connection).await;
+    });
+    // Keep untrusted request trailers out of the backend's identity headers too.
+    let req = req.map(|body| {
+        body.map_frame(|mut frame| {
+            if let Some(trailers) = frame.trailers_mut() {
+                clean_headers(trailers, true);
+            }
+            frame
+        })
+    });
+    let mut response = sender.send_request(req).await?;
+    clean_headers(response.headers_mut(), false);
+    Ok(response.map(|b| b.boxed_unsync()))
+}
+
 #[cfg(test)]
 mod tests {
     /// A config whose one web handler is `h`, on `host:443`.
@@ -1078,6 +1619,189 @@ mod tests {
         assert!(!targets_localapi_socket(&direct, Path::new("")));
         assert!(!targets_localapi_socket(&direct, &dir.join("gone.sock")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_service_vip_timeout_and_drain_release_the_advertisement() {
+        let hosted = Arc::new(ts_control::HostedServices::new());
+        let pending = || {
+            let guard = hosted.register("svc:app", 80).unwrap();
+            async move {
+                let _advertisement = guard;
+                std::future::pending::<Result<(), tailscale::ServiceError>>().await
+            }
+        };
+        let other = hosted.register("svc:app", 443).unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(wait_for_vip(pending()).await.is_err());
+        assert_eq!(start.elapsed(), VIP_WAIT);
+        let mut loops = tokio::task::JoinSet::new();
+        loops.spawn(wait_for_vip(pending()));
+        tokio::task::yield_now().await;
+        assert_eq!(hosted.snapshot()["svc:app"].len(), 2);
+        loops.shutdown().await;
+        assert_eq!(hosted.snapshot()["svc:app"].len(), 1);
+        drop(other);
+        assert!(hosted.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn serve_services_wire_persistence_and_validation() {
+        use crate::localapi::Request as LocalRequest;
+        use serde_json::json;
+        let raw = json!({
+            "TCP":{"80":{"TCPForward":"localhost:3000"}},
+            "Services":{"svc:app":{"TCP":{"80":{"HTTP":true}},
+                "Web":{"app.example.ts.net:80":{"Handlers":{"/":{"Proxy":"http://localhost:8000"}}}}}}
+        });
+        let request: LocalRequest =
+            serde_json::from_value(json!({"cmd":"set_serve_config","config":raw})).unwrap();
+        let LocalRequest::SetServeConfig { mut config, .. } = request else {
+            panic!()
+        };
+        assert_eq!(serde_json::to_value(&config).unwrap(), raw);
+        let dir = std::env::temp_dir().join(format!("tnet-service-state-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = crate::ipn::Backend::load(&dir).await.unwrap();
+        let node = "host.example.ts.net";
+        be.set_netmap_name_for_test(node);
+        let empty = ServeConfig::default();
+        let err = validate_services(&empty, &config, node, true, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("TUN mode"));
+        be.set_serve_config(&config).await.unwrap();
+        let tag = serve_config_etag(&config);
+        config.drained_services.insert("svc:app".into());
+        be.set_serve_config_if_match(&config, Some(&tag))
+            .await
+            .unwrap();
+        assert_eq!(load(&dir, DEFAULT_PROFILE_ID).await, config);
+        assert_eq!(effective(&config), config);
+        assert!(
+            be.set_serve_config_if_match(&empty, Some(&tag))
+                .await
+                .is_err()
+        );
+        assert_ne!(tag, serve_config_etag(&config));
+        let mut bad = config.clone();
+        let service = bad.services.get_mut("svc:app").unwrap();
+        service.tcp.get_mut("80").unwrap().http = false;
+        assert!(
+            validate_serve_config_update(&config, &bad)
+                .unwrap_err()
+                .contains("for svc:app")
+        );
+        for raw in [
+            json!({"Services":{"svc:app":{"Tun":true}}}),
+            json!({"Services":{"app":{"TCP":{"80":{"TCPForward":"localhost:80"}}}}}),
+            json!({"Services":{"svc:app":{"TCP":{"080":{"TCPForward":"localhost:80"}}}}}),
+            json!({"Services":{"svc:app":{"TCP":{"0":{"TCPForward":"localhost:80"}}}}}),
+            json!({"Services":{"svc:app":{"TCP":{"443":{"TerminateTLS":"other.example.ts.net","TCPForward":"localhost:80"}}}}}),
+            json!({"Foreground":{"watch":{"Services":{"svc:app":{}}}}}),
+        ] {
+            let bad = serde_json::from_value(raw).unwrap();
+            assert!(
+                validate_services(&empty, &bad, node, false, None)
+                    .await
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[test]
+    fn serve_services_preserve_privileged_target_checks() {
+        let cfg = serde_json::from_str(r#"{"Services":{"svc:app":{"TCP":{"80":{"TCPForward":"unix:/example.sock"}},"Web":{"app:443":{"Handlers":{"/":{"Path":"/example"}}}}}}}"#).unwrap();
+        assert!(has_path_handler(&cfg));
+        assert!(is_serving_unix_any(&cfg));
+        assert!(service_plan(&cfg.services["svc:app"], "app").is_err());
+    }
+
+    #[tokio::test]
+    async fn serve_service_http_proxy_uses_mount_and_strips_identity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut web = WebServerConfig::default();
+        web.handlers.insert(
+            "/".into(),
+            HttpHandler {
+                text: "root".into(),
+                ..Default::default()
+            },
+        );
+        web.handlers.insert(
+            "/api".into(),
+            HttpHandler {
+                proxy: format!("http://{}/base", backend.local_addr().unwrap()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(service_mount(&web, "/apiary").unwrap().0, "/");
+        assert!(service_mount(&web, "/api/%2e%2e/other").is_none());
+        let endpoint = Arc::new(Endpoint {
+            mode: tailscale::ServiceMode::Http { port: 80 },
+            tls: false,
+            target: ServiceTarget::Web(web),
+        });
+        let (mut client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(service_connection(
+            server,
+            endpoint,
+            "127.0.0.1".parse().unwrap(),
+        ));
+        client.write_all(b"GET /api/v1?a=b HTTP/1.1\r\nHost: app\r\nConnection: close\r\nTailscale-User-Login: fake\r\nTailscale_User_Name: fake\r\nX-Forwarded-For: fake\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut upstream, _) = backend.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                buf.push(upstream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(buf).unwrap();
+            assert!(head.starts_with("GET /base/v1?a=b HTTP/1.1"), "{head}");
+            assert!(!head.contains("fake"));
+            upstream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.ends_with("ok"), "{response}");
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_service_tcp_splices_both_directions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint {
+            mode: tailscale::ServiceMode::Tcp { port: 80 },
+            tls: false,
+            target: ServiceTarget::Tcp(local.local_addr().unwrap().to_string()),
+        };
+        let (mut client, server) = tokio::io::duplex(32);
+        let task = tokio::spawn(service_connection(
+            server,
+            Arc::new(endpoint),
+            "127.0.0.1".parse().unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut backend, _) = local.accept().await.unwrap();
+            client.write_u8(1).await.unwrap();
+            assert_eq!(backend.read_u8().await.unwrap(), 1);
+            backend.write_u8(2).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), 2);
+            drop(client);
+            drop(backend);
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
