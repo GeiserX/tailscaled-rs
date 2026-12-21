@@ -2897,6 +2897,10 @@ pub async fn drive_up(
 ///
 /// A `down`/`up` that lands mid-rebuild correctly supersedes it (the rebuilt device is discarded).
 ///
+/// `set` also lands here while an `up` is still building its device from older prefs
+/// ([`Backend::bring_up_in_flight`]): the rebuild's `begin_up` supersedes that build, so the device
+/// that ends up installed carries the new prefs.
+///
 /// **CAVEAT — this is a brief reconnect:** the live engine is torn down and a fresh one stood up, so
 /// the overlay drops and re-registers (a short interruption + a new netmap convergence). Both callers
 /// document that on their rebuild arms.
@@ -3611,6 +3615,12 @@ pub struct Backend {
     /// holding the backend lock, so a second `up`/`down` may land first; the generation lets
     /// `finish_up` detect that its device is stale and discard it instead of clobbering newer intent.
     generation: u64,
+    /// The generation of the bring-up whose device is being built off-lock right now: set by
+    /// [`begin_up`](Backend::begin_up), cleared when [`finish_up`](Backend::finish_up) settles it.
+    /// It is current only while it equals [`generation`](Backend::generation); a later `up`/`down`
+    /// supersedes it. [`begin_set`](Backend::begin_set) reads it to tell "node down" from "device
+    /// still being built".
+    building_generation: Option<u64>,
     /// Wakes status watchers on every lifecycle change (`up`/`down`), carrying the current
     /// [`generation`](Backend::generation). A streaming `status` watcher selects over this *and* the
     /// current device's state receiver, so when a `down`+`up` replaces the device it re-derives the
@@ -4074,6 +4084,7 @@ impl Backend {
             monitor_task: None,
             ever_configured,
             generation: 0,
+            building_generation: None,
             boot_attempted_up: false,
             lifecycle_tx,
             prefs_tx,
@@ -5669,6 +5680,28 @@ impl Backend {
             // No engine to reconcile — persisting above is the whole job; prefs apply on next `up`.
             // Keep the auto-exit-node tracker aligned with `self.prefs` too, in case an off-lock
             // `build_device` is currently in flight (`finish_up` also reconciles the engine).
+            //
+            // Unless an `up` is building the device off-lock right now: that device is built from
+            // the prefs as they were, and `finish_up` can hand it only the peer-state prefs
+            // (`apply_peer_state_edits_made_during_bring_up`). Hostname and the advertised routes go
+            // to control, and their setters wait for registration, so they cannot be applied under
+            // the lock; and a rebuild-only pref has no setter at all. So such a `set` rebuilds: its
+            // `begin_up` supersedes the build in flight, which `finish_up` then discards, and the
+            // new device carries every saved pref together, as Go applies prefs, hostinfo and
+            // routes in one edit (`ipn/ipnlocal/local.go:5893,7041-7048`).
+            None if self.bring_up_in_flight()
+                && (needs_rebuild
+                    || named_hostname
+                    || named_advertise_routes
+                    || named_advertise_exit_node) =>
+            {
+                tracing::info!(
+                    action = "rebuild",
+                    "set: reconcile decided (a bring-up is still building the device from the old \
+                     prefs → rebuild it)"
+                );
+                Ok(SetAction::Rebuild)
+            }
             None => {
                 if named_exit_node {
                     self.sync_auto_exit_node_tracker().await;
@@ -6242,6 +6275,7 @@ impl Backend {
         // current generation (no later `up`/`down` superseded it while the lock was released). The
         // bump also notifies status watchers (so one watching a replaced device re-derives).
         self.bump_generation();
+        self.building_generation = Some(self.generation);
         let profile = self.current_profile.clone();
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &profile);
         let cache_coord = self.profile_cache_coordinator(&profile);
@@ -6267,6 +6301,14 @@ impl Backend {
             wait_before_build,
             _in_flight_done: done_tx,
         })
+    }
+
+    /// Whether an `up` is still building its device off-lock and nothing has superseded it (see
+    /// [`building_generation`](Backend::building_generation)).
+    fn bring_up_in_flight(&self) -> bool {
+        self.device.is_none()
+            && self.prefs.want_running
+            && self.building_generation == Some(self.generation)
     }
 
     fn profile_cache_coordinator(
@@ -6350,6 +6392,9 @@ impl Backend {
             wait_before_build: _,
             _in_flight_done,
         } = pending;
+        if self.building_generation == Some(pending_generation) {
+            self.building_generation = None;
+        }
         if pending_generation != self.generation {
             // Superseded by a later up/down while we were handshaking. The newer intent is
             // authoritative; hand any built device back (wrapped in `OrphanDevice` so the caller
@@ -9520,6 +9565,7 @@ mod tests {
             monitor_task: None,
             ever_configured: false,
             generation: 0,
+            building_generation: None,
             boot_attempted_up: false,
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
             prefs_tx: tokio::sync::watch::channel(()).0,
@@ -20357,6 +20403,119 @@ mod tests {
             meta.profiles.contains_key("work"),
             "profile metadata must remain so the operator can fix permissions and retry"
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A `set` that changes what goes to control (advertising, hostname, routes) while `up` still
+    /// builds the device rebuilds it, so the installed device carries the new prefs together. The
+    /// case from review: `up` while advertising an exit node, then `set` stops advertising and picks
+    /// an exit node; the old build would install the selector beside the old advertisement.
+    /// Peer-state prefs only persist (`finish_up` applies them), and nothing rebuilds once a `down`
+    /// superseded the build.
+    #[tokio::test]
+    async fn set_during_bring_up_rebuilds_when_the_build_cannot_take_the_change() {
+        let dir = writer_dir("set-during-bring-up-rebuilds").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.advertise_exit_node = true;
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up while advertising");
+        assert!(old.config.advertise_exit_node);
+
+        let outcome = be
+            .begin_set(SetOptions {
+                advertise_exit_node: Some(false),
+                exit_node: Some(Some("100.64.0.7".to_string())),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("set during bring-up");
+        assert_eq!(outcome.action, SetAction::Rebuild);
+        // What `drive_set` does next: a fresh bring-up from the saved prefs supersedes the old one.
+        let new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("rebuild begin_up");
+        assert!(!new.config.advertise_exit_node);
+        assert_eq!(
+            new.config.exit_node,
+            Some(tailscale::ExitNodeSelector::Ip(
+                "100.64.0.7".parse().unwrap()
+            ))
+        );
+        assert!(
+            be.finish_up(old, Err(anyhow!("never built")))
+                .await
+                .expect("the old build is superseded, not installed")
+                .is_none()
+        );
+
+        // A hostname edit rebuilds too; a peer-state edit only persists.
+        let hostname = be
+            .begin_set(SetOptions {
+                hostname: Some("renamed".to_string()),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("hostname set during bring-up");
+        assert_eq!(hostname.action, SetAction::Rebuild);
+        let peer_state = be
+            .begin_set(SetOptions {
+                accept_routes: Some(true),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("accept-routes set during bring-up");
+        assert_eq!(peer_state.action, SetAction::PersistedOnly);
+
+        // `down` supersedes the build: a `set` then only persists and brings nothing up.
+        be.down(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("down");
+        let after_down = be
+            .begin_set(SetOptions {
+                hostname: Some("later".to_string()),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("set after down");
+        assert_eq!(after_down.action, SetAction::PersistedOnly);
+        drop(new);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A build of `work` still running when the profile is logged out and `Work` is brought up: on
+    /// a case-insensitive file system both use one cache directory, so the `Work` build must wait
+    /// for the `work` one before it opens the directory.
+    #[tokio::test]
+    async fn a_case_variant_profile_build_waits_for_the_one_in_flight() {
+        let dir = writer_dir("case-variant-in-flight-build").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.current_profile = "work".to_string();
+        let old = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up work");
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+        be.current_profile = "Work".to_string();
+        let new = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up Work");
+        assert_eq!(
+            new.wait_before_build.len(),
+            1,
+            "the Work build must wait for the work build still in flight"
+        );
+        drop(old);
+        drop(new);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
