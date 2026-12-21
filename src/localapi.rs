@@ -2484,14 +2484,6 @@ pub struct DnsStatusReport {
     pub exit_node_filtered_set: Vec<String>,
 }
 
-/// The outcome of a MagicDNS-path resolution in a [`Response::DnsQuery`] reply (Go `tailscale dns
-/// query`). Projected from the engine's `tailscale::DnsQueryResult`. Like Go's `LocalClient.QueryDNS`,
-/// the engine returns the **raw DNS response datagram** (header + question + any answer records), NOT
-/// parsed records — this fork's wire codec has no answer-record decoder, so the CLI renders the RCODE,
-/// the resolvers consulted, and a decode of the fixed DNS header (id/flags/counts) plus the raw bytes
-/// as hex, and deliberately does NOT pretty-print individual A/AAAA/CNAME records (the honest-omission
-/// boundary; documented in the renderer). The query name + numeric qtype are echoed back for context.
-///
 /// The operating system's base DNS configuration, in Go's `apitype.DNSOSConfig` shape
 /// (`client/tailscale/apitype/apitype.go:84-88`): nameserver IPs as strings, and search and match
 /// domains without their trailing dot (`ipn/localapi/localapi.go:1727-1743`).
@@ -2507,6 +2499,14 @@ pub struct DnsOsConfigReport {
     pub match_domains: Vec<String>,
 }
 
+/// The outcome of a MagicDNS-path resolution in a [`Response::DnsQuery`] reply (Go `tailscale dns
+/// query`). Projected from the engine's `tailscale::DnsQueryResult`. Like Go's `LocalClient.QueryDNS`,
+/// the engine returns the **raw DNS response datagram** (header + question + any answer records), NOT
+/// parsed records — this fork's wire codec has no answer-record decoder, so the CLI renders the RCODE,
+/// the resolvers consulted, and a decode of the fixed DNS header (id/flags/counts) plus the raw bytes
+/// as hex, and deliberately does NOT pretty-print individual A/AAAA/CNAME records (the honest-omission
+/// boundary; documented in the renderer). The query name + numeric qtype are echoed back for context.
+///
 /// Container-level `#[serde(default)]` so a wire document missing any field deserializes to the
 /// [`DnsQueryReport::default`] value rather than hard-erroring.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

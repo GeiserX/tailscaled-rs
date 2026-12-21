@@ -599,15 +599,19 @@ async fn headscale_readonly_diagnostics_on_running_node() {
 
     // Drive each read-only diagnostic against the live node. Capture outcomes, then ALWAYS tear down
     // before asserting (so a failure can't leak a registered node or temp dir).
+    // A node that never reached Running skips the diagnostics: they call the same engine that just
+    // failed to answer `status()`, and they have no deadline of their own.
     use tailscaled_rs::localapi::Response;
-    let dns = match backend.device_handle() {
-        Some(dev) => Some(Backend::dns_status(&dev).await),
+    let device = backend.device_handle().filter(|_| self_ipv4.is_some());
+    let dns = match &device {
+        Some(dev) => Some(Backend::dns_status(dev).await),
         None => None,
     };
-    let netcheck = match backend.device_handle() {
-        Some(dev) => Some(Backend::netcheck(&dev).await),
+    let netcheck = match &device {
+        Some(dev) => Some(Backend::netcheck(dev).await),
         None => None,
     };
+    drop(device);
     // syspolicy is node-up-independent (static, no device) — exercise it on the running node anyway.
     let policy = Backend::syspolicy_list();
     // `tnet ip` reads the same self address we already polled.
@@ -620,6 +624,14 @@ async fn headscale_readonly_diagnostics_on_running_node() {
     backend.shutdown().await;
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
 
+    // `ip`: a Running node must have a self tailnet IPv4 from the pool. Checked first, so a node that
+    // never converged fails here rather than on the skipped diagnostics.
+    let ip =
+        ip.expect("a Running node must report a self tailnet IPv4 (the data behind `tnet ip`)");
+    assert!(
+        ip.parse::<std::net::Ipv4Addr>().is_ok(),
+        "self address {ip:?} should be a valid IPv4 from the tailnet pool"
+    );
     // `dns status`: a Running node must answer with a DnsStatus report (not an Error / not down).
     assert!(
         matches!(dns, Some(Response::DnsStatus(_))),
@@ -639,13 +651,6 @@ async fn headscale_readonly_diagnostics_on_running_node() {
         ),
         other => panic!("syspolicy list should return a Policy report, got {other:?}"),
     }
-    // `ip`: a Running node must have a self tailnet IPv4 from the pool.
-    let ip =
-        ip.expect("a Running node must report a self tailnet IPv4 (the data behind `tnet ip`)");
-    assert!(
-        ip.parse::<std::net::Ipv4Addr>().is_ok(),
-        "self address {ip:?} should be a valid IPv4 from the tailnet pool"
-    );
 }
 
 /// A netmap update that changes only this node reaches a bus watcher, as Go's `SelfChange` does.
