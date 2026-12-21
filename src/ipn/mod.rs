@@ -8596,6 +8596,12 @@ impl Backend {
         diag::file_cp(dev, path, peer, name).await
     }
 
+    /// Check a `file cp` target without sending (a `FileCp` with `target_only`). A thin `pub`
+    /// shim over [`diag::file_cp_target`].
+    pub async fn file_cp_target(dev: &tailscale::Device, peer: &str) -> crate::localapi::Response {
+        diag::file_cp_target(dev, peer).await
+    }
+
     /// [`Backend::file_cp`] with the transfer's progress sent on `lines`, for a `FileCp` that set
     /// `progress`. A thin `pub` shim over [`diag::file_cp_with_progress`].
     pub async fn file_cp_with_progress(

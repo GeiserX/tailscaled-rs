@@ -10483,13 +10483,21 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
     let (files, raw_target) = args.split_at(args.len() - 1);
     let peer = parse_cp_target(&raw_target[0])?;
 
-    // Multi-file guards (Go): --name is single-file only, and stdin can't mix with named files.
+    // Go checks the target before it reads any file (`file.go:116-124` come before `:176-190`).
+    // Stdin is read to the end before its send, so ask the daemon about the target first: a
+    // refused target then never puts stdin on disk.
+    if files.iter().any(|f| f == "-") {
+        check_cp_target(socket, &peer).await?;
+    }
+
+    // Multi-file guards, in Go's words (`file.go:126-132`): --name is single-file only, and stdin
+    // can't mix with named files.
     if files.len() > 1 {
         if name.is_some() {
-            anyhow::bail!("can't use --name with multiple files");
+            anyhow::bail!("can't use --name= with multiple files");
         }
         if files.iter().any(|f| f == "-") {
-            anyhow::bail!("can't use '-' (stdin) together with other files");
+            anyhow::bail!("can't use '-' as STDIN file when providing filename arguments");
         }
     }
 
@@ -10504,9 +10512,18 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
     // Go's sudo/operator hint, printed once after the whole batch (`cli.go:167-170`).
     let mut hint = None;
     for (i, file) in files.iter().enumerate() {
-        // `spool` keeps stdin's temporary file alive until this file's send is over.
+        // `spool` holds stdin's temporary file until the daemon has opened it. On Ctrl-C the
+        // spooling future is dropped, which removes the file, before the process exits.
         let (path, send_name, spool) = if file == "-" {
-            let (spool, picked) = spool_stdin(name.as_deref()).await?;
+            let spooled = tokio::select! {
+                spooled = spool_stdin(name.as_deref()) => Some(spooled),
+                _ = tokio::signal::ctrl_c() => None,
+            };
+            // The `select!` has dropped the spooling future by now, so the file is gone.
+            let Some(spooled) = spooled else {
+                std::process::exit(130);
+            };
+            let (spool, picked) = spooled?;
             (spool.path.clone(), picked, Some(spool))
         } else {
             let (path, display) = resolve_cp_file(file, name.as_deref())?;
@@ -10523,6 +10540,7 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
                 name.clone()
             },
             progress: true,
+            target_only: false,
         };
         let opts = CpSendOpts {
             target: &peer,
@@ -10530,11 +10548,28 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
             first: i == 0,
             verbose,
             progress,
+            spool: spool.as_ref(),
         };
-        match send_cp_file(socket, &req, &opts)
-            .await
-            .with_context(|| format!("talking to daemon at {}", socket.display()))?
-        {
+        let sent = async {
+            send_cp_file(socket, &req, &opts)
+                .await
+                .with_context(|| format!("talking to daemon at {}", socket.display()))
+        };
+        // Only a stdin send listens for Ctrl-C, so that it can remove its temporary file first.
+        // Every other send keeps the default signal behaviour.
+        let result = if let Some(spool) = &spool {
+            tokio::select! {
+                result = sent => result?,
+                _ = tokio::signal::ctrl_c() => {
+                    spool.remove();
+                    std::process::exit(130);
+                }
+            }
+        } else {
+            sent.await?
+        };
+        drop(spool);
+        match result {
             Ok(message) => println!("ok: {message}"),
             Err(message) => {
                 eprintln!("error: sending {send_name}: {message}");
@@ -10554,6 +10589,33 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
     Ok(())
 }
 
+/// Ask the daemon whether `peer` is a Taildrop target, without sending anything (a `FileCp` with
+/// `target_only`). A refusal is printed in Go's form and exits 1, as Go's
+/// `can't send to <target>: ...` does (`cmd/tailscale/cli/file.go:121-124`).
+async fn check_cp_target(socket: &std::path::Path, peer: &str) -> Result<()> {
+    let request = Request::FileCp {
+        path: String::new(),
+        peer: peer.to_string(),
+        name: None,
+        progress: false,
+        target_only: true,
+    };
+    match round_trip(socket, &request)
+        .await
+        .with_context(|| format!("talking to daemon at {}", socket.display()))?
+    {
+        Response::Ok { .. } => Ok(()),
+        Response::Error { message } => {
+            eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
+            std::process::exit(1);
+        }
+        other => anyhow::bail!("unexpected response to a file cp target check: {other:?}"),
+    }
+}
+
 /// What one `file cp` send prints besides its result.
 struct CpSendOpts<'a> {
     /// The target as the user wrote it, without the colon (Go `target`).
@@ -10567,6 +10629,9 @@ struct CpSendOpts<'a> {
     verbose: bool,
     /// The progress repaint interval, when the line is shown.
     progress: Option<std::time::Duration>,
+    /// Stdin's temporary file, for a stdin send. Removed as soon as the daemon has opened it; its
+    /// size is not shown as a total, as Go knows no length for stdin (`file.go:176-186,356`).
+    spool: Option<&'a SpooledStdin>,
 }
 
 /// Send one `FileCp` that asked for progress and follow the daemon's replies to the final one.
@@ -10616,6 +10681,10 @@ async fn send_cp_file(
                         ip,
                         stable_id
                     );
+                }
+                // The daemon holds the file open now, so the name on disk can go.
+                if let Some(spool) = opts.spool {
+                    spool.remove();
                 }
                 session = Some(CpProgress::start(opts, size, offline));
             }
@@ -10673,7 +10742,7 @@ impl CpProgress {
             let task = tokio::spawn(cp_progress_printer(
                 opts.name.to_string(),
                 sent.clone(),
-                size,
+                opts.spool.is_none().then_some(size),
                 interval,
                 stopped,
             ));
@@ -10739,7 +10808,7 @@ fn cp_no_progress_warning(target: &str, offline: bool) -> String {
 async fn cp_progress_printer(
     name: String,
     count: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    size: u64,
+    size: Option<u64>,
     interval: std::time::Duration,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -10773,6 +10842,8 @@ async fn cp_progress_printer(
             }
             _ = tick.tick() => {
                 let (curr, rate) = print(&mut fast, &mut slow);
+                // No size, no "stuck at 100%" (`file.go:386-388`).
+                let Some(size) = size else { continue };
                 if curr >= size && rate < 1.0 {
                     match full_since {
                         None => full_since = Some(std::time::Instant::now()),
@@ -10830,13 +10901,23 @@ impl GoRate {
 /// One paint of Go's progress line (`file.go:350-369`): the restart-line sequence, the name padded
 /// to 36 bytes, the byte count, the rate, the percentage (capped at 100%) and the ETA from the slow
 /// rate. Byte widths as in Go, which pads by `len`. Pure → unit-testable.
-fn cp_progress_line(name: &str, count: u64, rate_fast: f64, size: u64, rate_slow: f64) -> String {
+fn cp_progress_line(
+    name: &str,
+    count: u64,
+    rate_fast: f64,
+    size: Option<u64>,
+    rate_slow: f64,
+) -> String {
     let mut line = format!(
         "{VT_RESTART_LINE}{}    {}    {}",
         go_right_pad(name, 36),
         go_left_pad(&go_format_iec(count as f64, "B"), "1023.00MiB".len()),
         go_left_pad(&go_format_iec(rate_fast, "B/s"), "1023.00MiB/s".len()),
     );
+    // Stdin has no known length: Go stops after the rate (`file.go:356`).
+    let Some(size) = size else {
+        return line;
+    };
     let count = count.min(size);
     let ratio = count as f64 / size as f64;
     let eta = if rate_slow > 0.0 {
@@ -10919,9 +11000,16 @@ struct SpooledStdin {
     path: String,
 }
 
+impl SpooledStdin {
+    /// Remove the file now. Removing it again (on drop) is harmless.
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl Drop for SpooledStdin {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        self.remove();
     }
 }
 
@@ -10961,7 +11049,10 @@ async fn spool_stdin(name: Option<&str>) -> Result<(SpooledStdin, String)> {
 /// travel in the request.
 fn create_spool_file() -> Result<(std::fs::File, String)> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    let dir = std::env::temp_dir();
+    // The daemon opens this path from its own working directory, so a relative `TMPDIR` is made
+    // absolute here.
+    let dir = std::path::absolute(std::env::temp_dir())
+        .context("cannot buffer stdin: cannot resolve the temporary directory")?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -32216,7 +32307,7 @@ mod file_cp_tests {
         // Each expected line is Go's `progressPrinter` paint (`file.go:350-369`) on the same
         // inputs, printed with `%q`.
         assert_eq!(
-            cp_progress_line("report.pdf", 1536, 2048.5, 4096, 1000.0),
+            cp_progress_line("report.pdf", 1536, 2048.5, Some(4096), 1000.0),
             "\r\x1b[Kreport.pdf                                 1.50KiB       2.00KiB/s     37.50%    ETA 00:00:02"
         );
         assert_eq!(
@@ -32224,22 +32315,27 @@ mod file_cp_tests {
                 "a-very-long-file-name-that-will-not-fit-in-36.bin",
                 5 << 20,
                 3.2 * f64::from(1u32 << 20),
-                10 << 20,
+                Some(10 << 20),
                 0.0
             ),
             "\r\x1b[Ka-very-long-file-name-that-will-not…       5.00MiB       3.20MiB/s     50.00%    ETA -"
         );
         assert_eq!(
-            cp_progress_line("x", 10, 0.0, 0, 0.0),
+            cp_progress_line("x", 10, 0.0, Some(0), 0.0),
             "\r\x1b[Kx                                           10.00B         0.00B/s       NaN%    ETA -"
         );
         assert_eq!(
-            cp_progress_line("big", 1, 0.001, 1 << 40, 0.000_000_1),
+            cp_progress_line("big", 1, 0.001, Some(1 << 40), 0.000_000_1),
             "\r\x1b[Kbig                                          1.00B         0.00B/s      0.00%    ETA 99:02:58"
         );
         assert_eq!(
-            cp_progress_line(&"é".repeat(21), 100, 10.0, 50, 5.0),
+            cp_progress_line(&"é".repeat(21), 100, 10.0, Some(50), 5.0),
             "\r\x1b[Kééééééééééééééééé…       100.00B        10.00B/s    100.00%    ETA 00:00:00"
+        );
+        // Stdin (`contentLength == -1`): no percentage and no ETA (`file.go:356`).
+        assert_eq!(
+            cp_progress_line("stdin.txt", 1536, 2048.5, None, 1000.0),
+            "\r\x1b[Kstdin.txt                                  1.50KiB       2.00KiB/s"
         );
     }
 
@@ -32311,6 +32407,7 @@ mod file_cp_tests {
             first: true,
             verbose: false,
             progress: None,
+            spool: None,
         };
         let mut session = CpProgress::start(&opts, 100, false);
         assert!(session.warn.is_some(), "the first file arms the warning");

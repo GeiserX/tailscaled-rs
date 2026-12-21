@@ -1713,7 +1713,13 @@ async fn handle_conn_with_auth_and_timeout(
                     // reports its byte count on this connection before the final reply (the
                     // stand-in for Go's `OutgoingFiles` feed, `cmd/tailscale/cli/file.go:146-172`).
                     // Not terminal: the loop goes on serving this connection afterwards.
-                    Ok(req @ Request::FileCp { progress: true, .. }) => {
+                    Ok(
+                        req @ Request::FileCp {
+                            progress: true,
+                            target_only: false,
+                            ..
+                        },
+                    ) => {
                         let resolved =
                             resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await;
                         let response = serve_file_cp_with_progress(
@@ -4512,7 +4518,11 @@ async fn dispatch_with_operator_match(
         // extra clone and takes the documented benign "drop the last clone" path. That is the correct
         // trade — a `down` no longer blocks for a multi-minute transfer — not a regression.
         Request::FileCp {
-            path, peer, name, ..
+            path,
+            peer,
+            name,
+            target_only,
+            ..
         } => {
             if let Err(message) =
                 crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file cp")
@@ -4525,6 +4535,8 @@ async fn dispatch_with_operator_match(
             }
             let dev = { backend.lock().await.device_handle() };
             match dev {
+                // A target check stops after the target rules; `path` is not opened.
+                Some(dev) if target_only => Backend::file_cp_target(&dev, &peer).await,
                 Some(dev) => Backend::file_cp(&dev, &path, &peer, name.as_deref()).await,
                 None => Response::Error {
                     message: "node is not up".into(),
@@ -8889,6 +8901,7 @@ mod tests {
                 peer: "peer".into(),
                 name: None,
                 progress: false,
+                target_only: false,
             },
             Request::FileGet {
                 name: "x".into(),

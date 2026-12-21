@@ -937,6 +937,12 @@ pub enum Request {
         /// the wire stays compatible both ways.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// Check the target only: resolve the peer and apply every Taildrop target rule, then
+        /// answer [`Response::Ok`] or the refusal without opening `path` or sending anything. The
+        /// CLI asks this before it reads stdin, because Go checks the target before it reads any
+        /// file (`cmd/tailscale/cli/file.go:116-124,176-190`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        target_only: bool,
     },
     /// List Taildrop files waiting in this node's receive directory, optionally waiting up to
     /// `wait_sec` seconds for a file to arrive (Go `GET /localapi/v0/files/?waitsec=N`,

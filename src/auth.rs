@@ -633,6 +633,7 @@ mod tests {
             peer: "100.64.0.2".into(),
             name: None,
             progress: false,
+            target_only: false,
         }
     }
 

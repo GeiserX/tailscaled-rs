@@ -279,17 +279,25 @@ Recorded so it is not lost, and deliberately left alone; each wants its own bead
 
 Sources re-read: Go **v1.106.0** `cmd/tailscale/cli/file.go` (`runCp` 94-281, `watchOutgoingFiles`
 289, `progressPrinter` 331, `getTargetStableID` 440, `pickStdinFilename` 536),
-`feature/taildrop/ext.go:390-423` (`taildropTargetStatus`), `feature/taildrop/localapi.go:165,317`
-(the 1 s progress cadence), `tstime/rate/value.go`, `util/truncate/truncate.go`, and Go 1.27.4
+`feature/taildrop/ext.go:345-423` (`FileTargets`, `taildropTargetStatus`),
+`feature/taildrop/localapi.go:84-117,165,317` (the `file-put` target filter and the 1 s progress
+cadence), `tailcfg/peercap/peercap.go:30`, `ipn/ipnlocal/node_backend.go:455-547` (peer capabilities), `tstime/rate/value.go`, `util/truncate/truncate.go`, and Go 1.27.4
 `net/http/internal/sniff.go` and `mime/type.go`. Engine at the 0.68.0 pin.
 
 **B — reason codes.** The engine shows the self node's Taildrop capability (`can_share_files`),
-each node's owner (`user_id`), the peer's `online` bit, its `Hostinfo.OS` (in `extra.hostinfo`),
-the file-sharing-target capability and the peerAPI address. That is every input of Go's
-`taildropTargetStatus`, so `diag::taildrop_target_status` ports it check for check and in Go's
-order, and the refusals carry Go's text behind `can't send to <target>:`. An address no peer
-holds gets Go's two `unknown target;` forms. `NoNetmapAvailable` and `IpnStateNotRunning` are
-answered earlier, by "node is not up" and by the peer lookup; `NoPeerInfo` has no analogue.
+each node's owner (`user_id`), the peer's `online` bit, its `Hostinfo.OS` (in `extra.hostinfo`)
+and the peerAPI address. The cross-owner grant is the packet-filter peer capability
+`https://tailscale.com/cap/file-sharing-target`, which the daemon reads from the engine's WhoIs
+capability map for the peer (the caps the peer holds toward this node), not from a node attribute.
+That is every input of Go's `taildropTargetStatus`, so `diag::taildrop_target_status` ports it
+check for check and in Go's order, and the refusals carry Go's text behind `can't send to <target>:`.
+An address no peer holds gets Go's two `unknown target;` forms. `NoNetmapAvailable` and
+`IpnStateNotRunning` are answered earlier, by "node is not up" and by the peer lookup; `NoPeerInfo`
+has no analogue.
+
+Go's CLI tries an offline peer anyway, but Go's daemon still refuses one that is outside its
+`FileTargets` list (tvOS, another owner without the grant, or no peerAPI) with "node not found".
+The daemon here applies the same filter, whatever the online bit says.
 
 **C — progress and the warning.** A `FileCp` request may set `progress`. The daemon then answers
 `file_cp_started` (the peer's address, stable id, the size and Go's `isOffline`), one
@@ -302,8 +310,10 @@ terminal), and the 3 s `# warning: <target> is reportedly offline` / `is not rep
 first file. A daemon that predates the progress reply answers with its single line and the send
 still completes, without those outputs.
 
-**D — stdin.** `-` is read to the end into a new mode-0600 file in the caller's temporary
-directory, sent by path, and removed afterwards. The engine's push needs the length up front, so
+**D — stdin.** The CLI first asks the daemon to check the target (a `file_cp` request with
+`target_only`), as Go checks the target before it reads stdin. Only then is `-` read to the end into
+a new mode-0600 file in the caller's temporary directory (made absolute, since the daemon opens it),
+and sent by path. The CLI removes the file as soon as the daemon has opened it, and on Ctrl-C. The engine's push needs the length up front, so
 this is the shape that works without an engine change. The spool is the caller's own disk, not
 the daemon's. Without `--name`, stdin is named like Go's `pickStdinFilename`: `stdin.txt` for
 under 4 MiB of UTF-8, else `stdin` plus the first extension of the sniffed content type.
@@ -314,8 +324,10 @@ under 4 MiB of UTF-8, else `stdin` plus the first extension of the sniffed conte
 - The stdin extension uses Go's built-in MIME table only. Go also merges the host's `mime.types`
   files, so its answer for the same bytes varies by machine (`.conf` instead of `.text` for
   UTF-16 text on one macOS host, for example).
-- For stdin the progress line shows a percentage and an ETA. Go streams stdin with no length, so
-  it shows neither.
+- For stdin the progress line shows no percentage and no ETA, as in Go. The size the daemon
+  reports is still the spooled length, because the engine needs it.
+- A `tnet` process killed by a signal other than Ctrl-C (`SIGTERM`, `SIGKILL`) while stdin is being read can
+  leave its spool file behind. Go never writes stdin to disk.
 - A failed file is reported and the rest are still sent; Go stops at the first failure
   (`file.go:273-275`).
 - A relative source path is made absolute against the CLI's working directory before it is sent,
@@ -323,4 +335,3 @@ under 4 MiB of UTF-8, else `stdin` plus the first extension of the sniffed conte
   working directory.
 - Gap A (system-DNS fallback for a target name no peer matches) and the `--targets` last-seen
   detail are still open.
-

@@ -618,6 +618,7 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
                 peer: "100.64.0.2".to_string(),
                 name: Some("renamed.bin".to_string()),
                 progress: false,
+                target_only: false,
             },
         ),
         (
@@ -629,6 +630,18 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
                 peer: "100.64.0.2".to_string(),
                 name: None,
                 progress: true,
+                target_only: false,
+            },
+        ),
+        (
+            // The stdin target check goes through the same write gate and engine check.
+            "file cp target check (FileCp{target_only}, write)",
+            Request::FileCp {
+                path: String::new(),
+                peer: "100.64.0.2".to_string(),
+                name: None,
+                progress: false,
+                target_only: true,
             },
         ),
         (
@@ -700,6 +713,7 @@ async fn wire_format_discriminants_are_stable() {
             peer: "peer".into(),
             name: None,
             progress: false,
+            target_only: false,
         })
         .expect("serialize FileCp"),
         r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null}"#,
@@ -713,10 +727,24 @@ async fn wire_format_discriminants_are_stable() {
             peer: "peer".into(),
             name: None,
             progress: true,
+            target_only: false,
         })
         .expect("serialize FileCp with progress"),
         r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null,"progress":true}"#,
         "file_cp progress wire format drifted"
+    );
+    // A target check adds its own key the same way.
+    assert_eq!(
+        serde_json::to_string(&Request::FileCp {
+            path: String::new(),
+            peer: "peer".into(),
+            name: None,
+            progress: false,
+            target_only: true,
+        })
+        .expect("serialize FileCp target check"),
+        r#"{"cmd":"file_cp","path":"","peer":"peer","name":null,"target_only":true}"#,
+        "file_cp target check wire format drifted"
     );
     // A pre-`name` daemon's `file_cp` JSON (no `name` key) must still parse — `#[serde(default)]`
     // back-compat, so a mixed-version CLI/daemon pair doesn't break on the new field.
@@ -727,6 +755,7 @@ async fn wire_format_discriminants_are_stable() {
         Request::FileCp {
             name: None,
             progress: false,
+            target_only: false,
             ..
         }
     ));

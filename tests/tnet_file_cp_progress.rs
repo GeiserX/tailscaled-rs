@@ -7,6 +7,8 @@
 //! - the first file warns when no bytes moved in 3 seconds, worded by the offline bit
 //!   (`file.go:229-241`), and does not when bytes moved
 //! - a daemon without progress replies still completes the send
+//! - the target is checked before stdin is read, so a refused target never spools stdin
+//!   (`file.go:116-124` before `:176-190`), and the multi-file guards use Go's text (`:126-132`)
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -60,8 +62,42 @@ async fn finish_child(
     }
 }
 
+/// The stdin spool files a `tnet` process with this pid has in the temporary directory.
+fn spool_files(pid: u32) -> Vec<std::path::PathBuf> {
+    let prefix = format!("tnet-file-cp-{pid}-");
+    std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Read the stdin target check the CLI sends first, and answer it with `answer`.
+async fn answer_target_check(listener: &UnixListener, peer: &str, answer: Value) {
+    let (req, mut stream) = read_request(listener).await;
+    assert_eq!(req["cmd"], "file_cp", "{req}");
+    assert_eq!(
+        req["target_only"], true,
+        "stdin checks the target first: {req}"
+    );
+    assert_eq!(req["peer"], peer, "{req}");
+    assert_eq!(req["path"], "", "a target check names no file: {req}");
+    assert!(req.get("progress").is_none(), "{req}");
+    reply(&mut stream, answer).await;
+}
+
 fn spawn_cp(sock: &std::path::Path, args: &[&str], stdin: Option<&[u8]>) -> std::process::Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+    spawn_cp_with(Command::new(env!("CARGO_BIN_EXE_tnet")), sock, args, stdin)
+}
+
+fn spawn_cp_with(
+    mut cmd: Command,
+    sock: &std::path::Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> std::process::Child {
+    let mut child = cmd
         .arg("--socket")
         .arg(sock)
         .args(["file", "cp"])
@@ -78,7 +114,7 @@ fn spawn_cp(sock: &std::path::Path, args: &[&str], stdin: Option<&[u8]>) -> std:
     if let Some(data) = stdin {
         let mut pipe = child.stdin.take().unwrap();
         pipe.write_all(data).unwrap();
-        // Dropping the pipe closes stdin, which the CLI reads to the end before it connects.
+        // Dropping the pipe closes stdin, which the CLI reads to the end after its target check.
     }
     child
 }
@@ -89,9 +125,16 @@ async fn stdin_is_sent_as_a_named_file_with_verbose_logs() {
     let listener = UnixListener::bind(&sock).unwrap();
     let body = b"hello taildrop\n";
     let child = spawn_cp(&sock, &["--verbose", "-", "laptop:"], Some(body));
+    let pid = child.id();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let spooled = timeout_at(deadline, async {
+        answer_target_check(
+            &listener,
+            "laptop",
+            serde_json::json!({"kind": "ok", "message": "can send to laptop"}),
+        )
+        .await;
         let (req, mut stream) = read_request(&listener).await;
         assert_eq!(req["cmd"], "file_cp", "{req}");
         assert_eq!(req["peer"], "laptop");
@@ -120,6 +163,17 @@ async fn stdin_is_sent_as_a_named_file_with_verbose_logs() {
             serde_json::json!({"kind": "file_cp_progress", "sent": body.len()}),
         )
         .await;
+        // The daemon holds the file open once it has started, so the CLI removes the name then,
+        // before the send ends.
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while path.exists() && Instant::now() < gone_by {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !path.exists(),
+            "the spool is removed once the daemon has opened it"
+        );
+        assert!(spool_files(pid).is_empty());
         reply(
             &mut stream,
             serde_json::json!({"kind": "ok", "message": "sent stdin.txt (15 bytes) to laptop"}),
@@ -164,6 +218,12 @@ async fn stdin_with_name_skips_the_sniff() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     timeout_at(deadline, async {
+        answer_target_check(
+            &listener,
+            "fd7a:115c:a1e0::9",
+            serde_json::json!({"kind": "ok", "message": "can send"}),
+        )
+        .await;
         let (req, mut stream) = read_request(&listener).await;
         assert_eq!(req["name"], "notes.md", "{req}");
         assert_eq!(req["peer"], "fd7a:115c:a1e0::9");
@@ -313,4 +373,146 @@ async fn relative_source_reaches_the_daemon_absolute() {
     let want = std::fs::canonicalize(&dir).unwrap().join("a.txt");
     assert_eq!(std::path::Path::new(&sent_path), want);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A refused target ends the command before stdin is read: nothing is written to disk and no send
+/// is asked for (Go checks the target at `file.go:116-124`, before it reads stdin at `:176-190`).
+#[tokio::test]
+async fn a_refused_target_never_spools_stdin() {
+    let sock = unique_temp_path("filecp-refused", ".sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    // More than the pipe buffer, so a CLI that read stdin first would block before it connects.
+    let body = vec![b'x'; 1 << 20];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+        .arg("--socket")
+        .arg(&sock)
+        .args(["file", "cp", "-", "laptop:"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut pipe = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(pipe) = pipe.as_mut() {
+            let _ = pipe.write_all(&body);
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refusal = "can't send to laptop: cannot send files: peer is owned by a different user";
+    timeout_at(deadline, async {
+        answer_target_check(
+            &listener,
+            "laptop",
+            serde_json::json!({"kind": "error", "message": refusal}),
+        )
+        .await;
+        assert!(
+            spool_files(pid).is_empty(),
+            "stdin is not spooled for a refused target"
+        );
+    })
+    .await
+    .expect("the CLI must check the target before it reads stdin");
+
+    let (out, exited) = finish_child(child, deadline).await;
+    let _ = writer.join();
+    let _ = std::fs::remove_file(&sock);
+    assert!(exited, "{out:?}");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("error: {refusal}\n")
+    );
+    assert!(spool_files(pid).is_empty());
+}
+
+/// A relative `TMPDIR` still gives the daemon an absolute spool path, because the daemon opens it
+/// from its own working directory.
+#[tokio::test]
+async fn a_relative_tmpdir_spools_to_an_absolute_path() {
+    let sock = unique_temp_path("filecp-reltmp", ".sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let dir = unique_temp_path("filecp-reltmp-dir", "");
+    std::fs::create_dir_all(dir.join("spool")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tnet"));
+    cmd.current_dir(&dir).env("TMPDIR", "spool");
+    let child = spawn_cp_with(
+        cmd,
+        &sock,
+        &["--name", "n.bin", "-", "laptop:"],
+        Some(b"abc"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let sent_path = timeout_at(deadline, async {
+        answer_target_check(
+            &listener,
+            "laptop",
+            serde_json::json!({"kind": "ok", "message": "can send"}),
+        )
+        .await;
+        let (req, mut stream) = read_request(&listener).await;
+        let path = req["path"].as_str().unwrap().to_string();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        reply(
+            &mut stream,
+            serde_json::json!({"kind": "ok", "message": "sent"}),
+        )
+        .await;
+        path
+    })
+    .await
+    .expect("the mock daemon's script must finish in time");
+
+    let (out, exited) = finish_child(child, deadline).await;
+    let _ = std::fs::remove_file(&sock);
+    assert!(exited && out.status.success(), "{out:?}");
+    let sent_path = std::path::Path::new(&sent_path);
+    assert!(sent_path.is_absolute(), "{sent_path:?}");
+    let want_dir = std::fs::canonicalize(dir.join("spool")).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(sent_path.parent().unwrap()).unwrap(),
+        want_dir
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Go's multi-file guard texts (`cmd/tailscale/cli/file.go:126-132`). Stdin's guard comes after
+/// the target check, as in Go.
+#[tokio::test]
+async fn multi_file_guards_use_gos_text() {
+    let sock = unique_temp_path("filecp-guards", ".sock");
+    let out = spawn_cp(&sock, &["--name", "x", "a", "b", "laptop:"], None)
+        .wait_with_output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("can't use --name= with multiple files"),
+        "{out:?}"
+    );
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let child = spawn_cp(&sock, &["a", "-", "laptop:"], Some(b""));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    timeout_at(
+        deadline,
+        answer_target_check(
+            &listener,
+            "laptop",
+            serde_json::json!({"kind": "ok", "message": "can send"}),
+        ),
+    )
+    .await
+    .expect("the target is checked first");
+    let (out, exited) = finish_child(child, deadline).await;
+    let _ = std::fs::remove_file(&sock);
+    assert!(exited && !out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("can't use '-' as STDIN file when providing filename arguments"),
+        "{out:?}"
+    );
 }
