@@ -1091,7 +1091,7 @@ pub(crate) fn validate_ping_params(
 /// probe produced `rtt_ms`. A disco failure is not hidden behind a later ICMP failure: when both
 /// legs fail, the error names both.
 pub(super) async fn ping(
-    dev: &tailscale::Device,
+    dev: &std::sync::Arc<tailscale::Device>,
     ip: &str,
     timeout_ms: Option<u64>,
     ping_type: Option<&str>,
@@ -1105,19 +1105,23 @@ pub(super) async fn ping(
     match kind {
         PingKind::Icmp => icmp_ping(dev, dst, ip, timeout).await,
         PingKind::Disco => {
+            let disco_dev = std::sync::Arc::clone(dev);
+            let icmp_dev = std::sync::Arc::clone(dev);
+            let disco_ip = ip.to_string();
+            let icmp_ip = ip.to_string();
             first_pong(
-                async {
-                    dev.ping_disco(dst, timeout).await.map(|r| {
+                async move {
+                    disco_dev.ping_disco(dst, timeout).await.map(|r| {
                         r.map(|(addr, rtt)| Response::Ping {
                             rtt_ms: rtt.as_secs_f64() * 1000.0,
-                            ip: ip.to_string(),
+                            ip: disco_ip,
                             endpoint: Some(addr.to_string()),
                             peer_relay: None,
                             probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
                         })
                     })
                 },
-                icmp_ping(dev, dst, ip, timeout),
+                async move { icmp_ping(&icmp_dev, dst, &icmp_ip, timeout).await },
             )
             .await
         }
@@ -1128,11 +1132,21 @@ pub(super) async fn ping(
 /// without an engine. The disco leg yields `Ok(Some(pong))`, `Ok(None)` (no direct answer in time)
 /// or `Err`; the ICMP leg yields a [`Response::Ping`] or a [`Response::Error`]. The first pong wins.
 /// With no pong at all, the ICMP error is returned, prefixed with the disco error when there was one.
-async fn first_pong<E: std::fmt::Debug>(
-    disco: impl std::future::Future<Output = Result<Option<Response>, E>>,
-    icmp: impl std::future::Future<Output = Response>,
+///
+/// Both legs run in independent `tokio::spawn` tasks rather than being polled inline in `select!`.
+/// Dropping a losing leg mid-flight is not cancellation-safe in the pinned engine:
+/// - dropping `Device::ping` while `raw_open` is in flight can leave an ICMP raw socket open;
+/// - dropping `Device::ping_disco` skips its timeout cleanup and leaves its disco waiter registered
+///   until a matching pong arrives.
+///
+/// Detaching the losing `JoinHandle` lets the losing task finish its bounded `timeout` and run its
+/// own engine cleanup path without delaying the caller's pong.
+async fn first_pong<E: std::fmt::Debug + Send + 'static>(
+    disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
+    icmp: impl std::future::Future<Output = Response> + Send + 'static,
 ) -> Response {
-    tokio::pin!(disco, icmp);
+    let mut disco = tokio::spawn(disco);
+    let mut icmp = tokio::spawn(icmp);
     let mut disco_done = false;
     let mut disco_err: Option<String> = None;
     let mut icmp_res: Option<Response> = None;
@@ -1141,12 +1155,19 @@ async fn first_pong<E: std::fmt::Debug>(
             r = &mut disco, if !disco_done => {
                 disco_done = true;
                 match r {
-                    Ok(Some(pong)) => return pong,
-                    Ok(None) => {}
-                    Err(e) => disco_err = Some(format!("{e:?}")),
+                    Ok(Ok(Some(pong))) => return pong,
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => disco_err = Some(format!("{e:?}")),
+                    Err(e) => disco_err = Some(format!("disco ping task failed: {e}")),
                 }
             }
             r = &mut icmp, if icmp_res.is_none() => {
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => Response::Error {
+                        message: format!("ICMP ping task failed: {e}"),
+                    },
+                };
                 if matches!(r, Response::Ping { .. }) {
                     return r;
                 }
@@ -3725,6 +3746,53 @@ mod tests {
         })
         .await;
         assert!(matches!(r, Response::Error { message } if message == "Timeout"));
+    }
+
+    /// When disco wins while the ICMP leg is still mid-`raw_open`, the ICMP task must not be
+    /// dropped mid-flight: it continues running in the background so its raw socket is closed.
+    #[tokio::test]
+    async fn first_pong_lets_pending_icmp_finish_cleanup_after_disco_wins() {
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
+        let r = first_pong::<String>(async { Ok(Some(pong("disco", 1.0))) }, async move {
+            let _ = gate_rx.await;
+            let _ = cleanup_tx.send(());
+            Response::Error {
+                message: "Timeout".into(),
+            }
+        })
+        .await;
+        assert_eq!(probe_of(&r), Some("disco"));
+        // Unblock the losing ICMP leg and verify it reaches its cleanup path instead of being
+        // cancelled when `first_pong` returned.
+        let _ = gate_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(1), cleanup_rx)
+            .await
+            .expect("losing ICMP task must reach cleanup")
+            .expect("cleanup channel must not be dropped");
+    }
+
+    /// When ICMP wins while the disco leg is still awaiting a pong/timeout, the disco task must
+    /// keep running to its timeout so the engine's timeout cleanup removes its disco waiter.
+    #[tokio::test]
+    async fn first_pong_lets_pending_disco_finish_cleanup_after_icmp_wins() {
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
+        let r = first_pong::<String>(
+            async move {
+                let _ = gate_rx.await;
+                let _ = cleanup_tx.send(());
+                Ok(None)
+            },
+            async { pong("ICMP", 25.0) },
+        )
+        .await;
+        assert_eq!(probe_of(&r), Some("ICMP"));
+        let _ = gate_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(1), cleanup_rx)
+            .await
+            .expect("losing disco task must reach cleanup")
+            .expect("cleanup channel must not be dropped");
     }
 
     #[test]
