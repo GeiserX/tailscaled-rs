@@ -3708,6 +3708,18 @@ async fn dispatch_with_operator_match(
                 },
             }
         }
+        // `lock local-disable` (Go `tailscale lock local-disable`, `ipn/localapi/tailnetlock.go:237-259`):
+        // stop enforcing the lock on this node only. A write (authz'd above); off-lock device call,
+        // needs the node up (the lock state lives in the live engine).
+        Request::LockLocalDisable => {
+            let dev = { backend.lock().await.device_handle() };
+            match dev {
+                Some(dev) => Backend::lock_local_disable(&dev).await,
+                None => Response::Error {
+                    message: "node is not up".into(),
+                },
+            }
+        }
         // `dns status` (Go `tailscale dns status`, read-only). Off-lock device call; needs the node
         // up (the MagicDNS config comes from the live engine's netmap).
         Request::DnsStatus => {
@@ -8708,6 +8720,33 @@ mod tests {
         .await;
         assert!(matches!(checked, Response::Ok { .. }), "{checked:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `lock local-disable` (Go `serveTKALocalDisable`, `ipn/localapi/tailnetlock.go:237-259`): a
+    /// caller without write access gets Go's `tailnet-lock modify access denied`; an authorized caller
+    /// on a stopped node gets the daemon's `node is not up` rather than a silent success.
+    #[tokio::test]
+    async fn dispatch_lock_local_disable_is_write_gated_and_needs_the_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-lock-local-disable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+
+        let denied = dispatch(Request::LockLocalDisable, Access::ReadOnly, None, &backend).await;
+        assert!(
+            matches!(&denied, Response::Error { message } if message == "tailnet-lock modify access denied"),
+            "{denied:?}"
+        );
+
+        let down = dispatch(Request::LockLocalDisable, Access::ReadWrite, None, &backend).await;
+        assert!(
+            matches!(&down, Response::Error { message } if message == "node is not up"),
+            "{down:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

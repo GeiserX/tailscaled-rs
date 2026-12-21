@@ -1181,7 +1181,7 @@ enum Command {
     },
     /// Tailnet Lock (TKA) commands. The read-only pair mirrors Go `tailscale lock status` (whether
     /// lock is in use, the authority head, any pending disablement) and Go `tailscale lock log` (the
-    /// update-chain history, newest first); `init`/`sign`/`disable` mutate the lock and
+    /// update-chain history, newest first); `init`/`sign`/`disable`/`local-disable` mutate the lock and
     /// `disablement-kdf` is a pure-local derivation.
     Lock {
         #[command(subcommand)]
@@ -2213,6 +2213,12 @@ enum LockCmd {
         #[arg(value_name = "SECRET")]
         secret: String,
     },
+    /// Disable Tailnet Lock for this node only (Go `tailscale lock local-disable`). This node stops
+    /// enforcing the lock, so it accepts traffic from locked-out nodes. It does NOT let a locked-out
+    /// node reach a tailnet that has the lock on, and nothing changes for the rest of the tailnet.
+    /// The node also refuses to load the same lock again.
+    #[command(name = "local-disable")]
+    LocalDisable,
     /// Derive the tailnet-lock disablement VALUE from a disablement SECRET (Go `tailscale lock
     /// disablement-kdf`). Pure local, offline compute — no daemon, no node needed. You run this BEFORE
     /// enabling lock to pre-compute the value(s) to embed in the authority, keeping the raw secret(s)
@@ -3738,6 +3744,10 @@ async fn main() -> Result<()> {
         Command::Lock {
             cmd: LockCmd::Disable { secret },
         } => run_lock_disable(&socket, &secret).await,
+        // `lock local-disable` (Go `tailscale lock local-disable`): stop enforcing on this node only.
+        Command::Lock {
+            cmd: LockCmd::LocalDisable,
+        } => run_lock_local_disable(&socket).await,
         // `lock disablement-kdf` (Go `tailscale lock disablement-kdf`): pure-local Argon2i derivation,
         // no socket round-trip.
         Command::Lock {
@@ -8469,6 +8479,27 @@ async fn run_lock_disable(socket: &std::path::Path, secret: &str) -> Result<()> 
             std::process::exit(1);
         }
         other => anyhow::bail!("unexpected response to lock disable: {other:?}"),
+    }
+}
+
+/// `lock local-disable` (Go `tailscale lock local-disable`, `cmd/tailscale/cli/tailnet-lock.go:570-590`):
+/// ask the daemon to stop enforcing Tailnet Lock on this node only. Like Go, success prints nothing
+/// (`runTailnetLockLocalDisable` returns the client error or nil). A failure prints the daemon's
+/// error, which carries Go's `tailnet-lock local disable failed: ...` wording, and exits non-zero.
+async fn run_lock_local_disable(socket: &std::path::Path) -> Result<()> {
+    match round_trip(socket, &Request::LockLocalDisable)
+        .await
+        .with_context(|| format!("talking to daemon at {}", socket.display()))?
+    {
+        Response::Ok { .. } => Ok(()),
+        Response::Error { message } => {
+            eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
+            std::process::exit(1);
+        }
+        other => anyhow::bail!("unexpected response to lock local-disable: {other:?}"),
     }
 }
 
@@ -18883,6 +18914,18 @@ mod tests {
             }
             other => panic!("expected Request::FileGetDir, got {other:?}"),
         }
+    }
+
+    /// Go registers `local-disable` under `tailscale lock` (`cmd/tailscale/cli/tailnet-lock.go:54,570-572`).
+    #[test]
+    fn lock_local_disable_parses_under_its_go_name() {
+        let cli = Cli::try_parse_from(["tnet", "lock", "local-disable"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Lock {
+                cmd: LockCmd::LocalDisable
+            }
+        ));
     }
 
     #[test]
