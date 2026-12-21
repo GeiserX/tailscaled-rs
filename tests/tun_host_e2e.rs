@@ -305,10 +305,11 @@ async fn tun_host_routes_and_dns_are_programmed_and_removed() {
 /// Check 4 of the module docs: the host resolver's query for the node's own name crosses the
 /// TUN and the engine answers it.
 ///
-/// Ignored in CI for now: on a Linux runner the route and resolver settings are right, but a
-/// query sent to 100.100.100.100 through the kernel TUN gets no answer over UDP or TCP. The
-/// engine gap is tracked in the engine's Go-parity backlog. CI's job runs only the test above,
-/// by name; run this one by name to check a fix.
+/// Not in CI yet. On a Linux runner the route and the resolver settings are right, but a query
+/// sent to 100.100.100.100 gets no answer over UDP or TCP. The interface counters show the
+/// kernel handed the engine one packet in a minute of queries, so the engine stops reading the
+/// TUN. CI's job runs only the test above, by name. Run this one by name to check an engine fix,
+/// then add it to the job.
 #[tokio::test]
 #[ignore = "engine gap: quad-100 does not answer through the kernel TUN on Linux yet; same requirements as the test above"]
 async fn tun_host_magicdns_answers_through_the_tun() {

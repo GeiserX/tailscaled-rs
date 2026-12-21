@@ -274,16 +274,6 @@ jobs:
           fi
           grep -q 'test tun_host_routes_and_dns_are_programmed_and_removed ... ok' tun-e2e.log
 
-      # TEMPORARY (diagnostics for the engine issue, removed before review).
-      - name: Quad-100 through the TUN (diagnostic only)
-        continue-on-error: true
-        env:
-          TAILNETD_HS_URL: http://localhost:8080
-        run: |
-          sudo --preserve-env=TS_RS_EXPERIMENT,TAILNETD_HS_URL,TAILNETD_HS_AUTHKEY \
-            "$(cat tun-test-bin)" --ignored --exact tun_host_magicdns_answers_through_the_tun \
-            --nocapture --test-threads=1
-
       - name: Host and Headscale state
         if: failure()
         run: |
