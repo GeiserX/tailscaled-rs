@@ -79,6 +79,34 @@ async fn host_until(
     }
 }
 
+/// Host state for a failed DNS check: which hop dropped the query.
+fn diagnose(fqdn: &str) -> String {
+    let at_quad_100 = format!("@{QUAD_100}");
+    let checks: [(&str, Vec<&str>); 6] = [
+        ("ip", vec!["rule"]),
+        ("ip", vec!["route", "get", QUAD_100]),
+        ("resolvectl", vec!["status", IF_NAME]),
+        (
+            "sysctl",
+            vec![
+                "net.ipv4.conf.all.rp_filter",
+                "net.ipv4.conf.tailscale0.rp_filter",
+            ],
+        ),
+        // Straight to quad-100, without systemd-resolved: does the TUN path answer at all?
+        ("dig", vec!["+time=2", "+tries=1", &at_quad_100, fqdn, "A"]),
+        (
+            "dig",
+            vec!["+time=2", "+tries=1", "+tcp", &at_quad_100, fqdn, "A"],
+        ),
+    ];
+    checks
+        .iter()
+        .map(|(cmd, args)| format!("--- {cmd} {}\n{}", args.join(" "), host(cmd, args).1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Whether `ip -o addr` output holds `addr` as an address (not as a prefix of a longer one).
 fn has_address(ip_addr_output: &str, addr: &str) -> bool {
     ip_addr_output
@@ -214,7 +242,8 @@ async fn tun_host_routes_and_dns_reach_the_engine() {
             &["query", "--cache=no", "-4", &fqdn],
             |ok, out| ok && has_address(&out.replace(':', " "), &self_ipv4),
         )
-        .await?;
+        .await
+        .map_err(|e| format!("{e}\n{}", diagnose(&fqdn)))?;
         Ok(())
     }
     .await;
