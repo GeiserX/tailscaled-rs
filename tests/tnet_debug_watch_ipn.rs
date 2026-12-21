@@ -99,3 +99,51 @@ async fn negative_count_subscribes_but_never_reads_a_notification() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[tokio::test]
+async fn peer_changes_and_peer_patches_default_true_and_can_be_disabled() {
+    // Go cmd/tailscale/cli/debug.go:283,285: --peer-changes and --peer-patches default true.
+    let (request, out) = watch(
+        &["--peer-changes=false", "--peer-patches=false", "--count=1"],
+        &format!("{UPDATE}\n"),
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(request, json!({ "cmd": "watch", "policy": true }));
+}
+
+#[tokio::test]
+async fn remaining_go_watch_ipn_mask_flags_toggle_request_bits() {
+    // Go cmd/tailscale/cli/debug.go:276-286,671-703.
+    let (request, out) = watch(
+        &[
+            "--engine-updates",
+            "--initial-drive-shares=true",
+            "--initial-outgoing-files",
+            "--initial-health",
+            "--health-actions",
+            "--initial-client-version",
+            "--peer-wireguard-state",
+            "--count=1",
+        ],
+        &format!("{UPDATE}\n"),
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        request,
+        json!({
+            "cmd": "watch",
+            "policy": true,
+            "peer_changes": true,
+            "peer_patches": true,
+            "engine_updates": true,
+            "initial_drive_shares": true,
+            "initial_outgoing_files": true,
+            "initial_health": true,
+            "health_actions": true,
+            "initial_client_version": true,
+            "peer_wireguard_state": true,
+        })
+    );
+}
