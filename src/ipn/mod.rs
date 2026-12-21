@@ -7839,6 +7839,13 @@ impl Backend {
         diag::dns_query(dev, name, qtype).await
     }
 
+    /// Report the OS base DNS configuration (the `dns-osconfig` verb). Thin `pub` shim over
+    /// [`diag::dns_os_config`]; `tun` is the data path ([`prefs_tun`](Backend::prefs_tun)), which
+    /// decides which of Go's OS DNS managers the answer follows.
+    pub fn dns_os_config(tun: bool) -> crate::localapi::Response {
+        diag::dns_os_config(tun)
+    }
+
     /// Report the node's network-conditions report (the `tnet netcheck` path). Thin `pub` shim over
     /// [`diag::netcheck`], kept on `Backend` so the `server.rs` dispatch call site
     /// (`Backend::netcheck(&dev)`) is uniform with the other off-lock diagnostics. See

@@ -3742,6 +3742,13 @@ async fn dispatch_with_operator_match(
                 },
             }
         }
+        // `dns-osconfig` (Go `serveDNSOSConfig`, `ipn/localapi/localapi.go:1707-1745`, write-gated
+        // above): the host's base DNS config. Go's DNS manager exists whether or not the node is up,
+        // so this needs no device. A brief lock reads the data path; the file read runs off-lock.
+        Request::DnsOsConfig => {
+            let tun = { backend.lock().await.prefs_tun() };
+            Backend::dns_os_config(tun)
+        }
         // `netcheck` (Go `tailscale netcheck`, read-only). Off-lock device call; needs the node up
         // (the net-report measurements come from the live engine).
         Request::Netcheck => {
@@ -8746,6 +8753,36 @@ mod tests {
         assert!(
             matches!(&down, Response::Error { message } if message == "node is not up"),
             "{down:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `dns-osconfig` (Go `serveDNSOSConfig`, `ipn/localapi/localapi.go:1707-1745`): a caller without
+    /// write access gets Go's `dns-osconfig dump access denied`. On the netstack data path, Go's noop
+    /// DNS manager has no base config, so an authorized caller gets Go's `not supported` error, with
+    /// or without the node up.
+    #[tokio::test]
+    async fn dispatch_dns_osconfig_is_write_gated_and_follows_gos_noop_manager() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-dns-osconfig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        assert!(
+            !backend.lock().await.prefs_tun(),
+            "a fresh daemon runs the netstack"
+        );
+
+        let denied = dispatch(Request::DnsOsConfig, Access::ReadOnly, None, &backend).await;
+        assert!(
+            matches!(&denied, Response::Error { message } if message == "dns-osconfig dump access denied"),
+            "{denied:?}"
+        );
+
+        let got = dispatch(Request::DnsOsConfig, Access::ReadWrite, None, &backend).await;
+        assert!(
+            matches!(&got, Response::Error { message } if message == "getting OS base config is not supported"),
+            "{got:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

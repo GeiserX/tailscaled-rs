@@ -287,6 +287,161 @@ fn lock_local_disable_error(e: &std::io::Error) -> String {
     }
 }
 
+/// Go's error when the DNS manager cannot read the OS base configuration
+/// (`ErrGetBaseConfigNotSupported`, `net/dns/osconfig.go:214`).
+pub(crate) const BASE_DNS_CONFIG_NOT_SUPPORTED: &str = "getting OS base config is not supported";
+
+/// The file Go's macOS configurator reads the base config from (`net/dns/manager_darwin.go:34`).
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// Go `resolvconffile.ParseFile` refuses a file larger than this
+/// (`net/dns/resolvconffile/resolvconffile.go:116-118`).
+const RESOLV_CONF_MAX_BYTES: u64 = 10 << 10;
+
+/// Report the OS base DNS configuration (the `dns-osconfig` LocalAPI verb, Go `serveDNSOSConfig`,
+/// `ipn/localapi/localapi.go:1707-1745`, over `LocalBackend.GetDNSOSConfig`,
+/// `ipn/ipnlocal/local.go:975-984`).
+///
+/// Go answers from whichever OS DNS manager the engine runs. This daemon's two data paths map onto
+/// Go's managers like this:
+/// - the userspace netstack touches no OS DNS, which is Go's userspace-networking setup with the noop
+///   manager (`cmd/tailscaled/tailscaled.go:887-899`, `net/dns/noop.go:11-13`): not supported;
+/// - TUN on Linux programs DNS through systemd-resolved, which is Go's `resolvedManager`
+///   (`net/dns/resolved.go:391-393`): not supported;
+/// - TUN on macOS programs the per-domain resolvers, which is Go's `darwinConfigurator`
+///   (`net/dns/manager_darwin.go:229-253`): it reads `/etc/resolv.conf`.
+///
+/// Every "not supported" answer is Go's `getting OS base config is not supported`.
+pub(super) fn dns_os_config(tun: bool) -> Response {
+    let read = || {
+        let len = std::fs::metadata(RESOLV_CONF)?.len();
+        if len > RESOLV_CONF_MAX_BYTES {
+            return Err(std::io::Error::other(format!(
+                "unexpectedly large {RESOLV_CONF:?} file: {len} bytes"
+            )));
+        }
+        std::fs::read(RESOLV_CONF)
+    };
+    match os_base_dns_config(tun, cfg!(target_os = "macos"), read) {
+        Ok(report) => Response::DnsOsConfig(report),
+        Err(message) => Response::Error { message },
+    }
+}
+
+/// [`dns_os_config`] with the platform and the file read injected, so every arm is testable.
+fn os_base_dns_config(
+    tun: bool,
+    macos: bool,
+    read: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<crate::localapi::DnsOsConfigReport, String> {
+    if !(tun && macos) {
+        return Err(BASE_DNS_CONFIG_NOT_SUPPORTED.to_string());
+    }
+    // Go logs a read or parse failure and returns `ErrGetBaseConfigNotSupported`
+    // (`net/dns/manager_darwin.go:232-236`).
+    let bytes = read().map_err(|_| BASE_DNS_CONFIG_NOT_SUPPORTED.to_string())?;
+    let (nameservers, search_domains) = parse_resolv_conf(&String::from_utf8_lossy(&bytes))
+        .map_err(|_| BASE_DNS_CONFIG_NOT_SUPPORTED.to_string())?;
+    let quad100_v4 = std::net::IpAddr::from([100, 100, 100, 100]);
+    let quad100_v6 = std::net::IpAddr::from([0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53]);
+    Ok(crate::localapi::DnsOsConfigReport {
+        // Go drops Quad100 (both families) from the base config (`net/dns/manager_darwin.go:238-245`).
+        nameservers: nameservers
+            .into_iter()
+            .filter(|(ip, zone)| zone.is_some() || (*ip != quad100_v4 && *ip != quad100_v6))
+            .map(|(ip, zone)| match zone {
+                Some(zone) => format!("{ip}%{zone}"),
+                None => ip.to_string(),
+            })
+            .collect(),
+        search_domains,
+        // The macOS configurator never reports match domains (`net/dns/manager_darwin.go:229-253`).
+        match_domains: Vec::new(),
+    })
+}
+
+/// Go `resolvconffile.Parse` (`net/dns/resolvconffile/resolvconffile.go:63-108`): the `nameserver`
+/// addresses (with an IPv6 zone kept apart, as `netip.ParseAddr` allows one) and the `search`
+/// domains, already without their trailing dot as `serveDNSOSConfig` writes them
+/// (`ipn/localapi/localapi.go:1731-1734`). Every other line is ignored; a malformed `nameserver` or
+/// `search` line fails the whole parse, as in Go.
+#[allow(clippy::type_complexity)]
+fn parse_resolv_conf(
+    text: &str,
+) -> Result<(Vec<(std::net::IpAddr, Option<String>)>, Vec<String>), String> {
+    let mut nameservers = Vec::new();
+    let mut search = Vec::new();
+    // `bufio.Scanner` splits on `\n` and drops one trailing `\r`.
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("nameserver") {
+            let ns = rest.trim();
+            if ns.len() == rest.len() {
+                return Err(format!("missing space after \"nameserver\" in {line:?}"));
+            }
+            nameservers.push(parse_netip_addr(ns)?);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("search") {
+            let mut domains = rest.trim();
+            if domains.len() == rest.len() {
+                return Err(format!("missing space after \"search\" in {line:?}"));
+            }
+            while !domains.is_empty() {
+                let (domain, tail) = match domains.find([' ', '\t']) {
+                    Some(i) => (&domains[..i], domains[i + 1..].trim()),
+                    None => (domains, ""),
+                };
+                domains = tail;
+                search.push(fqdn_without_trailing_dot(domain)?);
+            }
+        }
+    }
+    Ok((nameservers, search))
+}
+
+/// Go `netip.ParseAddr`, which also accepts an IPv6 zone (`fe80::1%en0`) and nothing else that
+/// `IpAddr` rejects.
+fn parse_netip_addr(s: &str) -> Result<(std::net::IpAddr, Option<String>), String> {
+    let bad = || format!("ParseAddr({s:?}): unable to parse IP");
+    match s.split_once('%') {
+        Some((addr, zone)) if !zone.is_empty() => addr
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| (std::net::IpAddr::V6(ip), Some(zone.to_string())))
+            .map_err(|_| bad()),
+        Some(_) => Err(bad()),
+        None => s.parse().map(|ip| (ip, None)).map_err(|_| bad()),
+    }
+}
+
+/// Go `dnsname.ToFQDN(s).WithoutTrailingDot()` (`util/dnsname/dnsname.go:29-95`), including its
+/// checks: at most 254 bytes with the dot, no whitespace or control bytes, and every label before a
+/// dot 1-63 bytes long.
+fn fqdn_without_trailing_dot(s: &str) -> Result<String, String> {
+    if s.is_empty() || s == "." {
+        return Ok(String::new());
+    }
+    let s = s.strip_prefix('.').unwrap_or(s);
+    let (name, total) = match s.strip_suffix('.') {
+        Some(name) => (name, s.len()),
+        None => (s, s.len() + 1),
+    };
+    if total > 254 {
+        return Err(format!("{name:?} is too long to be a DNS name"));
+    }
+    if let Some(c) = name.bytes().find(|&c| c <= b' ' || c == 0x7f) {
+        return Err(format!("{s:?} contains invalid character {c:?}"));
+    }
+    // Go checks only the labels that a dot ends, so the last label of `name` is not checked.
+    let mut labels: Vec<&str> = name.split('.').collect();
+    labels.pop();
+    if let Some(label) = labels.iter().find(|l| l.is_empty() || l.len() > 63) {
+        return Err(format!("{label:?} is not a valid DNS label"));
+    }
+    Ok(name.to_string())
+}
+
 /// Decode a lowercase/uppercase hex string into bytes; `None` on any non-hex char or an odd length.
 /// A tiny local helper so the crate takes no `hex` dependency for this one use (mirrors the
 /// `hex_encode` on the CLI side).
@@ -2552,6 +2707,67 @@ mod tests {
             super::lock_local_disable_error(&other),
             "tailnet-lock local disable failed: removing the stored chain: permission denied"
         );
+    }
+
+    /// Go answers `dns-osconfig` from the OS DNS manager. Only the macOS TUN setup has one that can
+    /// read a base config (`net/dns/manager_darwin.go:229-253`); the netstack (Go's noop manager,
+    /// `net/dns/noop.go:11-13`) and Linux TUN (Go's `resolvedManager`, `net/dns/resolved.go:391-393`)
+    /// return `ErrGetBaseConfigNotSupported` (`net/dns/osconfig.go:214`).
+    #[test]
+    fn dns_os_config_is_unsupported_where_gos_manager_is() {
+        let never = || -> std::io::Result<Vec<u8>> { panic!("must not read resolv.conf") };
+        for (tun, macos) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(
+                super::os_base_dns_config(tun, macos, never).unwrap_err(),
+                "getting OS base config is not supported",
+                "tun={tun} macos={macos}"
+            );
+        }
+        // An unreadable or malformed file is also Go's "not supported" (manager_darwin.go:232-236).
+        let missing = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(
+            super::os_base_dns_config(true, true, missing).unwrap_err(),
+            "getting OS base config is not supported"
+        );
+        let malformed = || Ok(b"nameserver not-an-ip\n".to_vec());
+        assert_eq!(
+            super::os_base_dns_config(true, true, malformed).unwrap_err(),
+            "getting OS base config is not supported"
+        );
+    }
+
+    /// The macOS base config: Go parses resolv.conf (`resolvconffile.go:63-108`), drops Quad100 in
+    /// both families (`manager_darwin.go:238-245`) and serves search domains without the trailing
+    /// dot and no match domains (`localapi.go:1727-1743`).
+    #[test]
+    fn dns_os_config_reads_resolv_conf_like_gos_macos_manager() {
+        let file = "# macOS Notice\r\n\
+                    domain lan\n\
+                    nameserver 192.168.1.1 # router\n\
+                    nameserver 100.100.100.100\n\
+                    nameserver fd7a:115c:a1e0::53\n\
+                    nameserver\tfe80::1%en0\n\
+                    search corp.example.com. lan\thome.arpa\n";
+        let got = super::os_base_dns_config(true, true, || Ok(file.as_bytes().to_vec())).unwrap();
+        assert_eq!(got.nameservers, ["192.168.1.1", "fe80::1%en0"]);
+        assert_eq!(got.search_domains, ["corp.example.com", "lan", "home.arpa"]);
+        assert!(got.match_domains.is_empty());
+    }
+
+    /// Go `resolvconffile.Parse` refuses a keyword glued to its value, and `dnsname.ToFQDN` refuses
+    /// an empty label (`resolvconffile.go:71-104`, `dnsname.go:73-75`).
+    #[test]
+    fn resolv_conf_parse_refuses_what_go_refuses() {
+        assert!(super::parse_resolv_conf("nameserver1.1.1.1\n").is_err());
+        assert!(super::parse_resolv_conf("searchlan\n").is_err());
+        assert!(super::parse_resolv_conf("search a..b\n").is_err());
+        assert!(super::parse_resolv_conf("nameserver 1.1.1.1%eth0\n").is_err());
+        assert_eq!(
+            super::fqdn_without_trailing_dot(&"a".repeat(254)).unwrap_err(),
+            format!("{:?} is too long to be a DNS name", "a".repeat(254))
+        );
+        assert_eq!(super::fqdn_without_trailing_dot(".").unwrap(), "");
+        assert_eq!(super::fqdn_without_trailing_dot(".lan.").unwrap(), "lan");
     }
 
     #[test]
