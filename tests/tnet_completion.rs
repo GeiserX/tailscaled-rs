@@ -71,14 +71,37 @@ fn completion_honors_flags_and_descs_booleans() {
         assert!(flags.contains("socket"), "{shell}: {flags}");
     }
 
+    const SOCKET_DESC: &str = "LocalAPI socket";
+    const UP_DESC: &str = "Bring the node up";
+
     for shell in ["zsh", "fish", "powershell"] {
         let no_descs = run_completion(&[shell, "--descs=false"]);
         assert!(no_descs.contains("licenses"), "{shell}: {no_descs}");
+        for desc in [LICENSES_DESC, SOCKET_DESC, UP_DESC, "Print help"] {
+            assert!(
+                !no_descs.contains(desc),
+                "{shell} --descs=false still carries description {desc:?}"
+            );
+        }
+        if shell == "fish" {
+            assert!(
+                !no_descs.contains(" -d '"),
+                "fish --descs=false still emits -d descriptions"
+            );
+        }
+        let with_descs = run_completion(&[shell, "--descs=true"]);
+        assert!(with_descs.contains(LICENSES_DESC));
+        assert!(with_descs.contains(SOCKET_DESC));
+    }
+
+    // Hidden flags must not be suggested by bash completion (clap_complete's Bash generator
+    // ignores `hide`, so `tnet` filters hidden args before generating).
+    let bash = run_completion(&["bash"]);
+    for hidden in ["--no-remote-config", "--no-sync", "--host-routes"] {
         assert!(
-            !no_descs.contains(LICENSES_DESC),
-            "{shell} --descs=false still carries descriptions"
+            !bash.contains(hidden),
+            "bash completion must not suggest hidden flag {hidden}"
         );
-        assert!(run_completion(&[shell, "--descs=true"]).contains(LICENSES_DESC));
     }
 
     // Go boolean grammar: anything else is a parse error before any output.
@@ -142,7 +165,9 @@ fn bash_completion_completes_nested_commands_after_a_global_flag() {
          _tnet tnet \"${{COMP_WORDS[COMP_CWORD]}}\" \"${{COMP_WORDS[COMP_CWORD-1]}}\" 2>/dev/null; \
          printf '%s\\n' \"${{COMPREPLY[@]}}\"; echo ---; }}\n\
          run tnet --socket /tmp/x lock st\n\
-         run tnet lock log --li\n"
+         run tnet lock log --li\n\
+         run tnet --socket lock lo\n\
+         run tnet --socket status lock st\n"
     );
     let Some(out) = shell_run("bash", &[], &driver) else {
         return;
@@ -157,5 +182,15 @@ fn bash_completion_completes_nested_commands_after_a_global_flag() {
     assert!(
         parts[1].lines().any(|l| l == "--limit"),
         "`tnet lock log --li<TAB>` should offer --limit: {stdout:?}"
+    );
+    // `--socket lock` must skip `lock` as `--socket`'s value instead of treating it as the `lock`
+    // subcommand, so `lo<TAB>` offers top-level `login`/`logout`/`lock`, not `lock`'s `log`.
+    assert!(
+        parts[2].lines().any(|l| l == "login") && !parts[2].lines().any(|l| l == "log"),
+        "`tnet --socket lock lo<TAB>` must skip --socket value and offer top-level commands: {stdout:?}"
+    );
+    assert!(
+        parts[3].lines().any(|l| l == "status"),
+        "`tnet --socket status lock st<TAB>` must skip --socket value and complete `lock status`: {stdout:?}"
     );
 }
