@@ -524,6 +524,9 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // reasons": the answers reveal what the tailnet's DNS knows
         // (`ipn/localapi/localapi.go:1754-1767`).
         Request::DnsQuery { .. } => Some("dns-query access denied"),
+        // `dns-osconfig` dumps the host's resolvers and search domains. Go requires write "for
+        // privacy reasons" (`ipn/localapi/localapi.go:1716-1720`).
+        Request::DnsOsConfig => Some("dns-osconfig dump access denied"),
         // `shutdown` STOPS THE DAEMON. Go's `serveShutdown` refuses a caller without write access
         // with `shutdown access denied` before it looks at any policy
         // (`ipn/localapi/localapi.go:1914-1917`). This is the write-access rung of that refusal
@@ -1091,6 +1094,11 @@ mod tests {
             (Request::DnsStatus, None),
             // `dns-query`: localapi.go:1763-1767.
             (dns_query(), Some("dns-query access denied")),
+            // `dns-osconfig`: localapi.go:1716-1720.
+            (
+                Request::DnsOsConfig,
+                Some("dns-osconfig dump access denied"),
+            ),
             // `netcheck` reads `derpmap` (localapi.go:1117, no check); `suggest-exit-node`
             // (localapi.go:1845) and `services` (localapi.go:1937) have no check either.
             (Request::Netcheck, None),

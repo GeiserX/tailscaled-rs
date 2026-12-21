@@ -587,6 +587,14 @@ pub enum Request {
         /// The numeric DNS query type (1=A, 28=AAAA, 12=PTR, …).
         qtype: u16,
     },
+    /// Report the operating system's base DNS configuration: the resolvers and search domains the
+    /// host had before this node changed anything (Go `dns-osconfig`,
+    /// `ipn/localapi/localapi.go:130,1707-1745`, consumed by `tailscale dns status --all` at
+    /// `cmd/tailscale/cli/dns-status.go:161-176`). Replies with [`Response::DnsOsConfig`], or with
+    /// Go's `getting OS base config is not supported` error where Go's DNS manager for the same setup
+    /// cannot read one. A **write**: Go requires write access "for privacy reasons" (`dns-osconfig dump
+    /// access denied`). Does not need the node up.
+    DnsOsConfig,
     /// Report this node's network-conditions report (Go `tailscale netcheck`). Replies with
     /// [`Response::Netcheck`]. Read-only — gated like [`Status`](Request::Status). Requires the node
     /// to be up (the measurements come from the live engine's net-report). NOTE: this fork's
@@ -1363,6 +1371,8 @@ pub enum Response {
     /// The outcome of a MagicDNS-path resolution (reply to [`Request::DnsQuery`]), rendered by
     /// `tnet dns query`.
     DnsQuery(DnsQueryReport),
+    /// The operating system's base DNS configuration (reply to [`Request::DnsOsConfig`]).
+    DnsOsConfig(DnsOsConfigReport),
     /// The node's network-conditions report (reply to [`Request::Netcheck`]), rendered by
     /// `tnet netcheck`.
     Netcheck(NetcheckReport),
@@ -2472,6 +2482,21 @@ pub struct DnsStatusReport {
 /// as hex, and deliberately does NOT pretty-print individual A/AAAA/CNAME records (the honest-omission
 /// boundary; documented in the renderer). The query name + numeric qtype are echoed back for context.
 ///
+/// The operating system's base DNS configuration, in Go's `apitype.DNSOSConfig` shape
+/// (`client/tailscale/apitype/apitype.go:84-88`): nameserver IPs as strings, and search and match
+/// domains without their trailing dot (`ipn/localapi/localapi.go:1727-1743`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DnsOsConfigReport {
+    /// The host's resolvers (Go `Nameservers`).
+    pub nameservers: Vec<String>,
+    /// The host's search domains (Go `SearchDomains`).
+    pub search_domains: Vec<String>,
+    /// The suffixes the resolvers are limited to; empty means they serve every name (Go
+    /// `MatchDomains`).
+    pub match_domains: Vec<String>,
+}
+
 /// Container-level `#[serde(default)]` so a wire document missing any field deserializes to the
 /// [`DnsQueryReport::default`] value rather than hard-erroring.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -3021,6 +3046,29 @@ mod tests {
                 .unwrap(),
             Response::ReloadConfig { reloaded: false }
         ));
+    }
+
+    #[test]
+    fn dns_osconfig_wire_format_round_trips() {
+        // `dns-osconfig`: pin the request discriminant and the reply's field names.
+        assert_eq!(
+            serde_json::to_string(&Request::DnsOsConfig).unwrap(),
+            r#"{"cmd":"dns_os_config"}"#
+        );
+        let report = DnsOsConfigReport {
+            nameservers: vec!["192.168.1.1".into()],
+            search_domains: vec!["lan".into()],
+            match_domains: Vec::new(),
+        };
+        let json = serde_json::to_string(&Response::DnsOsConfig(report.clone())).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"dns_os_config","nameservers":["192.168.1.1"],"search_domains":["lan"],"match_domains":[]}"#
+        );
+        match serde_json::from_str::<Response>(&json).unwrap() {
+            Response::DnsOsConfig(back) => assert_eq!(back, report),
+            other => panic!("expected a dns_os_config reply, got {other:?}"),
+        }
     }
 
     #[test]
