@@ -346,13 +346,41 @@ async fn check_key_file_readable_inner(
                     Some((true, KeyFileChmod::RepairedReadable))
                 ) =>
         {
-            tracing::debug!(
-                path = %key_path.display(),
-                "key file is unreadable before repair, but loader will chmod it to 0600 and gain read access"
-            );
-            return Ok(KeyPreflightOutcome {
-                warning: readonly_dir_warning,
-            });
+            // The loader would chmod this file to 0600 and then read it. A permission forecast
+            // does not prove the contents parse, and a refused key found only after teardown
+            // would leave the node down. So make the same owner-only repair the loader makes
+            // (it only removes access), then read and parse the key as below.
+            use std::os::unix::fs::PermissionsExt as _;
+            let repaired = match tokio::fs::set_permissions(
+                key_path,
+                std::fs::Permissions::from_mode(KEY_FILE_REPAIR_MODE),
+            )
+            .await
+            {
+                Ok(()) => {
+                    tracing::warn!(
+                        path = %key_path.display(),
+                        "key file was readable by other users; restricted it to owner-only"
+                    );
+                    tokio::fs::read(key_path).await
+                }
+                Err(e) => Err(e),
+            };
+            match repaired {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        path = %key_path.display(),
+                        "repairing and reading key file during preflight"
+                    );
+                    return Err(anyhow!(
+                        "load key file {}: {:?}",
+                        key_path.display(),
+                        tailscale::Error::KeyFileRead
+                    ));
+                }
+            }
         }
         Err(e) => {
             tracing::error!(
@@ -2197,16 +2225,29 @@ mod tests {
         };
 
         // 1. Owned key file at mode 0040: unreadable today, but restrict_existing_key_file
-        // repairs it to 0600 before reading. Preflight must accept without chmodding disk.
+        // repairs it to 0600 before reading. Preflight makes the same repair, then parses the
+        // key, so a valid key passes.
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o040)).unwrap();
         check_key_file_readable(&key_path)
             .await
             .expect("owned 0040 key file must pass preflight because loader repairs it to 0600");
         assert_eq!(
             std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
-            0o040,
-            "preflight must not chmod the key file"
+            0o600,
+            "preflight makes the loader's owner-only repair before it reads the key"
         );
+
+        // 1b. The same repairable mode with contents the loader refuses: the permission forecast
+        // alone must not pass, or a rebuild would tear the device down before the load fails.
+        let good = std::fs::read(&key_path).unwrap();
+        std::fs::write(&key_path, b"{\"not\":\"a key\"}").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o040)).unwrap();
+        let err = check_key_file_readable(&key_path)
+            .await
+            .expect_err("a malformed key behind a repairable mode must fail preflight");
+        assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&key_path, good).unwrap();
 
         // 2. Owned key file at mode 0000: mode & 0o077 == 0, so loader does NOT chmod it.
         // Preflight must still refuse with KeyFileRead.
