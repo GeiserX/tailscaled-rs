@@ -1790,7 +1790,11 @@ async fn serve_file_cp_with_progress(
         });
     }
     let Request::FileCp {
-        path, peer, name, ..
+        path,
+        peer,
+        name,
+        stable_id,
+        ..
     } = req
     else {
         unreachable!("matched as file cp above");
@@ -1809,7 +1813,14 @@ async fn serve_file_cp_with_progress(
         });
     };
     let (lines, mut progress) = tokio::sync::mpsc::channel(4);
-    let send = Backend::file_cp_with_progress(&dev, &path, &peer, name.as_deref(), lines);
+    let send = Backend::file_cp_with_progress(
+        &dev,
+        &path,
+        &peer,
+        stable_id.as_deref(),
+        name.as_deref(),
+        lines,
+    );
     tokio::pin!(send);
     loop {
         tokio::select! {
@@ -4522,6 +4533,7 @@ async fn dispatch_with_operator_match(
             peer,
             name,
             target_only,
+            stable_id,
             ..
         } => {
             if let Err(message) =
@@ -4537,7 +4549,10 @@ async fn dispatch_with_operator_match(
             match dev {
                 // A target check stops after the target rules; `path` is not opened.
                 Some(dev) if target_only => Backend::file_cp_target(&dev, &peer).await,
-                Some(dev) => Backend::file_cp(&dev, &path, &peer, name.as_deref()).await,
+                Some(dev) => {
+                    Backend::file_cp(&dev, &path, &peer, stable_id.as_deref(), name.as_deref())
+                        .await
+                }
                 None => Response::Error {
                     message: "node is not up".into(),
                 },
@@ -8902,6 +8917,7 @@ mod tests {
                 name: None,
                 progress: false,
                 target_only: false,
+                stable_id: None,
             },
             Request::FileGet {
                 name: "x".into(),

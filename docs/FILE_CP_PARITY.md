@@ -313,7 +313,11 @@ still completes, without those outputs.
 **D — stdin.** The CLI first asks the daemon to check the target (a `file_cp` request with
 `target_only`), as Go checks the target before it reads stdin. Only then is `-` read to the end into
 a new mode-0600 file in the caller's temporary directory (made absolute, since the daemon opens it),
-and sent by path. The CLI removes the file as soon as the daemon has opened it, and on Ctrl-C. The engine's push needs the length up front, so
+and sent by path. The CLI removes the file as soon as the daemon has opened it, and on Ctrl-C.
+The check returns the stable id of the node it resolved, and the send names that id, so a name or
+address that moves to another node in between cannot redirect the file (Go sends to the stable id,
+`file.go:121,255`). A daemon older than the check refuses its empty path; the CLI then skips the
+check and the send resolves the target itself. The engine's push needs the length up front, so
 this is the shape that works without an engine change. The spool is the caller's own disk, not
 the daemon's. Without `--name`, stdin is named like Go's `pickStdinFilename`: `stdin.txt` for
 under 4 MiB of UTF-8, else `stdin` plus the first extension of the sniffed content type.
@@ -333,5 +337,7 @@ under 4 MiB of UTF-8, else `stdin` plus the first extension of the sniffed conte
 - A relative source path is made absolute against the CLI's working directory before it is sent,
   because the daemon opens the path. Before this change the daemon resolved it against its own
   working directory.
+- The engine computes a peer's grants from its first address only; Go checks every address
+  (`ipn/ipnlocal/node_backend.go:538-542`). A grant that matches only a later address is missed.
 - Gap A (system-DNS fallback for a target name no peer matches) and the `--targets` last-seen
   detail are still open.

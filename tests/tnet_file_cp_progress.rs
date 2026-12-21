@@ -132,10 +132,13 @@ async fn stdin_is_sent_as_a_named_file_with_verbose_logs() {
         answer_target_check(
             &listener,
             "laptop",
-            serde_json::json!({"kind": "ok", "message": "can send to laptop"}),
+            serde_json::json!({"kind": "file_cp_target", "stable_id": "nSTABLE"}),
         )
         .await;
         let (req, mut stream) = read_request(&listener).await;
+        // The send names the node the check resolved, so a name that moves to another node in
+        // between cannot redirect it (Go sends to the stable id, `file.go:121,255`).
+        assert_eq!(req["stable_id"], "nSTABLE", "{req}");
         assert_eq!(req["cmd"], "file_cp", "{req}");
         assert_eq!(req["peer"], "laptop");
         assert_eq!(req["progress"], true, "the CLI asks for progress: {req}");
@@ -206,6 +209,8 @@ async fn stdin_is_sent_as_a_named_file_with_verbose_logs() {
     );
 }
 
+/// Also the compatibility case: an older daemon, which knows neither the target check nor
+/// progress replies.
 #[tokio::test]
 async fn stdin_with_name_skips_the_sniff() {
     let sock = unique_temp_path("filecp-stdin-name", ".sock");
@@ -218,14 +223,17 @@ async fn stdin_with_name_skips_the_sniff() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     timeout_at(deadline, async {
+        // A daemon older than the target check ignores `target_only`, resolves the target and
+        // refuses the empty path. The CLI then skips the check and sends as before.
         answer_target_check(
             &listener,
             "fd7a:115c:a1e0::9",
-            serde_json::json!({"kind": "ok", "message": "can send"}),
+            serde_json::json!({"kind": "error", "message": "cannot derive a file name from path \"\""}),
         )
         .await;
         let (req, mut stream) = read_request(&listener).await;
         assert_eq!(req["name"], "notes.md", "{req}");
+        assert!(req.get("stable_id").is_none(), "no checked node to name: {req}");
         assert_eq!(req["peer"], "fd7a:115c:a1e0::9");
         // An older daemon answers with its one-line result only; the send still completes.
         reply(
@@ -451,7 +459,7 @@ async fn a_relative_tmpdir_spools_to_an_absolute_path() {
         answer_target_check(
             &listener,
             "laptop",
-            serde_json::json!({"kind": "ok", "message": "can send"}),
+            serde_json::json!({"kind": "file_cp_target", "stable_id": "nS"}),
         )
         .await;
         let (req, mut stream) = read_request(&listener).await;
@@ -502,7 +510,7 @@ async fn multi_file_guards_use_gos_text() {
         answer_target_check(
             &listener,
             "laptop",
-            serde_json::json!({"kind": "ok", "message": "can send"}),
+            serde_json::json!({"kind": "file_cp_target", "stable_id": "nS"}),
         ),
     )
     .await

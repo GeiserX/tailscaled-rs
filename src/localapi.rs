@@ -943,6 +943,14 @@ pub enum Request {
         /// file (`cmd/tailscale/cli/file.go:116-124,176-190`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         target_only: bool,
+        /// Send to this stable node id, the one a `target_only` check returned, instead of
+        /// resolving `peer` again. Go resolves the target once and sends to its stable id
+        /// (`cmd/tailscale/cli/file.go:121,255`, `feature/taildrop/localapi.go:106-117`), so a name or
+        /// address that moves to another node in between does not redirect the file. A node with
+        /// this id that is no longer a target is refused with "node not found". An older daemon
+        /// ignores the field and resolves `peer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stable_id: Option<String>,
     },
     /// List Taildrop files waiting in this node's receive directory, optionally waiting up to
     /// `wait_sec` seconds for a file to arrive (Go `GET /localapi/v0/files/?waitsec=N`,
@@ -1480,6 +1488,13 @@ pub enum Response {
     PortmapLog {
         /// One log line, without its trailing newline.
         line: String,
+    },
+    /// The reply to a [`Request::FileCp`] with `target_only`: Taildrop may send to the target, and
+    /// this is the node it resolved to. The CLI sends to this stable id afterwards, as Go sends to
+    /// the stable id `getTargetStableID` returned (`cmd/tailscale/cli/file.go:121,255`).
+    FileCpTarget {
+        /// The resolved peer's stable node id.
+        stable_id: String,
     },
     /// The first reply to a [`Request::FileCp`] that asked for `progress`: the target is resolved,
     /// Taildrop may send to it, and the transfer is about to start. Carries what Go's `file cp`

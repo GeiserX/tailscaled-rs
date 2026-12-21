@@ -1130,9 +1130,10 @@ pub(super) async fn file_cp(
     dev: &tailscale::Device,
     path: &str,
     peer: &str,
+    stable_id: Option<&str>,
     name_override: Option<&str>,
 ) -> Response {
-    let prepared = match prepare_file_cp(dev, path, peer, name_override).await {
+    let prepared = match prepare_file_cp(dev, path, peer, stable_id, name_override).await {
         Ok(prepared) => prepared,
         Err(message) => return Response::Error { message },
     };
@@ -1172,10 +1173,11 @@ pub(crate) async fn file_cp_with_progress(
     dev: &tailscale::Device,
     path: &str,
     peer: &str,
+    stable_id: Option<&str>,
     name_override: Option<&str>,
     lines: tokio::sync::mpsc::Sender<Response>,
 ) -> Response {
-    let prepared = match prepare_file_cp(dev, path, peer, name_override).await {
+    let prepared = match prepare_file_cp(dev, path, peer, stable_id, name_override).await {
         Ok(prepared) => prepared,
         Err(message) => return Response::Error { message },
     };
@@ -1276,9 +1278,9 @@ struct PreparedCp {
 /// The CLI asks this before it reads stdin, as Go checks the target before it opens any file
 /// (`cmd/tailscale/cli/file.go:116-124` come before `:176-190`).
 pub(super) async fn file_cp_target(dev: &tailscale::Device, peer: &str) -> Response {
-    match resolve_cp_target(dev, peer).await {
-        Ok(_) => Response::Ok {
-            message: format!("can send to {peer}"),
+    match resolve_cp_target(dev, peer, None).await {
+        Ok(target) => Response::FileCpTarget {
+            stable_id: target.node.stable_id.0,
         },
         Err(message) => Response::Error { message },
     }
@@ -1291,6 +1293,7 @@ async fn prepare_file_cp(
     dev: &tailscale::Device,
     path: &str,
     peer: &str,
+    stable_id: Option<&str>,
     name_override: Option<&str>,
 ) -> Result<PreparedCp, String> {
     // Every refusal is a message; the caller wraps it in its `Response::Error`.
@@ -1299,7 +1302,7 @@ async fn prepare_file_cp(
         node,
         literal,
         offline,
-    } = resolve_cp_target(dev, peer).await?;
+    } = resolve_cp_target(dev, peer, stable_id).await?;
     // The send name: Go's `--name` override when given, else the path's final component (basename),
     // like Go's `file cp`. A `--name` is itself validated to a single safe component below; a path
     // with no basename (e.g. `/`) and no override has nothing meaningful to name the transfer —
@@ -1370,11 +1373,28 @@ struct CpTarget {
 /// `getTargetStableID` (`cmd/tailscale/cli/file.go:119-124,440-517`, over
 /// `feature/taildrop/ext.go:390-423`) and then the daemon's own `FileTargets` filter, which
 /// `file-put` applies whatever the peer's online bit says (`feature/taildrop/localapi.go:84-117`,
-/// `ext.go:345-388`). A refusal comes back as its error message.
-async fn resolve_cp_target(dev: &tailscale::Device, peer: &str) -> Result<CpTarget, String> {
+/// `ext.go:345-388`). With `stable_id` (from an earlier `target_only` check) the node is looked up
+/// by that id instead of resolving `peer` again, as Go's `file-put` does
+/// (`feature/taildrop/localapi.go:106-117`). A refusal comes back as its error message.
+async fn resolve_cp_target(
+    dev: &tailscale::Device,
+    peer: &str,
+    stable_id: Option<&str>,
+) -> Result<CpTarget, String> {
     // Resolve the peer: a bare IP goes by tailnet-IP lookup, anything else by MagicDNS name —
     // the same IP-vs-name split the other peer-addressed commands use.
     let literal = peer.parse::<std::net::IpAddr>().ok();
+    if let Some(id) = stable_id {
+        return match peer_by_stable_id(dev, id).await {
+            Ok(Some(node)) => admit_cp_target(dev, peer, node, literal).await,
+            // Go's `file-put` answers an id outside its target list with "node not found"
+            // (`feature/taildrop/localapi.go:115-117`).
+            Ok(None) => Err(format!(
+                "taildrop send failed: node not found: {peer:?} ({id}) is no longer in this node's netmap"
+            )),
+            Err(e) => Err(format!("resolve peer {peer:?} failed: {e:?}")),
+        };
+    }
     let resolved = match literal {
         Some(addr) => dev.peer_by_tailnet_ip(addr).await,
         None => dev.peer_by_name(peer).await,
@@ -1391,6 +1411,31 @@ async fn resolve_cp_target(dev: &tailscale::Device, peer: &str) -> Result<CpTarg
         }
         Err(e) => return Err(format!("resolve peer {peer:?} failed: {e:?}")),
     };
+    admit_cp_target(dev, peer, node, literal).await
+}
+
+/// The peer with this stable node id, or `None` when the netmap no longer has it. The engine has no
+/// lookup by id, so this finds the id in the status snapshot, looks the node up by its tailnet IPv4
+/// and keeps it only if it still carries the same id.
+async fn peer_by_stable_id(
+    dev: &tailscale::Device,
+    id: &str,
+) -> Result<Option<tailscale::NodeInfo>, tailscale::Error> {
+    let status = dev.status().await?;
+    let Some(row) = status.peers.iter().find(|p| p.stable_id.0 == id) else {
+        return Ok(None);
+    };
+    let node = dev.peer_by_tailnet_ip(row.ipv4).await?;
+    Ok(node.filter(|n| n.stable_id.0 == id))
+}
+
+/// Go's admission checks for a resolved `node`, see [`resolve_cp_target`].
+async fn admit_cp_target(
+    dev: &tailscale::Device,
+    peer: &str,
+    node: tailscale::NodeInfo,
+    literal: Option<std::net::IpAddr>,
+) -> Result<CpTarget, String> {
     // The self node carries the node-level Taildrop capability and the owner the peer is compared
     // with.
     let self_node = dev
@@ -1429,8 +1474,23 @@ async fn peer_caps_toward_self(
     Ok(dev
         .whois(addr)
         .await?
-        .map(|whois| whois.cap_map)
+        .map(|whois| caps_of_same_node(&peer.stable_id.0, &whois.node.stable_id.0, whois.cap_map))
         .unwrap_or_default())
+}
+
+/// The WhoIs grants, kept only when the answer is about the peer that was resolved: the address
+/// may have moved to another node between the two lookups, and that node's grants are not this
+/// peer's. Pure → unit-testable.
+fn caps_of_same_node(
+    peer_id: &str,
+    whois_id: &str,
+    caps: std::collections::BTreeMap<String, Vec<String>>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    if peer_id == whois_id {
+        caps
+    } else {
+        std::collections::BTreeMap::new()
+    }
 }
 
 /// Go `peercap.FileSharingTarget` (`tailcfg/peercap/peercap.go:30`): the packet-filter peer
@@ -3926,7 +3986,7 @@ mod tests {
 #[cfg(test)]
 mod file_cp_tests {
     use super::{
-        CountingReader, TaildropTarget, TaildropTargetFacts, cp_target_refusal,
+        CountingReader, TaildropTarget, TaildropTargetFacts, caps_of_same_node, cp_target_refusal,
         grants_file_sharing_target, hostinfo_os, taildrop_target_status, unknown_target,
     };
 
@@ -4091,6 +4151,19 @@ mod file_cp_tests {
             "https://tailscale.com/cap/file-send"
         ])));
         assert!(!grants_file_sharing_target(&caps(&[])));
+    }
+
+    /// A WhoIs answer about another node (the address moved between the lookups) lends that
+    /// node's grants to nobody.
+    #[test]
+    fn whois_grants_count_only_for_the_resolved_peer() {
+        let caps: std::collections::BTreeMap<String, Vec<String>> = [(
+            "https://tailscale.com/cap/file-sharing-target".to_string(),
+            Vec::new(),
+        )]
+        .into();
+        assert_eq!(caps_of_same_node("nA", "nA", caps.clone()), caps);
+        assert!(caps_of_same_node("nA", "nB", caps).is_empty());
     }
 
     #[test]

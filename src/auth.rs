@@ -634,6 +634,7 @@ mod tests {
             name: None,
             progress: false,
             target_only: false,
+            stable_id: None,
         }
     }
 

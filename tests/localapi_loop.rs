@@ -619,6 +619,7 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
                 name: Some("renamed.bin".to_string()),
                 progress: false,
                 target_only: false,
+                stable_id: None,
             },
         ),
         (
@@ -631,6 +632,7 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
                 name: None,
                 progress: true,
                 target_only: false,
+                stable_id: None,
             },
         ),
         (
@@ -642,6 +644,7 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
                 name: None,
                 progress: false,
                 target_only: true,
+                stable_id: None,
             },
         ),
         (
@@ -714,6 +717,7 @@ async fn wire_format_discriminants_are_stable() {
             name: None,
             progress: false,
             target_only: false,
+            stable_id: None,
         })
         .expect("serialize FileCp"),
         r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null}"#,
@@ -728,6 +732,7 @@ async fn wire_format_discriminants_are_stable() {
             name: None,
             progress: true,
             target_only: false,
+            stable_id: None,
         })
         .expect("serialize FileCp with progress"),
         r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null,"progress":true}"#,
@@ -741,10 +746,33 @@ async fn wire_format_discriminants_are_stable() {
             name: None,
             progress: false,
             target_only: true,
+            stable_id: None,
         })
         .expect("serialize FileCp target check"),
         r#"{"cmd":"file_cp","path":"","peer":"peer","name":null,"target_only":true}"#,
         "file_cp target check wire format drifted"
+    );
+    // The send that follows names the checked node, and the check's reply carries it.
+    assert_eq!(
+        serde_json::to_string(&Request::FileCp {
+            path: "/p".into(),
+            peer: "peer".into(),
+            name: None,
+            progress: true,
+            target_only: false,
+            stable_id: Some("nID".into()),
+        })
+        .expect("serialize FileCp with stable id"),
+        r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null,"progress":true,"stable_id":"nID"}"#,
+        "file_cp stable id wire format drifted"
+    );
+    assert_eq!(
+        serde_json::to_string(&Response::FileCpTarget {
+            stable_id: "nID".into(),
+        })
+        .expect("serialize FileCpTarget"),
+        r#"{"kind":"file_cp_target","stable_id":"nID"}"#,
+        "file_cp_target response wire format drifted"
     );
     // A pre-`name` daemon's `file_cp` JSON (no `name` key) must still parse — `#[serde(default)]`
     // back-compat, so a mixed-version CLI/daemon pair doesn't break on the new field.

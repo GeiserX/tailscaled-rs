@@ -10486,9 +10486,13 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
     // Go checks the target before it reads any file (`file.go:116-124` come before `:176-190`).
     // Stdin is read to the end before its send, so ask the daemon about the target first: a
     // refused target then never puts stdin on disk.
-    if files.iter().any(|f| f == "-") {
-        check_cp_target(socket, &peer).await?;
-    }
+    // The check also returns the node it resolved, and the send goes to that node's stable id, as
+    // Go resolves once and sends to the id (`file.go:121,255`).
+    let target_id = if files.iter().any(|f| f == "-") {
+        check_cp_target(socket, &peer).await?
+    } else {
+        None
+    };
 
     // Multi-file guards, in Go's words (`file.go:126-132`): --name is single-file only, and stdin
     // can't mix with named files.
@@ -10541,6 +10545,7 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
             },
             progress: true,
             target_only: false,
+            stable_id: target_id.clone(),
         };
         let opts = CpSendOpts {
             target: &peer,
@@ -10589,22 +10594,30 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
     Ok(())
 }
 
+/// What a daemon without `target_only` answers the check: it ignores the flag, resolves the target,
+/// and refuses the empty path (its `file_cp` name derivation).
+const PRE_TARGET_CHECK_DAEMON_REFUSAL: &str = "cannot derive a file name from path \"\"";
+
 /// Ask the daemon whether `peer` is a Taildrop target, without sending anything (a `FileCp` with
-/// `target_only`). A refusal is printed in Go's form and exits 1, as Go's
-/// `can't send to <target>: ...` does (`cmd/tailscale/cli/file.go:121-124`).
-async fn check_cp_target(socket: &std::path::Path, peer: &str) -> Result<()> {
+/// `target_only`), and return the stable id of the node it resolved. A refusal is printed in Go's
+/// form and exits 1, as Go's `can't send to <target>: ...` does (`cmd/tailscale/cli/file.go:121-124`).
+/// A daemon older than the check answers [`PRE_TARGET_CHECK_DAEMON_REFUSAL`]; then the check is
+/// skipped (`None`) and the send resolves the target itself, as before.
+async fn check_cp_target(socket: &std::path::Path, peer: &str) -> Result<Option<String>> {
     let request = Request::FileCp {
         path: String::new(),
         peer: peer.to_string(),
         name: None,
         progress: false,
         target_only: true,
+        stable_id: None,
     };
     match round_trip(socket, &request)
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?
     {
-        Response::Ok { .. } => Ok(()),
+        Response::FileCpTarget { stable_id } => Ok(Some(stable_id)),
+        Response::Error { message } if message == PRE_TARGET_CHECK_DAEMON_REFUSAL => Ok(None),
         Response::Error { message } => {
             eprintln!("error: {message}");
             if let Some(hint) = current_sudo_hint(&message) {
