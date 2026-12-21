@@ -1709,6 +1709,24 @@ async fn handle_conn_with_auth_and_timeout(
                             FileWaitOutcome::ClientDisconnected => break,
                         }
                     }
+                    // `file cp` with progress: the dispatch arm's gates, then the transfer
+                    // reports its byte count on this connection before the final reply (the
+                    // stand-in for Go's `OutgoingFiles` feed, `cmd/tailscale/cli/file.go:146-172`).
+                    // Not terminal: the loop goes on serving this connection afterwards.
+                    Ok(req @ Request::FileCp { progress: true, .. }) => {
+                        let resolved =
+                            resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await;
+                        let response = serve_file_cp_with_progress(
+                            req,
+                            resolved.access,
+                            peer_uid,
+                            &backend,
+                            &mut write_half,
+                        )
+                        .await?;
+                        drop(resolved.hold);
+                        write_response(&mut write_half, &response).await?;
+                    }
                     Ok(req) => {
                         let resolved = if auth::requires_write(&req) {
                             resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await
@@ -1742,6 +1760,64 @@ async fn handle_conn_with_auth_and_timeout(
         }
     }
     Ok(())
+}
+
+/// A `file cp` that asked for progress: the same gates as its `dispatch` arm (write access, then
+/// the caller-uid rule for a path the daemon opens, then a running engine), then
+/// [`Backend::file_cp_with_progress`]. Its start and progress lines are written to `write_half` as
+/// they come, and the final reply is returned for the caller to write after them. A failed write
+/// (the client went away) drops the transfer, which cancels it, and ends the connection.
+async fn serve_file_cp_with_progress(
+    req: Request,
+    access: Access,
+    peer_uid: Option<u32>,
+    backend: &Arc<Mutex<Backend>>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<Response> {
+    if auth::authorize(&req, access).is_err() {
+        tracing::warn!(
+            peer_uid = ?peer_uid,
+            "denied LocalAPI write: caller lacks write permission (requires root or the same user that owns the daemon)"
+        );
+        return Ok(Response::Error {
+            message: auth::denied_message(&req).into(),
+        });
+    }
+    let Request::FileCp {
+        path, peer, name, ..
+    } = req
+    else {
+        unreachable!("matched as file cp above");
+    };
+    if let Err(message) = crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file cp") {
+        tracing::warn!(
+            peer_uid = ?peer_uid,
+            "denied LocalAPI file cp: cross-uid daemon path access"
+        );
+        return Ok(Response::Error { message });
+    }
+    let dev = { backend.lock().await.device_handle() };
+    let Some(dev) = dev else {
+        return Ok(Response::Error {
+            message: "node is not up".into(),
+        });
+    };
+    let (lines, mut progress) = tokio::sync::mpsc::channel(4);
+    let send = Backend::file_cp_with_progress(&dev, &path, &peer, name.as_deref(), lines);
+    tokio::pin!(send);
+    loop {
+        tokio::select! {
+            biased;
+            Some(line) = progress.recv() => write_response(write_half, &line).await?,
+            response = &mut send => {
+                // Lines the transfer queued before it finished go out before its final reply.
+                while let Ok(line) = progress.try_recv() {
+                    write_response(write_half, &line).await?;
+                }
+                return Ok(response);
+            }
+        }
+    }
 }
 
 /// Outcome of awaiting Taildrop files on a LocalAPI connection.
@@ -4435,7 +4511,9 @@ async fn dispatch_with_operator_match(
         // concurrent `down` may land mid-flight; `stop_device`'s `Arc::into_inner` then observes this
         // extra clone and takes the documented benign "drop the last clone" path. That is the correct
         // trade — a `down` no longer blocks for a multi-minute transfer — not a regression.
-        Request::FileCp { path, peer, name } => {
+        Request::FileCp {
+            path, peer, name, ..
+        } => {
             if let Err(message) =
                 crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "file cp")
             {
@@ -8810,6 +8888,7 @@ mod tests {
                 path: "/etc/shadow".into(),
                 peer: "peer".into(),
                 name: None,
+                progress: false,
             },
             Request::FileGet {
                 name: "x".into(),

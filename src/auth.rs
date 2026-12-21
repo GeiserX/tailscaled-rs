@@ -632,6 +632,7 @@ mod tests {
             path: "/tmp/send.bin".into(),
             peer: "100.64.0.2".into(),
             name: None,
+            progress: false,
         }
     }
 

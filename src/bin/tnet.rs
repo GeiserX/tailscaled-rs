@@ -2371,26 +2371,39 @@ enum FileCmd {
     ///
     /// The final argument is the destination peer and MUST end in a colon (`peer-b:`,
     /// `100.64.0.9:`, or `[fd7a::1]:` for an IPv6 literal) — matching Go, which uses the trailing
-    /// colon to disambiguate a peer from a file path. One or more files may precede it. With
-    /// `--targets` (and no files/target), instead lists the peers you can send to.
-    ///
-    /// NOTE: unlike Go, this build does NOT support `-` (stdin) as a file — the daemon opens each
-    /// path itself (tnet + tailnetd are same-host/same-user), so there is no stdin to hand it; pass a
-    /// real file path. Streaming stdin over the LocalAPI is a tracked follow-up.
+    /// colon to disambiguate a peer from a file path. One or more files may precede it. `-` sends
+    /// stdin; it is read to the end before the send starts, because a Taildrop push carries its
+    /// length up front. With `--targets` (and no files/target), instead lists the peers you can send
+    /// to.
     Cp {
-        /// The files to send, followed by the destination `<peer>:` (trailing colon required). Empty
-        /// only when `--targets` is given. `-` (stdin) is not supported by this build.
+        /// The files to send, followed by the destination `<peer>:` (trailing colon required). `-`
+        /// is stdin, alone. Empty only when `--targets` is given.
         #[arg(value_name = "FILES... TARGET:")]
         args: Vec<String>,
-        /// Destination filename override (Go `--name`): with a single explicit file, send it under
-        /// this name instead of its base name. Cannot be combined with multiple files. (Go also uses
-        /// `--name` to name stdin content, but this build does not support stdin.)
+        /// Alternate filename to use, especially useful when the file is `-` (stdin) (Go
+        /// `--name`). Without it, stdin is sent as `stdin` plus an extension guessed from its
+        /// content, like Go. Cannot be combined with multiple files.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Instead of sending, list the tailnet peers you can Taildrop to (Go `file cp --targets` /
         /// the `file-targets` LocalAPI): one line per peer — its tailnet IP, name, and online status.
         #[arg(long)]
         targets: bool,
+        /// Verbose output (Go `--verbose`): log each file's target address and stable id before it
+        /// is sent, and its name once it is sent, to stderr.
+        #[arg(long)]
+        verbose: bool,
+        /// How often to repaint the progress line; zero or negative disables progress display
+        /// entirely (Go `--update-interval`, default 250ms). The line is shown only when stderr is
+        /// a terminal.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            allow_hyphen_values = true,
+            value_parser = parse_go_duration,
+            default_value = "250ms"
+        )]
+        update_interval: i64,
     },
     /// List files waiting in the Taildrop inbox.
     List,
@@ -10246,7 +10259,17 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
             args,
             name,
             targets,
-        } => return run_file_cp(socket, args, name, targets).await,
+            verbose,
+            update_interval,
+        } => {
+            let opts = CpFlags {
+                name,
+                targets,
+                verbose,
+                update_interval,
+            };
+            return run_file_cp(socket, args, opts).await;
+        }
         FileCmd::List => Request::FileList { wait_sec: None },
         FileCmd::Get {
             target,
@@ -10405,20 +10428,46 @@ async fn run_file(socket: &std::path::Path, cmd: FileCmd) -> Result<()> {
     Ok(())
 }
 
-/// `tnet file cp` — the Go `tailscale file cp <files...> <target>:` path, plus `--targets`.
+/// The `tnet file cp` flags besides the positional files and target.
+struct CpFlags {
+    /// Go `--name`.
+    name: Option<String>,
+    /// Go `--targets`.
+    targets: bool,
+    /// Go `--verbose`.
+    verbose: bool,
+    /// Go `--update-interval`, in nanoseconds; zero or negative turns the progress line off.
+    update_interval: i64,
+}
+
+/// `tnet file cp` — the Go `tailscale file cp <files...> <target>:` path, plus `--targets`
+/// (`cmd/tailscale/cli/file.go:94-281`).
 ///
 /// With `targets` (and no positional args), lists the Taildrop-able peers. Otherwise the LAST arg is
 /// the destination peer and MUST end in a colon (Go's disambiguator); the rest are files to send, one
-/// `FileCp` round-trip each, with the `--name` override (when given) carried to the daemon so the
-/// file is sent under that name. `--name` is rejected with multiple files (matching Go). NOTE: stdin
-/// (`-`) is NOT supported by this build — the daemon opens each path itself (same-host); a `-` is
-/// rejected by `resolve_cp_file`.
-async fn run_file_cp(
-    socket: &std::path::Path,
-    args: Vec<String>,
-    name: Option<String>,
-    targets: bool,
-) -> Result<()> {
+/// `FileCp` exchange each, with the `--name` override (when given) carried to the daemon so the
+/// file is sent under that name. `--name` is rejected with multiple files (matching Go).
+///
+/// `-` is stdin. Go streams it with no length (`file.go:176-186`); the engine's Taildrop push needs
+/// the length first, so stdin is read to the end into a private temporary file, which is sent and
+/// then removed. Without `--name` it is named like Go's `pickStdinFilename` (`file.go:536-542`).
+///
+/// Each send asks the daemon for progress, which gives Go's three outputs: the `--verbose` log lines
+/// (`file.go:218-220,276-278`), the progress line on a terminal (`file.go:249-253`), and the
+/// warning when the first file has moved no bytes after 3 seconds (`file.go:229-241`). A daemon
+/// that predates the progress reply answers with its one-line result, and the send goes on
+/// without them.
+///
+/// One difference from Go stays on purpose: a failed file is reported and the remaining files are
+/// still sent, and the command exits 1 at the end (Go stops at the first failure, `file.go:273-275`).
+async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let CpFlags {
+        name,
+        targets,
+        verbose,
+        update_interval,
+    } = flags;
     // `--targets`: list peers, ignore (reject) any positional args — matches Go's `runCpTargets`.
     if targets {
         if !args.is_empty() {
@@ -10444,34 +10493,56 @@ async fn run_file_cp(
         }
     }
 
+    // Go paints the progress line only when the interval is positive and stderr is a terminal
+    // (`file.go:249`).
+    let progress = (update_interval > 0 && std::io::stderr().is_terminal())
+        .then(|| std::time::Duration::from_nanos(update_interval.unsigned_abs()));
+
     // Send each file as its own transfer. A failure on one file is reported and makes the command
     // exit non-zero, but does not abort the remaining sends (mirrors a best-effort batch).
     let mut had_error = false;
     // Go's sudo/operator hint, printed once after the whole batch (`cli.go:167-170`).
     let mut hint = None;
-    for file in files {
-        let (path, send_name) = resolve_cp_file(file, name.as_deref())?;
+    for (i, file) in files.iter().enumerate() {
+        // `spool` keeps stdin's temporary file alive until this file's send is over.
+        let (path, send_name, spool) = if file == "-" {
+            let (spool, picked) = spool_stdin(name.as_deref()).await?;
+            (spool.path.clone(), picked, Some(spool))
+        } else {
+            let (path, display) = resolve_cp_file(file, name.as_deref())?;
+            (path, display, None)
+        };
         let req = Request::FileCp {
             path,
             peer: peer.clone(),
-            // Thread `--name` onto the wire so the daemon actually sends the file under that name
-            // (Go `--name`); `None` lets the daemon derive the basename. The multi-file guard above
-            // already rejects `--name` with >1 file, so this only ever overrides a single send.
-            name: name.clone(),
+            // Thread the send name onto the wire so the daemon actually sends the file under it
+            // (Go `--name`); `None` lets the daemon derive the basename. Stdin always names itself.
+            name: if spool.is_some() {
+                Some(send_name.clone())
+            } else {
+                name.clone()
+            },
+            progress: true,
         };
-        match round_trip(socket, &req)
+        let opts = CpSendOpts {
+            target: &peer,
+            name: &send_name,
+            first: i == 0,
+            verbose,
+            progress,
+        };
+        match send_cp_file(socket, &req, &opts)
             .await
             .with_context(|| format!("talking to daemon at {}", socket.display()))?
         {
-            Response::Ok { message } => println!("ok: {message}"),
-            Response::Error { message } => {
+            Ok(message) => println!("ok: {message}"),
+            Err(message) => {
                 eprintln!("error: sending {send_name}: {message}");
                 had_error = true;
                 if hint.is_none() {
                     hint = current_sudo_hint(&message);
                 }
             }
-            other => anyhow::bail!("unexpected response to file cp: {other:?}"),
         }
     }
     if had_error {
@@ -10481,6 +10552,647 @@ async fn run_file_cp(
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// What one `file cp` send prints besides its result.
+struct CpSendOpts<'a> {
+    /// The target as the user wrote it, without the colon (Go `target`).
+    target: &'a str,
+    /// The name the file is sent as.
+    name: &'a str,
+    /// The first file of the batch, the only one Go arms the no-progress warning for
+    /// (`file.go:229`).
+    first: bool,
+    /// Go `--verbose`.
+    verbose: bool,
+    /// The progress repaint interval, when the line is shown.
+    progress: Option<std::time::Duration>,
+}
+
+/// Send one `FileCp` that asked for progress and follow the daemon's replies to the final one.
+/// Returns the final reply's message: `Ok` for a sent file, `Err` for a refusal or failed send.
+async fn send_cp_file(
+    socket: &std::path::Path,
+    req: &Request,
+    opts: &CpSendOpts<'_>,
+) -> Result<Result<String, String>> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .context("connect (is tailnetd running?)")?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    write_half.write_all(&line).await?;
+    write_half.flush().await?;
+
+    let mut lines = BufReader::new(read_half).lines();
+    let mut session: Option<CpProgress> = None;
+    loop {
+        let Some(line) = lines.next_line().await? else {
+            if let Some(session) = session.take() {
+                session.finish(false).await;
+            }
+            anyhow::bail!(
+                "daemon closed the connection without a reply (is it overloaded, or did the request crash it?)"
+            );
+        };
+        let response: Response = serde_json::from_str(line.trim())
+            .with_context(|| format!("parsing daemon response: {line:?}"))?;
+        match response {
+            Response::FileCpStarted {
+                ip,
+                stable_id,
+                size,
+                offline,
+                ..
+            } => {
+                // Go `log.Printf`, to stderr (`file.go:218-220`). Like the other log lines this
+                // CLI ports, without the log package's timestamp.
+                if opts.verbose {
+                    eprintln!(
+                        "sending {} to {}/{}/{} ...",
+                        go_quote_str(opts.name),
+                        opts.target,
+                        ip,
+                        stable_id
+                    );
+                }
+                session = Some(CpProgress::start(opts, size, offline));
+            }
+            Response::FileCpProgress { sent } => {
+                if let Some(session) = session.as_mut() {
+                    session.update(sent);
+                }
+            }
+            Response::Ok { message } => {
+                if let Some(session) = session.take() {
+                    session.finish(true).await;
+                }
+                if opts.verbose {
+                    eprintln!("sent {}", go_quote_str(opts.name));
+                }
+                return Ok(Ok(message));
+            }
+            Response::Error { message } => {
+                if let Some(session) = session.take() {
+                    session.finish(false).await;
+                }
+                return Ok(Err(message));
+            }
+            other => anyhow::bail!("unexpected response to file cp: {other:?}"),
+        }
+    }
+}
+
+/// The CLI side of one send in flight: the byte count, the no-progress warning timer and the
+/// progress printer (Go `pushState` and its goroutines, `file.go:142-145,229-253`).
+struct CpProgress {
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    size: u64,
+    warn: Option<tokio::task::JoinHandle<()>>,
+    printer: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
+}
+
+impl CpProgress {
+    fn start(opts: &CpSendOpts<'_>, size: u64, offline: bool) -> Self {
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // Go arms this for the first file only; the first byte pulled toward the peer, or the push
+        // returning, disarms it (`file.go:229-241`).
+        let warn = opts.first.then(|| {
+            let message = cp_no_progress_warning(opts.target, offline);
+            tokio::spawn(async move {
+                tokio::time::sleep(CP_WARN_AFTER).await;
+                eprint!("{message}");
+            })
+        });
+        let printer = opts.progress.map(|interval| {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(cp_progress_printer(
+                opts.name.to_string(),
+                sent.clone(),
+                size,
+                interval,
+                stopped,
+            ));
+            (stop, task)
+        });
+        Self {
+            sent,
+            size,
+            warn,
+            printer,
+        }
+    }
+
+    /// A progress reply. The count only ever moves forward, as in Go (`file.go:158-170`).
+    fn update(&mut self, sent: u64) {
+        let old = self
+            .sent
+            .fetch_max(sent, std::sync::atomic::Ordering::Relaxed);
+        if old == 0
+            && sent > 0
+            && let Some(warn) = self.warn.take()
+        {
+            warn.abort();
+        }
+    }
+
+    /// The final reply. On success the count jumps to the size, so the last paint shows 100%
+    /// (`file.go:256-268`). Waits for the printer to stop before the caller prints anything.
+    async fn finish(mut self, ok: bool) {
+        if ok {
+            self.sent
+                .fetch_max(self.size, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some((stop, task)) = self.printer.take() {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
+        if let Some(warn) = self.warn.take() {
+            warn.abort();
+        }
+    }
+}
+
+/// How long the first file may move no bytes before Go warns (`file.go:230`).
+const CP_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Go's restart-line sequence: carriage return, then erase to the end of the line.
+const VT_RESTART_LINE: &str = "\r\x1b[K";
+
+/// The warning for a first file that moved no bytes in [`CP_WARN_AFTER`], worded by the netmap's
+/// offline bit, with Go's line clear in front and its newline after (`file.go:231-240`). Pure.
+fn cp_no_progress_warning(target: &str, offline: bool) -> String {
+    if offline {
+        format!("{VT_RESTART_LINE}# warning: {target} is reportedly offline; trying anyway\n")
+    } else {
+        format!("{VT_RESTART_LINE}# warning: {target} is not replying; trying anyway\n")
+    }
+}
+
+/// Go `progressPrinter` (`file.go:331-406`): repaint one stderr line every `interval` until told to
+/// stop, then paint once more and end the line. It also ends the line and stops early when the count
+/// has sat at the full size with a near-zero rate for 2 seconds, so a later error lands below it.
+async fn cp_progress_printer(
+    name: String,
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    size: u64,
+    interval: std::time::Duration,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    use std::io::Write as _;
+    const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut fast = GoRate::new(5.0);
+    let mut slow = GoRate::new(10.0);
+    let mut prev = 0u64;
+    let mut print = |fast: &mut GoRate, slow: &mut GoRate| {
+        let now = std::time::Instant::now();
+        let curr = count.load(std::sync::atomic::Ordering::Relaxed);
+        let delta = curr.saturating_sub(prev);
+        fast.add(delta as f64, now);
+        slow.add(delta as f64, now);
+        prev = curr;
+        let line = cp_progress_line(&name, curr, fast.rate(now), size, slow.rate(now));
+        let mut err = std::io::stderr();
+        let _ = err.write_all(line.as_bytes());
+        let _ = err.flush();
+        (curr, fast.rate(now))
+    };
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let mut full_since: Option<std::time::Instant> = None;
+    print(&mut fast, &mut slow);
+    loop {
+        tokio::select! {
+            _ = &mut stop => {
+                print(&mut fast, &mut slow);
+                eprintln!();
+                return;
+            }
+            _ = tick.tick() => {
+                let (curr, rate) = print(&mut fast, &mut slow);
+                if curr >= size && rate < 1.0 {
+                    match full_since {
+                        None => full_since = Some(std::time::Instant::now()),
+                        Some(since) if since.elapsed() >= STUCK_AFTER => {
+                            eprintln!();
+                            return;
+                        }
+                        Some(_) => {}
+                    }
+                } else {
+                    full_since = None;
+                }
+            }
+        }
+    }
+}
+
+/// Go `tstime/rate.Value` (`tstime/rate/value.go`): an exponentially decaying event count whose
+/// rate is the count over the decay integral `half_life / ln 2`.
+struct GoRate {
+    half_life: f64,
+    updated: Option<std::time::Instant>,
+    value: f64,
+}
+
+impl GoRate {
+    fn new(half_life_secs: f64) -> Self {
+        Self {
+            half_life: half_life_secs,
+            updated: None,
+            value: 0.0,
+        }
+    }
+
+    fn value_now(&self, now: std::time::Instant) -> f64 {
+        match self.updated {
+            None => 0.0,
+            Some(updated) => {
+                let age = now.saturating_duration_since(updated).as_secs_f64();
+                self.value * (-age / self.half_life).exp2()
+            }
+        }
+    }
+
+    fn add(&mut self, n: f64, now: std::time::Instant) {
+        self.value = self.value_now(now) + n;
+        self.updated = Some(now);
+    }
+
+    fn rate(&self, now: std::time::Instant) -> f64 {
+        self.value_now(now) / (self.half_life / std::f64::consts::LN_2)
+    }
+}
+
+/// One paint of Go's progress line (`file.go:350-369`): the restart-line sequence, the name padded
+/// to 36 bytes, the byte count, the rate, the percentage (capped at 100%) and the ETA from the slow
+/// rate. Byte widths as in Go, which pads by `len`. Pure → unit-testable.
+fn cp_progress_line(name: &str, count: u64, rate_fast: f64, size: u64, rate_slow: f64) -> String {
+    let mut line = format!(
+        "{VT_RESTART_LINE}{}    {}    {}",
+        go_right_pad(name, 36),
+        go_left_pad(&go_format_iec(count as f64, "B"), "1023.00MiB".len()),
+        go_left_pad(&go_format_iec(rate_fast, "B/s"), "1023.00MiB/s".len()),
+    );
+    let count = count.min(size);
+    let ratio = count as f64 / size as f64;
+    let eta = if rate_slow > 0.0 {
+        let remain = (size - count) as f64 / rate_slow;
+        // Go's cap, constant as written there (`99*60*60+59+60+59`).
+        let secs = remain.clamp(0.0, (99 * 60 * 60 + 59 + 60 + 59) as f64) as u64;
+        format!(
+            "ETA {:02}:{:02}:{:02}",
+            secs / 60 / 60,
+            (secs / 60) % 60,
+            secs % 60
+        )
+    } else {
+        "ETA -".to_string()
+    };
+    line.push_str(&format!(
+        "    {}    {eta}",
+        go_left_pad(&format!("{:.2}%", 100.0 * ratio), "100.00%".len())
+    ));
+    line
+}
+
+/// Go `formatIEC` (`file.go:425-438`).
+fn go_format_iec(n: f64, unit: &str) -> String {
+    const K: f64 = 1024.0;
+    if n < K {
+        format!("{n:.2}{unit}")
+    } else if n < K * K {
+        format!("{:.2}Ki{unit}", n / K)
+    } else if n < K * K * K {
+        format!("{:.2}Mi{unit}", n / (K * K))
+    } else if n < K * K * K * K {
+        format!("{:.2}Gi{unit}", n / (K * K * K))
+    } else {
+        format!("{:.2}Ti{unit}", n / (K * K * K * K))
+    }
+}
+
+/// Go `leftPad` (`file.go:408-411`).
+fn go_left_pad(s: &str, n: usize) -> String {
+    let s = go_truncate_string(s, n);
+    format!("{}{s}", " ".repeat(n.saturating_sub(s.len())))
+}
+
+/// Go `rightPad` (`file.go:413-416`).
+fn go_right_pad(s: &str, n: usize) -> String {
+    let s = go_truncate_string(s, n);
+    format!("{s}{}", " ".repeat(n.saturating_sub(s.len())))
+}
+
+/// Go `truncateString` (`file.go:418-423`): over `n` bytes, keep `n - 1` and add an ellipsis.
+fn go_truncate_string(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string();
+    }
+    format!("{}…", go_truncate(s, n.saturating_sub(1)))
+}
+
+/// Go `util/truncate.String` (`util/truncate/truncate.go`): cut to at most `n` bytes, backing up
+/// over continuation bytes and then one more over a leading byte, so no character is split. It
+/// can drop a character that would have fit, as Go's does.
+fn go_truncate(s: &str, n: usize) -> &str {
+    let b = s.as_bytes();
+    if n >= b.len() {
+        return s;
+    }
+    let mut n = n;
+    while n > 0 && b[n - 1] & 0xc0 == 0x80 {
+        n -= 1;
+    }
+    if n > 0 && b[n - 1] & 0xc0 == 0xc0 {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// Stdin read into a private temporary file for one send, removed when dropped.
+struct SpooledStdin {
+    /// The file's absolute path, as the daemon opens it.
+    path: String,
+}
+
+impl Drop for SpooledStdin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Go's sniff size for naming stdin (`file.go:521`).
+const STDIN_MAX_SNIFF: usize = 4 << 20;
+
+/// Read all of stdin into a new temporary file only this user can read, and pick the name it is
+/// sent as: `name` when given, else Go's `pickStdinFilename` over its first 4 MiB
+/// (`file.go:536-542`).
+async fn spool_stdin(name: Option<&str>) -> Result<(SpooledStdin, String)> {
+    use tokio::io::AsyncReadExt as _;
+    let (file, path) = create_spool_file()?;
+    let spool = SpooledStdin { path };
+    let mut file = tokio::fs::File::from_std(file);
+    let mut stdin = tokio::io::stdin();
+    let picked = match name {
+        Some(name) => name.to_string(),
+        None => {
+            let mut sniff = Vec::new();
+            (&mut stdin)
+                .take(STDIN_MAX_SNIFF as u64)
+                .read_to_end(&mut sniff)
+                .await
+                .context("reading stdin")?;
+            file.write_all(&sniff).await.context("buffering stdin")?;
+            format!("stdin{}", stdin_ext(&sniff))
+        }
+    };
+    tokio::io::copy(&mut stdin, &mut file)
+        .await
+        .context("buffering stdin")?;
+    file.flush().await.context("buffering stdin")?;
+    Ok((spool, picked))
+}
+
+/// Create a new, empty, mode-0600 file in the temporary directory. Its path must be UTF-8 to
+/// travel in the request.
+fn create_spool_file() -> Result<(std::fs::File, String)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u32 {
+        let path = dir.join(format!(
+            "tnet-file-cp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let Some(path_str) = path.to_str().map(str::to_string) else {
+            anyhow::bail!(
+                "cannot buffer stdin: the temporary directory {} is not valid UTF-8",
+                dir.display()
+            );
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path_str)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => anyhow::bail!("cannot buffer stdin in {}: {e}", dir.display()),
+        }
+    }
+    anyhow::bail!("cannot buffer stdin: no free temporary file name")
+}
+
+/// Go `ext` (`file.go:523-531`): `.txt` for under 4 MiB of valid UTF-8, else the first extension
+/// for the sniffed content type, else none. Pure → unit-testable.
+fn stdin_ext(b: &[u8]) -> &'static str {
+    if b.len() < STDIN_MAX_SNIFF && std::str::from_utf8(b).is_ok() {
+        return ".txt";
+    }
+    mime_first_extension(detect_content_type(b))
+}
+
+/// Go `mime.ExtensionsByType(t)[0]` for the types [`detect_content_type`] returns, over Go's
+/// built-in table (Go 1.27.4 `mime/type.go` `builtinTypesLower`; the sorted list's first entry).
+/// Go also merges the host's `mime.types` files, so its answer can vary by machine; this build
+/// keeps the built-in table only. Pure.
+fn mime_first_extension(content_type: &str) -> &'static str {
+    let just_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match just_type.as_str() {
+        "text/html" => ".ehtml",
+        "text/xml" => ".xbl",
+        "text/plain" => ".text",
+        "application/pdf" => ".pdf",
+        "application/postscript" => ".ai",
+        "application/zip" => ".zip",
+        "application/wasm" => ".wasm",
+        "application/octet-stream" => ".bin",
+        "image/bmp" => ".bmp",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/png" => ".png",
+        "image/jpeg" => ".jfif",
+        "audio/mpeg" => ".mp3",
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        _ => "",
+    }
+}
+
+/// Go `http.DetectContentType` (Go 1.27.4 `net/http/internal/sniff.go`), the WHATWG MIME sniff over
+/// the first 512 bytes: Go's signatures in Go's order, the first match wins. Pure → unit-testable.
+fn detect_content_type(data: &[u8]) -> &'static str {
+    let data = &data[..data.len().min(512)];
+    let is_ws = |b: u8| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+    let first_non_ws = data.iter().position(|&b| !is_ws(b)).unwrap_or(data.len());
+    let trimmed = &data[first_non_ws..];
+    // `htmlSig`: the tag, ASCII letters case-insensitive, then a space or `>`.
+    let html = |sig: &[u8]| {
+        trimmed.len() > sig.len()
+            && sig.iter().zip(trimmed).all(|(&b, &d)| {
+                let d = if b.is_ascii_uppercase() { d & 0xDF } else { d };
+                b == d
+            })
+            && matches!(trimmed[sig.len()], b' ' | b'>')
+    };
+    // `maskedSig`: every byte, masked, equals the pattern.
+    let masked = |d: &[u8], mask: &[u8], pat: &[u8]| {
+        d.len() >= pat.len() && pat.iter().zip(mask).zip(d).all(|((p, m), b)| b & m == *p)
+    };
+    let exact = |sig: &[u8]| data.starts_with(sig);
+    let riff = |kind: &[u8; 4]| {
+        let mut pat = *b"RIFF\x00\x00\x00\x00    ";
+        pat[8..].copy_from_slice(kind);
+        masked(
+            data,
+            b"\xFF\xFF\xFF\xFF\x00\x00\x00\x00\xFF\xFF\xFF\xFF",
+            &pat,
+        )
+    };
+    let mut eot_mask = [0u8; 36];
+    eot_mask[34..].copy_from_slice(b"\xFF\xFF");
+    let mut eot_pat = [0u8; 36];
+    eot_pat[34..].copy_from_slice(b"LP");
+    let text = !trimmed.iter().any(|&b| {
+        b <= 0x08 || b == 0x0B || (0x0E..=0x1A).contains(&b) || (0x1C..=0x1F).contains(&b)
+    });
+    const HTML: [&[u8]; 17] = [
+        b"<!DOCTYPE HTML",
+        b"<HTML",
+        b"<HEAD",
+        b"<SCRIPT",
+        b"<IFRAME",
+        b"<H1",
+        b"<DIV",
+        b"<FONT",
+        b"<TABLE",
+        b"<A",
+        b"<STYLE",
+        b"<TITLE",
+        b"<B",
+        b"<BODY",
+        b"<BR",
+        b"<P",
+        b"<!--",
+    ];
+    let signatures: [(bool, &'static str); 35] = [
+        (HTML.iter().any(|sig| html(sig)), "text/html; charset=utf-8"),
+        (
+            masked(trimmed, b"\xFF\xFF\xFF\xFF\xFF", b"<?xml"),
+            "text/xml; charset=utf-8",
+        ),
+        (exact(b"%PDF-"), "application/pdf"),
+        (exact(b"%!PS-Adobe-"), "application/postscript"),
+        (
+            masked(data, b"\xFF\xFF\x00\x00", b"\xFE\xFF\x00\x00"),
+            "text/plain; charset=utf-16be",
+        ),
+        (
+            masked(data, b"\xFF\xFF\x00\x00", b"\xFF\xFE\x00\x00"),
+            "text/plain; charset=utf-16le",
+        ),
+        (
+            masked(data, b"\xFF\xFF\xFF\x00", b"\xEF\xBB\xBF\x00"),
+            "text/plain; charset=utf-8",
+        ),
+        (exact(b"\x00\x00\x01\x00"), "image/x-icon"),
+        (exact(b"\x00\x00\x02\x00"), "image/x-icon"),
+        (exact(b"BM"), "image/bmp"),
+        (exact(b"GIF87a"), "image/gif"),
+        (exact(b"GIF89a"), "image/gif"),
+        (
+            masked(
+                data,
+                b"\xFF\xFF\xFF\xFF\x00\x00\x00\x00\xFF\xFF\xFF\xFF\xFF\xFF",
+                b"RIFF\x00\x00\x00\x00WEBPVP",
+            ),
+            "image/webp",
+        ),
+        (exact(b"\x89PNG\x0D\x0A\x1A\x0A"), "image/png"),
+        (exact(b"\xFF\xD8\xFF"), "image/jpeg"),
+        (
+            masked(
+                data,
+                b"\xFF\xFF\xFF\xFF\x00\x00\x00\x00\xFF\xFF\xFF\xFF",
+                b"FORM\x00\x00\x00\x00AIFF",
+            ),
+            "audio/aiff",
+        ),
+        (masked(data, b"\xFF\xFF\xFF", b"ID3"), "audio/mpeg"),
+        (
+            masked(data, b"\xFF\xFF\xFF\xFF\xFF", b"OggS\x00"),
+            "application/ogg",
+        ),
+        (
+            masked(
+                data,
+                b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
+                b"MThd\x00\x00\x00\x06",
+            ),
+            "audio/midi",
+        ),
+        (riff(b"AVI "), "video/avi"),
+        (riff(b"WAVE"), "audio/wave"),
+        (sniff_mp4(data), "video/mp4"),
+        (exact(b"\x1A\x45\xDF\xA3"), "video/webm"),
+        (
+            masked(data, &eot_mask, &eot_pat),
+            "application/vnd.ms-fontobject",
+        ),
+        (exact(b"\x00\x01\x00\x00"), "font/ttf"),
+        (exact(b"OTTO"), "font/otf"),
+        (exact(b"ttcf"), "font/collection"),
+        (exact(b"wOFF"), "font/woff"),
+        (exact(b"wOF2"), "font/woff2"),
+        (exact(b"\x1F\x8B\x08"), "application/x-gzip"),
+        (exact(b"PK\x03\x04"), "application/zip"),
+        (exact(b"Rar!\x1A\x07\x00"), "application/x-rar-compressed"),
+        (
+            exact(b"Rar!\x1A\x07\x01\x00"),
+            "application/x-rar-compressed",
+        ),
+        (exact(b"\x00\x61\x73\x6D"), "application/wasm"),
+        (text, "text/plain; charset=utf-8"),
+    ];
+    signatures
+        .into_iter()
+        .find_map(|(matched, ct)| matched.then_some(ct))
+        .unwrap_or("application/octet-stream")
+}
+
+/// Go's `mp4Sig.match` (`net/http/internal/sniff.go`): an `ftyp` box whose brands include `mp4`.
+fn sniff_mp4(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if data.len() < box_size || !box_size.is_multiple_of(4) {
+        return false;
+    }
+    if &data[4..8] != b"ftyp" {
+        return false;
+    }
+    let mut st = 8;
+    while st < box_size {
+        if st != 12 && data.get(st..st + 3) == Some(b"mp4") {
+            return true;
+        }
+        st += 4;
+    }
+    false
 }
 
 /// `tnet file cp --targets`: round-trip [`Request::FileTargets`] and render the peer list.
@@ -10504,24 +11216,39 @@ async fn run_file_targets(socket: &std::path::Path) -> Result<()> {
     }
 }
 
-/// Resolve one `cp` file argument to `(path_to_send, display_name)`. A `-` means stdin, which this
-/// daemon's same-host `FileCp` (the daemon opens the path itself) cannot stream, so `-` is rejected
-/// with an actionable message rather than silently mis-sent. Pure enough to reason about; the stdin
-/// limitation is a fork constraint documented at the call site.
+/// Resolve one `cp` file argument (not `-`) to `(path_to_send, display_name)`. Go's CLI opens the
+/// file itself, so a relative path means the caller's directory (`cmd/tailscale/cli/file.go:188`).
+/// Here the daemon opens it and would resolve a relative path against its own working directory,
+/// so a relative path is made absolute against the CLI's. A working directory that cannot be read,
+/// or an absolute path that is not UTF-8, is refused rather than sent relative.
 fn resolve_cp_file(file: &str, name: Option<&str>) -> Result<(String, String)> {
-    if file == "-" {
-        // The daemon opens the file by path (tnet + tailnetd are same-host/same-user); there is no
-        // path for stdin to hand it. Rather than fake it, reject clearly. (A future stdin path would
-        // need the CLI to stream bytes over the LocalAPI — tracked separately.)
-        anyhow::bail!(
-            "stdin ('-') is not supported by this build's `file cp`; pass a file path instead"
-        );
-    }
+    resolve_cp_file_in(file, name, std::env::current_dir)
+}
+
+/// [`resolve_cp_file`] against the working directory `cwd` returns, asked only for a relative path.
+fn resolve_cp_file_in(
+    file: &str,
+    name: Option<&str>,
+    cwd: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> Result<(String, String)> {
     // Display name for error/progress lines: the override, else the file's base name.
     let display = name
         .map(str::to_string)
         .unwrap_or_else(|| basename(file).to_string());
-    Ok((file.to_string(), display))
+    let path = std::path::Path::new(file);
+    if file.is_empty() || path.is_absolute() {
+        return Ok((file.to_string(), display));
+    }
+    let cwd = cwd().map_err(|e| {
+        anyhow::anyhow!("cannot read the working directory to resolve {file:?}: {e}")
+    })?;
+    let absolute = cwd.join(path).into_os_string().into_string().map_err(|p| {
+        anyhow::anyhow!(
+            "the path {:?} is not valid UTF-8; give it as an absolute UTF-8 path",
+            std::path::PathBuf::from(p)
+        )
+    })?;
+    Ok((absolute, display))
 }
 
 /// The base name of a path (the final `/`-separated component), for `cp` display. Pure.
@@ -31375,5 +32102,236 @@ mod debug_cli_parity_tests {
             ),
             "a            +3 => 4\nlong_name    -2 => 3\n\n"
         );
+    }
+}
+
+/// Go-parity tests for `tnet file cp`: the flags, stdin naming, the progress line and the warning.
+#[cfg(test)]
+mod file_cp_tests {
+    use super::*;
+
+    #[test]
+    fn cp_flags_parse_like_go() {
+        // `cmd/tailscale/cli/file.go:79-82`: `--verbose`, and `--update-interval` as a Go duration
+        // defaulting to 250ms, negative allowed.
+        let parse = |argv: &[&str]| match Cli::try_parse_from(argv).expect("parses").command {
+            Command::File {
+                cmd:
+                    FileCmd::Cp {
+                        args,
+                        verbose,
+                        update_interval,
+                        ..
+                    },
+            } => (args, verbose, update_interval),
+            _ => panic!("expected file cp"),
+        };
+        let (args, verbose, interval) = parse(&["tnet", "file", "cp", "-", "peer:"]);
+        assert_eq!(args, ["-", "peer:"], "`-` is a file argument");
+        assert!(!verbose);
+        assert_eq!(interval, 250_000_000);
+        let (_, verbose, interval) = parse(&[
+            "tnet",
+            "file",
+            "cp",
+            "--verbose",
+            "--update-interval",
+            "-1s",
+            "a.txt",
+            "peer:",
+        ]);
+        assert!(verbose);
+        assert_eq!(interval, -1_000_000_000);
+        let (_, _, interval) = parse(&["tnet", "file", "cp", "--update-interval=0", "a", "p:"]);
+        assert_eq!(interval, 0);
+        assert!(
+            Cli::try_parse_from(["tnet", "file", "cp", "--update-interval", "5", "a", "p:"])
+                .is_err(),
+            "a bare non-zero number is not a Go duration"
+        );
+    }
+
+    #[test]
+    fn stdin_name_follows_go_ext() {
+        // `cmd/tailscale/cli/file.go:523-531`; the expected values are Go 1.27.4's
+        // `http.DetectContentType` with its built-in extension table.
+        assert_eq!(stdin_ext(b"hello\n"), ".txt");
+        assert_eq!(stdin_ext(b""), ".txt", "empty stdin is valid UTF-8");
+        assert_eq!(stdin_ext(b"<html>x"), ".txt", "text wins before the sniff");
+        assert_eq!(stdin_ext(b"\x89PNG\r\n\x1a\nxx"), ".png");
+        assert_eq!(stdin_ext(b"\xff\xd8\xff\xe0"), ".jfif");
+        assert_eq!(
+            stdin_ext(b"\x00\x01\x02\x03"),
+            ".txt",
+            "control bytes are still UTF-8"
+        );
+        assert_eq!(stdin_ext(b"\x00\x01\xff"), ".bin");
+        assert_eq!(
+            stdin_ext(b"\x1f\x8b\x08\x00"),
+            "",
+            "Go's table has no x-gzip"
+        );
+        // 4 MiB or more of text is sniffed, not named `.txt`.
+        assert_eq!(stdin_ext(&vec![b'a'; STDIN_MAX_SNIFF]), ".text");
+    }
+
+    #[test]
+    fn content_sniff_matches_go() {
+        // Each pair is Go 1.27.4 `http.DetectContentType` on the same bytes.
+        let cases: [(&[u8], &str); 19] = [
+            (b"<html>x", "text/html; charset=utf-8"),
+            (b"  <!DOCTYPE html >", "text/html; charset=utf-8"),
+            (b"<p>hi", "text/html; charset=utf-8"),
+            (b"<?xml v", "text/xml; charset=utf-8"),
+            (b"%PDF-1.4", "application/pdf"),
+            (b"\x89PNG\r\n\x1a\nxx", "image/png"),
+            (b"\xff\xd8\xff\xe0", "image/jpeg"),
+            (b"GIF89a", "image/gif"),
+            (b"PK\x03\x04", "application/zip"),
+            (b"\x1f\x8b\x08\x00", "application/x-gzip"),
+            (b"\x00asm\x01", "application/wasm"),
+            (
+                b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+                "video/mp4",
+            ),
+            (b"ID3\x03", "audio/mpeg"),
+            (b"RIFF\x00\x00\x00\x00WAVEfmt ", "audio/wave"),
+            (b"\xfe\xff\x00\x00", "text/plain; charset=utf-16be"),
+            (b"plain\x80text", "text/plain; charset=utf-8"),
+            (b"\x00\x01\x02\x03", "application/octet-stream"),
+            (b"OggS\x00", "application/ogg"),
+            (b"BMxx", "image/bmp"),
+        ];
+        for (data, want) in cases {
+            assert_eq!(detect_content_type(data), want, "sniffing {data:?}");
+        }
+        // Only the first 512 bytes count.
+        let mut late = vec![b'a'; 512];
+        late.push(0x00);
+        assert_eq!(detect_content_type(&late), "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn progress_line_matches_go_byte_for_byte() {
+        // Each expected line is Go's `progressPrinter` paint (`file.go:350-369`) on the same
+        // inputs, printed with `%q`.
+        assert_eq!(
+            cp_progress_line("report.pdf", 1536, 2048.5, 4096, 1000.0),
+            "\r\x1b[Kreport.pdf                                 1.50KiB       2.00KiB/s     37.50%    ETA 00:00:02"
+        );
+        assert_eq!(
+            cp_progress_line(
+                "a-very-long-file-name-that-will-not-fit-in-36.bin",
+                5 << 20,
+                3.2 * f64::from(1u32 << 20),
+                10 << 20,
+                0.0
+            ),
+            "\r\x1b[Ka-very-long-file-name-that-will-not…       5.00MiB       3.20MiB/s     50.00%    ETA -"
+        );
+        assert_eq!(
+            cp_progress_line("x", 10, 0.0, 0, 0.0),
+            "\r\x1b[Kx                                           10.00B         0.00B/s       NaN%    ETA -"
+        );
+        assert_eq!(
+            cp_progress_line("big", 1, 0.001, 1 << 40, 0.000_000_1),
+            "\r\x1b[Kbig                                          1.00B         0.00B/s      0.00%    ETA 99:02:58"
+        );
+        assert_eq!(
+            cp_progress_line(&"é".repeat(21), 100, 10.0, 50, 5.0),
+            "\r\x1b[Kééééééééééééééééé…       100.00B        10.00B/s    100.00%    ETA 00:00:00"
+        );
+    }
+
+    #[test]
+    fn go_truncate_backs_up_like_go() {
+        // `util/truncate/truncate.go`.
+        assert_eq!(go_truncate("abc", 5), "abc");
+        assert_eq!(go_truncate("aé", 2), "a", "never splits a character");
+        assert_eq!(
+            go_truncate("éb", 2),
+            "",
+            "and drops one that would fit, as Go does"
+        );
+        assert_eq!(go_truncate("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn go_rate_decays_by_half_life() {
+        // `tstime/rate/value.go`: a count added now decays to half after one half-life, and the
+        // rate is the count over `half_life / ln 2`.
+        let start = std::time::Instant::now();
+        let mut rate = GoRate::new(5.0);
+        assert_eq!(rate.rate(start), 0.0);
+        rate.add(100.0, start);
+        let ln2 = std::f64::consts::LN_2;
+        assert!((rate.rate(start) - 100.0 / (5.0 / ln2)).abs() < 1e-9);
+        let later = start + std::time::Duration::from_secs(5);
+        assert!((rate.value_now(later) - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_progress_warning_has_gos_two_wordings() {
+        // `cmd/tailscale/cli/file.go:231-240`.
+        assert_eq!(
+            cp_no_progress_warning("laptop", true),
+            "\r\x1b[K# warning: laptop is reportedly offline; trying anyway\n"
+        );
+        assert_eq!(
+            cp_no_progress_warning("100.64.0.9", false),
+            "\r\x1b[K# warning: 100.64.0.9 is not replying; trying anyway\n"
+        );
+    }
+
+    #[test]
+    fn relative_cp_source_is_made_absolute() {
+        let cwd = || Ok(std::path::PathBuf::from("/home/me"));
+        assert_eq!(
+            resolve_cp_file_in("docs/a.txt", None, cwd).unwrap(),
+            ("/home/me/docs/a.txt".to_string(), "a.txt".to_string())
+        );
+        assert_eq!(
+            resolve_cp_file_in("/abs/b.txt", Some("c.txt"), || unreachable!()).unwrap(),
+            ("/abs/b.txt".to_string(), "c.txt".to_string())
+        );
+        let err =
+            resolve_cp_file_in("a.txt", None, || Err(std::io::Error::other("gone"))).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot read the working directory"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_update_only_moves_forward_and_disarms_the_warning() {
+        let opts = CpSendOpts {
+            target: "peer",
+            name: "f",
+            first: true,
+            verbose: false,
+            progress: None,
+        };
+        let mut session = CpProgress::start(&opts, 100, false);
+        assert!(session.warn.is_some(), "the first file arms the warning");
+        session.update(40);
+        assert!(session.warn.is_none(), "the first byte disarms it");
+        session.update(10);
+        assert_eq!(
+            session.sent.load(std::sync::atomic::Ordering::Relaxed),
+            40,
+            "a late, smaller count never moves it back"
+        );
+        let sent = session.sent.clone();
+        session.finish(true).await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 100);
+
+        let later = CpSendOpts {
+            first: false,
+            ..opts
+        };
+        let session = CpProgress::start(&later, 1, false);
+        assert!(session.warn.is_none(), "Go warns for the first file only");
+        session.finish(false).await;
     }
 }

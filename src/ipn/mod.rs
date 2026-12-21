@@ -8596,6 +8596,18 @@ impl Backend {
         diag::file_cp(dev, path, peer, name).await
     }
 
+    /// [`Backend::file_cp`] with the transfer's progress sent on `lines`, for a `FileCp` that set
+    /// `progress`. A thin `pub` shim over [`diag::file_cp_with_progress`].
+    pub async fn file_cp_with_progress(
+        dev: &tailscale::Device,
+        path: &str,
+        peer: &str,
+        name: Option<&str>,
+        lines: tokio::sync::mpsc::Sender<crate::localapi::Response>,
+    ) -> crate::localapi::Response {
+        diag::file_cp_with_progress(dev, path, peer, name, lines).await
+    }
+
     /// List the Taildrop files waiting in this node's receive directory (the `tnet file list` / Go
     /// `tailscale file get` no-arg path). A thin `pub` shim over [`diag::file_list`], kept on
     /// `Backend` so the `server.rs` dispatch call site (`Backend::file_list(&dev)`) is unchanged.

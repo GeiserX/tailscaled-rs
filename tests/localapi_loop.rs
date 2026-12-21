@@ -617,6 +617,18 @@ async fn new_taildrop_wire_requests_dispatch_and_report_node_not_up_offline() {
                 path: "/tmp/whatever.bin".to_string(),
                 peer: "100.64.0.2".to_string(),
                 name: Some("renamed.bin".to_string()),
+                progress: false,
+            },
+        ),
+        (
+            // The progress form takes its own connection-loop arm; it must keep the same gates
+            // and answer an offline node with the same one line.
+            "file cp with progress (FileCp{progress}, write)",
+            Request::FileCp {
+                path: "/tmp/whatever.bin".to_string(),
+                peer: "100.64.0.2".to_string(),
+                name: None,
+                progress: true,
             },
         ),
         (
@@ -687,16 +699,37 @@ async fn wire_format_discriminants_are_stable() {
             path: "/p".into(),
             peer: "peer".into(),
             name: None,
+            progress: false,
         })
         .expect("serialize FileCp"),
         r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null}"#,
         "file_cp request wire format drifted"
     );
+    // Asking for progress adds one key; leaving it out keeps the line above byte for byte, so an
+    // older daemon reads a new CLI's plain request unchanged.
+    assert_eq!(
+        serde_json::to_string(&Request::FileCp {
+            path: "/p".into(),
+            peer: "peer".into(),
+            name: None,
+            progress: true,
+        })
+        .expect("serialize FileCp with progress"),
+        r#"{"cmd":"file_cp","path":"/p","peer":"peer","name":null,"progress":true}"#,
+        "file_cp progress wire format drifted"
+    );
     // A pre-`name` daemon's `file_cp` JSON (no `name` key) must still parse — `#[serde(default)]`
     // back-compat, so a mixed-version CLI/daemon pair doesn't break on the new field.
     let parsed: Request = serde_json::from_str(r#"{"cmd":"file_cp","path":"/p","peer":"x"}"#)
         .expect("parse file_cp without name (back-compat)");
-    assert!(matches!(parsed, Request::FileCp { name: None, .. }));
+    assert!(matches!(
+        parsed,
+        Request::FileCp {
+            name: None,
+            progress: false,
+            ..
+        }
+    ));
 }
 
 /// 5. WATCH wake-edge regression (the lost-wakeup fix in `Backend::finish_up`).

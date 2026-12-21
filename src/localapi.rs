@@ -927,6 +927,16 @@ pub enum Request {
         /// the path's basename. Validated to a single safe component on the daemon side.
         #[serde(default)]
         name: Option<String>,
+        /// Ask for the transfer's progress on this connection. When set, the daemon first answers
+        /// [`Response::FileCpStarted`] (the resolved target and the size), then one
+        /// [`Response::FileCpProgress`] per second while the byte count moves, then the usual final
+        /// [`Response::Ok`]/[`Response::Error`]. This stands in for Go's IPN-bus `OutgoingFiles`
+        /// feed, which `tailscale file cp` watches for its progress line and its offline warning
+        /// (`cmd/tailscale/cli/file.go:146-172,289-320`; the daemon side reports once a second,
+        /// `feature/taildrop/localapi.go:165,317`). Omitted (`false`) keeps the one-line reply, so
+        /// the wire stays compatible both ways.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress: bool,
     },
     /// List Taildrop files waiting in this node's receive directory, optionally waiting up to
     /// `wait_sec` seconds for a file to arrive (Go `GET /localapi/v0/files/?waitsec=N`,
@@ -1464,6 +1474,31 @@ pub enum Response {
     PortmapLog {
         /// One log line, without its trailing newline.
         line: String,
+    },
+    /// The first reply to a [`Request::FileCp`] that asked for `progress`: the target is resolved,
+    /// Taildrop may send to it, and the transfer is about to start. Carries what Go's `file cp`
+    /// learns before it pushes: the address and stable id it prints under `--verbose`
+    /// (`cmd/tailscale/cli/file.go:219`) and whether the peer is reportedly offline, which picks
+    /// the wording of its no-progress warning (`file.go:230-241`).
+    FileCpStarted {
+        /// The name the file is sent as.
+        name: String,
+        /// The peer's tailnet address the transfer goes to.
+        ip: String,
+        /// The peer's stable node id.
+        stable_id: String,
+        /// The number of bytes to send.
+        size: u64,
+        /// Whether the netmap does not report the peer online (Go `!PeerStatus.Online`,
+        /// `file.go:481`). Go sends anyway, and so does the daemon.
+        offline: bool,
+    },
+    /// How many bytes of a [`Request::FileCp`] with `progress` the engine has taken from the file
+    /// so far, sent at most once a second and only when the count moved (Go `OutgoingFile.Sent`,
+    /// `feature/taildrop/localapi.go:317-320`).
+    FileCpProgress {
+        /// Bytes taken so far.
+        sent: u64,
     },
     /// A command succeeded.
     Ok {
