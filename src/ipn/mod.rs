@@ -813,6 +813,30 @@ struct LinkRefresh {
     baseline: Option<tailscale::NetcheckReport>,
 }
 
+/// The poll's decision, made under the tracker lock after the netcheck report was read: `Some` with
+/// the accepted refresh's [`LinkRefresh::since`] (`None` inside when no refresh is pending) when a
+/// [`SuggestionTrigger::NetInfo`] recompute is due, else `None`.
+///
+/// `seen` is the pending refresh as it was BEFORE the report was read. If a link change replaced it
+/// during that read, the report may come from the earlier network yet differ from the newer
+/// baseline, so it is dropped and the next poll decides on a fresh report. Go makes the whole
+/// decision under one lock (`ipn/ipnlocal/local.go:7547-7574`); here the read is an engine round trip
+/// that cannot hold the lock.
+fn accept_link_refresh(
+    unresolved: bool,
+    seen: Option<tokio::time::Instant>,
+    link_refresh: Option<&LinkRefresh>,
+    report: Option<&tailscale::NetcheckReport>,
+    last_fired: Option<&tailscale::NetcheckReport>,
+    now: tokio::time::Instant,
+) -> Option<Option<tokio::time::Instant>> {
+    let current = link_refresh.map(|r| r.since);
+    if current != seen {
+        return None;
+    }
+    auto_exit_node_refresh_due(unresolved, link_refresh, report, last_fired, now).then_some(current)
+}
+
 /// After a [`SuggestionTrigger::NetInfo`] recompute, clear the link refresh it served: the one the
 /// poll accepted (`accepted`, its [`LinkRefresh::since`]). A refresh recorded after that decision
 /// (the link changed again while the recompute ran) is a different one; it waits for a report from
@@ -1067,7 +1091,7 @@ impl SuggestionHost for EngineSuggestions {
     async fn refresh_due(&mut self) {
         loop {
             tokio::time::sleep(AUTO_EXIT_NODE_POLL).await;
-            let (unresolved, waiting_on_link) = {
+            let (unresolved, waiting_on_link, seen_refresh) = {
                 let t = self.auto_tracker.lock().await;
                 if t.expr.is_none() {
                     continue;
@@ -1075,6 +1099,7 @@ impl SuggestionHost for EngineSuggestions {
                 (
                     t.resolved_id.as_deref() == Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
                     t.link_refresh.is_some(),
+                    t.link_refresh.as_ref().map(|r| r.since),
                 )
             };
             if !unresolved && !waiting_on_link {
@@ -1086,23 +1111,21 @@ impl SuggestionHost for EngineSuggestions {
                 .await
                 .ok()
                 .and_then(Result::ok);
-            let due = {
+            let accepted = {
                 let t = self.auto_tracker.lock().await;
-                let due = auto_exit_node_refresh_due(
+                accept_link_refresh(
                     unresolved,
+                    seen_refresh,
                     t.link_refresh.as_ref(),
                     report.as_ref(),
                     self.last_fired.as_ref(),
                     tokio::time::Instant::now(),
-                );
-                // Remember WHICH refresh this decision accepted, under the same lock: a newer one
-                // recorded before the recompute runs must stay pending for the next report.
-                if due {
-                    self.fired_refresh = t.link_refresh.as_ref().map(|r| r.since);
-                }
-                due
+                )
             };
-            if due {
+            if let Some(accepted) = accepted {
+                // Remember WHICH refresh this decision accepted: a newer one recorded before the
+                // recompute runs must stay pending for the next report.
+                self.fired_refresh = accepted;
                 self.last_fired = report;
                 return;
             }
@@ -14109,6 +14132,55 @@ mod tests {
         assert_eq!(
             *applied.lock().unwrap(),
             vec!["nExit1".to_string(), "nExit1".to_string()]
+        );
+    }
+
+    /// A link change recorded while the poll reads the netcheck report voids that report: it may
+    /// come from the earlier network and still differ from the newer baseline. The poll decides on
+    /// the next report instead, and only then accepts the newer refresh.
+    #[test]
+    fn a_link_change_during_the_report_read_voids_the_report() {
+        let report = |derp: u32| tailscale::NetcheckReport {
+            preferred_derp: Some(derp),
+            ..Default::default()
+        };
+        let first = tokio::time::Instant::now();
+        let second = first + Duration::from_secs(1);
+        let old_network = report(1);
+        let newer = LinkRefresh {
+            since: second,
+            baseline: Some(report(2)),
+        };
+        // The report from the old network was read while `first` was pending; `second` landed
+        // meanwhile. It differs from `second`'s baseline, yet must not be accepted.
+        assert_eq!(
+            accept_link_refresh(
+                false,
+                Some(first),
+                Some(&newer),
+                Some(&old_network),
+                None,
+                second
+            ),
+            None
+        );
+        // The next poll saw `second` before its read: a report that differs from its baseline is
+        // accepted, and names `second` as the refresh it serves.
+        assert_eq!(
+            accept_link_refresh(
+                false,
+                Some(second),
+                Some(&newer),
+                Some(&report(3)),
+                None,
+                second
+            ),
+            Some(Some(second))
+        );
+        // An unresolved pick with no refresh pending is accepted with no refresh to consume.
+        assert_eq!(
+            accept_link_refresh(true, None, None, Some(&report(3)), None, second),
+            Some(None)
         );
     }
 
