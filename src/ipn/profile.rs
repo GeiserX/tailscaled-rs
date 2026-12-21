@@ -175,6 +175,19 @@ pub(super) fn same_profile(a: &str, b: &str) -> bool {
     a == b || (a != DEFAULT_PROFILE_ID && b != DEFAULT_PROFILE_ID && a.eq_ignore_ascii_case(b))
 }
 
+/// The key [`same_profile`] compares by: two ids get the same key exactly when they name the same
+/// files. Maps that hold per-profile state about those files (the netmap-cache coordinators and
+/// in-flight builds) key on this, so `Work` and a deleted `work`, which share one directory on a
+/// case-insensitive file system, also share their entry. The reserved [`DEFAULT_PROFILE_ID`] keeps
+/// its own key, as `same_profile` keeps it apart from a named `DEFAULT`.
+pub(super) fn profile_files_key(id: &str) -> String {
+    if id == DEFAULT_PROFILE_ID {
+        id.to_string()
+    } else {
+        format!("profiles/{}", id.to_ascii_lowercase())
+    }
+}
+
 /// The `(prefs.json, node.key.json)` paths for profile `id` under `state_dir`. The default profile
 /// maps to the legacy top-level paths (so existing installs are untouched); every other profile maps
 /// under `profiles/<id>/`. `id` MUST already be validated by [`is_valid_profile_id`] — this joins it
@@ -302,6 +315,24 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `profile_files_key` agrees with `same_profile` on every pair: equal keys exactly when the
+    /// two ids name the same files.
+    #[test]
+    fn profile_files_key_matches_same_profile() {
+        let ids = [
+            "default", "DEFAULT", "Default", "work", "Work", "WORK", "home", "a1b2", "A1B2",
+        ];
+        for a in ids {
+            for b in ids {
+                assert_eq!(
+                    profile_files_key(a) == profile_files_key(b),
+                    same_profile(a, b),
+                    "{a} vs {b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn valid_ids() {

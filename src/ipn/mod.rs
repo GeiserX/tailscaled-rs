@@ -3680,7 +3680,9 @@ pub struct Backend {
     auto_exit_node_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
     /// Per-profile coordinator for netmap-cache wipes, post-wipe build claims, and pre-wipe orphan
     /// cleanup. Shared with off-lock `build_device` and `shutdown_orphan` so check-and-remove runs
-    /// atomically against post-wipe builds.
+    /// atomically against post-wipe builds. Keyed by [`profile::profile_files_key`], like
+    /// `in_flight_builds`: `Work` and `work` share one cache directory on a case-insensitive file
+    /// system, so they must share one coordinator too.
     cache_coordinators: std::collections::HashMap<String, std::sync::Arc<ProfileCacheCoordinator>>,
     /// In-flight off-lock `build_device` + `shutdown_orphan` operations per profile, keyed with the
     /// `cache_wipe_epoch` they started under. A post-wipe `begin_up` attaches receivers for older
@@ -6244,7 +6246,10 @@ impl Backend {
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &profile);
         let cache_coord = self.profile_cache_coordinator(&profile);
         let cache_wipe_epoch = cache_coord.inner.lock().await.wipe_epoch;
-        let entry = self.in_flight_builds.entry(profile.clone()).or_default();
+        let entry = self
+            .in_flight_builds
+            .entry(profile::profile_files_key(&profile))
+            .or_default();
         entry.retain(|(_, rx)| rx.has_changed().is_ok());
         let wait_before_build: Vec<_> = entry
             .iter()
@@ -6269,7 +6274,7 @@ impl Backend {
         profile: &str,
     ) -> std::sync::Arc<ProfileCacheCoordinator> {
         self.cache_coordinators
-            .entry(profile.to_string())
+            .entry(profile::profile_files_key(profile))
             .or_default()
             .clone()
     }
@@ -6379,6 +6384,14 @@ impl Backend {
                 "finish_up: failed to apply exit-node edit made during bring-up"
             );
         }
+        // The same for the other prefs `set` applies live through a peer-state republish. A `set`
+        // that lands while the device is built off-lock finds no device, so it only persists
+        // (`SetAction::PersistedOnly`); without this the new device keeps the values it was built
+        // with, for example the old LAN-access exception of a TUN exit client. These setters store
+        // the value before they republish, so they answer while the node is still registering. An
+        // error means the runtime is gone, which `status` reports on its own.
+        self.apply_peer_state_edits_made_during_bring_up(&device, &pending_config)
+            .await;
         self.device = Some(device.clone());
         {
             let mut state = pending_cache_coord.inner.lock().await;
@@ -6439,6 +6452,41 @@ impl Backend {
             "engine started, device installed"
         );
         Ok(None)
+    }
+
+    /// Apply the accept-routes, accept-DNS and exit-node LAN-access prefs to a device built from
+    /// `built_with`, where they changed during the build (see [`finish_up`](Backend::finish_up)).
+    async fn apply_peer_state_edits_made_during_bring_up(
+        &self,
+        device: &tailscale::Device,
+        built_with: &tailscale::Config,
+    ) {
+        let prefs = &self.prefs;
+        let mut failed = Vec::new();
+        if prefs.accept_routes != built_with.accept_routes
+            && let Err(e) = device.set_accept_routes(prefs.accept_routes).await
+        {
+            failed.push(("accept-routes", e));
+        }
+        if prefs.accept_dns != built_with.accept_dns
+            && let Err(e) = device.set_accept_dns(prefs.accept_dns).await
+        {
+            failed.push(("accept-dns", e));
+        }
+        if prefs.exit_node_allow_lan_access != built_with.exit_node_allow_lan_access
+            && let Err(e) = device
+                .set_exit_node_allow_lan_access(prefs.exit_node_allow_lan_access)
+                .await
+        {
+            failed.push(("exit-node-allow-lan-access", e));
+        }
+        for (pref, e) in failed {
+            tracing::warn!(
+                pref,
+                error = %e,
+                "finish_up: failed to apply an edit made during bring-up"
+            );
+        }
     }
 
     /// Put a writer for `keys` in the slot, chained behind whatever the slot still holds, so a save
@@ -20312,6 +20360,79 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// Ids that share a cache directory share its coordinator, so a `Work` build waits for a
+    /// still-running build of a deleted `work` before it opens the directory. The default profile
+    /// keeps its own, apart from a named `DEFAULT`.
+    #[tokio::test]
+    async fn profiles_that_share_a_cache_directory_share_its_coordinator() {
+        let dir = writer_dir("cache-coordinator-case").await;
+        let mut be = backend_for(&dir);
+        let work = be.profile_cache_coordinator("work");
+        assert!(std::sync::Arc::ptr_eq(
+            &work,
+            &be.profile_cache_coordinator("Work")
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &be.profile_cache_coordinator(profile::DEFAULT_PROFILE_ID),
+            &be.profile_cache_coordinator("DEFAULT")
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &work,
+            &be.profile_cache_coordinator("home")
+        ));
+    }
+
+    /// A `set` of accept-routes, accept-DNS or exit-node LAN access that lands while `up` builds the
+    /// device off-lock only persists; `finish_up` must hand the new values to the device it
+    /// installs, or the node runs with the values it was built with.
+    #[tokio::test]
+    async fn finish_up_applies_peer_state_edits_made_during_bring_up() {
+        let dir = writer_dir("finish-up-peer-state-edits").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        // A control server that accepts and never answers keeps the engine registering with its
+        // actors up. One that refuses connections stops the engine's control runner, after which
+        // every setter fails.
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        be.prefs.control_url = Some(format!("http://{}", control.local_addr().unwrap()));
+        assert!(!be.prefs.accept_routes && be.prefs.accept_dns);
+        assert!(!be.prefs.exit_node_allow_lan_access);
+
+        let pending = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up");
+        let built = build_device(&pending, None).await;
+        let set_outcome = be
+            .begin_set(SetOptions {
+                accept_routes: Some(true),
+                accept_dns: Some(false),
+                exit_node_allow_lan_access: Some(true),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("set during bring-up");
+        assert!(matches!(set_outcome.action, SetAction::PersistedOnly));
+        assert!(
+            be.finish_up(pending, built)
+                .await
+                .expect("finish_up")
+                .is_none()
+        );
+        let dev = be.device.clone().expect("the device is installed");
+        assert!(dev.accept_routes(), "accept-routes edit reaches the device");
+        assert!(!dev.accept_dns(), "accept-dns edit reaches the device");
+        assert!(
+            dev.exit_node_allow_lan_access(),
+            "LAN-access edit reaches the device"
+        );
+        drop(dev);
+        be.stop_device().await;
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn finish_up_honors_exit_node_edits_made_during_bring_up() {
         let dir = writer_dir("finish-up-exit-node-race").await;
@@ -20538,7 +20659,16 @@ mod tests {
         tokio::fs::write(cache_dir.join("netmap.json"), b"fresh-netmap")
             .await
             .unwrap();
-        let _ = be.finish_up(new, new_built).await;
+        // The post-logout build must really be installed before the orphan settles: otherwise
+        // nothing owns the cache and the orphan may wipe it, and the assertion below proves nothing.
+        assert!(
+            be.finish_up(new, new_built)
+                .await
+                .expect("post-logout finish_up")
+                .is_none(),
+            "the current build must be installed, not orphaned"
+        );
+        assert!(be.device.is_some(), "the post-logout device is installed");
 
         shutdown_orphan(orphan).await;
 
