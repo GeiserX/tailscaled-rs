@@ -1974,6 +1974,37 @@ fn apply_exit_node_override(prefs: &mut Prefs, en: Option<String>) {
     }
 }
 
+/// Go's refusal for prefs that both use and advertise an exit node (`checkExitNodePrefsLocked`,
+/// `ipn/ipnlocal/local.go:5430-5432`).
+const EXIT_NODE_ADVERTISE_CONFLICT: &str =
+    "Cannot advertise an exit node and use an exit node at the same time.";
+
+/// Refuse an `up` or `set` whose resulting prefs both use an exit node (a concrete selector or an
+/// `auto:` one) and advertise this node as one.
+///
+/// Go asks this of the RESULTING prefs on every edit: `EditPrefs` and `Start` both call
+/// `checkPrefsLocked`, which calls `checkExitNodePrefsLocked` (`ipn/ipnlocal/local.go:3271,5326,
+/// 5339,5417-5434,5826`). An `auto:` selector counts, because Go stores it as a non-empty
+/// `ExitNodeID`. `reset` picks the starting prefs as [`prospective_route_set`] does.
+fn check_exit_node_advertise_conflict(
+    named_exit_node: Option<&Option<String>>,
+    named_advertise_exit_node: Option<bool>,
+    current: &Prefs,
+    reset: bool,
+) -> Result<()> {
+    let defaults = Prefs::default();
+    let base = if reset { &defaults } else { current };
+    let mut prospective = base.clone();
+    if let Some(en) = named_exit_node {
+        apply_exit_node_override(&mut prospective, en.clone());
+    }
+    let using = prospective.exit_node.is_some() || prospective.auto_exit_node.is_some();
+    if using && named_advertise_exit_node.unwrap_or(base.advertise_exit_node) {
+        return Err(anyhow!(EXIT_NODE_ADVERTISE_CONFLICT));
+    }
+    Ok(())
+}
+
 /// The netmap facts an operator-supplied `--exit-node` VALUE is resolved against: this fork's
 /// stand-in for the `ipnstate.Status` Go's CLI fetches and hands to `Prefs.SetExitNodeIP`
 /// (`ipn/prefs.go`) before any pref is written. Projected out of one [`Backend::status`] snapshot by
@@ -5481,6 +5512,14 @@ impl Backend {
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
         }
+        // Then Go's `checkExitNodePrefsLocked` on the prefs the edit leaves behind: using and
+        // advertising an exit node at once is refused before anything is persisted.
+        check_exit_node_advertise_conflict(
+            opts.exit_node.as_ref(),
+            opts.advertise_exit_node,
+            &self.prefs,
+            false,
+        )?;
         // And refuse the edit when the prefs it would LEAVE BEHIND run an SSH server the host or
         // the operator has ruled out. Go's `editPrefsLockedOnEntry` applies the edit to a COPY of
         // the current prefs and hands that copy to `checkPrefsLocked` → `checkSSHPrefsLocked`, so
@@ -5987,6 +6026,14 @@ impl Backend {
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
         }
+        // Go's `checkExitNodePrefsLocked`, before teardown and persist: the prefs this `up` leaves
+        // behind may not both use and advertise an exit node (`--reset` honoured).
+        check_exit_node_advertise_conflict(
+            opts.exit_node.as_ref(),
+            opts.advertise_exit_node,
+            &self.prefs,
+            opts.reset,
+        )?;
         // Same discipline — and the same RESULTING-prefs rule — for the SSH server: Go's
         // `editPrefsLockedOnEntry` gates on the prefs the edit leaves behind
         // (`checkPrefsLocked` → `checkSSHPrefsLocked` → `featureknob.CanRunTailscaleSSH()`), so a
@@ -8107,9 +8154,7 @@ impl Backend {
         if (prospective_exit_node.is_some() || prospective_auto_exit_node.is_some())
             && prospective_advertise_exit
         {
-            errors.push(
-                "Cannot advertise an exit node and use an exit node at the same time.".into(),
-            );
+            errors.push(EXIT_NODE_ADVERTISE_CONFLICT.into());
         }
         // (3) SSH-server enable requires the `ssh` build feature (local analogue of Go's
         // capability gate — a faithful build-time check; the netmap-capability check is engine-gated)
@@ -14897,6 +14942,87 @@ mod tests {
         );
     }
 
+    /// `up` and `set` refuse prefs that both use and advertise an exit node, as Go's `EditPrefs` and
+    /// `Start` do through `checkExitNodePrefsLocked` (`ipn/ipnlocal/local.go:5417-5434`); before,
+    /// only `check-prefs` refused them. The refusal leaves the prefs and the prefs file untouched.
+    #[tokio::test]
+    async fn up_and_set_refuse_using_and_advertising_an_exit_node() {
+        let dir = writer_dir("exit-node-advertise-conflict").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let refused = |r: Result<SetOutcome>| {
+            let Err(err) = r else {
+                panic!("the conflict must be refused");
+            };
+            assert!(
+                format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+                "got {err:#}"
+            );
+        };
+        // Both named in one `set`: a concrete selector, then an `auto:` one.
+        for sel in ["100.64.0.7", "auto:any"] {
+            refused(
+                be.begin_set_gated(
+                    SetOptions {
+                        exit_node: Some(Some(sel.to_string())),
+                        advertise_exit_node: Some(true),
+                        ..SetOptions::default()
+                    },
+                    Ok(()),
+                    None,
+                )
+                .await,
+            );
+        }
+        assert!(be.prefs.exit_node.is_none() && be.prefs.auto_exit_node.is_none());
+        assert!(!be.prefs.advertise_exit_node);
+        assert!(
+            !tokio::fs::try_exists(&be.prefs_path).await.unwrap(),
+            "a refused set must not persist anything"
+        );
+        // One half saved, the other named: refused either way round.
+        be.prefs.exit_node = Some("100.64.0.7".to_string());
+        refused(
+            be.begin_set_gated(
+                SetOptions {
+                    advertise_exit_node: Some(true),
+                    ..SetOptions::default()
+                },
+                Ok(()),
+                None,
+            )
+            .await,
+        );
+        let Err(err) = be
+            .begin_up_gated(
+                UpOptions {
+                    advertise_exit_node: Some(true),
+                    ..UpOptions::default()
+                },
+                None,
+                Ok(()),
+            )
+            .await
+        else {
+            panic!("up must refuse the conflict too");
+        };
+        assert!(
+            format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+            "got {err:#}"
+        );
+        assert!(!be.prefs.advertise_exit_node);
+        assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
+        // Clearing the exit node in the same edit resolves it, and `--reset` starts from defaults.
+        check_exit_node_advertise_conflict(Some(&None), Some(true), &be.prefs, false)
+            .expect("advertising while clearing the exit node is allowed");
+        check_exit_node_advertise_conflict(None, Some(true), &be.prefs, true)
+            .expect("up --reset drops the saved exit node");
+        check_exit_node_advertise_conflict(None, None, &be.prefs, false)
+            .expect("using an exit node without advertising is allowed");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn saved_prefs_combining_tun_and_an_exit_node_hand_the_exit_node_to_the_engine() {
         // Startup and profile restore: the saved exit node reaches the engine, with no warning.
@@ -15178,6 +15304,9 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
+        // Advertising starts on, so the override below visibly turns it off: using and advertising
+        // an exit node at once is refused (`up_and_set_refuse_using_and_advertising_an_exit_node`).
+        be.prefs.advertise_exit_node = true;
 
         // SET via overrides. The exit node is given as an IP: this backend has no device, so it is
         // not Running, and `begin_up` now refuses to resolve a *name* against a peer list that does
@@ -15188,7 +15317,7 @@ mod tests {
             .begin_up(
                 UpOptions {
                     exit_node: Some(Some("100.64.0.9".to_string())),
-                    advertise_exit_node: Some(true),
+                    advertise_exit_node: Some(false),
                     advertise_routes: Some(vec!["10.0.0.0/8".to_string()]),
                     ..UpOptions::default()
                 },
@@ -15197,7 +15326,7 @@ mod tests {
             .await
             .expect("begin_up set");
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert!(be.prefs.advertise_exit_node);
+        assert!(!be.prefs.advertise_exit_node);
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
 
         // A plain follow-up `up` (all None) must leave the prefs UNCHANGED.
@@ -15211,7 +15340,7 @@ mod tests {
             "an unchanged (None) override must preserve the stored exit_node"
         );
         assert!(
-            be.prefs.advertise_exit_node,
+            !be.prefs.advertise_exit_node,
             "unchanged override preserves it"
         );
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
@@ -15256,7 +15385,6 @@ mod tests {
                 UpOptions {
                     hostname: Some("node-a".to_string()),
                     exit_node: Some(Some("100.64.0.9".to_string())),
-                    advertise_exit_node: Some(true),
                     advertise_routes: Some(vec!["10.0.0.0/8".to_string()]),
                     accept_routes: Some(true),
                     ..UpOptions::default()
@@ -15266,6 +15394,9 @@ mod tests {
             .await
             .expect("begin_up seed");
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
+        // Saved beside the exit node (as an older build could persist it): `up` refuses to WRITE
+        // that pair, but `--reset` starts from the defaults and so clears it.
+        be.prefs.advertise_exit_node = true;
 
         // `up --reset --accept-routes`: reset everything unmentioned, set only accept_routes. (We
         // mention `accept_routes` rather than `ssh` so the assertion holds in BOTH feature configs —
@@ -15783,13 +15914,16 @@ mod tests {
         let mut be = backend_for(&dir);
         // A baseline unnamed pref that must survive every `set` below untouched.
         be.prefs.hostname = Some("baseline-host".to_string());
+        // Advertising starts on, so the `set` below visibly turns it off: using and advertising an
+        // exit node at once is refused (`up_and_set_refuse_using_and_advertising_an_exit_node`).
+        be.prefs.advertise_exit_node = true;
 
         // SET accept_routes + exit_node + advertise_* (but NOT hostname) → only those move.
         let outcome = be
             .begin_set(SetOptions {
                 accept_routes: Some(true),
                 exit_node: Some(Some("100.64.0.9".to_string())),
-                advertise_exit_node: Some(true),
+                advertise_exit_node: Some(false),
                 advertise_routes: Some(vec!["10.0.0.0/8".to_string()]),
                 ..SetOptions::default()
             })
@@ -15802,7 +15936,7 @@ mod tests {
         );
         assert!(be.prefs.accept_routes, "accept_routes was set");
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert!(be.prefs.advertise_exit_node);
+        assert!(!be.prefs.advertise_exit_node);
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
         assert_eq!(
             be.prefs.hostname.as_deref(),
@@ -15830,7 +15964,7 @@ mod tests {
             Some("100.64.0.9"),
             "a None exit_node override must preserve the stored selector"
         );
-        assert!(be.prefs.advertise_exit_node);
+        assert!(!be.prefs.advertise_exit_node);
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
         assert_eq!(be.prefs.hostname.as_deref(), Some("baseline-host"));
 
