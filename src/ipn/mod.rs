@@ -7637,6 +7637,12 @@ impl Backend {
         diag::lock_disable(dev, secret_hex).await
     }
 
+    /// Disable Tailnet Lock on this node only (the `tnet lock local-disable` path). Thin `pub` shim
+    /// over [`diag::lock_local_disable`] (calls `Device::tka_force_local_disable`).
+    pub async fn lock_local_disable(dev: &tailscale::Device) -> crate::localapi::Response {
+        diag::lock_local_disable(dev).await
+    }
+
     /// Report the control-pushed MagicDNS configuration (the `tnet dns status` path). Thin `pub`
     /// shim over [`diag::dns_status`], kept on `Backend` so the `server.rs` dispatch call site
     /// (`Backend::dns_status(&dev)`) is uniform with the other off-lock diagnostics. See

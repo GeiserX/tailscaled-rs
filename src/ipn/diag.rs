@@ -255,6 +255,38 @@ pub(super) async fn lock_disable(dev: &tailscale::Device, secret_hex: &str) -> R
     }
 }
 
+/// Disable Tailnet Lock on this node only (the `tnet lock local-disable` / Go `tailscale lock
+/// local-disable` path). Calls [`Device::tka_force_local_disable`](tailscale::Device::tka_force_local_disable),
+/// the engine's port of Go `TailnetLockForceLocalDisable` (`ipn/ipnlocal/tailnet-lock.go:813-835`): it
+/// records the current authority's `"{id1}:{id2}"` state id in the persisted
+/// `DisallowedTKAStateIDs`, removes the stored chain and stops enforcing. Nothing goes to control.
+///
+/// The denylist reaches disk through the engine's key-state feed, which the daemon's node-key writer
+/// already saves (`Backend::start_key_writer`); Go writes it with the prefs before it replies.
+pub(super) async fn lock_local_disable(dev: &tailscale::Device) -> Response {
+    match dev.tka_force_local_disable().await {
+        Ok(()) => Response::Ok {
+            message: "Tailnet Lock disabled on this node".to_string(),
+        },
+        Err(e) => Response::Error {
+            message: lock_local_disable_error(&e),
+        },
+    }
+}
+
+/// Go's wording for a failed local disable: `serveTKALocalDisable` prefixes the backend error with
+/// `tailnet-lock local disable failed: ` (`ipn/localapi/tailnetlock.go:254-256`), and the backend says
+/// `tailnet-lock is not active` when there is no lock (`errTailnetLockNotActive`,
+/// `ipn/ipnlocal/tailnet-lock.go:51,816-818`). The engine reports that case as
+/// [`std::io::ErrorKind::NotFound`] with its own text, so it is mapped back to Go's.
+fn lock_local_disable_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "tailnet-lock local disable failed: tailnet-lock is not active".to_string()
+    } else {
+        format!("tailnet-lock local disable failed: {e}")
+    }
+}
+
 /// Decode a lowercase/uppercase hex string into bytes; `None` on any non-hex char or an odd length.
 /// A tiny local helper so the crate takes no `hex` dependency for this one use (mirrors the
 /// `hex_encode` on the CLI side).
@@ -2501,6 +2533,25 @@ mod tests {
         );
         // An empty capability map (no Services granted) is an empty list, not an error.
         assert!(services_from_cap_map(&std::collections::BTreeMap::new()).is_empty());
+    }
+
+    /// Go `serveTKALocalDisable` answers `tailnet-lock local disable failed: <err>`
+    /// (`ipn/localapi/tailnetlock.go:254-256`), and with no lock the backend error is
+    /// `tailnet-lock is not active` (`ipn/ipnlocal/tailnet-lock.go:51,816-818`). The engine's
+    /// `NotFound` maps to Go's text; any other error keeps its own.
+    #[test]
+    fn lock_local_disable_errors_use_gos_wording() {
+        let not_active =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "tailnet lock is not active");
+        assert_eq!(
+            super::lock_local_disable_error(&not_active),
+            "tailnet-lock local disable failed: tailnet-lock is not active"
+        );
+        let other = std::io::Error::other("removing the stored chain: permission denied");
+        assert_eq!(
+            super::lock_local_disable_error(&other),
+            "tailnet-lock local disable failed: removing the stored chain: permission denied"
+        );
     }
 
     #[test]

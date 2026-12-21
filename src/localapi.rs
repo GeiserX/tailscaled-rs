@@ -573,6 +573,16 @@ pub enum Request {
     /// `secret_hex` is the hex-encoded disablement secret (the daemon decodes it to the raw bytes the
     /// engine's `tka_disable` expects). The secret is operator-supplied; it is never logged.
     LockDisable { secret_hex: String },
+    /// Disable Tailnet Lock on THIS node only (Go `tailscale lock local-disable`,
+    /// `cmd/tailscale/cli/tailnet-lock.go:570-590`; LocalAPI `tka/force-local-disable`,
+    /// `ipn/localapi/tailnetlock.go:237-259`; backend `TailnetLockForceLocalDisable`,
+    /// `ipn/ipnlocal/tailnet-lock.go:813-835`). The node stops enforcing the lock, so it accepts
+    /// traffic from locked-out peers; it does NOT let this node reach a locked tailnet, and nothing is
+    /// sent to control. The engine records the current authority's state id as disallowed (so the
+    /// same lock is not bootstrapped again on the next sync) and removes the stored chain. Replies with
+    /// [`Response::Ok`]/[`Response::Error`]. A **write**, gated like `lock disable` (Go
+    /// `tailnet-lock modify access denied`). Requires the node to be up.
+    LockLocalDisable,
     /// Report the control-pushed MagicDNS configuration (Go `tailscale dns status`). Replies with
     /// [`Response::DnsStatus`]. Read-only — gated like [`Status`](Request::Status). Requires the node
     /// to be up (the config comes from the live engine's netmap).
@@ -3020,6 +3030,20 @@ mod tests {
             serde_json::from_str::<Response>(r#"{"kind":"reload_config","reloaded":false}"#)
                 .unwrap(),
             Response::ReloadConfig { reloaded: false }
+        ));
+    }
+
+    #[test]
+    fn lock_local_disable_wire_format_round_trips() {
+        // `lock local-disable` (Go `tailscale lock local-disable`) carries no argument; pin the
+        // discriminant the CLI and daemon agree on.
+        assert_eq!(
+            serde_json::to_string(&Request::LockLocalDisable).unwrap(),
+            r#"{"cmd":"lock_local_disable"}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"cmd":"lock_local_disable"}"#).unwrap(),
+            Request::LockLocalDisable
         ));
     }
 
