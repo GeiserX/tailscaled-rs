@@ -1423,7 +1423,7 @@ async fn reconnect_now(
         be.current_profile_name().await
     };
     let after = armed.after_go();
-    match drive_up(backend, None, None, UpOptions::default()).await {
+    match drive_up_as(backend, None, None, UpOptions::default(), UpOrigin::Daemon).await {
         Ok(()) => tracing::info!(
             "always-on: automatically reconnected as {} after {after}",
             syspolicy::quoted(&profile)
@@ -2870,6 +2870,18 @@ pub async fn drive_up(
     wif: Option<WifCreds>,
     opts: UpOptions,
 ) -> Result<()> {
+    drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await
+}
+
+/// [`drive_up`] for a bring-up of the given [`UpOrigin`]: the always-on reconnect is the daemon's
+/// own, so an old saved exit-node pair does not keep the node down.
+async fn drive_up_as(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    authkey: Option<secrecy::SecretString>,
+    wif: Option<WifCreds>,
+    opts: UpOptions,
+    origin: UpOrigin,
+) -> Result<()> {
     // Phase 1: brief lock — prep + persist prefs, build Config (folding in any transient WIF creds),
     // bump generation. The administrator's `AuthKey` policy is resolved here too, under the same
     // lock and BEFORE `begin_up` mutates the prefs: `begin_up` sets `want_running = true` and tears
@@ -2882,7 +2894,7 @@ pub async fn drive_up(
         if authkey.is_none() {
             authkey = be.policy_auth_key();
         }
-        be.begin_up(opts, wif.as_ref()).await
+        be.begin_up_from(opts, wif.as_ref(), origin).await
     }?;
 
     // Phase 2: NO lock held — the slow, network-bound control-plane handshake. Concurrent
@@ -2973,7 +2985,8 @@ async fn rebuild_running_device(
     // creds: a rebuild resumes from the persisted node key, it never (re)authenticates.
     let pending = {
         let mut be = backend.lock().await;
-        be.begin_up(UpOptions::default(), None).await
+        be.begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
+            .await
     }?;
     // Phase 3: NO lock held — the slow, network-bound re-registration handshake.
     let built = build_device(&pending, None).await;
@@ -3355,6 +3368,20 @@ pub struct UpOptions {
     /// so an invoking operator running `up --reset` does not lock themselves out of subsequent
     /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
     pub preserve_operator_on_reset: bool,
+}
+
+/// Who asked for a bring-up.
+///
+/// An operator's `up` (the LocalAPI request) is judged on every pref it leaves behind. The daemon's
+/// own bring-ups (boot auto-start, the always-on reconnect, the rebuild after `set` or
+/// `reload-config`) resume the saved prefs, and a combination an older build saved must not keep
+/// the node down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpOrigin {
+    /// A LocalAPI `up`.
+    Operator,
+    /// A bring-up the daemon starts by itself.
+    Daemon,
 }
 
 /// The refusal for explicit TUN values that differ from the saved ones, from a caller that may not
@@ -5329,7 +5356,7 @@ impl Backend {
         // The single-owner `up` (daemon auto-start / resume at boot) carries no workload-identity
         // creds — it resumes from the persisted node key or a config auth key. WIF registration is
         // driven only through the LocalAPI `up` path (`drive_up`).
-        let pending = self.begin_up(opts, None).await?;
+        let pending = self.begin_up_from(opts, None, UpOrigin::Daemon).await?;
         let built = build_device(&pending, authkey).await;
         // Single-owner path: settle the (rare) orphan inline. No external lock is held here, so the
         // off-lock requirement is trivially satisfied — but in practice nothing supersedes a
@@ -5381,7 +5408,9 @@ impl Backend {
                 // next successful `up`/`set` — but the running node stays up now.)
                 self.preflight_config().await?;
                 // A `set`-driven rebuild never (re)authenticates → no WIF creds.
-                let pending = self.begin_up(UpOptions::default(), None).await?;
+                let pending = self
+                    .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
+                    .await?;
                 let built = build_device(&pending, None).await;
                 let orphan = self.finish_up(pending, built).await?;
                 // On a successful install `finish_up` flipped `has_logged_in` in memory; persist it
@@ -5987,18 +6016,45 @@ impl Backend {
     /// this phase is not strictly instantaneous under the lock — only the fresh-up case is. The
     /// common, head-of-line-sensitive case (no prior device) returns immediately.
     pub async fn begin_up(&mut self, opts: UpOptions, wif: Option<&WifCreds>) -> Result<PendingUp> {
-        self.begin_up_gated(opts, wif, crate::featureknob::can_run_tailscale_ssh())
-            .await
+        self.begin_up_from(opts, wif, UpOrigin::Operator).await
+    }
+
+    /// [`begin_up`](Self::begin_up) for a bring-up of the given [`UpOrigin`].
+    async fn begin_up_from(
+        &mut self,
+        opts: UpOptions,
+        wif: Option<&WifCreds>,
+        origin: UpOrigin,
+    ) -> Result<PendingUp> {
+        self.begin_up_checked(
+            opts,
+            wif,
+            crate::featureknob::can_run_tailscale_ssh(),
+            origin,
+        )
+        .await
     }
 
     /// [`begin_up`](Self::begin_up) with this host's SSH verdict passed IN rather than read from the
     /// process environment — same injection, and same reason, as
     /// [`begin_set_gated`](Self::begin_set_gated).
+    #[cfg(test)]
     async fn begin_up_gated(
+        &mut self,
+        opts: UpOptions,
+        wif: Option<&WifCreds>,
+        ssh_gate: Result<()>,
+    ) -> Result<PendingUp> {
+        self.begin_up_checked(opts, wif, ssh_gate, UpOrigin::Operator)
+            .await
+    }
+
+    async fn begin_up_checked(
         &mut self,
         mut opts: UpOptions,
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
+        origin: UpOrigin,
     ) -> Result<PendingUp> {
         // A caller that may not change the TUN settings may still resubmit the saved values. The
         // server compares them before this lock is taken; compare again here, where they would be
@@ -6052,11 +6108,13 @@ impl Backend {
             self.check_exit_node_arg(sel).await?;
         }
         // Go's `checkExitNodePrefsLocked`, before teardown and persist: the prefs this `up` leaves
-        // behind may not both use and advertise an exit node (`--reset` honoured). Asked when the
-        // request names one of the prefs involved: the daemon's own bring-ups (boot auto-start, the
-        // rebuild after `set` or `reload-config`) also come through here with nothing named, and a
-        // pair saved by an older build must not keep such a node down.
-        if opts.reset
+        // behind may not both use and advertise an exit node (`--reset` honoured). An operator's
+        // `up` is always judged, a bare one included: Go's bare `up` is an `EditPrefs` that checks
+        // the resulting prefs. The daemon's own bring-ups (boot auto-start, the always-on
+        // reconnect, the rebuild after `set` or `reload-config`) are judged only when they name one
+        // of the prefs involved, so a pair saved by an older build does not keep such a node down.
+        if origin == UpOrigin::Operator
+            || opts.reset
             || opts.exit_node.is_some()
             || opts.advertise_exit_node.is_some()
             || opts.advertise_routes.is_some()
@@ -15157,8 +15215,7 @@ mod tests {
 
     /// A `--config` load or reload that would leave the node using and advertising an exit node is
     /// refused with nothing changed or saved, so the rebuild that follows a reload never meets a
-    /// pair it must refuse. A pair an older build saved does not stop a config that leaves it alone,
-    /// nor the daemon's own bring-up.
+    /// pair it must refuse. A pair an older build saved does not stop a config that leaves it alone.
     #[tokio::test]
     async fn config_that_both_uses_and_advertises_an_exit_node_changes_nothing() {
         let dir = writer_dir("exit-node-advertise-config").await;
@@ -15187,16 +15244,90 @@ mod tests {
             assert!(!be.prefs.advertise_exit_node && be.prefs.advertise_routes.is_empty());
             assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
         }
-        // A pair saved by an older build: a config that does not touch it still applies, and the
-        // daemon's own bring-up (nothing named) is not refused.
+        // A pair saved by an older build: a config that does not touch it still applies.
         be.prefs.advertise_exit_node = true;
         be.apply_config(&load(r#"{"version":"alpha0","Hostname":"cfg"}"#))
             .await
             .expect("a config that leaves the saved pair alone applies");
         assert_eq!(be.prefs.hostname.as_deref(), Some("cfg"));
-        be.begin_up_gated(UpOptions::default(), None, Ok(()))
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Saved prefs that both use and advertise an exit node (an older build could save them). An
+    /// operator's bare `up` is refused, as Go's bare `up` is: it is an `EditPrefs` that checks the
+    /// resulting prefs. The daemon's own bring-ups over the same prefs (boot auto-start, the
+    /// always-on reconnect, the rebuild after `set` or `reload-config`) go ahead.
+    #[tokio::test]
+    async fn a_bare_operator_up_is_judged_but_the_daemons_own_bring_ups_are_not() {
+        let dir = writer_dir("exit-node-advertise-bare-up").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        // A control server that accepts and never answers: the engine stays registering, so each
+        // bring-up that is let through installs a device.
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        be.prefs.control_url = Some(format!("http://{}", control.local_addr().unwrap()));
+        be.prefs.exit_node = Some("100.64.0.7".to_string());
+        be.prefs.advertise_exit_node = true;
+        let saved = be.prefs.clone();
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+
+        // The operator's bare `up`: refused, with the node left down and nothing saved.
+        let Err(err) = drive_up(&backend, None, None, UpOptions::default()).await else {
+            panic!("a bare operator `up` over a saved pair must be refused");
+        };
+        assert!(
+            format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+            "got {err:#}"
+        );
+        {
+            let be = backend.lock().await;
+            assert!(be.device.is_none() && !be.prefs.want_running);
+            assert_eq!(
+                serde_json::to_value(&be.prefs).unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
+        }
+
+        // Boot auto-start (the single-owner `up`).
+        backend
+            .lock()
             .await
-            .expect("the daemon's own bring-up is not refused over a saved pair");
+            .up(None, UpOptions::default())
+            .await
+            .expect("boot auto-start is not refused over a saved pair");
+        assert!(backend.lock().await.device.is_some());
+        // The rebuild after `set` or `reload-config`.
+        rebuild_running_device(&backend, "set")
+            .await
+            .expect("the daemon's rebuild is not refused over a saved pair");
+        assert!(backend.lock().await.device.is_some());
+        // The always-on reconnect.
+        backend.lock().await.stop_device().await;
+        drive_up_as(&backend, None, None, UpOptions::default(), UpOrigin::Daemon)
+            .await
+            .expect("the always-on reconnect is not refused over a saved pair");
+        let mut be = backend.lock().await;
+        assert!(be.device.is_some());
+        // An operator naming a pref (here an unrelated one) is still judged on the result.
+        let Err(err) = be
+            .begin_up(
+                UpOptions {
+                    hostname: Some("h".into()),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await
+        else {
+            panic!("an operator `up` that leaves the pair must be refused");
+        };
+        assert!(format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT));
+        assert!(be.device.is_some(), "the refusal leaves the live device up");
+        be.stop_device().await;
+        drop(be);
+        drop(control);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
