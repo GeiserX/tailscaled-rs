@@ -326,8 +326,9 @@ impl NotifySource for tailscale::IpnBusWatcher {
 ///   ignored, as Go's `HasChanged(pkey.AllowedSuggestedExitNodes)` ignores it. A closed policy bus
 ///   (unreachable in a running daemon) only stops this trigger.
 ///
-/// Go's fourth caller, resolving an `auto:` exit node, has no counterpart: this build refuses
-/// `auto:` selectors.
+/// Go's fourth caller, resolving an `auto:` exit node, is served by the same recompute: its answer
+/// feeds [`reconcile_auto_exit_node`]. Go's netcheck-report trigger for auto mode is
+/// [`SuggestionHost::refresh_due`], beside this function in [`drive_suggestions`].
 async fn next_suggestion_trigger(
     bus: &mut impl NotifySource,
     policy_rx: &mut Option<tokio::sync::watch::Receiver<()>>,
@@ -2144,9 +2145,9 @@ fn exit_node_local_ip_error(host_or_ip: &str) -> anyhow::Error {
 ///
 /// The engine's `ExitNodeSelector: FromStr` is **infallible** (a bare IP → `Ip`, anything else →
 /// `Name`), so without this every value is accepted, stored, and then silently matches no peer:
-/// traffic is not routed through an exit node and nothing ever said why. That is the same trap the
-/// `auto:` guard in [`validate_exit_node_selector`] was written to close, left open for every other
-/// value.
+/// traffic is not routed through an exit node and nothing ever said why. An `auto:` selector does not
+/// come here: it is resolved by the suggestion loop, as Go's CLI leaves it to the backend
+/// (`cmd/tailscale/cli/set.go:187-190`, see [`Backend::check_exit_node_arg`]).
 ///
 /// Go's refusals, in order, all reproduced here:
 ///
@@ -5503,8 +5504,8 @@ impl Backend {
         // back, and the command reported success.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
-        // And RESOLVE a named `--exit-node` before persisting: the unsupported `auto:` form, then
-        // the netmap-backed checks Go runs on the CLI argument (`exitNodeIPOfArg`). Same reason as
+        // And RESOLVE a named `--exit-node` before persisting: the netmap-backed checks Go runs on
+        // the CLI argument (`exitNodeIPOfArg`), skipped for an `auto:` selector. Same reason as
         // in `begin_up` — the engine's selector parse is infallible, so an unusable value persists
         // and then routes nothing, with no command saying why. On a RUNNING node this is the one
         // place the check can happen at all: `set` applies the exit node live and never reaches
@@ -6017,12 +6018,11 @@ impl Backend {
         // recorded.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
-        // And RESOLVE a named `--exit-node` before teardown/persist: reject the unsupported `auto:`
-        // form (no auto-selection in this build), then check the value against the netmap the way Go
-        // resolves the CLI argument before writing the pref (`exitNodeIPOfArg`). Both matter for the
-        // same reason — the engine's selector parse is infallible, so an unusable value would be
-        // stored and then silently route nothing. Refused here, the live device and `prefs.json` are
-        // both untouched.
+        // And RESOLVE a named `--exit-node` before teardown/persist: check the value against the
+        // netmap the way Go resolves the CLI argument before writing the pref (`exitNodeIPOfArg`);
+        // an `auto:` selector skips this, as in Go. It matters because the engine's selector parse
+        // is infallible, so an unusable value would be stored and then silently route nothing.
+        // Refused here, the live device and `prefs.json` are both untouched.
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
         }
@@ -8035,9 +8035,10 @@ impl Backend {
         ExitNodeFacts::from_status(self.status().await)
     }
 
-    /// Full validation of an operator-supplied `--exit-node` VALUE, before any pref is mutated: the
-    /// `auto:` form this build cannot honour ([`validate_exit_node_selector`]), then Go's
-    /// `exitNodeIPOfArg` resolution against the live netmap ([`resolve_exit_node_arg`]).
+    /// Full validation of an operator-supplied `--exit-node` VALUE, before any pref is mutated: Go's
+    /// `exitNodeIPOfArg` resolution against the live netmap ([`resolve_exit_node_arg`]). An `auto:`
+    /// selector is accepted as it is: Go's CLI stores it without resolving it
+    /// (`cmd/tailscale/cli/set.go:187-190`), and the suggestion loop picks the node.
     ///
     /// Go runs the resolution in the CLI, because that is where the status round-trip is. It runs
     /// here instead so `up`, `set` and `check-prefs` share ONE implementation reading ONE netmap
