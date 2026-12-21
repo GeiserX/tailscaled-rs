@@ -147,7 +147,7 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
     #[cfg(unix)]
     // SAFETY: `geteuid` and `getegid` have no preconditions.
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    check_key_file_readable_inner(
+    let outcome = check_key_file_readable_inner(
         key_path,
         #[cfg(unix)]
         euid,
@@ -156,7 +156,20 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
         #[cfg(unix)]
         None,
     )
-    .await
+    .await?;
+    if let Some(warning) = outcome.warning {
+        tracing::warn!(path = %key_path.display(), "{warning}");
+    }
+    Ok(())
+}
+
+/// Outcome of a passing key-file preflight check.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KeyPreflightOutcome {
+    /// Non-fatal operational warning surfaced by preflight (for example, a state directory
+    /// repair that leaves the daemon read-only via `CAP_DAC_READ_SEARCH`, so the existing key
+    /// loads now but later key rotation saves will fail).
+    warning: Option<String>,
 }
 
 async fn check_key_file_readable_inner(
@@ -164,26 +177,37 @@ async fn check_key_file_readable_inner(
     #[cfg(unix)] euid: u32,
     #[cfg(unix)] egid: u32,
     #[cfg(unix)] caps: Option<FsCaps>,
-) -> Result<()> {
+) -> Result<KeyPreflightOutcome> {
+    // Exact mirror of the pinned engine's `KeyFile` / `KeyFileOld` / `KeyFileNew`
+    // (`tailscale-rs/src/config.rs:661-707`): newtype enum variants wrapping structs so Serde
+    // accepts the exact same inputs as `load_key_file` (including a one-element JSON array
+    // wrapping a `key_state` object, which Serde accepts for struct newtype variants).
+    #[derive(serde::Deserialize)]
+    struct KeyFileOld {
+        #[allow(dead_code, deprecated)]
+        key_state: tailscale::keys::NodeState,
+    }
+    #[derive(serde::Deserialize)]
+    struct KeyFileNew {
+        #[allow(dead_code)]
+        key_state: tailscale::keys::PersistState,
+    }
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
+    #[allow(dead_code)]
     enum KeyFile {
-        Old {
-            #[allow(dead_code)]
-            key_state: tailscale::keys::NodeState,
-        },
-        New {
-            #[allow(dead_code)]
-            key_state: tailscale::keys::PersistState,
-        },
+        #[allow(deprecated)]
+        Old(KeyFileOld),
+        New(KeyFileNew),
     }
+
+    #[cfg(unix)]
+    let resolved_caps = caps.unwrap_or_else(|| FsCaps::for_current_process(euid));
 
     // Mirror `load_or_init`: mandatory `mk_state_dir` preparation runs before reading the key,
     // even when an existing key file is readable.
     let prep_path = key_path.to_path_buf();
     let plan = tokio::task::spawn_blocking(move || {
-        #[cfg(unix)]
-        let caps = caps.unwrap_or_else(|| FsCaps::for_current_process(euid));
         check_key_dir_prep(
             &prep_path,
             #[cfg(unix)]
@@ -191,7 +215,7 @@ async fn check_key_file_readable_inner(
             #[cfg(unix)]
             egid,
             #[cfg(unix)]
-            caps,
+            resolved_caps,
         )
     })
     .await
@@ -216,8 +240,58 @@ async fn check_key_file_readable_inner(
     if plan == StateDirPlan::WillCreate0700 {
         // Parent does not exist yet: `mk_state_dir` will create it at 0700 owned by this euid,
         // so the missing key file is creatable without touching disk during preflight.
-        return Ok(());
+        return Ok(KeyPreflightOutcome::default());
     }
+
+    // Mirror `restrict_existing_key_file` (pinned engine `src/config.rs:1196-1215`), which runs
+    // after `mk_state_dir` and before `tokio::fs::read(key_path)`. If it will `chmod(0600)` a
+    // foreign-owned key file via `CAP_FOWNER` and strip this process's read access, refuse now;
+    // if it will repair an owner-unreadable file (such as `0040`) to `0600` and restore read
+    // access, allow preflight to proceed even when `tokio::fs::read` hits `PermissionDenied`.
+    #[cfg(unix)]
+    let key_file_repair = match tokio::fs::metadata(key_path).await {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt as _;
+            let chmod = classify_key_file_chmod(
+                euid,
+                egid,
+                meta.uid(),
+                meta.gid(),
+                resolved_caps,
+                meta.mode(),
+            );
+            if chmod == KeyFileChmod::LosesReadAccess {
+                tracing::error!(
+                    path = %key_path.display(),
+                    mode = format_args!("{:04o}", meta.mode() & 0o777),
+                    uid = meta.uid(),
+                    euid,
+                    "planned 0600 repair on key file via CAP_FOWNER would strip read access"
+                );
+                return Err(anyhow!(
+                    "load key file {}: {:?}",
+                    key_path.display(),
+                    tailscale::Error::KeyFileRead
+                ));
+            }
+            Some((meta.is_file(), chmod))
+        }
+        Err(_) => None,
+    };
+
+    #[cfg(unix)]
+    let readonly_dir_warning = matches!(plan, StateDirPlan::WillRepairTo0700 { can_create: false })
+        .then(|| {
+            format!(
+                "state directory {} will be repaired to 0700 leaving euid {} read-only \
+                 (CAP_DAC_READ_SEARCH without CAP_DAC_OVERRIDE); the existing key can load, \
+                 but later key rotation saves will fail",
+                key_path.parent().unwrap_or(Path::new(".")).display(),
+                euid
+            )
+        });
+    #[cfg(not(unix))]
+    let readonly_dir_warning: Option<String> = None;
 
     // A `tailscale` directory the loader would repair but that lacks search permission today
     // cannot be looked into without changing it, so the key read fails and the preflight refuses.
@@ -243,7 +317,7 @@ async fn check_key_file_readable_inner(
                         tailscale::Error::KeyFileWrite
                     ));
                 }
-                return Ok(());
+                return Ok(KeyPreflightOutcome::default());
             }
             let path = key_path.to_path_buf();
             let creatable = tokio::task::spawn_blocking(move || check_key_dir_creatable(&path))
@@ -262,7 +336,23 @@ async fn check_key_file_readable_inner(
                     tailscale::Error::KeyFileWrite
                 ));
             }
-            return Ok(());
+            return Ok(KeyPreflightOutcome::default());
+        }
+        #[cfg(unix)]
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && matches!(
+                    key_file_repair,
+                    Some((true, KeyFileChmod::RepairedReadable))
+                ) =>
+        {
+            tracing::debug!(
+                path = %key_path.display(),
+                "key file is unreadable before repair, but loader will chmod it to 0600 and gain read access"
+            );
+            return Ok(KeyPreflightOutcome {
+                warning: readonly_dir_warning,
+            });
         }
         Err(e) => {
             tracing::error!(
@@ -289,13 +379,67 @@ async fn check_key_file_readable_inner(
             tailscale::Error::KeyFileRead
         ));
     }
-    Ok(())
+    Ok(KeyPreflightOutcome {
+        warning: readonly_dir_warning,
+    })
 }
 
 /// Mode `ensure_state_dir_perms` (Go v1.106.0 `paths/paths_unix.go:74-91`, pinned engine
 /// `src/state_file.rs:34-51`) sets on an existing `tailscale` directory.
 #[cfg(unix)]
 const STATE_DIR_REPAIR_MODE: u32 = 0o700;
+
+/// Mode `restrict_existing_key_file` (pinned engine `src/config.rs:1196-1215`) sets on an
+/// existing key file that has any group or other permission bits (`mode & 0o077 != 0`).
+#[cfg(unix)]
+const KEY_FILE_REPAIR_MODE: u32 = 0o600;
+
+/// Outcome of the engine's `restrict_existing_key_file` (`src/config.rs:1196-1215`) chmod check
+/// on an existing key file, including whether this process retains read access under `0600`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFileChmod {
+    /// Mode already has no group/other bits (`mode & 0o077 == 0`); left unchanged.
+    Unchanged,
+    /// Mode has group/other bits, but `chmod(0600)` would fail with EPERM (`euid != st_uid`
+    /// and no `CAP_FOWNER`). `restrict_existing_key_file` logs a warning and continues with
+    /// the existing permissions.
+    DeniedIgnored,
+    /// Mode has group/other bits, `chmod(0600)` will succeed, and this process retains read
+    /// access afterwards (owner, `CAP_DAC_OVERRIDE`, or `CAP_DAC_READ_SEARCH`).
+    RepairedReadable,
+    /// Mode has group/other bits, `chmod(0600)` will succeed via `CAP_FOWNER`, and the
+    /// resulting `0600` mode strips this process's read access (non-owner without DAC bypass).
+    LosesReadAccess,
+}
+
+/// Pure decision helper mirroring `restrict_existing_key_file` (pinned engine
+/// `src/config.rs:1196-1215`): only a file with `mode & 0o077 != 0` is chmodded to `0600`,
+/// `chmod` succeeds only for the file's owner or a process with `CAP_FOWNER` (EPERM is logged
+/// and ignored), and after `chmod(0600)` a non-owner keeps read access only via
+/// `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`.
+#[cfg(unix)]
+fn classify_key_file_chmod(
+    euid: u32,
+    egid: u32,
+    st_uid: u32,
+    st_gid: u32,
+    caps: FsCaps,
+    mode: u32,
+) -> KeyFileChmod {
+    if mode & 0o077 == 0 {
+        return KeyFileChmod::Unchanged;
+    }
+    if euid != st_uid && !caps.fowner {
+        return KeyFileChmod::DeniedIgnored;
+    }
+    let access = post_chmod_dir_access(euid, egid, st_uid, st_gid, KEY_FILE_REPAIR_MODE, caps);
+    if access.read {
+        KeyFileChmod::RepairedReadable
+    } else {
+        KeyFileChmod::LosesReadAccess
+    }
+}
 
 /// Post-`mk_state_dir` state of `key_path`'s parent directory, evaluated read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1927,6 +2071,202 @@ mod tests {
             "preflight must not create the link target"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_key_file_readable_accepts_one_element_array_like_engine_loader() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-array-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("node.key");
+
+        // Write a real key file via the engine, extract its `key_state` value, and re-encode it
+        // as a one-element JSON array `[key_state]`. Serde accepts sequence input for the
+        // engine's newtype enum variants `KeyFile::Old(KeyFileOld)` / `KeyFile::New(KeyFileNew)`,
+        // so both `load_key_file` and preflight must accept it.
+        let _ = tailscale::config::load_key_file(
+            &key_path,
+            tailscale::config::BadFormatBehavior::Error,
+        )
+        .await
+        .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&key_path).unwrap()).unwrap();
+        let seq_bytes = serde_json::to_vec(&serde_json::json!([raw["key_state"]])).unwrap();
+        std::fs::write(&key_path, &seq_bytes).unwrap();
+
+        check_key_file_readable(&key_path)
+            .await
+            .expect("preflight must accept one-element JSON array key file like the engine loader");
+        tailscale::config::load_key_file(&key_path, tailscale::config::BadFormatBehavior::Error)
+            .await
+            .expect("engine loader must accept the same one-element JSON array key file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_key_file_chmod_tracks_owner_fowner_and_post_repair_read() {
+        let none = FsCaps::default();
+        let fowner_only = FsCaps {
+            fowner: true,
+            ..FsCaps::default()
+        };
+        let fowner_dac_override = FsCaps {
+            fowner: true,
+            dac_override: true,
+            dac_read_search: false,
+        };
+        let fowner_dac_read_search = FsCaps {
+            fowner: true,
+            dac_override: false,
+            dac_read_search: true,
+        };
+
+        // Already owner-only (including 0000): restrict_existing_key_file leaves it unchanged.
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 1000, 1000, none, 0o100_600),
+            KeyFileChmod::Unchanged
+        );
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 1000, 1000, none, 0o100_000),
+            KeyFileChmod::Unchanged
+        );
+        // Owner with 0040: chmod(0600) succeeds and restores owner read.
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 1000, 1000, none, 0o100_040),
+            KeyFileChmod::RepairedReadable
+        );
+        // Non-owner without CAP_FOWNER on 0640: chmod EPERM is ignored, mode stays 0640.
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 2000, 1000, none, 0o100_640),
+            KeyFileChmod::DeniedIgnored
+        );
+        // Non-owner with CAP_FOWNER only on 0640: chmod(0600) strips group read access.
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 2000, 1000, fowner_only, 0o100_640),
+            KeyFileChmod::LosesReadAccess
+        );
+        // Non-owner with CAP_FOWNER + CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH retains read.
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 2000, 1000, fowner_dac_override, 0o100_640),
+            KeyFileChmod::RepairedReadable
+        );
+        assert_eq!(
+            classify_key_file_chmod(1000, 1000, 2000, 1000, fowner_dac_read_search, 0o100_640),
+            KeyFileChmod::RepairedReadable
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_models_key_file_chmod_repair_and_readonly_dir_warning() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-file-repair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("node.key");
+        let _ = tailscale::config::load_key_file(
+            &key_path,
+            tailscale::config::BadFormatBehavior::Error,
+        )
+        .await
+        .unwrap();
+
+        let meta = std::fs::metadata(&key_path).unwrap();
+        let owner_uid = meta.uid();
+        let owner_gid = meta.gid();
+        let other_euid = if owner_uid == 1 {
+            2
+        } else {
+            owner_uid.wrapping_add(1).max(1)
+        };
+
+        // 1. Owned key file at mode 0040: unreadable today, but restrict_existing_key_file
+        // repairs it to 0600 before reading. Preflight must accept without chmodding disk.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o040)).unwrap();
+        check_key_file_readable(&key_path)
+            .await
+            .expect("owned 0040 key file must pass preflight because loader repairs it to 0600");
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o040,
+            "preflight must not chmod the key file"
+        );
+
+        // 2. Owned key file at mode 0000: mode & 0o077 == 0, so loader does NOT chmod it.
+        // Preflight must still refuse with KeyFileRead.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = check_key_file_readable(&key_path)
+            .await
+            .expect_err("owned 0000 key file must fail preflight because loader will not chmod it");
+        assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
+
+        // 3. Non-owner with CAP_FOWNER only on a 0640 key file in a non-tailscale dir:
+        // restrict_existing_key_file chmods it to 0600 and strips read access.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let fowner_only = FsCaps {
+            fowner: true,
+            ..FsCaps::default()
+        };
+        let err =
+            check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(fowner_only))
+                .await
+                .expect_err("CAP_FOWNER without DAC caps must refuse foreign 0640 key file");
+        assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
+
+        // Without CAP_FOWNER, chmod EPERM is ignored and the group-readable key stays readable.
+        check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(FsCaps::default()))
+            .await
+            .expect("non-owner without CAP_FOWNER keeps group read on 0640 key file");
+
+        // 4. Read-only access after a `tailscale` directory repair (CAP_FOWNER +
+        // CAP_DAC_READ_SEARCH): existing key loads, but preflight surfaces a warning that later
+        // key rotation saves will fail.
+        let ts_dir = dir.join("tailscale");
+        std::fs::create_dir_all(&ts_dir).unwrap();
+        let ts_key = ts_dir.join("node.key");
+        let _ =
+            tailscale::config::load_key_file(&ts_key, tailscale::config::BadFormatBehavior::Error)
+                .await
+                .unwrap();
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let fowner_dac_read_search = FsCaps {
+            fowner: true,
+            dac_override: false,
+            dac_read_search: true,
+        };
+        let outcome = check_key_file_readable_inner(
+            &ts_key,
+            other_euid,
+            owner_gid,
+            Some(fowner_dac_read_search),
+        )
+        .await
+        .expect("CAP_FOWNER + CAP_DAC_READ_SEARCH must allow existing key");
+        let warning = outcome
+            .warning
+            .expect("read-only post-repair directory must emit a rotation warning");
+        assert!(
+            warning.contains("read-only") && warning.contains("rotation"),
+            "unexpected warning: {warning}"
+        );
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
