@@ -520,6 +520,9 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         Request::LockInit { .. } => Some("lock init access denied"),
         Request::LockSign { .. } => Some("lock sign access denied"),
         Request::LockDisable { .. } => Some("tailnet-lock modify access denied"),
+        // `lock local-disable` drops this node's own enforcement and denylists the authority. Go gates
+        // `serveTKALocalDisable` on `PermitWrite` with the same message (`ipn/localapi/tailnetlock.go:237-241`).
+        Request::LockLocalDisable => Some("tailnet-lock modify access denied"),
         // `DnsQuery` resolves a name through the node's resolver. Go requires write "for privacy
         // reasons": the answers reveal what the tailnet's DNS knows
         // (`ipn/localapi/localapi.go:1754-1767`).
@@ -1085,6 +1088,11 @@ mod tests {
                 Request::LockDisable {
                     secret_hex: String::new(),
                 },
+                Some("tailnet-lock modify access denied"),
+            ),
+            // tailnetlock.go:237-241.
+            (
+                Request::LockLocalDisable,
                 Some("tailnet-lock modify access denied"),
             ),
             // `dns-config`: localapi.go:1147-1150.
