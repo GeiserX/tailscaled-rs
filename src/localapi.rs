@@ -2220,8 +2220,9 @@ pub struct ServeConfig {
 }
 
 /// Go ipn.ServiceConfig (ipn/serve.go:35-51). No nested foreground or Funnel.
+/// Unknown fields are ignored like the other serve types, so one newer field
+/// cannot make the whole saved serve config fail to load.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Port numbers use string keys for the same reason as ServeConfig::tcp.
     #[serde(

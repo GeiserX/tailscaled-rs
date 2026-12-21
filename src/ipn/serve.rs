@@ -1163,16 +1163,26 @@ pub(super) fn arm_services(
     }
 }
 
-const VIP_WAIT: Duration = Duration::from_secs(30);
+const VIP_WAIT_WARN: Duration = Duration::from_secs(30);
 
-// Timeout owns the future so it releases the engine advertisement guard
-// before the next attempt, including when the supervisor cancels the wait.
+// Go tsnet/tsnet.go:1983-2076 and ipn/ipnlocal/serve.go:529-559 keep a service
+// advertised until it is drained, cleared or stopped; approval in the admin
+// console can take any time. So wait without a deadline and only log once when
+// the VIP is slow. The future owns the engine advertisement guard, so the
+// supervisor's abort on reconfigure, drain or stop still releases it.
 async fn wait_for_vip<T>(
+    name: &str,
+    port: u16,
     listen: impl Future<Output = Result<T, tailscale::ServiceError>>,
 ) -> anyhow::Result<T> {
-    Ok(tokio::time::timeout(VIP_WAIT, listen)
-        .await
-        .context("timed out waiting for a service VIP")??)
+    let mut listen = std::pin::pin!(listen);
+    tokio::select! {
+        result = &mut listen => return Ok(result?),
+        () = tokio::time::sleep(VIP_WAIT_WARN) => {
+            tracing::info!(%name, port, "serve: still waiting for control to assign the service VIP");
+        }
+    }
+    Ok(listen.await?)
 }
 
 async fn run_service(
@@ -1190,7 +1200,8 @@ async fn run_service(
     let limit = Arc::new(tokio::sync::Semaphore::new(super::MAX_SERVE_CONNECTIONS));
     loop {
         let result: anyhow::Result<()> = async {
-            let listener = wait_for_vip(device.listen_service(&name, endpoint.mode)).await?;
+            let listener =
+                wait_for_vip(&name, port, device.listen_service(&name, endpoint.mode)).await?;
             if !host.is_empty() {
                 let node =
                     tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, device.self_node()).await??;
@@ -1307,7 +1318,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     if let ServiceTarget::Tcp(target) = &endpoint.target {
-        let mut local = tokio::net::TcpStream::connect(target).await?;
+        let mut local = dial_backend(tokio::net::TcpStream::connect(target)).await?;
         tokio::io::copy_bidirectional(&mut stream, &mut local).await?;
         return Ok(());
     }
@@ -1368,6 +1379,9 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .filter_map(|s| s.trim().parse::<header::HeaderName>().ok())
+        // Go keeps Host outside the header map, so `Connection: host` cannot
+        // strip it (ipn/ipnlocal/serve.go:1008, httputil.ReverseProxy).
+        .filter(|name| name != header::HOST)
         .collect::<Vec<_>>();
     for key in headers.keys() {
         let k = key.as_str().replace('_', "-");
@@ -1437,24 +1451,46 @@ async fn service_request(
         );
     }
     let host = backend.host_str().unwrap().trim_matches(['[', ']']);
-    let socket =
-        tokio::net::TcpStream::connect((host, backend.port_or_known_default().unwrap())).await?;
+    let socket = dial_backend(tokio::net::TcpStream::connect((
+        host,
+        backend.port_or_known_default().unwrap(),
+    )))
+    .await?;
     if backend.scheme() == "https" {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // Use the same explicit ring provider as crate::httpclient.
-        #[allow(deprecated)]
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tls = tokio_rustls::TlsConnector::from(backend_tls_config()?);
         send_to_service(tls.connect(host.to_owned().try_into()?, socket).await?, req).await
     } else {
         send_to_service(socket, req).await
     }
+}
+
+// Go ipn/ipnlocal/serve.go:698 bounds a backend dial at 10 s.
+const BACKEND_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn dial_backend(
+    dial: impl Future<Output = std::io::Result<tokio::net::TcpStream>>,
+) -> anyhow::Result<tokio::net::TcpStream> {
+    Ok(tokio::time::timeout(BACKEND_DIAL_TIMEOUT, dial)
+        .await
+        .context("timed out dialing the service backend")??)
+}
+
+// Built once: the roots and provider never change at run time.
+fn backend_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Use the same explicit ring provider as crate::httpclient.
+    #[allow(deprecated)]
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
 async fn send_to_service<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<WebResponse>
@@ -1622,7 +1658,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn serve_service_vip_timeout_and_drain_release_the_advertisement() {
+    async fn serve_service_vip_wait_keeps_the_advertisement_until_drain() {
         let hosted = Arc::new(ts_control::HostedServices::new());
         let pending = || {
             let guard = hosted.register("svc:app", 80).unwrap();
@@ -1632,17 +1668,51 @@ mod tests {
             }
         };
         let other = hosted.register("svc:app", 443).unwrap();
-        let start = tokio::time::Instant::now();
-        assert!(wait_for_vip(pending()).await.is_err());
-        assert_eq!(start.elapsed(), VIP_WAIT);
         let mut loops = tokio::task::JoinSet::new();
-        loops.spawn(wait_for_vip(pending()));
+        loops.spawn(wait_for_vip("svc:app", 80, pending()));
         tokio::task::yield_now().await;
+        assert_eq!(hosted.snapshot()["svc:app"].len(), 2);
+        // A slow approval must not withdraw the advertisement (Go waits until
+        // drain, clear or stop); the old 30 s deadline flapped it.
+        tokio::time::sleep(VIP_WAIT_WARN * 10).await;
+        assert!(loops.try_join_next().is_none());
         assert_eq!(hosted.snapshot()["svc:app"].len(), 2);
         loops.shutdown().await;
         assert_eq!(hosted.snapshot()["svc:app"].len(), 1);
         drop(other);
         assert!(hosted.snapshot().is_empty());
+    }
+
+    #[test]
+    fn serve_service_config_ignores_unknown_fields() {
+        let cfg: ServeConfig = serde_json::from_value(serde_json::json!({
+            "Services": {"svc:app": {"TCP": {"80": {"HTTP": true}}, "Future": 1}}
+        }))
+        .unwrap();
+        assert!(cfg.services["svc:app"].tcp["80"].http);
+    }
+
+    #[test]
+    fn serve_service_proxy_keeps_host_named_in_connection() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(header::HOST, "app.example.ts.net".parse().unwrap());
+        headers.insert(header::CONNECTION, "host, x-hop".parse().unwrap());
+        headers.insert("x-hop", "1".parse().unwrap());
+        clean_headers(&mut headers, true);
+        assert_eq!(headers[header::HOST], "app.example.ts.net");
+        assert!(!headers.contains_key("x-hop"));
+        assert!(!headers.contains_key(header::CONNECTION));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_service_backend_dial_is_bounded() {
+        let start = tokio::time::Instant::now();
+        assert!(dial_backend(std::future::pending()).await.is_err());
+        assert_eq!(start.elapsed(), BACKEND_DIAL_TIMEOUT);
+        assert!(Arc::ptr_eq(
+            &backend_tls_config().unwrap(),
+            &backend_tls_config().unwrap()
+        ));
     }
 
     #[tokio::test]

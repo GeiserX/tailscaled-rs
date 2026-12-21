@@ -16406,18 +16406,18 @@ async fn run_serve_service(
 
 // Go cmd/tailscale/cli/serve_v2.go:612-667. The pin advertises through a
 // listener, so advertising a service with no configured ports is unavailable.
-fn edit_service(cfg: &mut NodeServeConfig, cmd: &ServeCmd) -> Result<()> {
-    match cmd {
+/// Returns whether the config changed; an unchanged config is not written, so
+/// serve tasks do not restart (Go serve_v2.go:599-601,643-646 return early).
+fn edit_service(cfg: &mut NodeServeConfig, cmd: &ServeCmd) -> Result<bool> {
+    Ok(match cmd {
         ServeCmd::Clear { service } => {
             check_service_name(service)?;
-            cfg.services.remove(service);
-            cfg.drained_services.remove(service);
+            let removed = cfg.services.remove(service).is_some();
+            cfg.drained_services.remove(service) | removed
         }
         ServeCmd::Drain { service } => {
             check_service_name(service)?;
-            if cfg.services.contains_key(service) {
-                cfg.drained_services.insert(service.clone());
-            }
+            cfg.services.contains_key(service) && cfg.drained_services.insert(service.clone())
         }
         ServeCmd::Advertise { service } => {
             check_service_name(service)?;
@@ -16425,11 +16425,10 @@ fn edit_service(cfg: &mut NodeServeConfig, cmd: &ServeCmd) -> Result<()> {
                 cfg.services.get(service).is_some_and(|s| !s.tcp.is_empty()),
                 "configure a port for {service} before advertising it"
             );
-            cfg.drained_services.remove(service);
+            cfg.drained_services.remove(service)
         }
         _ => unreachable!(),
-    }
-    Ok(())
+    })
 }
 
 // Go ipn/conffile/serveconf.go:31-73,193-302. The declarative format is
@@ -16699,7 +16698,9 @@ async fn run_serve(
         ServeCmd::Drain { .. } | ServeCmd::Clear { .. } | ServeCmd::Advertise { .. } => {
             let (mut cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
-            edit_service(&mut cfg, &cmd)?;
+            if !edit_service(&mut cfg, &cmd)? {
+                return Ok(());
+            }
             write_services(socket, cfg, if_match).await
         }
         ServeCmd::Tcp { port, target } => {
@@ -23873,7 +23874,7 @@ mod tests {
         let original = cfg.clone();
         for verb in ["drain", "advertise", "clear"] {
             let cmd = parse_serve(&[verb, name]).0.unwrap();
-            edit_service(&mut cfg, &cmd).unwrap();
+            assert!(edit_service(&mut cfg, &cmd).unwrap());
             match verb {
                 "drain" => {
                     assert!(cfg.drained_services.contains(name));
@@ -23912,6 +23913,15 @@ mod tests {
                 _ => assert_eq!(cfg, node),
             }
         }
+        // Go returns early for an absent or already drained service: no write.
+        for verb in ["drain", "clear"] {
+            let cmd = parse_serve(&[verb, name]).0.unwrap();
+            assert!(!edit_service(&mut cfg, &cmd).unwrap());
+        }
+        let mut drained = original.clone();
+        let drain = parse_serve(&["drain", name]).0.unwrap();
+        assert!(edit_service(&mut drained, &drain).unwrap());
+        assert!(!edit_service(&mut drained, &drain).unwrap());
         let (_, flags) = parse_serve(&["--service=bad", "--tcp=80", "8000"]);
         assert!(check_serve_flags(&flags, false).is_err());
         assert!(matches!(
@@ -23936,7 +23946,7 @@ mod tests {
         let mut cfg = NodeServeConfig::default();
         tailscaled_rs::ipn::serve::set_tcp_forward(&mut cfg, 443, "localhost:3000".into());
         let original = cfg.clone();
-        let all=br#"{"version":"0.0.1","services":{"svc:web":{"endpoints":{"tcp:443":"https://localhost:8443","tcp:80":"http://localhost:8080"}},"svc:db":{"advertised":false,"endpoints":{"tcp:65534-65535":"tcp://[::1]:6000-6001"}}}}"#;
+        let all = br#"{"version":"0.0.1","services":{"svc:web":{"endpoints":{"tcp:443":"https://localhost:8443","tcp:80":"http://localhost:8080"}},"svc:db":{"advertised":false,"endpoints":{"tcp:65534-65535":"tcp://[::1]:6000-6001"}}}}"#;
         apply_service_file(&mut cfg, None, node, all).unwrap();
         assert!(cfg.drained_services.contains("svc:db"));
         assert_eq!(
