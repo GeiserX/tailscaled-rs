@@ -49,6 +49,7 @@ use std::time::Duration;
 
 use tailscaled_rs::ipn::Backend;
 use tailscaled_rs::ipn::alwayson::Actor;
+use tailscaled_rs::localapi::StatusReport;
 
 /// Per-process-unique counter so a re-run never collides on a temp path.
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
@@ -134,24 +135,23 @@ async fn headscale_join_netmap_down() {
     // fill window and can capture `self_ipv4 == None` even though the node is healthy. So we keep
     // polling until the address is present (the true "netmap arrived" signal), recording `last_state`
     // for the failure message either way.
-    let mut last_state = String::new();
-    let mut self_ipv4: Option<String> = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < deadline {
-        let report = backend.status().await;
-        last_state = report.state.clone();
-        // Settle condition: Running AND the self address has landed in the netmap projection.
-        if report.state == "Running" && report.self_ipv4.is_some() {
-            self_ipv4 = report.self_ipv4.clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // Settle condition: Running AND the self address has landed in the netmap projection. Each
+    // status() call shares the 60 s deadline, so a call that hangs fails the test instead of the job.
+    let settled = {
+        let backend = &backend;
+        wait_until(
+            RUNNING_WAIT,
+            move || backend.status(),
+            |r| r.state == "Running" && r.self_ipv4.is_some(),
+        )
+        .await
+    };
+    let last_state = last_state(&settled);
 
     // Capture the assertion outcome but ALWAYS tear the node down + clean up before asserting, so a
     // failure can't leave a registered node or a temp dir behind.
     let reached_running = last_state == "Running";
-    let self_addr = self_ipv4.clone();
+    let self_addr = settled.ok().and_then(|r| r.self_ipv4);
 
     backend
         .down(Actor::Operator { reason: None })
@@ -222,18 +222,17 @@ async fn headscale_debug_capture_writes_pcap() {
     // Wait for Running AND the self address (the datapath is only truly live once the netmap has
     // arrived — `Running` is published a beat earlier; see the note in the join test). We need the
     // self address both to know the datapath is live and to ping it (below).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut running = false;
-    let mut self_ipv4: Option<String> = None;
-    while tokio::time::Instant::now() < deadline {
-        let report = backend.status().await;
-        if report.state == "Running" && report.self_ipv4.is_some() {
-            running = true;
-            self_ipv4 = report.self_ipv4.clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let settled = {
+        let backend = &backend;
+        wait_until(
+            RUNNING_WAIT,
+            move || backend.status(),
+            |r| r.state == "Running" && r.self_ipv4.is_some(),
+        )
+        .await
+    };
+    let running = settled.is_ok();
+    let self_ipv4 = settled.ok().and_then(|r| r.self_ipv4);
 
     // Capture to a temp pcap for ~4s. The engine writes the 24-byte global header on start; dataplane
     // traffic in the window adds records. A freshly-joined, PEERLESS node (this headscale has no other
@@ -362,15 +361,7 @@ async fn headscale_rebind_is_non_disruptive() {
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
     // Wait for Running.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut running = false;
-    while tokio::time::Instant::now() < deadline {
-        if backend.status().await.state == "Running" {
-            running = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let running = is_running(&backend, RUNNING_WAIT).await;
 
     // Call rebind (what the link monitor does on a network change) and check it's non-disruptive.
     let rebind_ok = if running {
@@ -382,7 +373,7 @@ async fn headscale_rebind_is_non_disruptive() {
         false
     };
     // The node must remain Running after a rebind (it re-binds sockets, not the registration).
-    let still_running = running && backend.status().await.state == "Running";
+    let still_running = running && is_running_now(&backend).await;
 
     backend
         .down(Actor::Operator { reason: None })
@@ -461,18 +452,17 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
     // Wait for the initial Running + capture the tailnet IP the live `set` must preserve.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut running = false;
-    let mut ip_before: Option<String> = None;
-    while tokio::time::Instant::now() < deadline {
-        let report = backend.status().await;
-        if report.state == "Running" {
-            running = true;
-            ip_before = report.self_ipv4.clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let settled = {
+        let backend = &backend;
+        wait_until(
+            RUNNING_WAIT,
+            move || backend.status(),
+            |r| r.state == "Running",
+        )
+        .await
+    };
+    let running = settled.is_ok();
+    let ip_before = settled.ok().and_then(|r| r.self_ipv4);
 
     // 1. LIVE pref: change the hostname. `set` applies it via the engine's `set_hostname` with no
     //    reconnect, so the node stays Running and the tailnet IP is unchanged.
@@ -489,9 +479,15 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
     };
     // Read state immediately after the live set — it must NOT have reconnected, so it is Running now
     // (no reconvergence window) and reports the same IP.
-    let after_live = backend.status().await;
-    let live_still_running = live_set_ok && after_live.state == "Running";
-    let ip_after_live = after_live.self_ipv4.clone();
+    let after_live = {
+        let backend = &backend;
+        wait_until(STATUS_CALL, move || backend.status(), |_| true)
+            .await
+            .ok()
+    };
+    let live_still_running =
+        live_set_ok && after_live.as_ref().is_some_and(|r| r.state == "Running");
+    let ip_after_live = after_live.and_then(|r| r.self_ipv4);
 
     // 2. REBUILD-only pref: shields_up has no live setter, so `set` rebuilds (brief reconnect). The
     //    node must reconverge to Running. Drive the set, then poll back to Running.
@@ -506,20 +502,7 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
     } else {
         false
     };
-    let rebuild_reconverged = if rebuild_set_ok {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let mut ok = false;
-        while tokio::time::Instant::now() < deadline {
-            if backend.status().await.state == "Running" {
-                ok = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        ok
-    } else {
-        false
-    };
+    let rebuild_reconverged = rebuild_set_ok && is_running(&backend, RUNNING_WAIT).await;
 
     // ALWAYS tear down + clean up before asserting, so a failure can't leave a registered node behind.
     backend
@@ -602,16 +585,17 @@ async fn headscale_readonly_diagnostics_on_running_node() {
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
     // Wait for Running + the self address (the netmap-arrived signal — see the join test note).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut self_ipv4: Option<String> = None;
-    while tokio::time::Instant::now() < deadline {
-        let report = backend.status().await;
-        if report.state == "Running" && report.self_ipv4.is_some() {
-            self_ipv4 = report.self_ipv4.clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let self_ipv4 = {
+        let backend = &backend;
+        wait_until(
+            RUNNING_WAIT,
+            move || backend.status(),
+            |r| r.state == "Running" && r.self_ipv4.is_some(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.self_ipv4)
+    };
 
     // Drive each read-only diagnostic against the live node. Capture outcomes, then ALWAYS tear down
     // before asserting (so a failure can't leak a registered node or temp dir).
@@ -732,18 +716,18 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
     // Capture the assigned name and address from the same Running status.
-    let mut registration = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < deadline {
-        let report = backend.lock().await.status().await;
-        if report.state == "Running"
-            && let Some(node) = report.self_ipv4.zip(report.self_name)
-        {
-            registration = Some(node);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // The deadline also bounds the wait for the lock, not only the status() call.
+    let registration = {
+        let backend = &backend;
+        wait_until(
+            RUNNING_WAIT,
+            move || async move { backend.lock().await.status().await },
+            |r| r.state == "Running" && r.self_ipv4.is_some() && r.self_name.is_some(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.self_ipv4.zip(r.self_name))
+    };
 
     // Serve the LocalAPI on a socket in the state dir and open a bus watcher on it.
     let socket = state_dir.join("tailnetd.sock");
@@ -851,6 +835,158 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
 
     if let Err(why) = outcome {
         panic!("{why}");
+    }
+}
+
+// ---- Bounded status polling, shared by the live tests and offline tests ----
+
+/// How long a live test waits for its node to reach a state.
+const RUNNING_WAIT: Duration = Duration::from_secs(60);
+/// How long one status read after the node is up may take.
+const STATUS_CALL: Duration = Duration::from_secs(10);
+/// The pause between two status reads.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Polls until `settled` accepts a report or `within` runs out.
+///
+/// Every call to `poll` shares the one deadline. A call that never answers (a wedged lock or a
+/// stuck engine) ends the wait at the deadline, so the test fails with its own message and still
+/// tears its node down, instead of hanging until the CI job times out. `Err` carries the last
+/// report that did answer, or `None` when no call answered in time.
+async fn wait_until<T, F, Fut>(
+    within: Duration,
+    mut poll: F,
+    settled: impl Fn(&T) -> bool,
+) -> Result<T, Option<T>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let deadline = tokio::time::Instant::now() + within;
+    let mut last = None;
+    loop {
+        let Ok(report) = tokio::time::timeout_at(deadline, poll()).await else {
+            return Err(last);
+        };
+        if settled(&report) {
+            return Ok(report);
+        }
+        last = Some(report);
+        if tokio::time::Instant::now() + POLL_INTERVAL >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The state for a failure message: the last answered state, or why there is none.
+fn last_state(outcome: &Result<StatusReport, Option<StatusReport>>) -> String {
+    match outcome {
+        Ok(r) | Err(Some(r)) => r.state.clone(),
+        Err(None) => "no status() call answered before the deadline".to_string(),
+    }
+}
+
+/// Waits up to `within` for the node to report Running.
+async fn is_running(backend: &Backend, within: Duration) -> bool {
+    wait_until(within, move || backend.status(), |r| r.state == "Running")
+        .await
+        .is_ok()
+}
+
+/// One bounded status read: true only if it answers within `STATUS_CALL` and says Running.
+async fn is_running_now(backend: &Backend) -> bool {
+    wait_until(STATUS_CALL, move || backend.status(), |_| true)
+        .await
+        .is_ok_and(|r| r.state == "Running")
+}
+
+/// Offline tests of the bounded poll used by the live tests.
+mod bounded_status {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{POLL_INTERVAL, wait_until};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_never_answers_ends_at_the_deadline() {
+        let start = Instant::now();
+        let out = wait_until(
+            Duration::from_secs(60),
+            std::future::pending::<&str>,
+            |_| true,
+        )
+        .await;
+        assert_eq!(out, Err(None));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_hangs_after_answers_keeps_the_last_answer() {
+        let start = Instant::now();
+        let mut calls = 0;
+        let out = wait_until(
+            Duration::from_secs(60),
+            || {
+                calls += 1;
+                let hang = calls > 2;
+                async move {
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                    "Starting"
+                }
+            },
+            |s| *s == "Running",
+        )
+        .await;
+        assert_eq!(out, Err(Some("Starting")));
+        assert_eq!(calls, 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_call_cannot_run_past_the_deadline() {
+        let start = Instant::now();
+        let out = wait_until(
+            Duration::from_secs(60),
+            || async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                "Running"
+            },
+            |s| *s == "Running",
+        )
+        .await;
+        assert_eq!(out, Err(None));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_answer_returns_at_once() {
+        let start = Instant::now();
+        let mut states = ["NoState", "Starting", "Running"].into_iter();
+        let out = wait_until(
+            Duration::from_secs(60),
+            || std::future::ready(states.next().unwrap_or("Running")),
+            |s| *s == "Running",
+        )
+        .await;
+        assert_eq!(out, Ok("Running"));
+        assert_eq!(start.elapsed(), POLL_INTERVAL * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_never_sleeps_past_the_deadline() {
+        let start = Instant::now();
+        let out = wait_until(
+            Duration::from_secs(1),
+            || std::future::ready("Starting"),
+            |s| *s == "Running",
+        )
+        .await;
+        assert_eq!(out, Err(Some("Starting")));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
 
