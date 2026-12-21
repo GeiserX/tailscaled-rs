@@ -4,6 +4,9 @@
 //! renders the [`Response`]. This mirrors how Tailscale's `tailscale` CLI is a thin front-end over
 //! `tailscaled`'s LocalAPI.
 
+#[path = "../go_print.rs"]
+mod go_print;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
@@ -644,7 +647,110 @@ struct SetArgs {
     accept_risk: Option<String>,
 }
 
-#[allow(clippy::large_enum_variant)]
+#[derive(Args)]
+struct PingArgs {
+    /// The peer to ping: a tailnet IP, a MagicDNS name (bare or fully qualified), or any name
+    /// the host resolver can turn into an address.
+    #[arg(value_name = "HOSTNAME-OR-IP")]
+    target: String,
+    /// Per-attempt timeout as a Go duration (e.g. `5s`, `300ms`, `1m`; default `5s` —
+    /// Go v1.106.0 `cmd/tailscale/cli/ping.go:57`).
+    #[arg(
+        long,
+        value_name = "DURATION",
+        allow_hyphen_values = true,
+        value_parser = parse_go_duration
+    )]
+    timeout: Option<i64>,
+    /// Log how the argument was resolved, to stderr (Go `tailscale ping --verbose`): a
+    /// `lookup "my-laptop" => "100.64.0.2"` line, printed only when resolution actually changed
+    /// the argument (an IP literal resolves to itself, so it logs nothing).
+    #[arg(long)]
+    verbose: bool,
+    /// Do a TSMP-level ping — through WireGuard, but neither host OS stack (Go `--tsmp`).
+    /// **Accepted by the parser, then refused**: nothing in this fork sends or answers a TSMP
+    /// message. TSMP reaches the engine only as an inbound protocol number the dataplane admits
+    /// past the ACL, so a TSMP probe would never be replied to.
+    #[arg(long)]
+    tsmp: bool,
+    /// Do an ICMP-level ping — through WireGuard, but not the local host OS stack (Go
+    /// `--icmp`). **Honoured**, because it is the probe this fork's daemon already sends on
+    /// every `ping`: the engine's `Device::ping` puts an ICMPv4 echo on the overlay netstack,
+    /// never a host socket, and the peer's own OS stack answers it. So the flag changes one
+    /// thing, Go's own `if pingArgs.tsmp || pingArgs.icmp { return nil }`: the run ends at the
+    /// first pong instead of waiting for a direct path.
+    #[arg(long)]
+    icmp: bool,
+    /// Hit the peer's peerAPI HTTP server instead of pinging it (Go `--peerapi`). **Accepted by
+    /// the parser, then refused**: the engine's peerAPI client exists only to push Taildrop
+    /// files, so there is no probe that reports a peer's peerAPI URL and a latency, and the
+    /// daemon's wire carries neither.
+    #[arg(long)]
+    peerapi: bool,
+    /// Size of the ping message, disco pings only (Go `--size`; `0` = minimum size). `0` is the
+    /// probe this fork already sends, so it is accepted; **any larger size is refused**,
+    /// because the engine's ping calls take a destination and a timeout and choose the packet
+    /// themselves. Go's flag is a signed int and takes a negative size without complaint; this
+    /// one is unsigned, so `--size=-1` is a parse error rather than a padding request nothing
+    /// can honour.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    size: u32,
+    /// Max number of pings to send (Go `-c`). Default 10; `0` means infinity (ping until a direct
+    /// path is established, or forever if `--no-until-direct`). Prints one result line per
+    /// attempt, then a summary; a failed attempt is counted but does not abort the rest.
+    #[arg(short = 'c', long, value_name = "N", default_value_t = 10)]
+    count: u32,
+    /// Stop once a direct (non-DERP) path is established (Go `--until-direct`, **on by default**).
+    /// A new node usually starts out DERP-relayed and upgrades to a direct path within a few
+    /// pings; with this on, `ping` returns as soon as that happens. Mutually exclusive with
+    /// `--no-until-direct`.
+    #[arg(long, conflicts_with = "no_until_direct")]
+    until_direct: bool,
+    /// Keep pinging for the full count even after a direct path is established (disables the
+    /// default `--until-direct` early stop). Mutually exclusive with `--until-direct`.
+    #[arg(long)]
+    no_until_direct: bool,
+}
+
+#[derive(Args)]
+struct WebArgs {
+    /// Listen address (Go `web --listen`; default `localhost:8088`). Use `:0` for an OS-assigned
+    /// port. Binding beyond localhost exposes this node's status (name, tailnet IPs, peers) with
+    /// NO authentication — a warning is printed if you do.
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<String>,
+    /// Run the UI in read-only mode (Go `web --readonly`). This build's page is always read-only
+    /// (no mutating manage mode yet), but the flag still decides what Go decides with it: without
+    /// it, `web` first turns on the daemon's web client pref (as `tnet set --webclient` would),
+    /// logging that it does so, and fails if the daemon cannot be reached to do it.
+    #[arg(long)]
+    readonly: bool,
+    /// URL path prefix the UI is served under (Go `web --prefix`), for use behind a reverse proxy
+    /// (e.g. `/tailscale`). Default: served at `/`.
+    #[arg(long, value_name = "PREFIX")]
+    prefix: Option<String>,
+    /// Do not open a browser window after starting (the server still runs). Without this, a
+    /// browser is opened to the served URL (best-effort). Ignored with `--cgi`, which never
+    /// opens a browser (there is no long-lived server to browse to).
+    #[arg(long)]
+    no_browser: bool,
+    /// Run as a CGI script (Go `web --cgi`) instead of binding a listener: serve exactly ONE
+    /// request from the CGI/1.1 environment (`REQUEST_METHOD`, `REQUEST_URI` or
+    /// `SCRIPT_NAME`+`PATH_INFO`), write the response to stdout, and exit. This is the mode a
+    /// web server invokes the binary in per request, so nothing else may be written to stdout —
+    /// the startup line and the browser launch are both suppressed. `--listen` names an address
+    /// nothing binds in this mode and is ignored, as in Go.
+    #[arg(long)]
+    cgi: bool,
+    /// Origin at which the web UI is served, if behind a reverse proxy or used with `--cgi` (Go
+    /// `web --origin`). Accepted verbatim and unvalidated, as in Go, whose only use of it is
+    /// the Host comparison in the CSRF check on the UI's API requests. This build's UI is
+    /// read-only and sends no such requests, so the value is accepted and has no effect: it
+    /// does not change the URL this command prints or opens.
+    #[arg(long, value_name = "ORIGIN")]
+    origin: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Bring the node up and connect to the tailnet.
@@ -1013,69 +1119,7 @@ enum Command {
     /// The argument is Go's `<hostname-or-IP>`: an IP literal is pinged as-is, anything else is
     /// resolved against the netmap by MagicDNS name and then, failing that, through the host
     /// resolver (Go's `tailscaleIPFromArg`).
-    Ping {
-        /// The peer to ping: a tailnet IP, a MagicDNS name (bare or fully qualified), or any name
-        /// the host resolver can turn into an address.
-        #[arg(value_name = "HOSTNAME-OR-IP")]
-        target: String,
-        /// Per-attempt timeout as a Go duration (e.g. `5s`, `300ms`, `1m`; default `5s` —
-        /// Go v1.106.0 `cmd/tailscale/cli/ping.go:57`).
-        #[arg(
-            long,
-            value_name = "DURATION",
-            allow_hyphen_values = true,
-            value_parser = parse_go_duration
-        )]
-        timeout: Option<i64>,
-        /// Log how the argument was resolved, to stderr (Go `tailscale ping --verbose`): a
-        /// `lookup "my-laptop" => "100.64.0.2"` line, printed only when resolution actually changed
-        /// the argument (an IP literal resolves to itself, so it logs nothing).
-        #[arg(long)]
-        verbose: bool,
-        /// Do a TSMP-level ping — through WireGuard, but neither host OS stack (Go `--tsmp`).
-        /// **Accepted by the parser, then refused**: nothing in this fork sends or answers a TSMP
-        /// message. TSMP reaches the engine only as an inbound protocol number the dataplane admits
-        /// past the ACL, so a TSMP probe would never be replied to.
-        #[arg(long)]
-        tsmp: bool,
-        /// Do an ICMP-level ping — through WireGuard, but not the local host OS stack (Go
-        /// `--icmp`). **Honoured**, because it is the probe this fork's daemon already sends on
-        /// every `ping`: the engine's `Device::ping` puts an ICMPv4 echo on the overlay netstack,
-        /// never a host socket, and the peer's own OS stack answers it. So the flag changes one
-        /// thing, Go's own `if pingArgs.tsmp || pingArgs.icmp { return nil }`: the run ends at the
-        /// first pong instead of waiting for a direct path.
-        #[arg(long)]
-        icmp: bool,
-        /// Hit the peer's peerAPI HTTP server instead of pinging it (Go `--peerapi`). **Accepted by
-        /// the parser, then refused**: the engine's peerAPI client exists only to push Taildrop
-        /// files, so there is no probe that reports a peer's peerAPI URL and a latency, and the
-        /// daemon's wire carries neither.
-        #[arg(long)]
-        peerapi: bool,
-        /// Size of the ping message, disco pings only (Go `--size`; `0` = minimum size). `0` is the
-        /// probe this fork already sends, so it is accepted; **any larger size is refused**,
-        /// because the engine's ping calls take a destination and a timeout and choose the packet
-        /// themselves. Go's flag is a signed int and takes a negative size without complaint; this
-        /// one is unsigned, so `--size=-1` is a parse error rather than a padding request nothing
-        /// can honour.
-        #[arg(long, value_name = "N", default_value_t = 0)]
-        size: u32,
-        /// Max number of pings to send (Go `-c`). Default 10; `0` means infinity (ping until a direct
-        /// path is established, or forever if `--no-until-direct`). Prints one result line per
-        /// attempt, then a summary; a failed attempt is counted but does not abort the rest.
-        #[arg(short = 'c', long, value_name = "N", default_value_t = 10)]
-        count: u32,
-        /// Stop once a direct (non-DERP) path is established (Go `--until-direct`, **on by default**).
-        /// A new node usually starts out DERP-relayed and upgrades to a direct path within a few
-        /// pings; with this on, `ping` returns as soon as that happens. Mutually exclusive with
-        /// `--no-until-direct`.
-        #[arg(long, conflicts_with = "no_until_direct")]
-        until_direct: bool,
-        /// Keep pinging for the full count even after a direct path is established (disables the
-        /// default `--until-direct` early stop). Mutually exclusive with `--until-direct`.
-        #[arg(long)]
-        no_until_direct: bool,
-    },
+    Ping(Box<PingArgs>),
     /// Send and receive files over Taildrop (Go `tailscale file`).
     File {
         #[command(subcommand)]
@@ -1106,43 +1150,7 @@ enum Command {
     /// stack); this fork does not yet ship that mutating UI (tracked separately) — to change settings,
     /// use `tnet up`/`tnet set`. (`tnet status --web` serves the same page; `web` is the Go-named
     /// command with Go's flags.)
-    Web {
-        /// Listen address (Go `web --listen`; default `localhost:8088`). Use `:0` for an OS-assigned
-        /// port. Binding beyond localhost exposes this node's status (name, tailnet IPs, peers) with
-        /// NO authentication — a warning is printed if you do.
-        #[arg(long, value_name = "ADDR")]
-        listen: Option<String>,
-        /// Run the UI in read-only mode (Go `web --readonly`). This build's page is always read-only
-        /// (no mutating manage mode yet), but the flag still decides what Go decides with it: without
-        /// it, `web` first turns on the daemon's web client pref (as `tnet set --webclient` would),
-        /// logging that it does so, and fails if the daemon cannot be reached to do it.
-        #[arg(long)]
-        readonly: bool,
-        /// URL path prefix the UI is served under (Go `web --prefix`), for use behind a reverse proxy
-        /// (e.g. `/tailscale`). Default: served at `/`.
-        #[arg(long, value_name = "PREFIX")]
-        prefix: Option<String>,
-        /// Do not open a browser window after starting (the server still runs). Without this, a
-        /// browser is opened to the served URL (best-effort). Ignored with `--cgi`, which never
-        /// opens a browser (there is no long-lived server to browse to).
-        #[arg(long)]
-        no_browser: bool,
-        /// Run as a CGI script (Go `web --cgi`) instead of binding a listener: serve exactly ONE
-        /// request from the CGI/1.1 environment (`REQUEST_METHOD`, `REQUEST_URI` or
-        /// `SCRIPT_NAME`+`PATH_INFO`), write the response to stdout, and exit. This is the mode a
-        /// web server invokes the binary in per request, so nothing else may be written to stdout —
-        /// the startup line and the browser launch are both suppressed. `--listen` names an address
-        /// nothing binds in this mode and is ignored, as in Go.
-        #[arg(long)]
-        cgi: bool,
-        /// Origin at which the web UI is served, if behind a reverse proxy or used with `--cgi` (Go
-        /// `web --origin`). Accepted verbatim and unvalidated, as in Go, whose only use of it is
-        /// the Host comparison in the CSRF check on the UI's API requests. This build's UI is
-        /// read-only and sends no such requests, so the value is accepted and has no effect: it
-        /// does not change the URL this command prints or opens.
-        #[arg(long, value_name = "ORIGIN")]
-        origin: Option<String>,
-    },
+    Web(Box<WebArgs>),
     /// Check for (and optionally install) a newer release of this client (Go `tailscale update`).
     /// Queries the project's GitHub Releases for the latest version and compares it to the running
     /// version. By DEFAULT (or with `--check`/`--dry-run`) it only REPORTS current-vs-latest and does
@@ -3746,18 +3754,19 @@ async fn main() -> Result<()> {
         // loop over `Request::Ping`. Handled inline (the loop + summary + exit-code contract); each
         // attempt prints a result line, a failure is counted but does not abort the rest, and the
         // command exits non-zero only if NOTHING was received.
-        Command::Ping {
-            target,
-            timeout,
-            verbose,
-            tsmp,
-            icmp,
-            peerapi,
-            size,
-            count,
-            until_direct,
-            no_until_direct,
-        } => {
+        Command::Ping(args) => {
+            let PingArgs {
+                target,
+                timeout,
+                verbose,
+                tsmp,
+                icmp,
+                peerapi,
+                size,
+                count,
+                until_direct,
+                no_until_direct,
+            } = *args;
             run_ping(
                 &socket,
                 target,
@@ -3805,14 +3814,15 @@ async fn main() -> Result<()> {
         // client first. `--prefix` serves the page under a URL path prefix (for reverse proxies),
         // `--origin` is accepted and unused (see its flag doc), and `--cgi` swaps the listener for
         // one CGI request/response.
-        Command::Web {
-            listen,
-            readonly,
-            prefix,
-            no_browser,
-            cgi,
-            origin: _,
-        } => {
+        Command::Web(args) => {
+            let WebArgs {
+                listen,
+                readonly,
+                prefix,
+                no_browser,
+                cgi,
+                origin: _,
+            } = *args;
             run_web(
                 &socket,
                 listen,
@@ -5026,7 +5036,11 @@ fn format_prefs_pretty(p: &tailscaled_rs::localapi::PrefsView) -> String {
     }
     let mut routes: Vec<&str> = p.advertise_routes.iter().map(String::as_str).collect();
     if p.advertise_exit_node {
-        routes.extend(["0.0.0.0/0", "::/0"]);
+        for default_route in ["0.0.0.0/0", "::/0"] {
+            if !routes.contains(&default_route) {
+                routes.push(default_route);
+            }
+        }
     }
     if !routes.is_empty() || cfg!(target_os = "linux") {
         // Go's `%v` of a prefix slice: `[a b]`.
@@ -5117,17 +5131,7 @@ async fn run_debug_metrics(socket: &std::path::Path, watch: bool) -> Result<()> 
     use std::io::Write as _;
     let mut last = std::collections::HashMap::new();
     loop {
-        let text = match round_trip(socket, &Request::Metrics).await {
-            Ok(Response::Metrics { text }) => text,
-            Ok(Response::Error { message }) => {
-                eprintln!("error: {message}");
-                std::process::exit(1);
-            }
-            Ok(other) => anyhow::bail!("unexpected response to metrics: {other:?}"),
-            Err(e) => {
-                return Err(e).with_context(|| format!("querying metrics at {}", socket.display()));
-            }
-        };
+        let text = fetch_metrics_text(socket).await?;
         let delta = format_metrics_delta(&text, &mut last);
         if !delta.is_empty() {
             print!("{delta}");
@@ -6152,28 +6156,58 @@ fn generate_completion_script(shell: CompletionCmd) -> String {
         CompletionCmd::Fish(o) => (clap_complete::Shell::Fish, o),
         CompletionCmd::Powershell(o) => (clap_complete::Shell::PowerShell, o),
     };
+    let flags = opts.flags.unwrap_or(true);
     let mut cmd = completion_command(
         <Cli as clap::CommandFactory>::command(),
-        opts.flags.unwrap_or(true),
+        flags,
         opts.descs.unwrap_or(true),
     );
     let mut out = Vec::new();
     clap_complete::generate(shell, &mut cmd, "tnet", &mut out);
-    String::from_utf8_lossy(&out).into_owned()
+    let script = String::from_utf8_lossy(&out).into_owned();
+    if shell == clap_complete::Shell::Bash && flags {
+        patch_bash_skip_option_values(&script)
+    } else {
+        script
+    }
+}
+
+/// Patch the `clap_complete` Bash generator's subcommand scan loop so a `--socket <value>`
+/// argument is skipped instead of matched as a subcommand name (for example,
+/// `tnet --socket lock st<TAB>` must stay at the top-level `tnet` command rather than entering
+/// `tnet lock`).
+fn patch_bash_skip_option_values(script: &str) -> String {
+    const DECL: &str = "    local i cur prev opts cmd\n";
+    const DECL_NEW: &str = "    local i cur prev opts cmd skip_next=0\n";
+    const LOOP: &str =
+        "    for i in \"${COMP_WORDS[@]:0:COMP_CWORD}\"\n    do\n        case \"${cmd},${i}\" in\n";
+    const LOOP_NEW: &str = "    for i in \"${COMP_WORDS[@]:0:COMP_CWORD}\"\n    do\n        if [[ \"${skip_next}\" -eq 1 ]]; then\n            skip_next=0\n            continue\n        fi\n        case \"${i}\" in\n            --socket)\n                skip_next=1\n                continue\n                ;;\n        esac\n        case \"${cmd},${i}\" in\n";
+    if script.contains(DECL) && script.contains(LOOP) {
+        script
+            .replacen(DECL, DECL_NEW, 1)
+            .replacen(LOOP, LOOP_NEW, 1)
+    } else {
+        script.to_string()
+    }
 }
 
 /// Shape the command tree for [`generate_completion_script`]: clear every help text when `descs`
-/// is false, and drop every flag when `flags` is false (positional arguments stay, as in Go, where
-/// `--flags` only governs flags). Recurses through all subcommands.
+/// is false, drop every flag when `flags` is false (positional arguments stay, as in Go, where
+/// `--flags` only governs flags), and drop hidden flags and hidden subcommands so generators such
+/// as `clap_complete`'s Bash backend (which ignores `hide`) never suggest them. Recurses through
+/// all subcommands.
 fn completion_command(cmd: clap::Command, flags: bool, descs: bool) -> clap::Command {
-    if !flags {
-        // `clap_complete`'s bash generator lists hidden flags too, so the flags are dropped by
-        // rebuilding the tree rather than hidden.
-        return completion_command_without_flags(&cmd, descs);
+    let mut built = completion_command_filtered(&cmd, flags, descs);
+    if !descs {
+        built.build();
+        built = strip_all_descriptions(built);
     }
-    if descs {
-        return cmd;
-    }
+    built
+}
+
+/// Strip every help/about string on an already-built `clap::Command`, including clap's auto-added
+/// `--help` flag and `help` subcommand descriptions.
+fn strip_all_descriptions(cmd: clap::Command) -> clap::Command {
     let mut cmd = cmd.about(None::<&str>).long_about(None::<&str>);
     let ids: Vec<clap::Id> = cmd.get_arguments().map(|a| a.get_id().clone()).collect();
     for id in ids {
@@ -6184,43 +6218,45 @@ fn completion_command(cmd: clap::Command, flags: bool, descs: bool) -> clap::Com
         .map(|s| s.get_name().to_string())
         .collect();
     for name in names {
-        cmd = cmd.mut_subcommand(name, |s| completion_command(s, true, false));
+        cmd = cmd.mut_subcommand(name, strip_all_descriptions);
     }
     cmd
 }
 
-/// A copy of `src` with names, visible aliases, positional arguments (with the value hints and
-/// possible values completion uses) and, when `descs` is set, help texts — and no flags at all,
-/// not even the built-in `--help`/`--version`.
-fn completion_command_without_flags(src: &clap::Command, descs: bool) -> clap::Command {
+/// Rebuild `src` for completion generation: omit hidden arguments and hidden subcommands, omit all
+/// flags when `flags` is false, and strip all help/about text when `descs` is false.
+fn completion_command_filtered(src: &clap::Command, flags: bool, descs: bool) -> clap::Command {
     let mut cmd = clap::Command::new(src.get_name().to_string())
-        .disable_help_flag(true)
-        .disable_version_flag(true)
         .hide(src.is_hide_set())
         .visible_aliases(
             src.get_visible_aliases()
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         );
+    if !flags {
+        cmd = cmd.disable_help_flag(true).disable_version_flag(true);
+    }
     if let Some(about) = src.get_about().filter(|_| descs) {
         cmd = cmd.about(about.clone());
     }
-    for a in src.get_arguments().filter(|a| a.is_positional()) {
-        let mut arg = clap::Arg::new(a.get_id().clone())
-            .value_parser(a.get_value_parser().clone())
-            .value_hint(a.get_value_hint())
-            .action(a.get_action().clone())
-            .hide(a.is_hide_set());
-        if let Some(n) = a.get_num_args() {
-            arg = arg.num_args(n);
+    for a in src.get_arguments() {
+        if a.is_hide_set() {
+            continue;
         }
-        if let Some(help) = a.get_help().filter(|_| descs) {
-            arg = arg.help(help.clone());
+        if !flags && !a.is_positional() {
+            continue;
+        }
+        let mut arg = a.clone();
+        if !descs {
+            arg = arg.help(None::<&str>).long_help(None::<&str>);
         }
         cmd = cmd.arg(arg);
     }
     for sub in src.get_subcommands() {
-        cmd = cmd.subcommand(completion_command_without_flags(sub, descs));
+        if sub.is_hide_set() {
+            continue;
+        }
+        cmd = cmd.subcommand(completion_command_filtered(sub, flags, descs));
     }
     cmd
 }
@@ -7429,7 +7465,7 @@ async fn run_ping(
                 ip,
                 endpoint,
                 peer_relay,
-                ..
+                probe: reply_probe,
             }) => {
                 received += 1;
                 let direct = endpoint.is_some();
@@ -7443,6 +7479,7 @@ async fn run_ping(
                         rtt_ms,
                         endpoint.as_deref(),
                         peer_relay.as_deref(),
+                        reply_probe.as_deref(),
                         seq,
                         count
                     )
@@ -7942,7 +7979,14 @@ fn ping_verdict(received: u32, went_direct: bool, until_direct: bool) -> PingVer
 /// (`cmd/tailscale/cli/ping.go:154-159`): a peer-relay path ⇒ `via peer-relay(<path>)`; else
 /// `Some(endpoint)` ⇒ a direct path (`via <ip:port>`); else the overlay is DERP-relayed
 /// (`via DERP`). Pure.
-fn ping_via(endpoint: Option<&str>, peer_relay: Option<&str>) -> String {
+fn ping_via(endpoint: Option<&str>, peer_relay: Option<&str>, probe: Option<&str>) -> String {
+    if probe == Some(tailscaled_rs::localapi::PING_PROBE_ICMP) {
+        return match (peer_relay, endpoint) {
+            (Some(path), _) => format!("via ICMP (cached peer-relay({path}))"),
+            (None, Some(ep)) => format!("via ICMP (cached {ep})"),
+            (None, None) => "via ICMP (DERP)".to_string(),
+        };
+    }
     match (peer_relay, endpoint) {
         (Some(path), _) => format!("via peer-relay({path})"),
         (None, Some(ep)) => format!("via {ep}"),
@@ -7968,12 +8012,13 @@ fn format_ping_line(
     rtt_ms: f64,
     endpoint: Option<&str>,
     peer_relay: Option<&str>,
+    probe: Option<&str>,
     seq: u32,
     count: u32,
 ) -> String {
     format!(
         "pong from {ip} {} in {rtt_ms:.1} ms  (seq {})",
-        ping_via(endpoint, peer_relay),
+        ping_via(endpoint, peer_relay, probe),
         ping_seq_label(seq, count)
     )
 }
@@ -7988,11 +8033,11 @@ fn format_ping_miss(ip: &str, message: &str, seq: u32, count: u32) -> String {
     )
 }
 
-/// `metrics` (Go `tailscale metrics`): fetch the Prometheus text, then print or write it. Inline
-/// because `write <path>` chooses a file sink over stdout.
-async fn run_metrics(socket: &std::path::Path, cmd: Option<MetricsCmd>) -> Result<()> {
-    let text = match round_trip(socket, &Request::Metrics).await {
-        Ok(Response::Metrics { text }) => text,
+/// Fetch the Prometheus metrics text from the daemon, surfacing any `sudo` hint on access-denied
+/// errors. Shared between `metrics`, `debug metrics`, and `debug metrics --watch`.
+async fn fetch_metrics_text(socket: &std::path::Path) -> Result<String> {
+    match round_trip(socket, &Request::Metrics).await {
+        Ok(Response::Metrics { text }) => Ok(text),
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
             if let Some(hint) = current_sudo_hint(&message) {
@@ -8001,10 +8046,14 @@ async fn run_metrics(socket: &std::path::Path, cmd: Option<MetricsCmd>) -> Resul
             std::process::exit(1);
         }
         Ok(other) => anyhow::bail!("unexpected response to metrics: {other:?}"),
-        Err(e) => {
-            return Err(e).with_context(|| format!("querying metrics at {}", socket.display()));
-        }
-    };
+        Err(e) => Err(e).with_context(|| format!("querying metrics at {}", socket.display())),
+    }
+}
+
+/// `metrics` (Go `tailscale metrics`): fetch the Prometheus text, then print or write it. Inline
+/// because `write <path>` chooses a file sink over stdout.
+async fn run_metrics(socket: &std::path::Path, cmd: Option<MetricsCmd>) -> Result<()> {
+    let text = fetch_metrics_text(socket).await?;
     match cmd {
         Some(MetricsCmd::Write { path }) => {
             tokio::fs::write(&path, text.as_bytes())
@@ -11535,9 +11584,11 @@ fn dns_type_go_name(rtype: u16) -> String {
     }
 }
 
-/// Go `strconv.Quote` for one TXT string: printable text as is, `"` and `\` escaped, the usual
-/// short escapes, other control characters as `\xNN`/`\uNNNN`, and invalid UTF-8 bytes as `\xNN`.
-/// So a hostile TXT record cannot put a raw control byte on the terminal.
+/// Go `strconv.Quote` for one TXT string or display value: characters accepted by Go's
+/// `unicode.IsPrint` (letters, marks, numbers, punctuation, symbols, and ASCII space) print as is;
+/// `"` and `\` and the short control escapes use their Go shorthand; all other code points escape
+/// as `\xNN` (`< 0x80`), `\uNNNN` (`<= 0xFFFF`), or `\UNNNNNNNN` (`> 0xFFFF`); invalid UTF-8 bytes
+/// escape as `\xNN`.
 fn go_quote(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("\"");
@@ -11553,13 +11604,16 @@ fn go_quote(bytes: &[u8]) -> String {
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
                 '\u{b}' => out.push_str("\\v"),
-                c if (c as u32) < 0x80 && c.is_control() => {
+                c if go_print::is_go_print(c) => out.push(c),
+                c if (c as u32) < 0x80 => {
                     let _ = write!(out, "\\x{:02x}", c as u32);
                 }
-                c if c.is_control() || is_display_unsafe(c) => {
+                c if (c as u32) <= 0xFFFF => {
                     let _ = write!(out, "\\u{:04x}", c as u32);
                 }
-                c => out.push(c),
+                c => {
+                    let _ = write!(out, "\\U{:08x}", c as u32);
+                }
             }
         }
         for b in chunk.invalid() {
@@ -13088,26 +13142,44 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
     }
     if !filter.hide_peers && filter.peers != Some(false) {
         let _ = writeln!(out, "peers:        {}", s.peers.len());
+        let rows: Vec<(String, &str, &str, String)> = s
+            .peers
+            .iter()
+            .map(|p| {
+                // `p.name` is the peer's control-supplied hostname: sanitize before display so it
+                // cannot smuggle terminal escapes or, via an embedded `\t`/`\n`, forge a fake peer
+                // row or break the column layout (same hardening as the other listings; §4.8).
+                (
+                    sanitize_for_terminal(&p.name),
+                    // Go `firstIPString(ps.TailscaleIPs)` (`cmd/tailscale/cli/status.go:166,316-321`):
+                    // an IPv6-only peer shows its IPv6.
+                    peer_addrs(p).iter().next().unwrap_or(""),
+                    if p.is_exit_node { "  [exit]" } else { "" },
+                    peer_status_cell(p),
+                )
+            })
+            .collect();
+        let name_w = rows
+            .iter()
+            .map(|(name, _, _, _)| name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(28);
+        let ip_w = rows
+            .iter()
+            .map(|(_, ip, _, _)| ip.len())
+            .max()
+            .unwrap_or(0)
+            .max(16);
         if filter.header == Some(true) {
             // Go cmd/tailscale/cli/status.go:159-162 emits column names + dash underlines above
-            // the table when `--header` is set. Align to the `  - {:<28} {:<16}` peer row columns.
-            let _ = writeln!(out, "    {:<28} {:<16}  Status", "Hostname", "IP");
-            let _ = writeln!(out, "    {:<28} {:<16}  ------", "--------", "--");
+            // the table when `--header` is set. Align to the `  - {:<name_w$} {:<ip_w$}` peer row
+            // columns so long hostnames or IPv6 addresses keep header and rows aligned.
+            let _ = writeln!(out, "    {:<name_w$} {:<ip_w$}  Status", "Hostname", "IP");
+            let _ = writeln!(out, "    {:<name_w$} {:<ip_w$}  ------", "--------", "--");
         }
-        for p in &s.peers {
-            // `p.name` is the peer's control-supplied hostname: sanitize before display so it cannot
-            // smuggle terminal escapes or, via an embedded `\t`/`\n`, forge a fake peer row or break the
-            // fixed-width column layout (same hardening as the other listings; §4.8).
-            let _ = writeln!(
-                out,
-                "  - {:<28} {:<16}{}{}",
-                sanitize_for_terminal(&p.name),
-                // Go `firstIPString(ps.TailscaleIPs)` (`cmd/tailscale/cli/status.go:166,316-321`):
-                // an IPv6-only peer shows its IPv6.
-                peer_addrs(p).iter().next().unwrap_or(""),
-                if p.is_exit_node { "  [exit]" } else { "" },
-                peer_status_cell(p),
-            );
+        for (name, ip, exit, status) in rows {
+            let _ = writeln!(out, "  - {name:<name_w$} {ip:<ip_w$}{exit}{status}");
         }
     }
     // Health warnings last, in Go's `printHealth` shape (`cmd/tailscale/cli/status.go`):
@@ -24257,15 +24329,25 @@ mod tests {
     fn ping_via_distinguishes_direct_and_derp() {
         // A direct endpoint → `via <ip:port>`; no endpoint → `via DERP` (relayed).
         assert_eq!(
-            ping_via(Some("100.64.0.2:41641"), None),
+            ping_via(Some("100.64.0.2:41641"), None, Some("disco")),
             "via 100.64.0.2:41641"
         );
-        assert_eq!(ping_via(None, None), "via DERP");
+        assert_eq!(ping_via(None, None, None), "via DERP");
         // A confirmed peer relay is named as Go names it, not as DERP.
         assert_eq!(
-            ping_via(None, Some("192.0.2.9:7777:vni:42")),
+            ping_via(None, Some("192.0.2.9:7777:vni:42"), Some("disco")),
             "via peer-relay(192.0.2.9:7777:vni:42)"
         );
+        // ICMP fallback results label cached paths distinctly from fresh disco pongs.
+        assert_eq!(
+            ping_via(Some("100.64.0.2:41641"), None, Some("ICMP")),
+            "via ICMP (cached 100.64.0.2:41641)"
+        );
+        assert_eq!(
+            ping_via(None, Some("192.0.2.9:7777:vni:42"), Some("ICMP")),
+            "via ICMP (cached peer-relay(192.0.2.9:7777:vni:42))"
+        );
+        assert_eq!(ping_via(None, None, Some("ICMP")), "via ICMP (DERP)");
     }
 
     #[test]
@@ -24279,12 +24361,20 @@ mod tests {
     fn format_ping_line_reports_path_and_rtt() {
         // Direct path.
         assert_eq!(
-            format_ping_line("100.64.0.2", 12.34, Some("100.64.0.2:41641"), None, 1, 10),
+            format_ping_line(
+                "100.64.0.2",
+                12.34,
+                Some("100.64.0.2:41641"),
+                None,
+                Some("disco"),
+                1,
+                10
+            ),
             "pong from 100.64.0.2 via 100.64.0.2:41641 in 12.3 ms  (seq 1/10)"
         );
         // DERP-relayed path, infinite count (no denominator).
         assert_eq!(
-            format_ping_line("100.64.0.2", 50.0, None, None, 3, 0),
+            format_ping_line("100.64.0.2", 50.0, None, None, None, 3, 0),
             "pong from 100.64.0.2 via DERP in 50.0 ms  (seq 3)"
         );
         // Peer-relay path: the line names the relay path the daemon sent (Go `ping.go:154-159`).
@@ -24294,10 +24384,24 @@ mod tests {
                 8.0,
                 None,
                 Some("192.0.2.9:7777:vni:42"),
+                Some("disco"),
                 2,
                 10
             ),
             "pong from 100.64.0.3 via peer-relay(192.0.2.9:7777:vni:42) in 8.0 ms  (seq 2/10)"
+        );
+        // ICMP fallback with a cached endpoint must not masquerade as a fresh disco direct pong.
+        assert_eq!(
+            format_ping_line(
+                "100.64.0.2",
+                14.5,
+                Some("100.64.0.2:41641"),
+                None,
+                Some("ICMP"),
+                1,
+                10
+            ),
+            "pong from 100.64.0.2 via ICMP (cached 100.64.0.2:41641) in 14.5 ms  (seq 1/10)"
         );
     }
 
@@ -31539,8 +31643,9 @@ mod debug_cli_parity_tests {
         );
     }
 
-    /// Go's `%q` keeps printable text and escapes everything that could move the cursor or
-    /// reorder the line.
+    /// Go's `%q` keeps printable text (`unicode.IsPrint`) and escapes everything else, including
+    /// format characters (U+00AD, U+FEFF), NBSP (U+00A0), private-use, unassigned code points,
+    /// and non-printable astral code points (`\U000e0001`).
     #[test]
     fn go_quote_matches_strconv_quote() {
         assert_eq!(go_quote_str("dev-box"), "\"dev-box\"");
@@ -31550,6 +31655,69 @@ mod debug_cli_parity_tests {
         assert_eq!(go_quote_str("\u{7f}"), "\"\\x7f\"");
         assert_eq!(go_quote_str("ab\u{202e}c"), "\"ab\\u202ec\"");
         assert_eq!(go_quote_str("café"), "\"café\"");
+        assert_eq!(
+            go_quote_str("\u{00a0}\u{00ad}\u{feff}"),
+            "\"\\u00a0\\u00ad\\ufeff\""
+        );
+        assert_eq!(go_quote_str("\u{e000}\u{0378}"), "\"\\ue000\\u0378\"");
+        assert_eq!(go_quote_str("e\u{0301} 😀"), "\"e\u{0301} 😀\"");
+        assert_eq!(
+            go_quote_str("\u{e0001}\u{10ffff}"),
+            "\"\\U000e0001\\U0010ffff\""
+        );
+    }
+
+    #[test]
+    fn format_prefs_pretty_deduplicates_explicit_default_routes() {
+        let p = tailscaled_rs::localapi::PrefsView {
+            advertise_exit_node: true,
+            advertise_routes: vec!["0.0.0.0/0".into(), "10.0.0.0/24".into()],
+            ..Default::default()
+        };
+        let out = format_prefs_pretty(&p);
+        assert!(
+            out.contains("routes=[0.0.0.0/0 10.0.0.0/24 ::/0] "),
+            "expected each default route once, got: {out}"
+        );
+    }
+
+    #[test]
+    fn format_status_sizes_header_and_columns_from_long_rows() {
+        use tailscaled_rs::localapi::{PeerReport, StatusReport};
+        let long_host = "very-long-hostname-exceeding-twenty-eight-chars.example";
+        let ipv6 = "fd7a:115c:a1e0::1:2:3:4";
+        let s = StatusReport {
+            state: "Running".into(),
+            want_running: true,
+            peers: vec![PeerReport {
+                name: long_host.into(),
+                ipv4: String::new(),
+                ipv6: Some(ipv6.into()),
+                online: Some(false),
+                ..PeerReport::default()
+            }],
+            ..StatusReport::default()
+        };
+        let out = format_status(
+            &s,
+            StatusFilter {
+                header: Some(true),
+                ..StatusFilter::default()
+            },
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        let hdr = lines.iter().find(|l| l.contains("Hostname")).unwrap();
+        let row = lines.iter().find(|l| l.contains(long_host)).unwrap();
+        assert_eq!(
+            hdr.find("IP"),
+            row.find(ipv6),
+            "IP header must align with IPv6 column:\n{out}"
+        );
+        assert_eq!(
+            hdr.find("Status"),
+            row.find("(offline)"),
+            "Status header must align with status column:\n{out}"
+        );
     }
 
     /// Go `runDaemonMetrics` (`cmd/tailscale/cli/debug.go:938-989`): the first sample only sets
