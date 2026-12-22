@@ -1685,11 +1685,9 @@ enum DebugCmd {
         #[arg(long)]
         auto_update: Option<bool>,
     },
-    /// Stream IPN notifications as one JSON object per line (Go `tailscale debug watch-ipn`). By
-    /// default the daemon sends peers and policy, then streams changes until interrupted or
-    /// disconnected; `--initial` adds the backend state and prefs, and
-    /// `--initial-suggested-exit-node` the exit-node suggestion, as in Go. Peer updates are full
-    /// snapshots.
+    /// Stream IPN notifications as one JSON object per line (Go `tailscale debug watch-ipn`,
+    /// `cmd/tailscale/cli/debug.go:268-289,666-718`). By default `--peer-changes` and
+    /// `--peer-patches` are true and all other mask flags are false, matching Go.
     WatchIpn {
         /// Include the initial backend state and prefs in the first notification
         /// (Go `cmd/tailscale/cli/debug.go:274,668-670`). Off by default, as in Go.
@@ -1703,6 +1701,66 @@ enum DebugCmd {
             overrides_with = "initial"
         )]
         initial: Option<bool>,
+        /// Set NotifyWatchEngineUpdates: send Engine updates
+        /// (Go `cmd/tailscale/cli/debug.go:276,671-673`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "engine_updates"
+        )]
+        engine_updates: Option<bool>,
+        /// Set NotifyInitialDriveShares: send current Taildrive Shares in first message
+        /// (Go `cmd/tailscale/cli/debug.go:277,674-676`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial_drive_shares"
+        )]
+        initial_drive_shares: Option<bool>,
+        /// Set NotifyInitialOutgoingFiles: send current Taildrop OutgoingFiles in first message
+        /// (Go `cmd/tailscale/cli/debug.go:278,677-679`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial_outgoing_files"
+        )]
+        initial_outgoing_files: Option<bool>,
+        /// Set NotifyInitialHealthState: send current health.State in first message
+        /// (Go `cmd/tailscale/cli/debug.go:279,680-682`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial_health"
+        )]
+        initial_health: Option<bool>,
+        /// Set NotifyHealthActions: include PrimaryActions in health.State
+        /// (Go `cmd/tailscale/cli/debug.go:280,683-685`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "health_actions"
+        )]
+        health_actions: Option<bool>,
         /// Include the initial suggested exit node in the first notification
         /// (Go `cmd/tailscale/cli/debug.go:281,686-688`). Off by default, as in Go.
         #[arg(
@@ -1715,7 +1773,32 @@ enum DebugCmd {
             overrides_with = "initial_suggested_exit_node"
         )]
         initial_suggested_exit_node: Option<bool>,
-        /// Include the current status report in the first notification.
+        /// Set NotifyInitialClientVersion: send current ClientVersion in first message
+        /// (Go `cmd/tailscale/cli/debug.go:282,689-691`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "initial_client_version"
+        )]
+        initial_client_version: Option<bool>,
+        /// Set NotifyPeerChanges: send PeersChanged and PeersRemoved updates
+        /// (Go `cmd/tailscale/cli/debug.go:283,692-694`). On by default, as in Go.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "peer_changes"
+        )]
+        peer_changes: Option<bool>,
+        /// Include the current status report in the first notification
+        /// (Go `cmd/tailscale/cli/debug.go:284,695-697`).
         #[arg(
             long,
             num_args = 0..=1,
@@ -1726,6 +1809,30 @@ enum DebugCmd {
             overrides_with = "initial_status"
         )]
         initial_status: Option<bool>,
+        /// Set NotifyPeerPatches: send narrow per-field peer patches
+        /// (Go `cmd/tailscale/cli/debug.go:285,698-700`). On by default, as in Go.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "peer_patches"
+        )]
+        peer_patches: Option<bool>,
+        /// Set NotifyPeerWireGuardState: send WireGuard session state notifications
+        /// (Go `cmd/tailscale/cli/debug.go:286,701-703`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "peer_wireguard_state"
+        )]
+        peer_wireguard_state: Option<bool>,
         /// Exit after printing this many notifications. Zero keeps watching indefinitely.
         #[arg(
             long,
@@ -3433,17 +3540,38 @@ async fn main() -> Result<()> {
             // read-only stream printing one JSON `Notify` per line.
             DebugCmd::WatchIpn {
                 initial,
+                engine_updates,
+                initial_drive_shares,
+                initial_outgoing_files,
+                initial_health,
+                health_actions,
                 initial_suggested_exit_node,
+                initial_client_version,
+                peer_changes,
                 initial_status,
+                peer_patches,
+                peer_wireguard_state,
                 count,
             } => {
                 run_debug_watch_ipn(
                     &socket,
-                    // Go's defaults for both are false (debug.go:274,281).
-                    initial.unwrap_or(false),
-                    initial_suggested_exit_node.unwrap_or(false),
-                    initial_status.unwrap_or(false),
-                    count,
+                    WatchIpnOpts {
+                        // Go defaults: `--peer-changes` and `--peer-patches` are true; all others
+                        // are false (cmd/tailscale/cli/debug.go:274-286).
+                        initial: initial.unwrap_or(false),
+                        engine_updates: engine_updates.unwrap_or(false),
+                        initial_drive_shares: initial_drive_shares.unwrap_or(false),
+                        initial_outgoing_files: initial_outgoing_files.unwrap_or(false),
+                        initial_health: initial_health.unwrap_or(false),
+                        health_actions: health_actions.unwrap_or(false),
+                        initial_suggested_exit_node: initial_suggested_exit_node.unwrap_or(false),
+                        initial_client_version: initial_client_version.unwrap_or(false),
+                        peer_changes: peer_changes.unwrap_or(true),
+                        initial_status: initial_status.unwrap_or(false),
+                        peer_patches: peer_patches.unwrap_or(true),
+                        peer_wireguard_state: peer_wireguard_state.unwrap_or(false),
+                        count,
+                    },
                 )
                 .await
             }
@@ -13269,6 +13397,13 @@ async fn watch_status(socket: &std::path::Path, json: bool, filter: StatusFilter
         peer_changes: false,
         peer_patches: false,
         suspend_when_behind: false,
+        engine_updates: false,
+        initial_drive_shares: false,
+        initial_outgoing_files: false,
+        initial_health: false,
+        health_actions: false,
+        initial_client_version: false,
+        peer_wireguard_state: false,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;
@@ -13311,31 +13446,47 @@ async fn watch_status(socket: &std::path::Path, json: bool, filter: StatusFilter
     Ok(())
 }
 
-/// Go v1.106.0 cmd/tailscale/cli/debug.go:275,284,666-718 adds NotifyInitialStatus to
-/// the watch mask and counts printed notifications. Keep tnet's existing snapshots and
-/// line-oriented JSON. This daemon sends full peer sets instead of Go's peer deltas.
-async fn run_debug_watch_ipn(
-    socket: &std::path::Path,
+struct WatchIpnOpts {
     initial: bool,
+    engine_updates: bool,
+    initial_drive_shares: bool,
+    initial_outgoing_files: bool,
+    initial_health: bool,
+    health_actions: bool,
     initial_suggested_exit_node: bool,
+    initial_client_version: bool,
+    peer_changes: bool,
     initial_status: bool,
+    peer_patches: bool,
+    peer_wireguard_state: bool,
     count: i64,
-) -> Result<()> {
+}
+
+/// Go v1.106.0 `cmd/tailscale/cli/debug.go:274-286,666-718`: build the watch mask from the CLI
+/// flags and stream line-oriented JSON notifications.
+async fn run_debug_watch_ipn(socket: &std::path::Path, opts: WatchIpnOpts) -> Result<()> {
     let stream = UnixStream::connect(socket)
         .await
         .context("connect (is tailnetd running?)")?;
     let (read_half, mut write_half) = stream.into_split();
 
     let mut line = serde_json::to_vec(&Request::Watch {
-        initial_state: initial,
+        initial_state: opts.initial,
         initial_netmap: false,
-        prefs: initial,
+        prefs: opts.initial,
         policy: true,
-        suggested_exit_node: initial_suggested_exit_node,
-        initial_status,
-        peer_changes: true,
-        peer_patches: true,
+        suggested_exit_node: opts.initial_suggested_exit_node,
+        initial_status: opts.initial_status,
+        peer_changes: opts.peer_changes,
+        peer_patches: opts.peer_patches,
         suspend_when_behind: false,
+        engine_updates: opts.engine_updates,
+        initial_drive_shares: opts.initial_drive_shares,
+        initial_outgoing_files: opts.initial_outgoing_files,
+        initial_health: opts.initial_health,
+        health_actions: opts.health_actions,
+        initial_client_version: opts.initial_client_version,
+        peer_wireguard_state: opts.peer_wireguard_state,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;
@@ -13344,7 +13495,7 @@ async fn run_debug_watch_ipn(
     let mut reader = BufReader::new(read_half);
     let mut buf = String::new();
     let mut seen = 0;
-    while count == 0 || seen < count {
+    while opts.count == 0 || seen < opts.count {
         buf.clear();
         let n = reader.read_line(&mut buf).await?;
         if n == 0 {
@@ -15920,6 +16071,13 @@ async fn open_foreground_session(socket: &std::path::Path) -> Result<ForegroundS
         peer_changes: false,
         peer_patches: false,
         suspend_when_behind: false,
+        engine_updates: false,
+        initial_drive_shares: false,
+        initial_outgoing_files: false,
+        initial_health: false,
+        health_actions: false,
+        initial_client_version: false,
+        peer_wireguard_state: false,
     })?;
     line.push(b'\n');
     write_half.write_all(&line).await?;

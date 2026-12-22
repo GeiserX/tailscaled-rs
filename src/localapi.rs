@@ -298,6 +298,34 @@ pub enum Request {
         /// (`ipn/backend.go:316-319`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         suspend_when_behind: bool,
+        /// Opt into periodic/change Engine updates (`ipn.NotifyWatchEngineUpdates`, `1 << 0`,
+        /// Go `ipn/backend.go:86`, `cmd/tailscale/cli/debug.go:276`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        engine_updates: bool,
+        /// Front-load current Taildrive shares (`ipn.NotifyInitialDriveShares`, `1 << 5`,
+        /// Go `ipn/backend.go:103`, `cmd/tailscale/cli/debug.go:277`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        initial_drive_shares: bool,
+        /// Front-load current Taildrop outgoing files (`ipn.NotifyInitialOutgoingFiles`, `1 << 6`,
+        /// Go `ipn/backend.go:104`, `cmd/tailscale/cli/debug.go:278`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        initial_outgoing_files: bool,
+        /// Front-load current health state (`ipn.NotifyInitialHealthState`, `1 << 7`,
+        /// Go `ipn/backend.go:106`, `cmd/tailscale/cli/debug.go:279`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        initial_health: bool,
+        /// Include PrimaryActions in health state (`ipn.NotifyHealthActions`, `1 << 9`,
+        /// Go `ipn/backend.go:117`, `cmd/tailscale/cli/debug.go:280`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        health_actions: bool,
+        /// Front-load current client version (`ipn.NotifyInitialClientVersion`, `1 << 11`,
+        /// Go `ipn/backend.go:121`, `cmd/tailscale/cli/debug.go:282`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        initial_client_version: bool,
+        /// Opt into WireGuard peer session state notifications (`ipn.NotifyPeerWireGuardState`,
+        /// `1 << 18`, Go `ipn/backend.go:212`, `cmd/tailscale/cli/debug.go:286`).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        peer_wireguard_state: bool,
     },
     /// Resume a watch-ipn-bus session suspended for falling behind (Go `serveResumeIPNBus`,
     /// `ipn/localapi/localapi.go:931-947`, `ipn/ipnlocal/local.go:4183-4210`). Read-gated like
@@ -1188,12 +1216,23 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
         peer_changes,
         peer_patches,
         suspend_when_behind,
+        engine_updates,
+        initial_drive_shares,
+        initial_outgoing_files,
+        initial_health,
+        health_actions,
+        initial_client_version,
+        peer_wireguard_state,
     } = req
     else {
         // Every other verb is a one-shot; only a subscription has a mask.
         return None;
     };
     let mut mask = 0;
+    if *engine_updates {
+        // ipn.NotifyWatchEngineUpdates (ipn/backend.go:86).
+        mask |= 1 << 0;
+    }
     if *initial_state {
         // ipn.NotifyInitialState (ipn/backend.go:88).
         mask |= 1 << 1;
@@ -1206,9 +1245,29 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
         // ipn.ObsoleteNotifyInitialNetMap (ipn/backend.go:100), refused in v1.106.
         mask |= 1 << 3;
     }
+    if *initial_drive_shares {
+        // ipn.NotifyInitialDriveShares (ipn/backend.go:103).
+        mask |= 1 << 5;
+    }
+    if *initial_outgoing_files {
+        // ipn.NotifyInitialOutgoingFiles (ipn/backend.go:104).
+        mask |= 1 << 6;
+    }
+    if *initial_health {
+        // ipn.NotifyInitialHealthState (ipn/backend.go:106).
+        mask |= 1 << 7;
+    }
+    if *health_actions {
+        // ipn.NotifyHealthActions (ipn/backend.go:117).
+        mask |= 1 << 9;
+    }
     if *suggested_exit_node {
         // ipn.NotifyInitialSuggestedExitNode (ipn/backend.go:119).
         mask |= 1 << 10;
+    }
+    if *initial_client_version {
+        // ipn.NotifyInitialClientVersion (ipn/backend.go:121).
+        mask |= 1 << 11;
     }
     if *peer_changes {
         // ipn.NotifyPeerChanges (ipn/backend.go:142).
@@ -1225,6 +1284,10 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
     if *policy {
         // ipn.NotifySysPolicyChanges (ipn/backend.go:205).
         mask |= 1 << 17;
+    }
+    if *peer_wireguard_state {
+        // ipn.NotifyPeerWireGuardState (ipn/backend.go:212).
+        mask |= 1 << 18;
     }
     if *suspend_when_behind {
         // ipn.NotifySuspendWhenBehind (ipn/backend.go:227).
@@ -3219,6 +3282,13 @@ mod tests {
                 peer_changes: false,
                 peer_patches: false,
                 suspend_when_behind: false,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             })
             .unwrap(),
             r#"{"cmd":"watch"}"#
@@ -3235,6 +3305,13 @@ mod tests {
                 peer_changes: false,
                 peer_patches: false,
                 suspend_when_behind: false,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             }
         ));
         assert_eq!(
@@ -3248,6 +3325,13 @@ mod tests {
                 peer_changes: true,
                 peer_patches: true,
                 suspend_when_behind: true,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","initial_state":true,"initial_netmap":true,"prefs":true,"policy":true,"suggested_exit_node":true,"initial_status":true,"peer_changes":true,"peer_patches":true,"suspend_when_behind":true}"#
@@ -3267,6 +3351,7 @@ mod tests {
                 peer_changes,
                 peer_patches,
                 suspend_when_behind,
+                ..
             } => {
                 assert!(
                     initial_state
@@ -3308,6 +3393,13 @@ mod tests {
                 peer_changes: false,
                 peer_patches: false,
                 suspend_when_behind: false,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","initial_status":true}"#
@@ -3323,6 +3415,7 @@ mod tests {
                 peer_changes,
                 peer_patches,
                 suspend_when_behind,
+                ..
             } => {
                 assert!(
                     initial_status,
@@ -3380,6 +3473,13 @@ mod tests {
                 peer_changes: false,
                 peer_patches: false,
                 suspend_when_behind: false,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","prefs":true}"#
@@ -3395,6 +3495,13 @@ mod tests {
                 peer_changes: false,
                 peer_patches: false,
                 suspend_when_behind: false,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","policy":true}"#
@@ -3410,6 +3517,7 @@ mod tests {
                 peer_changes,
                 peer_patches,
                 suspend_when_behind,
+                ..
             } => {
                 assert!(policy, "the policy bit must survive the round trip");
                 assert!(
@@ -3437,6 +3545,13 @@ mod tests {
                 peer_changes: false,
                 peer_patches: false,
                 suspend_when_behind: false,
+                engine_updates: false,
+                initial_drive_shares: false,
+                initial_outgoing_files: false,
+                initial_health: false,
+                health_actions: false,
+                initial_client_version: false,
+                peer_wireguard_state: false,
             })
             .unwrap(),
             r#"{"cmd":"watch","suggested_exit_node":true}"#
@@ -3454,6 +3569,7 @@ mod tests {
                 peer_changes,
                 peer_patches,
                 suspend_when_behind,
+                ..
             } => {
                 assert!(
                     suggested_exit_node,
@@ -3551,6 +3667,13 @@ mod tests {
             peer_changes,
             peer_patches,
             suspend_when_behind,
+            engine_updates: false,
+            initial_drive_shares: false,
+            initial_outgoing_files: false,
+            initial_health: false,
+            health_actions: false,
+            initial_client_version: false,
+            peer_wireguard_state: false,
         }
     }
 
@@ -3831,6 +3954,13 @@ mod tests {
                 peer_changes,
                 peer_patches,
                 suspend_when_behind,
+                engine_updates,
+                initial_drive_shares,
+                initial_outgoing_files,
+                initial_health,
+                health_actions,
+                initial_client_version,
+                peer_wireguard_state,
             } => {
                 assert!(
                     *initial_status && *peer_changes && *peer_patches,
@@ -3842,13 +3972,49 @@ mod tests {
                         && !prefs
                         && !policy
                         && !suggested_exit_node
-                        && !suspend_when_behind,
+                        && !suspend_when_behind
+                        && !engine_updates
+                        && !initial_drive_shares
+                        && !initial_outgoing_files
+                        && !initial_health
+                        && !health_actions
+                        && !initial_client_version
+                        && !peer_wireguard_state,
                     "unoffered bits must not turn on any other field, got {req:?}"
                 );
             }
             other => panic!("expected Watch, got {other:?}"),
         }
         assert_eq!(watch_usage_refusal(&req), None);
+    }
+
+    #[test]
+    fn watch_debug_mask_bits_spell_go_v106_bits_and_round_trip() {
+        // Go ipn/backend.go:86,103-106,117,121,212; cmd/tailscale/cli/debug.go:276-286.
+        let cases: &[(&str, u64)] = &[
+            ("engine_updates", 1 << 0),
+            ("initial_drive_shares", 1 << 5),
+            ("initial_outgoing_files", 1 << 6),
+            ("initial_health", 1 << 7),
+            ("health_actions", 1 << 9),
+            ("initial_client_version", 1 << 11),
+            ("peer_wireguard_state", 1 << 18),
+        ];
+        for (field, expected_bit) in cases {
+            let wire = format!(r#"{{"cmd":"watch","{field}":true}}"#);
+            let req: Request = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                watch_upstream_mask(&req),
+                Some(*expected_bit),
+                "{field} must map to bit {expected_bit:#x}"
+            );
+            assert_eq!(
+                watch_usage_refusal(&req),
+                None,
+                "{field} alone must not be refused"
+            );
+            assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+        }
     }
 
     #[test]
