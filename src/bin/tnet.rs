@@ -3312,51 +3312,37 @@ fn mask_tskey_in_output(s: &str) -> String {
     String::from_utf8(bytes).expect("ASCII replacement preserves UTF-8")
 }
 
-/// Replace embedded userinfo credentials in any `scheme://userinfo@host` URL inside `text` using
-/// [`tailscaled_rs::prefs::redact_url_credentials`].
+/// Replace embedded userinfo credentials in any `scheme://userinfo@host` URL inside `text` with
+/// [`REDACTED_URL_CREDENTIALS`](tailscaled_rs::prefs::REDACTED_URL_CREDENTIALS).
+///
+/// The credentials may hold punctuation that also ends a URL in a sentence, such as `,` or `)`. So
+/// everything up to the last `@` before the path is taken as credentials. In a rare text that hides
+/// too much, which is the safe side.
 fn redact_url_credentials_in_text(text: &str) -> String {
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    while let Some(rel) = text[pos..].find("://") {
-        let sep = pos + rel;
-        let mut scheme_start = sep;
-        while scheme_start > pos {
-            let b = bytes[scheme_start - 1];
-            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
-                scheme_start -= 1;
-            } else {
-                break;
+    let mut rest = text;
+    while let Some(sep) = rest.find("://") {
+        let (before, authority) = rest.split_at(sep + 3);
+        out.push_str(before);
+        let end = authority
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(authority.len());
+        rest = match authority[..end].rfind('@') {
+            Some(at) => {
+                out.push_str(tailscaled_rs::prefs::REDACTED_URL_CREDENTIALS);
+                &authority[at..]
             }
-        }
-        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
-        if !valid_scheme {
-            out.push_str(&text[pos..sep + 3]);
-            pos = sep + 3;
-            continue;
-        }
-        let mut url_end = sep + 3;
-        while url_end < bytes.len() {
-            let b = bytes[url_end];
-            if b.is_ascii_whitespace()
-                || matches!(b, b'\'' | b'"' | b'`' | b')' | b']' | b'>' | b',' | b';')
-            {
-                break;
-            }
-            url_end += 1;
-        }
-        // Trim trailing sentence punctuation (e.g. `Use 'sudo ... https://u:p@h'.`).
-        while url_end > sep + 3 && bytes[url_end - 1] == b'.' {
-            url_end -= 1;
-        }
-        let url_slice = &text[scheme_start..url_end];
-        let redacted = tailscaled_rs::prefs::redact_url_credentials(url_slice);
-        out.push_str(&text[pos..scheme_start]);
-        out.push_str(&redacted);
-        pos = url_end;
+            None => authority,
+        };
     }
-    out.push_str(&text[pos..]);
+    out.push_str(rest);
     out
+}
+
+/// The text for a registration that failed for `reason`. The reason comes from the control server,
+/// which can repeat the auth key that it refused.
+fn failure_reason_text(reason: &str) -> String {
+    sanitize_multiline(&mask_cli_output(reason))
 }
 
 /// Reports whether a byte is part of an identifier/flag word for whole-token secret replacement.
@@ -5169,12 +5155,12 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                                 up_json_string(
                                     None,
                                     state.as_deref(),
-                                    Some(&sanitize_multiline(&reason)),
+                                    Some(&failure_reason_text(&reason)),
                                 )
                             );
                         } else {
                             eprintln!();
-                            eprintln!("registration failed: {}", sanitize_multiline(&reason));
+                            eprintln!("registration failed: {}", failure_reason_text(&reason));
                             eprintln!(
                                 "(this is a permanent failure — re-run `tnet up --authkey <NEW_KEY>` \
                                  with a fresh key; the same key will keep failing)"
@@ -5419,7 +5405,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
                     }
                     AuthOutcome::Failed(reason) => {
                         eprintln!();
-                        eprintln!("login failed: {}", sanitize_multiline(&reason));
+                        eprintln!("login failed: {}", failure_reason_text(&reason));
                         std::process::exit(1);
                     }
                     AuthOutcome::None => {}
@@ -5469,6 +5455,11 @@ async fn run_set(
     unmodelled: UnmodelledSetFlags,
     accept_risk: Option<String>,
 ) -> Result<()> {
+    // Before the risk gate, which can already ask the daemon.
+    if let Err(err) = check_hostname_flag(hostname.as_deref()) {
+        eprintln!("{}", mask_cli_output(&err));
+        std::process::exit(1);
+    }
     // Risk gate (Go `presentSSHToggleRisk`, the `set` call site): toggling the Tailscale SSH
     // server over a Tailscale SSH session reroutes/drops that session — refuse unless
     // `--accept-risk=lose-ssh`. Short-circuits (no daemon call) unless `--ssh`/`--no-ssh` is
@@ -5480,10 +5471,6 @@ async fn run_set(
     // before `EditPrefs`, so the ordering — and the fact that a refusal here changes nothing on the
     // node — matches upstream.
     check_unmodelled_set_flags(&unmodelled)?;
-    if let Err(err) = check_hostname_flag(hostname.as_deref()) {
-        eprintln!("{}", mask_cli_output(&err));
-        std::process::exit(1);
-    }
     let request = Request::Set {
         hostname,
         accept_routes,
@@ -5626,7 +5613,7 @@ fn registration_failure_text(reason: &str) -> String {
     format!(
         "\nregistration failed: {}\n(this is a permanent failure — re-run `tnet up --authkey \
          <NEW_KEY>` with a fresh key; the same key will keep failing)\n",
-        sanitize_multiline(reason)
+        failure_reason_text(reason)
     )
 }
 
@@ -15771,7 +15758,7 @@ async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> R
                     }
                 }
                 WaitStep::Failed(reason) => {
-                    anyhow::bail!("node registration failed: {}", sanitize_multiline(&reason))
+                    anyhow::bail!("node registration failed: {}", failure_reason_text(&reason))
                 }
                 WaitStep::Keep => {}
             }
@@ -20518,6 +20505,45 @@ fn write_kubeconfig_file(path: &str, kubeconfig: &str, force: bool) -> Result<()
 mod tests {
     use super::*;
     use tailscaled_rs::localapi::{StatusReport, WhoisReport};
+
+    /// Credentials can hold the punctuation that ends a URL in a sentence.
+    #[test]
+    fn url_credentials_with_punctuation_are_redacted_whole() {
+        for password in ["abc,def", "a;b", "a)b", "a]b", "a'b", "a\"b", "a@b", "a>b,"] {
+            let text =
+                format!("Use 'sudo tnet up --login-server=https://alice:{password}@h.example/x'.");
+            assert_eq!(
+                redact_url_credentials_in_text(&text),
+                "Use 'sudo tnet up --login-server=https://<credentials>@h.example/x'.",
+            );
+        }
+        for plain in [
+            "see https://a.example, or write to x@y.example",
+            "https://a.example/p@th,https://b.example",
+            "a://b",
+            "://",
+        ] {
+            assert_eq!(redact_url_credentials_in_text(plain), plain);
+        }
+        assert_eq!(
+            redact_url_credentials_in_text("https://a.example,https://u:p@b.example"),
+            "https://a.example,https://<credentials>@b.example"
+        );
+    }
+
+    #[test]
+    fn a_registration_failure_does_not_show_the_key_it_repeats() {
+        let reason = "invalid key: tskey-auth-kSECRET-VALUE\nretry";
+        for shown in [
+            failure_reason_text(reason),
+            registration_failure_text(reason),
+        ] {
+            assert!(
+                shown.contains("invalid key") && !shown.contains("SECRET"),
+                "{shown}"
+            );
+        }
+    }
 
     #[test]
     fn map_via_encodes_like_go() {
