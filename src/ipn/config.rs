@@ -2410,22 +2410,86 @@ mod tests {
         );
     }
 
-    /// A directory on a read-only mount: macOS's sealed system volume, or the first `ro` entry of
-    /// Linux's mount table that this process can reach.
+    /// A directory on a read-only mount: macOS's sealed system volume, or the first visible `ro`
+    /// entry of Linux's mount table that this process can reach.
     #[cfg(unix)]
     fn find_read_only_mount() -> Option<std::path::PathBuf> {
         if cfg!(target_os = "macos") {
             return Some(std::path::PathBuf::from("/usr"));
         }
         let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
-        mounts.lines().find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let target = fields.nth(1)?;
-            let options = fields.nth(1)?;
-            let path = std::path::PathBuf::from(target.replace("\\040", " "));
-            (options.split(',').any(|o| o == "ro") && std::fs::metadata(&path).is_ok())
-                .then_some(path)
-        })
+        visible_read_only_mounts(&mounts)
+            .into_iter()
+            .find(|path| std::fs::metadata(path).is_ok())
+    }
+
+    /// The read-only mount points in a `/proc/self/mounts` table that no later entry covers. A later
+    /// mount at the same point, or at a parent of it, hides the earlier one.
+    #[cfg(unix)]
+    fn visible_read_only_mounts(mounts: &str) -> Vec<std::path::PathBuf> {
+        let entries: Vec<(std::path::PathBuf, bool)> = mounts
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let target = unescape_mount_field(fields.nth(1)?);
+                let read_only = fields.nth(1)?.split(',').any(|o| o == "ro");
+                Some((target, read_only))
+            })
+            .collect();
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(i, (path, read_only))| {
+                *read_only
+                    && !entries[i + 1..]
+                        .iter()
+                        .any(|(later, _)| path.starts_with(later))
+            })
+            .map(|(_, (path, _))| path.clone())
+            .collect()
+    }
+
+    /// Undo the kernel's escaping of a mount-table field: space, tab, newline and backslash are
+    /// written as a backslash and three octal digits (`\040`, `\011`, `\012`, `\134`).
+    #[cfg(unix)]
+    fn unescape_mount_field(field: &str) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStringExt as _;
+        let bytes = field.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let escaped = match bytes.get(i..i + 4) {
+                Some([b'\\', digits @ ..]) => std::str::from_utf8(digits)
+                    .ok()
+                    .and_then(|d| u8::from_str_radix(d, 8).ok()),
+                _ => None,
+            };
+            out.push(escaped.unwrap_or(bytes[i]));
+            i += if escaped.is_some() { 4 } else { 1 };
+        }
+        std::ffi::OsString::from_vec(out).into()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_mounts_are_unescaped_and_overmounted_ones_are_left_out() {
+        let table = r"/dev/a / ext4 rw,relatime 0 0
+/dev/b /mnt/a\040b\011c\012d\134e ext4 ro,relatime 0 0
+/dev/c /mnt/covered ext4 ro 0 0
+tmpfs /mnt/covered tmpfs rw 0 0
+/dev/d /srv/child ext4 ro 0 0
+tmpfs /srv tmpfs rw 0 0
+/dev/e /mnt/twice ext4 rw 0 0
+/dev/f /mnt/twice ext4 ro 0 0
+/dev/g /mnt/erofs ext4 rw,errors=remount-ro 0 0
+";
+        assert_eq!(
+            visible_read_only_mounts(table),
+            [
+                std::path::PathBuf::from("/mnt/a b\tc\nd\\e"),
+                std::path::PathBuf::from("/mnt/twice"),
+            ]
+        );
     }
 
     #[cfg(unix)]

@@ -8629,6 +8629,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Write `count` single bytes to `server`. `false` when its buffer is full before that.
+    fn fill_socket(server: &std::os::unix::net::UnixStream, count: usize) -> bool {
+        use std::io::Write as _;
+        let mut server = server;
+        (0..count).all(|_| matches!(server.write(b"\n"), Ok(1)))
+    }
+
+    /// How many single bytes [`fill_socket`] can put into a new socket pair so that it still takes
+    /// one write of `frame`, and nothing after it until the client reads. How much a socket buffers
+    /// differs by system, so this is measured.
+    fn fill_that_leaves_room_for_one(frame: &[u8]) -> usize {
+        use std::io::Write as _;
+        let fits = |fill: usize| {
+            let (_client, server) = std::os::unix::net::UnixStream::pair().expect("pair");
+            server.set_nonblocking(true).unwrap();
+            fill_socket(&server, fill)
+                && matches!((&server).write(frame), Ok(n) if n == frame.len())
+        };
+        assert!(fits(0), "an empty socket must take the frame");
+        let mut over = 1;
+        while fits(over) {
+            over *= 2;
+        }
+        let mut most = over / 2;
+        while over - most > 1 {
+            let mid = most + (over - most) / 2;
+            if fits(mid) {
+                most = mid;
+            } else {
+                over = mid;
+            }
+        }
+        most
+    }
+
+    /// How many bytes `client` could read now.
+    fn unread_bytes(client: &std::os::unix::net::UnixStream) -> usize {
+        use std::os::fd::AsRawFd as _;
+        let mut n: libc::c_int = 0;
+        // SAFETY: the fd is open (borrowed from `client`) and FIONREAD writes one `c_int`.
+        let rc = unsafe { libc::ioctl(client.as_raw_fd(), libc::FIONREAD, &mut n) };
+        assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+        usize::try_from(n).unwrap()
+    }
+
+    /// A reader that stops reading while the health frame after a bus event is written: the write
+    /// waits, and a `down` in that time must still get the device for itself.
+    #[tokio::test]
+    async fn a_stalled_health_write_does_not_hold_the_device() {
+        use std::io::Read as _;
+        let (dir, backend) = fg_backend("stalled-health").await;
+        let dev = {
+            let mut be = backend.lock().await;
+            be.install_unregistered_device_for_test().await
+        };
+        let epoch_dev = Arc::downgrade(&dev);
+        drop(dev);
+
+        let mut running = tailscale::Notify::default();
+        running.state = Some(tailscale::DeviceState::Running);
+        let mut session = NotifySession::new(false).expect("session");
+        let view = session.stamp(project_notify(running.clone(), None).expect("a state frame"));
+        let mut state_frame = serde_json::to_vec(&Response::Notify(view)).unwrap();
+        state_frame.push(b'\n');
+        let (mut write_half, _reader, mut client) = probed_socket_pair();
+        // tokio tries a write only after it has seen the socket writable, and a nearly full socket
+        // is not reported as such. So let it see the empty socket first, then fill it.
+        write_half.writable().await.unwrap();
+        let filled = fill_that_leaves_room_for_one(&state_frame);
+        {
+            use std::os::fd::AsFd as _;
+            let fd = write_half.as_ref().as_fd().try_clone_to_owned().unwrap();
+            assert!(fill_socket(&fd.into(), filled));
+        }
+
+        let (tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+        let task = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                let mut feeds = QuietFeeds::new();
+                // Any baseline that is not the device's own health makes the next event send one.
+                let mut baseline = tailscale::HealthState::default();
+                baseline.warnings.insert(
+                    "gone".to_string(),
+                    tailscale::UnhealthyState {
+                        warnable_code: "gone".into(),
+                        severity: tailscale::Severity::Low,
+                        title: String::new(),
+                        text: "gone".into(),
+                        broken_since: None,
+                        args: Default::default(),
+                        depends_on: Vec::new(),
+                        impacts_connectivity: false,
+                        primary_action: None,
+                        etag: String::new(),
+                    },
+                );
+                feeds.last_health = Some(baseline);
+                stream_epoch(
+                    watcher,
+                    &epoch_dev,
+                    false,
+                    &mut write_half,
+                    &mut session,
+                    &backend,
+                    feeds.feeds(),
+                )
+                .await;
+            }
+        });
+        tx.send(Ok(Some(running))).unwrap();
+        // The task starts the health write in the same poll that finished the state frame's.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while unread_bytes(&client) < filled + state_frame.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the state frame must go out");
+
+        // What the client has not read yet ends with the state frame and no whole health frame, so
+        // the task is waiting in the health write.
+        let mut unread = Vec::new();
+        let mut buf = [0u8; 4096];
+        let weak = {
+            let be = backend.lock().await;
+            Arc::downgrade(&be.device_handle().unwrap())
+        };
+        assert!(!task.is_finished(), "the health write must be waiting");
+        backend
+            .lock()
+            .await
+            .down(crate::ipn::alwayson::Actor::Operator { reason: None })
+            .await
+            .unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "a stalled watcher must not keep the engine alive past a down"
+        );
+        while let Ok(n @ 1..) = client.read(&mut buf) {
+            unread.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8(unread).unwrap();
+        let (_, after) = text
+            .split_once(std::str::from_utf8(&state_frame).unwrap())
+            .expect("the state frame went out before the health write");
+        assert!(!after.contains('\n'), "the health frame was not stalled");
+        task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Go `ipn/ipnlocal/local.go:4451-4459`: when a watcher lags while a lifecycle tick is also
     /// ready, the lifecycle turnover must probe the retiring watcher once so scheduler choice
     /// cannot mask the lag error as a normal reattach. Pending, closed, and ordinary-data retiring
