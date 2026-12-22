@@ -155,9 +155,9 @@ pub(super) fn derive_state_from(
 ///   reason. The `error` return below is that field's analogue.
 /// - **`auth_url`** (2nd) — `Some(url)` **only** for `NeedsLogin(url)`: an interactive-login flow is
 ///   pending and the operator must authorize the node at that URL. Always `None` otherwise.
-/// - **`error`** (3rd) — `Some(reason)` **only** for `Failed(e)`: registration hard-failed and the
-///   engine will not retry. It carries [`tailscale::RegistrationError`]'s `Display` string so a
-///   caller can report *why* (and, via [`RegistrationError::is_permanent`](tailscale::RegistrationError::is_permanent),
+/// - **`error`** (3rd) — `Some(reason)` **only** for a permanent `Failed(e)`: control refused this
+///   registration, and the same key will be refused again. It carries
+///   [`tailscale::RegistrationError`]'s `Display` string so a caller can report *why* (and, via [`RegistrationError::is_permanent`](tailscale::RegistrationError::is_permanent),
 ///   that it is terminal). Always `None` otherwise.
 ///
 /// This is the source of truth when a device exists: the engine knows about interactive-login,
@@ -177,7 +177,8 @@ pub(super) fn derive_state_from(
 /// - `Failed(e)` splits on [`RegistrationError::is_permanent`](tailscale::RegistrationError::is_permanent),
 ///   because the engine reuses this one variant for two very different cases:
 ///   - **permanent** (`AuthRejected` / `KeyExpired`) → [`State::NeedsLogin`] with **no url** but
-///     **`error = Some(e.to_string())`**: a failure the engine will NOT retry. The state stays
+///     **`error = Some(e.to_string())`**: a failure that a person has to fix. The engine keeps
+///     trying with a growing delay, but the key it holds stays refused. The state stays
 ///     `NeedsLogin` (no eighth `ipn.State`; see above), but `error` carries the reason so the
 ///     daemon/CLI can distinguish "interactive login pending" (`auth_url` set, transient) from
 ///     "registration hard-failed" (`error` set, terminal). The absent `auth_url` is intentional: a
@@ -221,8 +222,8 @@ pub(super) fn state_from_device(
         // the misleading guidance this whole change exists to remove. So we gate on
         // `RegistrationError::is_permanent()` (true only for `AuthRejected` / `KeyExpired`):
         DeviceState::Failed(e) if e.is_permanent() => {
-            // PERMANENT (bad/expired/unknown key): the engine will NOT retry. Keep the state mapped
-            // to NeedsLogin (no eighth ipn.State — Go surfaces this via a separate ErrMessage
+            // PERMANENT (bad/expired/unknown key): the engine's retries use the same refused key, so
+            // only a new key helps. Keep the state mapped to NeedsLogin (no eighth ipn.State — Go surfaces this via a separate ErrMessage
             // field), but carry the reason in `error` so the daemon/CLI can tell a hard failure
             // (error set, no auth_url) apart from interactive login (auth_url set, no error). No
             // auth_url: a hard failure is not an interactive-login prompt.
@@ -490,8 +491,8 @@ mod tests {
 
     #[test]
     fn device_failed_carries_error_reason() {
-        // A terminal registration failure (bad/unknown auth key) the engine will NOT retry. The
-        // state still collapses to `NeedsLogin` (no eighth `ipn.State`; see `state_from_device`'s
+        // A terminal registration failure (bad/unknown auth key) that the engine's retries cannot
+        // fix. The state still collapses to `NeedsLogin` (no eighth `ipn.State`; see `state_from_device`'s
         // doc), but the failure must surface through the `error` field — and crucially NOT through
         // `auth_url`, so a hard failure can never be mistaken for an interactive-login prompt.
         let (st, url, err) = state_from_device(tailscale::DeviceState::Failed(

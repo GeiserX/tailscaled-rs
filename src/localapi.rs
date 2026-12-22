@@ -2166,7 +2166,7 @@ pub struct StatusReport {
     pub auth_url: Option<String>,
     /// A terminal registration-failure reason, set only when the engine reported
     /// `DeviceState::Failed(RegistrationError)` — a **permanent** failure (e.g. a bad/expired/unknown
-    /// auth key) that the engine will *not* retry. `None` in every other state.
+    /// auth key) that the engine's own retries cannot fix. `None` in every other state.
     ///
     /// This is the Rust analogue of Go's `ipnstate.Status.ErrMessage`: rather than fabricate an
     /// eighth `ipn.State`, terminal failure is carried as a separate field so the reported `state`

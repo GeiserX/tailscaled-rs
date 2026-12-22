@@ -551,7 +551,15 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
 /// `ipn/localapi/localapi.go:1098-1115`).
 pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) -> Response {
     // Go asks about the control connection before the arguments (`ipn/ipnlocal/local.go:8131-8148`).
-    if let Some(message) = control_unavailable(&dev.device_state()) {
+    let state = dev.device_state();
+    // A failed registration of a node that has no network map yet is its first one: control never
+    // took its key. The engine answers this at once in that state.
+    let has_map = matches!(state, tailscale::DeviceState::Failed(_))
+        && matches!(
+            tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.self_node()).await,
+            Ok(Ok(_))
+        );
+    if let Some(message) = control_unavailable(&state, has_map) {
         return Response::Error {
             message: message.into(),
         };
@@ -587,22 +595,22 @@ async fn set_dns_reply<E: std::fmt::Display>(
     }
 }
 
-/// Why the control runner cannot answer a request right now, or `None` when it can. While the node
-/// registers (`Connecting`, `NeedsLogin`, `NeedsMachineAuth`, `Reauthenticating`) the runner sits in
-/// its registration loop and reads no message until registration ends, so a request to it would wait
-/// for a person or an admin. `Running`, `Expired` and `NodeRemoved` are served from the map loop, and
-/// a `Failed` runner has stopped, so a request fails at once.
+/// Why control cannot take a record from this node right now, or `None` when it is worth a try. The
+/// engine sends the request in every state, with the node key it holds, also one that control has not
+/// accepted.
 ///
 /// The text is Go `LocalBackend.SetDNS`'s (`ipn/ipnlocal/local.go:8136-8141`): a node that has not
 /// registered yet has no node key, and any other registering node has no usable control session.
-fn control_unavailable(state: &tailscale::DeviceState) -> Option<&'static str> {
+/// `Failed` is the last failed attempt of a registration that the engine keeps retrying. A node that
+/// `has_map` was registered before, so Go sends the request and reports how it failed.
+fn control_unavailable(state: &tailscale::DeviceState, has_map: bool) -> Option<&'static str> {
     use tailscale::DeviceState;
     match state {
-        DeviceState::Running
-        | DeviceState::Expired
-        | DeviceState::NodeRemoved
-        | DeviceState::Failed(_) => None,
-        DeviceState::Connecting | DeviceState::NeedsLogin(_) => Some("no nodekey"),
+        DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => None,
+        DeviceState::Failed(_) if has_map => None,
+        DeviceState::Connecting | DeviceState::NeedsLogin(_) | DeviceState::Failed(_) => {
+            Some("no nodekey")
+        }
         _ => Some("not connected"),
     }
 }
@@ -631,19 +639,14 @@ fn set_dns_precheck(name: &str, value: &str) -> Result<(), String> {
 /// or an empty list if no netmap has been received yet (Go `serveCertDomains`,
 /// `ipn/localapi/localapi.go:1128-1143`).
 ///
-/// A registering node has no netmap yet, so it answers the empty list without asking the control
-/// runner (see [`control_unavailable`]). Otherwise the ask is bounded like `status`'s netmap read
-/// ([`super::STATUS_QUERY_TIMEOUT`]), and a slow answer is reported as "no netmap yet".
+/// The engine answers from the netmap it has, in every state. The ask is bounded like `status`'s
+/// netmap read ([`super::STATUS_QUERY_TIMEOUT`]), and a slow answer is reported as "no netmap yet".
 pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
-    let mut domains = if control_unavailable(&dev.device_state()).is_some() {
-        Vec::new()
-    } else {
-        tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.cert_domains())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
-    };
+    let mut domains = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.cert_domains())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     domains.sort();
     Response::CertDomains { domains }
 }
@@ -3228,31 +3231,62 @@ mod tests {
         }
     }
 
-    /// `cert-domains` and `set-dns` must not ask the control runner while it is stuck in
-    /// registration: it reads no message until a person or an admin finishes it.
+    /// `set-dns` answers a node without a control session at once, with Go's texts.
     #[test]
-    fn control_requests_wait_only_for_a_runner_that_answers() {
-        use tailscale::DeviceState;
+    fn set_dns_needs_a_node_key_and_a_session() {
+        use tailscale::DeviceState as D;
         let url = url::Url::parse("https://login.example/a/b").unwrap();
-        assert_eq!(super::control_unavailable(&DeviceState::Running), None);
-        assert_eq!(super::control_unavailable(&DeviceState::Expired), None);
-        assert_eq!(super::control_unavailable(&DeviceState::NodeRemoved), None);
-        assert_eq!(
-            super::control_unavailable(&DeviceState::Connecting),
-            Some("no nodekey")
+        let failed = D::Failed(tailscale::RegistrationError::NetworkUnreachable);
+        for (state, has_map, want) in [
+            (D::Running, false, None),
+            (D::Expired, false, None),
+            (D::NodeRemoved, false, None),
+            (D::Connecting, false, Some("no nodekey")),
+            (D::NeedsLogin(url), false, Some("no nodekey")),
+            (failed.clone(), false, Some("no nodekey")),
+            (failed, true, None),
+            (D::NeedsMachineAuth, false, Some("not connected")),
+            (D::Reauthenticating, false, Some("not connected")),
+        ] {
+            assert_eq!(
+                super::control_unavailable(&state, has_map),
+                want,
+                "{state:?}, has_map: {has_map}"
+            );
+        }
+    }
+
+    /// A node whose registration keeps failing answers at once: no network map is no reason to wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_without_a_network_answers_at_once() {
+        let config = tailscale::Config {
+            control_server_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..Default::default()
+        };
+        let dev = tailscale::Device::new(&config, None).await.unwrap();
+        let mut state = dev.watch_state();
+        let failed = state.wait_for(|s| matches!(s, tailscale::DeviceState::Failed(_)));
+        drop(failed.await.unwrap());
+        let answers = async {
+            (
+                super::set_dns(&dev, "_acme-challenge.me.ts.net", "x").await,
+                super::cert_domains(&dev).await,
+                crate::ipn::fetch_self_report(&dev, false).await,
+            )
+        };
+        let (set_dns, domains, me) = tokio::time::timeout(super::super::STATUS_QUERY_TIMEOUT, answers)
+            .await
+            .expect("no answer waits for the network");
+        assert!(
+            matches!(&set_dns, Response::Error { message } if message == "no nodekey"),
+            "{set_dns:?}"
         );
-        assert_eq!(
-            super::control_unavailable(&DeviceState::NeedsLogin(url)),
-            Some("no nodekey")
+        assert!(
+            matches!(&domains, Response::CertDomains { domains } if domains.is_empty()),
+            "{domains:?}"
         );
-        assert_eq!(
-            super::control_unavailable(&DeviceState::NeedsMachineAuth),
-            Some("not connected")
-        );
-        assert_eq!(
-            super::control_unavailable(&DeviceState::Reauthenticating),
-            Some("not connected")
-        );
+        assert!(me.is_none());
+        dev.shutdown(Some(std::time::Duration::from_secs(5))).await;
     }
 
     /// The engine refuses a send to a peer a received netmap withdrew with `NotFound`, since
