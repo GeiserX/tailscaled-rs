@@ -3764,10 +3764,7 @@ const NODE_CAP_ADMIN: &str = "https://tailscale.com/cap/is-admin";
 /// So while the node is stopped, the warnings that depend on it are dropped here, as Go's
 /// `isEffectivelyHealthyLocked` does (`health/health.go:1021`; the removal warning is one of them).
 ///
-/// The two update warnings are dropped too. They compare the Tailscale version the engine declares
-/// with the newest Tailscale release, and this daemon is not installed or updated from those. An
-/// operator could do nothing about "An update from version 1.106.0 to 1.108.0 is available", and it
-/// would stay in `tnet status` for good. `tnet update` answers the question for this daemon.
+/// Warnings that are not about this daemon ([`concerns_this_daemon`]) are dropped too.
 fn engine_health_texts(
     engine: &tailscale::HealthState,
     want_running: bool,
@@ -3776,17 +3773,27 @@ fn engine_health_texts(
     engine
         .warnings
         .iter()
-        .filter(|(code, _)| {
-            !matches!(
-                code.as_str(),
-                codes::UPDATE_AVAILABLE | codes::SECURITY_UPDATE_AVAILABLE
-            )
-        })
+        .filter(|(code, _)| concerns_this_daemon(code))
         .map(|(_, w)| w)
         .filter(move |w| {
             want_running || !w.depends_on.iter().any(|c| c == codes::WANT_RUNNING_FALSE)
         })
         .map(|w| w.text.clone())
+}
+
+/// Whether an engine warning is about this daemon. Every reader of the engine's warnings asks this:
+/// `status` ([`engine_health_texts`]) and the health frames of a watch.
+///
+/// The two update warnings are not. They compare the Tailscale version the engine declares with the
+/// newest Tailscale release, and this daemon is not installed or updated from those. An operator
+/// could do nothing about "An update from version 1.106.0 to 1.108.0 is available", and it would
+/// stay in `tnet status` for good. `tnet update` answers the question for this daemon.
+pub(crate) fn concerns_this_daemon(code: &str) -> bool {
+    use tailscale::health::codes;
+    !matches!(
+        code,
+        codes::UPDATE_AVAILABLE | codes::SECURITY_UPDATE_AVAILABLE
+    )
 }
 
 /// Go `LocalBackend.sshOnButUnusableHealthCheckMessageLocked` (`ipn/ipnlocal/local.go:5381-5407`),
