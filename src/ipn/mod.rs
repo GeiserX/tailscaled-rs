@@ -2427,6 +2427,10 @@ pub struct PendingUp {
     wait_before_build: Vec<tokio::sync::watch::Receiver<bool>>,
     /// Dropped only after this build installs or its superseded orphan finishes [`shutdown_orphan`].
     _in_flight_done: tokio::sync::watch::Sender<bool>,
+    /// This build talks to another control server than the one the registration credentials were
+    /// given for ([`Backend::credentials_server`]). `begin_up` already removed the config's own key
+    /// and the workload-identity fields; [`build_device`] drops the caller's auth key too.
+    withhold_credentials: bool,
 }
 
 /// A superseded device returned by [`Backend::finish_up`] for off-lock teardown by
@@ -2742,6 +2746,12 @@ async fn build_device_with_wait_timeout(
     authkey: Option<secrecy::SecretString>,
     wait_timeout: Duration,
 ) -> Result<tailscale::Device> {
+    // The one place an explicit key reaches the engine: never to a server it was not given for.
+    let authkey = if pending.withhold_credentials {
+        None
+    } else {
+        authkey
+    };
     if !pending.wait_before_build.is_empty() {
         for mut rx in pending.wait_before_build.iter().cloned() {
             if tokio::time::timeout(
@@ -2921,18 +2931,17 @@ async fn drive_up_as(
 /// asks for a new build ([`Backend::take_redo_build`]). Whoever owns the build starts that one, in
 /// the same locked step, so a rebuild a later `set` cancels is never lost. The new build keeps this
 /// bring-up's [`UpOrigin`], auth key and workload-identity credentials, so a first login stays a
-/// login. The credentials go only to the control server this bring-up began with: if the new
-/// build talks to another one, it starts without them. They are dropped as soon as no build can
-/// need them.
+/// login. They reach only the control server they were given for: [`Backend::begin_up`] withholds
+/// them from a build for any other (see [`Backend::credentials_server`]). They are dropped as soon
+/// as no build can need them.
 async fn build_until_settled(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     mut pending: PendingUp,
-    mut authkey: Option<secrecy::SecretString>,
-    mut wif: Option<WifCreds>,
+    authkey: Option<secrecy::SecretString>,
+    wif: Option<WifCreds>,
     origin: UpOrigin,
     cause: &'static str,
 ) -> Result<()> {
-    let credentials_server = pending.config.control_server_url.clone();
     loop {
         let built = build_device(&pending, authkey.as_ref().map(copy_secret)).await;
         let built_generation = pending.generation;
@@ -2955,28 +2964,7 @@ async fn build_until_settled(
                 );
             }
             let redo = if be.take_redo_build(built_generation) {
-                let next = be
-                    .begin_up_from(UpOptions::default(), wif.as_ref(), origin)
-                    .await;
-                match next {
-                    Ok(mut next) if next.config.control_server_url != credentials_server => {
-                        if authkey.is_some() || wif.is_some() || next.config.auth_key.is_some() {
-                            tracing::info!(
-                                cause,
-                                "the control server changed during the bring-up; the new build \
-                                 starts without the original auth key and credentials"
-                            );
-                        }
-                        authkey = None;
-                        wif = None;
-                        WifCreds::clear_from_config(&mut next.config);
-                        // The engine falls back to the config's own key (`TS_AUTHKEY` /
-                        // `TS_AUTH_KEY`) when it is given none, so clear that one as well.
-                        next.config.auth_key = None;
-                        Some(Ok(next))
-                    }
-                    next => Some(next),
-                }
+                Some(be.begin_rebuild(wif.as_ref(), origin).await)
             } else {
                 None
             };
@@ -3084,8 +3072,7 @@ async fn rebuild_running_device(
             return Ok(());
         }
         be.preflight_config().await?;
-        be.begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
-            .await
+        be.begin_rebuild(None, UpOrigin::Daemon).await
     }?;
     // Phases 3 to 5: the off-lock handshake, the install and the orphan settle, shared with
     // `drive_up` so a `set` that supersedes this rebuild while it builds is built again here.
@@ -3194,9 +3181,9 @@ pub async fn drive_set(
 /// 2. **[`ReloadAction::PersistedOnly`]** (node down) — there is no engine to reconcile; persisting the
 ///    merged prefs was the whole job (they apply on the next `up`/auto-start). Returns immediately.
 /// 3. **[`ReloadAction::BringDown`]** (node up, reloaded `Enabled:false`) — Go's config reload always
-///    re-applies `WantRunning`, so a reloaded `Enabled:false` means "stop". `apply_config` already
-///    persisted `want_running=false`; this calls [`down`](Backend::down) to tear the engine down to
-///    match (a teardown, no off-lock build).
+///    re-applies `WantRunning`, so a reloaded `Enabled:false` means "stop". `reload_config` already
+///    called [`down`](Backend::down) in phase 1, under the same lock as the merge, so a build still in
+///    flight is superseded and nothing can land between the decision and the teardown.
 /// 4. **[`ReloadAction::Rebuild`]** (node up, reloaded config keeps it up) — the engine `Config` is
 ///    immutable, so the only way to adopt the changed prefs on a running node is to **rebuild the
 ///    device** from the now-updated prefs. This reuses the exact [`begin_up`](Backend::begin_up) →
@@ -3251,27 +3238,9 @@ pub async fn drive_reload_config(
     match action {
         // Node down: persisting the merged prefs was the whole job; they apply on the next `up`.
         ReloadAction::PersistedOnly => {}
-        // Node up, reloaded `Enabled:false` → tear the engine down to match the already-persisted
-        // `want_running=false` (Go applies a reloaded `Enabled:false`). `down` does `stop_device` +
-        // bump_generation (so an in-flight bring-up is superseded) + re-persists `want_running=false`
-        // (idempotent — `apply_config` already set it). No off-lock build needed for a teardown.
-        ReloadAction::BringDown => {
-            let mut be = backend.lock().await;
-            // Stop only the lifecycle the reload saw. The lock was released after the decision, so
-            // a newer `up` (or `down`) may have landed since; it moved the generation and it stands,
-            // as it would in Go, where the reload's edit and its teardown are one locked step.
-            if be.generation != decided_at {
-                tracing::info!(
-                    "reload-config: teardown skipped: a newer up or down landed after the reload"
-                );
-            } else {
-                // `Actor::Daemon`: the daemon reconciling intent `reload_config` has already
-                // persisted, not an operator asking to disconnect — so the always-on gate does not
-                // apply (see `alwayson::Actor::Daemon` for why refusing here would be the wrong
-                // shape).
-                be.down(alwayson::Actor::Daemon).await?;
-            }
-        }
+        // Reloaded `Enabled:false` on a running or starting node: `reload_config` already took it
+        // down under its own lock (Go applies a reloaded `Enabled:false` in one locked step).
+        ReloadAction::BringDown => {}
         // Node up, reloaded config keeps it up → rebuild from the now-updated prefs. The
         // preflight → begin_up → (off-lock) build_device → finish_up → off-lock orphan settle
         // sequence is shared verbatim with `drive_set`'s `SetAction::Rebuild`, so it lives in ONE
@@ -3802,6 +3771,9 @@ pub struct Backend {
     /// generation is still `reserved`
     /// ([`take_redo_build`](Backend::take_redo_build)).
     redo_build: Option<(u64, u64)>,
+    /// The control server the registration credentials of the current bring-up were given for:
+    /// set by every fresh bring-up, kept by rebuilds. A build for another server gets none.
+    credentials_server: Option<url::Url>,
     /// Wakes status watchers on every lifecycle change (`up`/`down`), carrying the current
     /// [`generation`](Backend::generation). A streaming `status` watcher selects over this *and* the
     /// current device's state receiver, so when a `down`+`up` replaces the device it re-derives the
@@ -4267,6 +4239,7 @@ impl Backend {
             generation: 0,
             building_generation: None,
             redo_build: None,
+            credentials_server: None,
             boot_attempted_up: false,
             lifecycle_tx,
             prefs_tx,
@@ -5520,9 +5493,7 @@ impl Backend {
                 // next successful `up`/`set` — but the running node stays up now.)
                 self.preflight_config().await?;
                 // A `set`-driven rebuild never (re)authenticates → no WIF creds.
-                let pending = self
-                    .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
-                    .await?;
+                let pending = self.begin_rebuild(None, UpOrigin::Daemon).await?;
                 let built = build_device(&pending, None).await;
                 let orphan = self.finish_up(pending, built).await?;
                 // On a successful install `finish_up` flipped `has_logged_in` in memory; persist it
@@ -6167,6 +6138,25 @@ impl Backend {
             wif,
             crate::featureknob::can_run_tailscale_ssh(),
             origin,
+            false,
+        )
+        .await
+    }
+
+    /// A rebuild from the saved prefs: the rebuild after `set` or `reload-config`, and the new build
+    /// a superseded bring-up starts. Unlike a fresh bring-up it keeps the control server the
+    /// registration credentials were bound to (see [`credentials_server`](Self::credentials_server)).
+    async fn begin_rebuild(
+        &mut self,
+        wif: Option<&WifCreds>,
+        origin: UpOrigin,
+    ) -> Result<PendingUp> {
+        self.begin_up_checked(
+            UpOptions::default(),
+            wif,
+            crate::featureknob::can_run_tailscale_ssh(),
+            origin,
+            true,
         )
         .await
     }
@@ -6181,7 +6171,7 @@ impl Backend {
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
     ) -> Result<PendingUp> {
-        self.begin_up_checked(opts, wif, ssh_gate, UpOrigin::Operator)
+        self.begin_up_checked(opts, wif, ssh_gate, UpOrigin::Operator, false)
             .await
     }
 
@@ -6191,6 +6181,7 @@ impl Backend {
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
         origin: UpOrigin,
+        resume: bool,
     ) -> Result<PendingUp> {
         // A caller that may not change the TUN settings may still resubmit the saved values. The
         // server compares them before this lock is taken; compare again here, where they would be
@@ -6505,6 +6496,29 @@ impl Backend {
         if let Some(wif) = wif {
             wif.apply_to_config(&mut config);
         }
+        // Registration credentials belong to the control server they were given for. A fresh
+        // bring-up (an operator `up`, boot auto-start, the always-on reconnect) binds them to its
+        // own server; a rebuild resumes and keeps that binding. A build for another server (a
+        // `set` or reload moved the node) gets no credentials at all: not the caller's auth key, not
+        // the workload-identity fields, and not the config's own key, which `default_from_env`
+        // fills from `TS_AUTHKEY` / `TS_AUTH_KEY` and the engine falls back to. Every build is
+        // assembled here, so no path can miss this.
+        let credentials_server = match (resume, &self.credentials_server) {
+            (true, Some(bound)) => bound.clone(),
+            _ => {
+                self.credentials_server = Some(config.control_server_url.clone());
+                config.control_server_url.clone()
+            }
+        };
+        let withhold_credentials = config.control_server_url != credentials_server;
+        if withhold_credentials {
+            tracing::info!(
+                "this build talks to another control server than the credentials were given for; \
+                 it registers without them"
+            );
+            config.auth_key = None;
+            WifCreds::clear_from_config(&mut config);
+        }
         // `build_config`'s key load (`load_key_file`) create-on-missing-WROTE the key file, so a node
         // key is now persisted — update the cache. This holds for a plain up AND a force-reauth up:
         // force-reauth wiped the old key above (→ cache false) and this rebuild just minted a fresh
@@ -6541,6 +6555,7 @@ impl Backend {
             cache_coord,
             wait_before_build,
             _in_flight_done: done_tx,
+            withhold_credentials,
         })
     }
 
@@ -6660,6 +6675,7 @@ impl Backend {
             cache_coord: pending_cache_coord,
             wait_before_build: _,
             _in_flight_done,
+            withhold_credentials: _,
         } = pending;
         if self.building_generation == Some(pending_generation) {
             self.building_generation = None;
@@ -9427,16 +9443,26 @@ impl Backend {
         //     its `up` builds again from the new prefs, as a `set` does.
         let build_in_flight =
             self.device.is_none() && self.building_generation == Some(self.generation);
+        // A reloaded `Enabled:false` takes the node down HERE, under the lock this reload holds,
+        // as Go's `ReloadConfig` → `setConfigLocked` does under `b.mu`
+        // (`ipn/ipnlocal/local.go:1061-1075,1139-1149`): `down` stops the device and moves the
+        // generation, so a build still in flight finds itself stale and never installs, and no
+        // newer `up` can land between the decision and the teardown.
+        if !self.prefs.want_running && (self.device.is_some() || build_in_flight) {
+            // `Actor::Daemon`: the daemon reconciling intent this reload just persisted, not an
+            // operator asking to disconnect — so the always-on gate does not apply (see
+            // `alwayson::Actor::Daemon` for why refusing here would be the wrong shape).
+            self.down(alwayson::Actor::Daemon).await?;
+            return Ok(Some(ReloadAction::BringDown));
+        }
         Ok(Some(
             match (self.device.is_some(), self.prefs.want_running) {
                 (true, true) => ReloadAction::Rebuild,
-                (true, false) => ReloadAction::BringDown,
-                (false, false) if build_in_flight => ReloadAction::BringDown,
                 (false, true) if build_in_flight && prefs_changed => {
                     self.supersede_build_in_flight();
                     ReloadAction::PersistedOnly
                 }
-                (false, _) => ReloadAction::PersistedOnly,
+                (true, false) | (false, _) => ReloadAction::PersistedOnly,
             },
         ))
     }
@@ -9457,8 +9483,9 @@ pub enum ReloadAction {
     /// Node up and the reloaded config keeps it up → rebuild the engine from the new prefs (the
     /// engine `Config` is immutable), via the off-lock begin_up/build_device/finish_up handshake.
     Rebuild,
-    /// Node up but the reloaded config set `Enabled:false` (`want_running=false`) → tear the engine
-    /// down to match the already-persisted intent (Go applies a reloaded `Enabled:false`).
+    /// Node up (or still building its device) and the reloaded config set `Enabled:false`
+    /// (`want_running=false`): [`Backend::reload_config`] already took it down, under the same lock
+    /// as the reload (Go applies a reloaded `Enabled:false` in one locked step).
     BringDown,
 }
 
@@ -9859,6 +9886,7 @@ mod tests {
             generation: 0,
             building_generation: None,
             redo_build: None,
+            credentials_server: None,
             boot_attempted_up: false,
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
             prefs_tx: tokio::sync::watch::channel(()).0,
@@ -21467,6 +21495,99 @@ mod tests {
         be.stop_device().await;
         drop(be);
         drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A reload that disables the node while an `up` still builds its device, with the build
+    /// finishing between the reload's decision and anything after it. The reload takes the node
+    /// down under its own lock, so the build finds itself stale and never installs.
+    #[tokio::test]
+    async fn a_disabling_reload_racing_an_in_flight_build_leaves_the_node_stopped() {
+        let (mut be, dir, control) = racing_backend("disabling-reload-racing-build").await;
+        let config = use_config(&mut be, &dir, r#"{"version":"alpha0"}"#);
+        let hold = hold_builds(&mut be).await;
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let up = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_up(&backend, None, None, UpOptions::default()).await }
+        });
+        wait_for_bring_up_in_flight(&backend).await;
+        std::fs::write(&config, r#"{"version":"alpha0","Enabled":false}"#).unwrap();
+
+        // Queue the reload behind a held guard, then let the build finish so its install queues
+        // behind the reload: the install runs right after the reload's decision.
+        let guard = backend.lock().await;
+        let reload = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_reload_config(&backend).await }
+        });
+        settle().await;
+        drop(hold);
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(guard);
+        assert_eq!(
+            reload.await.unwrap().expect("reload"),
+            Some(ReloadAction::BringDown)
+        );
+        up.await.unwrap().expect("a superseded up is not an error");
+
+        let be = backend.lock().await;
+        assert!(
+            be.device.is_none(),
+            "the build from before the reload must not install"
+        );
+        assert!(!be.prefs.want_running);
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A running node whose only key comes from the environment (`TS_AUTHKEY`), and a reload that
+    /// moves it to another control server: the rebuild for the new server registers with no key.
+    #[tokio::test]
+    async fn a_reload_rebuild_for_a_moved_control_server_sends_no_environment_key() {
+        let (mut be, dir, control) = racing_backend("reload-rebuild-moved-server-env-key").await;
+        let original = be.prefs.control_url.clone().unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_url = format!("http://{}", other.local_addr().unwrap());
+        let config = use_config(
+            &mut be,
+            &dir,
+            &format!(r#"{{"version":"alpha0","ServerURL":"{original}"}}"#),
+        );
+        let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-from-env".to_string()));
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        drive_up(&backend, None, None, UpOptions::default())
+            .await
+            .expect("up");
+        std::fs::write(
+            &config,
+            format!(r#"{{"version":"alpha0","ServerURL":"{other_url}"}}"#),
+        )
+        .unwrap();
+        let action = drive_reload_config(&backend).await;
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+        assert_eq!(action.expect("reload"), Some(ReloadAction::Rebuild));
+
+        let builds = recorded_builds(&cache_dir);
+        assert_eq!(builds.len(), 2, "{builds:?}");
+        assert_eq!(
+            builds[0].authkey,
+            Some(secret_marker("tskey-auth-from-env"))
+        );
+        assert!(builds[1].control.starts_with(&other_url));
+        assert!(
+            builds[1].authkey.is_none(),
+            "no key reaches the new server: {builds:?}"
+        );
+        let mut be = backend.lock().await;
+        assert!(be.device.is_some());
+        be.stop_device().await;
+        drop(be);
+        drop((control, other));
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
