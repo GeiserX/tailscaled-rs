@@ -3727,6 +3727,11 @@ pub struct Backend {
     /// and awaits every one before it reclaims the device `Arc`. Spawned only by
     /// [`spawn_taildrop_wait`](Backend::spawn_taildrop_wait).
     taildrop_waits: tokio::task::JoinSet<()>,
+    /// The probes of every running ping, including the losing leg of a race that has already been
+    /// answered. Each holds an [`Arc`](std::sync::Arc) clone of the device, so
+    /// [`stop_device`](Backend::stop_device) aborts and awaits them before it reclaims the device.
+    /// Spawned only by [`start_ping`](Backend::start_ping).
+    ping_legs: tokio::task::JoinSet<()>,
     /// Orders LocalAPI writes against changes of the active profile: a write authorized by the
     /// active profile's `--operator` grant holds it shared until it is done, and a profile switch
     /// holds it exclusively, so such a write never lands on a profile its grant did not come from.
@@ -4137,6 +4142,7 @@ impl Backend {
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
+            ping_legs: tokio::task::JoinSet::new(),
             profile_gate: std::sync::Arc::default(),
             auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
                 AutoExitNodeTracker::default(),
@@ -8665,25 +8671,29 @@ impl Backend {
         diag::validate_ping_params(ip, ping_type, size).map(|_| ())
     }
 
-    /// Ping a tailnet peer over the overlay with default probe options (`disco`, size 0).
-    pub async fn ping(
-        dev: &std::sync::Arc<tailscale::Device>,
-        ip: &str,
-        timeout_ms: Option<u64>,
-    ) -> crate::localapi::Response {
-        diag::ping(dev, ip, timeout_ms, None, 0).await
-    }
-
-    /// Ping a tailnet peer over the overlay with explicit probe `type` and `size` (Go `servePing`,
-    /// `ipn/localapi/localapi.go:1276-1321`).
-    pub async fn ping_with_opts(
-        dev: &std::sync::Arc<tailscale::Device>,
+    /// Start a ping of a tailnet peer with explicit probe `type` and `size` (Go `servePing`,
+    /// `ipn/localapi/localapi.go:1276-1321`), and return the future of its reply.
+    ///
+    /// The probes run as tasks owned by this backend, so that
+    /// [`stop_device`](Backend::stop_device) can end them before reclaiming the device. The future
+    /// holds neither the device nor the backend: await it after dropping the backend lock.
+    pub fn start_ping(
+        &mut self,
         ip: &str,
         timeout_ms: Option<u64>,
         ping_type: Option<&str>,
         size: u32,
-    ) -> crate::localapi::Response {
-        diag::ping(dev, ip, timeout_ms, ping_type, size).await
+    ) -> impl std::future::Future<Output = crate::localapi::Response> + Send + use<> {
+        let started = diag::validate_ping_params(ip, ping_type, size).and_then(|probe| {
+            let dev = self.device.as_ref().ok_or("node is not up")?;
+            Ok(diag::ping(&mut self.ping_legs, dev, probe, ip, timeout_ms))
+        });
+        async move {
+            match started {
+                Ok(reply) => reply.await,
+                Err(message) => crate::localapi::Response::Error { message },
+            }
+        }
     }
 
     /// Capture the dataplane to a pcap file for `seconds` (the `tnet debug capture` / Go `tailscale
@@ -8869,6 +8879,9 @@ impl Backend {
         // Step 1d: and every parked Taildrop long-poll, which holds a device `Arc` clone while it
         // waits for a file. Their clients get an empty list and re-query.
         self.taildrop_waits.shutdown().await;
+        // Step 1e: and every ping leg. A leg that is still running lost its race or has no answer
+        // yet; a request still waiting for one gets an error.
+        self.ping_legs.shutdown().await;
         // Step 2: reclaim and gracefully shut down the engine. After the abort+await above, the
         // backend holds the only `Arc`, so `into_inner` yields the owned `Device` for `shutdown`.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
@@ -9568,6 +9581,146 @@ mod tests {
         );
     }
 
+    /// Collects this thread's log lines, so a test can see which teardown path ran.
+    #[derive(Clone, Default)]
+    struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogLines {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let lines = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || lines.clone())
+                    .finish(),
+            )
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// A backend with a real engine device whose control server refuses every connection, so the
+    /// device never registers and never leaves the machine.
+    async fn backend_with_unregistered_device(name: &str) -> (Backend, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tsd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let config = be.build_config().await.expect("build_config");
+        let dev = tailscale::Device::new(&config, None).await.expect("device");
+        be.device = Some(std::sync::Arc::new(dev));
+        (be, dir)
+    }
+
+    /// `down` must reclaim the device and run `Device::shutdown`, not drop a shared handle.
+    async fn assert_down_shuts_the_engine_down(be: &mut Backend) {
+        let dev = std::sync::Arc::downgrade(be.device.as_ref().unwrap());
+        let logs = LogLines::default();
+        {
+            let _guard = logs.capture();
+            be.down(super::alwayson::Actor::Operator { reason: None })
+                .await
+                .unwrap();
+        }
+        let logs = logs.text();
+        assert!(
+            logs.contains("engine stopped, device torn down") && !logs.contains("still shared"),
+            "Device::shutdown must run: {logs}"
+        );
+        assert!(dev.upgrade().is_none(), "the engine must be gone");
+    }
+
+    #[tokio::test]
+    async fn down_ends_a_losing_ping_leg_and_shuts_the_engine_down() {
+        let (mut be, dir) = backend_with_unregistered_device("ping-loser-down").await;
+        let pong = crate::localapi::Response::Ping {
+            rtt_ms: 1.0,
+            ip: "100.64.0.2".to_string(),
+            endpoint: None,
+            peer_relay: None,
+            probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
+        };
+        let disco = diag::spawn_leg(&mut be.ping_legs, async { Ok::<_, String>(Some(pong)) });
+        // The losing leg: it holds the device far longer than any teardown waits.
+        let held = be.device_handle().unwrap();
+        let icmp = diag::spawn_leg(&mut be.ping_legs, async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            drop(held);
+            crate::localapi::Response::Error {
+                message: "Timeout".to_string(),
+            }
+        });
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            diag::first_pong(disco, icmp),
+        )
+        .await
+        .expect("the winning leg answers at once");
+        assert!(matches!(reply, crate::localapi::Response::Ping { .. }));
+        assert_eq!(
+            std::sync::Arc::strong_count(be.device.as_ref().unwrap()),
+            2,
+            "the losing leg must still be running"
+        );
+        assert_down_shuts_the_engine_down(&mut be).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn down_ends_an_unanswered_ping_and_shuts_the_engine_down() {
+        let (mut be, dir) = backend_with_unregistered_device("ping-pending-down").await;
+        let (disco_dev, icmp_dev) = (be.device_handle().unwrap(), be.device_handle().unwrap());
+        let disco = diag::spawn_leg(&mut be.ping_legs, async move {
+            let _held = disco_dev;
+            std::future::pending::<Result<Option<_>, String>>().await
+        });
+        let icmp = diag::spawn_leg(&mut be.ping_legs, async move {
+            let _held = icmp_dev;
+            std::future::pending().await
+        });
+        let reply = tokio::spawn(diag::first_pong(disco, icmp));
+        tokio::task::yield_now().await;
+        assert!(!reply.is_finished(), "the ping must still be waiting");
+        assert_down_shuts_the_engine_down(&mut be).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+            .await
+            .expect("down must end the waiting request")
+            .unwrap();
+        assert!(
+            matches!(&reply, crate::localapi::Response::Error { message }
+                if message.contains("stopped before an answer arrived")),
+            "{reply:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn start_ping_leaves_no_device_handle_behind_when_it_is_done() {
+        let (mut be, dir) = backend_with_unregistered_device("ping-done").await;
+        // A node with no netmap cannot answer, so both probes fail at once.
+        let reply = be.start_ping("100.64.0.2", Some(5_000), None, 0).await;
+        assert!(
+            matches!(reply, crate::localapi::Response::Error { .. }),
+            "{reply:?}"
+        );
+        while be.ping_legs.join_next().await.is_some() {}
+        assert_eq!(std::sync::Arc::strong_count(be.device.as_ref().unwrap()), 1);
+        be.stop_device().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A throwaway `Backend` pointed at `dir`, used only to exercise `has_persisted_node_key`. We
     /// construct it directly rather than via `Backend::load` so the test is independent of prefs I/O.
     fn backend_for(dir: &std::path::Path) -> Backend {
@@ -9597,6 +9750,7 @@ mod tests {
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
+            ping_legs: tokio::task::JoinSet::new(),
             profile_gate: std::sync::Arc::default(),
             auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
                 AutoExitNodeTracker::default(),

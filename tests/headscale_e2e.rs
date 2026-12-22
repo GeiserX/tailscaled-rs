@@ -261,7 +261,7 @@ async fn headscale_debug_capture_writes_pcap() {
                 .collect();
             for _ in 0..3 {
                 for t in &targets {
-                    let _ = Backend::ping(&dev, t, Some(500)).await;
+                    let _ = backend.start_ping(t, Some(500), None, 0).await;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }

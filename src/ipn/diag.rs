@@ -1090,63 +1090,111 @@ pub(crate) fn validate_ping_params(
 /// waiting out the disco timeout before trying anything else. The reply's `probe` field says which
 /// probe produced `rtt_ms`. A disco failure is not hidden behind a later ICMP failure: when both
 /// legs fail, the error names both.
-pub(super) async fn ping(
+///
+/// Every probe runs as a task in `legs` ([`spawn_leg`]), and the returned future only waits for the
+/// answer. The caller therefore holds no device handle, and the losing leg of a race stays owned by
+/// the backend, which ends it when it stops the device. The probes take at most [`DISCO_PING_TIMEOUT`]
+/// and [`ICMP_PING_TIMEOUT`], whatever `timeout_ms` asks for.
+pub(super) fn ping(
+    legs: &mut tokio::task::JoinSet<()>,
     dev: &std::sync::Arc<tailscale::Device>,
+    (dst, kind): (std::net::IpAddr, PingKind),
     ip: &str,
     timeout_ms: Option<u64>,
-    ping_type: Option<&str>,
-    size: u32,
-) -> Response {
-    let (dst, kind) = match validate_ping_params(ip, ping_type, size) {
-        Ok(v) => v,
-        Err(message) => return Response::Error { message },
+) -> impl std::future::Future<Output = Response> + Send + use<> {
+    let (disco_timeout, icmp_timeout) = probe_timeouts(timeout_ms);
+    let icmp = {
+        let dev = std::sync::Arc::clone(dev);
+        let ip = ip.to_string();
+        async move { icmp_ping(&dev, dst, &ip, icmp_timeout).await }
     };
-    let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(5000));
-    match kind {
-        PingKind::Icmp => icmp_ping(dev, dst, ip, timeout).await,
-        PingKind::Disco => {
-            let disco_dev = std::sync::Arc::clone(dev);
-            let icmp_dev = std::sync::Arc::clone(dev);
-            let disco_ip = ip.to_string();
-            let icmp_ip = ip.to_string();
-            first_pong(
-                async move {
-                    disco_dev.ping_disco(dst, timeout).await.map(|r| {
-                        r.map(|(addr, rtt)| Response::Ping {
-                            rtt_ms: rtt.as_secs_f64() * 1000.0,
-                            ip: disco_ip,
-                            endpoint: Some(addr.to_string()),
-                            peer_relay: None,
-                            probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
-                        })
-                    })
-                },
-                async move { icmp_ping(&icmp_dev, dst, &icmp_ip, timeout).await },
-            )
-            .await
+    let disco = (kind == PingKind::Disco).then(|| {
+        let dev = std::sync::Arc::clone(dev);
+        let ip = ip.to_string();
+        async move {
+            let pong = dev.ping_disco(dst, disco_timeout).await;
+            pong.map(|r| {
+                r.map(|(addr, rtt)| Response::Ping {
+                    rtt_ms: rtt.as_secs_f64() * 1000.0,
+                    ip,
+                    endpoint: Some(addr.to_string()),
+                    peer_relay: None,
+                    probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
+                })
+            })
+        }
+    });
+    // Started here, not in the returned future, because only the caller can reach `legs`.
+    let icmp = spawn_leg(legs, icmp);
+    let disco = disco.map(|leg| spawn_leg(legs, leg));
+    async move {
+        match disco {
+            Some(disco) => first_pong(disco, icmp).await,
+            None => icmp_answer(icmp.await),
         }
     }
 }
 
+/// Longest a disco probe waits for its pong. Go drops a sent disco ping after
+/// `tsconst.DefaultPingTimeout` whatever the caller's own deadline is
+/// (`wgengine/magicsock/endpoint.go:1414`), so a later pong never counts there either. The cap also
+/// bounds how long a losing leg outlives the request, and its connection permit.
+const DISCO_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest an ICMP probe waits for its reply, as in Go (`wgengine/userspace.go:1361`). See
+/// [`DISCO_PING_TIMEOUT`].
+const ICMP_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The disco and ICMP probe timeouts for a request's `timeout_ms` (default 5 s), capped as above.
+fn probe_timeouts(timeout_ms: Option<u64>) -> (std::time::Duration, std::time::Duration) {
+    let asked = std::time::Duration::from_millis(timeout_ms.unwrap_or(5000));
+    (asked.min(DISCO_PING_TIMEOUT), asked.min(ICMP_PING_TIMEOUT))
+}
+
+/// What a ping reports for a leg that ended without a result: the device was stopped, or the leg's
+/// task panicked.
+const PING_LEG_ENDED: &str = "stopped before an answer arrived";
+
+/// Run one ping leg as a task in `legs` and return the receiver of its result.
+///
+/// Dropping the receiver does not cancel the leg, because dropping a probe mid-flight is not
+/// cancellation-safe in the engine:
+/// - dropping `Device::ping` while its raw socket is being opened can leave that socket open;
+/// - dropping `Device::ping_disco` skips its timeout cleanup and leaves its waiter registered until
+///   a matching pong arrives.
+///
+/// Only stopping the device cancels a leg. The leftovers above belong to the engine that is being
+/// shut down right after, so they go with it.
+pub(super) fn spawn_leg<T: Send + 'static>(
+    legs: &mut tokio::task::JoinSet<()>,
+    leg: impl std::future::Future<Output = T> + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    // Reap finished legs so the set does not grow with every request.
+    while legs.try_join_next().is_some() {}
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    legs.spawn(async move {
+        let _ = tx.send(leg.await);
+    });
+    rx
+}
+
+/// The reply of an ICMP leg, or an error when the leg ended without one.
+fn icmp_answer(r: Result<Response, tokio::sync::oneshot::error::RecvError>) -> Response {
+    r.unwrap_or_else(|_| Response::Error {
+        message: PING_LEG_ENDED.to_string(),
+    })
+}
+
 /// The disco/ICMP race behind a `disco` ping, generic over the two legs so it is unit-testable
-/// without an engine. The disco leg yields `Ok(Some(pong))`, `Ok(None)` (no direct answer in time)
-/// or `Err`; the ICMP leg yields a [`Response::Ping`] or a [`Response::Error`]. The first pong wins.
-/// With no pong at all, the ICMP error is returned, prefixed with the disco error when there was one.
-///
-/// Both legs run in independent `tokio::spawn` tasks rather than being polled inline in `select!`.
-/// Dropping a losing leg mid-flight is not cancellation-safe in the pinned engine:
-/// - dropping `Device::ping` while `raw_open` is in flight can leave an ICMP raw socket open;
-/// - dropping `Device::ping_disco` skips its timeout cleanup and leaves its disco waiter registered
-///   until a matching pong arrives.
-///
-/// Detaching the losing `JoinHandle` lets the losing task finish its bounded `timeout` and run its
-/// own engine cleanup path without delaying the caller's pong.
-async fn first_pong<E: std::fmt::Debug + Send + 'static>(
-    disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
-    icmp: impl std::future::Future<Output = Response> + Send + 'static,
+/// without an engine. Each argument is the receiver of a leg started by [`spawn_leg`]. The disco leg
+/// yields `Ok(Some(pong))`, `Ok(None)` (no direct answer in time) or `Err`; the ICMP leg yields a
+/// [`Response::Ping`] or a [`Response::Error`]. The first pong wins, and the losing leg keeps
+/// running. With no pong at all, the ICMP error is returned, prefixed with the disco error when
+/// there was one.
+pub(super) async fn first_pong<E: std::fmt::Debug>(
+    mut disco: tokio::sync::oneshot::Receiver<Result<Option<Response>, E>>,
+    mut icmp: tokio::sync::oneshot::Receiver<Response>,
 ) -> Response {
-    let mut disco = tokio::spawn(disco);
-    let mut icmp = tokio::spawn(icmp);
     let mut disco_done = false;
     let mut disco_err: Option<String> = None;
     let mut icmp_res: Option<Response> = None;
@@ -1158,16 +1206,11 @@ async fn first_pong<E: std::fmt::Debug + Send + 'static>(
                     Ok(Ok(Some(pong))) => return pong,
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => disco_err = Some(format!("{e:?}")),
-                    Err(e) => disco_err = Some(format!("disco ping task failed: {e}")),
+                    Err(_) => disco_err = Some(PING_LEG_ENDED.to_string()),
                 }
             }
             r = &mut icmp, if icmp_res.is_none() => {
-                let r = match r {
-                    Ok(r) => r,
-                    Err(e) => Response::Error {
-                        message: format!("ICMP ping task failed: {e}"),
-                    },
-                };
+                let r = icmp_answer(r);
                 if matches!(r, Response::Ping { .. }) {
                     return r;
                 }
@@ -2448,7 +2491,7 @@ pub(super) async fn services(dev: &tailscale::Device) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{Response, first_pong};
+    use super::Response;
 
     /// Go `LocalBackend.SetDNS` refuses an empty name, then an empty value, with its own text
     /// (`ipn/ipnlocal/local.go:8143-8148`).
@@ -3648,6 +3691,37 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn probe_timeouts_follow_the_request_up_to_gos_limits() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(super::probe_timeouts(None), (ms(5000), ms(5000)));
+        assert_eq!(super::probe_timeouts(Some(300)), (ms(300), ms(300)));
+        assert_eq!(super::probe_timeouts(Some(8000)), (ms(5000), ms(8000)));
+        assert_eq!(
+            super::probe_timeouts(Some(u64::MAX)),
+            (ms(5000), ms(10_000))
+        );
+    }
+
+    /// Race two legs the way `ping` does. Dropping the set with the losing leg still in it
+    /// aborts that leg, so a test that looks at the loser passes its own set.
+    async fn first_pong<E: std::fmt::Debug + Send + 'static>(
+        disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
+        icmp: impl std::future::Future<Output = Response> + Send + 'static,
+    ) -> Response {
+        race(&mut tokio::task::JoinSet::new(), disco, icmp).await
+    }
+
+    async fn race<E: std::fmt::Debug + Send + 'static>(
+        legs: &mut tokio::task::JoinSet<()>,
+        disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
+        icmp: impl std::future::Future<Output = Response> + Send + 'static,
+    ) -> Response {
+        let disco = super::spawn_leg(legs, disco);
+        let icmp = super::spawn_leg(legs, icmp);
+        super::first_pong(disco, icmp).await
+    }
+
     fn pong(probe: &str, rtt_ms: f64) -> Response {
         Response::Ping {
             rtt_ms,
@@ -3752,15 +3826,20 @@ mod tests {
     /// dropped mid-flight: it continues running in the background so its raw socket is closed.
     #[tokio::test]
     async fn first_pong_lets_pending_icmp_finish_cleanup_after_disco_wins() {
+        let mut legs = tokio::task::JoinSet::new();
         let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
         let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
-        let r = first_pong::<String>(async { Ok(Some(pong("disco", 1.0))) }, async move {
-            let _ = gate_rx.await;
-            let _ = cleanup_tx.send(());
-            Response::Error {
-                message: "Timeout".into(),
-            }
-        })
+        let r = race::<String>(
+            &mut legs,
+            async { Ok(Some(pong("disco", 1.0))) },
+            async move {
+                let _ = gate_rx.await;
+                let _ = cleanup_tx.send(());
+                Response::Error {
+                    message: "Timeout".into(),
+                }
+            },
+        )
         .await;
         assert_eq!(probe_of(&r), Some("disco"));
         // Unblock the losing ICMP leg and verify it reaches its cleanup path instead of being
@@ -3776,9 +3855,11 @@ mod tests {
     /// keep running to its timeout so the engine's timeout cleanup removes its disco waiter.
     #[tokio::test]
     async fn first_pong_lets_pending_disco_finish_cleanup_after_icmp_wins() {
+        let mut legs = tokio::task::JoinSet::new();
         let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
         let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
-        let r = first_pong::<String>(
+        let r = race::<String>(
+            &mut legs,
             async move {
                 let _ = gate_rx.await;
                 let _ = cleanup_tx.send(());
