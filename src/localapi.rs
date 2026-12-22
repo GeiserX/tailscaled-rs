@@ -465,6 +465,14 @@ pub enum Request {
         id_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audience: Option<String>,
+        /// When set, refuse the `up` unless the daemon's active profile id matches this value
+        /// under the same lock that applies the settings, before anything is stored. `tnet login`
+        /// sets this to the empty profile returned by [`Request::SwitchToEmptyProfile`] so a
+        /// concurrent profile switch between the two requests cannot apply login settings to
+        /// another profile. `#[serde(default)]` keeps the wire backward-compatible with older
+        /// clients that omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile: Option<String>,
     },
     /// Change individual prefs on the node **without** a full up/down cycle (the analogue of Go's
     /// `tailscale set`). Every field is the same "leave unchanged unless named" sentinel as
@@ -554,6 +562,13 @@ pub enum Request {
         /// `tailscale set --exit-node-allow-lan-access`). `None` unchanged; `Some(b)` sets it.
         #[serde(default)]
         exit_node_allow_lan_access: Option<bool>,
+        /// When set, refuse the `set` unless the daemon's active profile id matches this value
+        /// under the same lock that applies the settings, before anything is stored. `tnet login
+        /// --nickname` sets this to the empty profile returned by [`Request::SwitchToEmptyProfile`]
+        /// so a concurrent profile switch cannot rename another profile. `#[serde(default)]` keeps
+        /// the wire backward-compatible with older clients that omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile: Option<String>,
     },
     /// Report the daemon's own version (Go `tailscale version --daemon` reads `Status.Version`).
     /// Read-only — gated like [`Status`](Request::Status).
@@ -3248,6 +3263,7 @@ mod tests {
             client_secret: Some("tskey-client-secret".to_string()),
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: Request = serde_json::from_str(&json).unwrap();
@@ -3278,6 +3294,7 @@ mod tests {
                 client_secret,
                 id_token,
                 audience,
+                expected_profile: _,
             } => {
                 assert!(reset, "reset must survive the wire round-trip when set");
                 assert_eq!(authkey.as_deref(), Some("tskey-auth-xxx"));
@@ -5813,6 +5830,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: Request = serde_json::from_str(&json).unwrap();
@@ -5843,6 +5861,7 @@ mod tests {
                 client_secret,
                 id_token,
                 audience,
+                expected_profile: _,
             } => {
                 assert!(!reset);
                 assert!(authkey.is_none());
@@ -5920,6 +5939,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         let json = serde_json::to_string(&clear).unwrap();
         match serde_json::from_str::<Request>(&json).unwrap() {
@@ -5982,6 +6002,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         match serde_json::from_str::<Request>(&json).unwrap() {
@@ -6115,6 +6136,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         })
         .unwrap();
         for key in ["operator", "nickname"] {
@@ -6193,6 +6215,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         })
         .unwrap();
         let unchanged_json = serde_json::to_string(&Request::Up {
@@ -6221,6 +6244,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         })
         .unwrap();
         assert!(
@@ -6318,6 +6342,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         })
         .unwrap();
         let unchanged_json = serde_json::to_string(&Request::Set {
@@ -6338,6 +6363,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         })
         .unwrap();
         // Match the `exit_node` KEY specifically — `advertise_exit_node` also contains the substring

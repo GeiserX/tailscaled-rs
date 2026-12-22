@@ -432,13 +432,28 @@ impl UpLoginFlags {
                 .map(|s| s.expose_secret().to_owned()),
             id_token: wif.id_token.as_ref().map(|s| s.expose_secret().to_owned()),
             audience: wif.audience,
+            expected_profile: None,
         }
     }
 
     /// Resolve these shared flags into the wire [`Request::Up`] sent by `tnet login`:
-    /// `reset: false` and `force_reauth: true`.
-    fn into_login_request(self, authkey: Option<SecretString>, wif: WifFlags) -> Request {
-        self.into_up_request(authkey, wif, false, true)
+    /// `reset: false`, `force_reauth: true`, and the `expected_profile` returned by
+    /// `SwitchToEmptyProfile` so a concurrent profile switch cannot steal the settings.
+    fn into_login_request(
+        self,
+        authkey: Option<SecretString>,
+        wif: WifFlags,
+        expected_profile: Option<String>,
+    ) -> Request {
+        let mut req = self.into_up_request(authkey, wif, false, true);
+        if let Request::Up {
+            expected_profile: ref mut slot,
+            ..
+        } = req
+        {
+            *slot = expected_profile;
+        }
+        req
     }
 }
 
@@ -5309,12 +5324,26 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
     let authkey = resolve_authkey(shared.authkey.take(), shared.authkey_file.take()).await?;
     let interactive = authkey.is_none();
     // Go `login`: `SwitchToEmptyProfile`, then `runUp` with the shared `up`/`login` flags.
-    for request in login_profile_requests(resolve_clearable_string(nickname)) {
+    let mut expected_profile = None;
+    for mut request in login_profile_requests(resolve_clearable_string(nickname)) {
+        let is_switch = matches!(request, Request::SwitchToEmptyProfile);
+        if let Request::Set {
+            expected_profile: ref mut slot,
+            ..
+        } = request
+        {
+            *slot = expected_profile.clone();
+        }
         match round_trip(socket, &request)
             .await
             .with_context(|| format!("talking to daemon at {}", socket.display()))?
         {
-            Response::Ok { .. } => {}
+            Response::Ok { message } => {
+                if is_switch {
+                    expected_profile =
+                        tailscaled_rs::ipn::SwitchOutcome::parse_profile_id(&message);
+                }
+            }
             Response::Error { message } => {
                 eprintln!("error: {message}");
                 if let Some(hint) = current_sudo_hint(&message) {
@@ -5325,7 +5354,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
             other => anyhow::bail!("unexpected response to login: {other:?}"),
         }
     }
-    let request = shared.into_login_request(authkey, wif);
+    let request = shared.into_login_request(authkey, wif, expected_profile);
     match round_trip(socket, &request)
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?
@@ -5439,6 +5468,7 @@ async fn run_set(
         report_posture: set_prefs.report_posture,
         webclient: set_prefs.webclient,
         exit_node_allow_lan_access: set_prefs.exit_node_allow_lan_access,
+        expected_profile: None,
     };
     let response = round_trip(socket, &request)
         .await
@@ -16068,6 +16098,7 @@ fn login_nickname_request(nickname: Option<Option<String>>) -> Option<Request> {
         report_posture: None,
         webclient: None,
         exit_node_allow_lan_access: None,
+        expected_profile: None,
     })
 }
 
@@ -16767,6 +16798,7 @@ async fn set_run_web_client(socket: &std::path::Path, on: bool) -> Result<()> {
         report_posture: None,
         webclient: Some(on),
         exit_node_allow_lan_access: None,
+        expected_profile: None,
     };
     match round_trip(socket, &request).await? {
         Response::Ok { .. } => Ok(()),
@@ -21134,6 +21166,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         };
         match req {
             Request::Set {
@@ -21154,6 +21187,7 @@ mod tests {
                 report_posture: _,
                 webclient: _,
                 exit_node_allow_lan_access: _,
+                expected_profile: _,
             } => {
                 assert_eq!(hostname, Some("laptop".to_string()));
                 assert_eq!(accept_routes, Some(true));
@@ -21257,6 +21291,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         };
         match req {
             Request::Set {
@@ -21277,6 +21312,7 @@ mod tests {
                 report_posture: _,
                 webclient: _,
                 exit_node_allow_lan_access: _,
+                expected_profile: _,
             } => {
                 assert_eq!(hostname, None);
                 assert_eq!(accept_routes, Some(false));
@@ -29571,6 +29607,7 @@ mod tests {
                 report_posture,
                 webclient,
                 exit_node_allow_lan_access,
+                expected_profile: _,
             } => {
                 assert_eq!(nickname, Some(Some("work-laptop".to_string())));
                 assert!(hostname.is_none(), "hostname must stay unchanged");
@@ -29790,6 +29827,7 @@ mod tests {
             report_posture: set_prefs.report_posture,
             webclient: set_prefs.webclient,
             exit_node_allow_lan_access: set_prefs.exit_node_allow_lan_access,
+            expected_profile: None,
         };
         match set {
             Request::Set {
@@ -35381,7 +35419,9 @@ mod file_cp_tests {
             force_reauth,
             hostname,
             ..
-        } = login.shared.into_login_request(None, WifFlags::default())
+        } = login
+            .shared
+            .into_login_request(None, WifFlags::default(), None)
         else {
             panic!("expected Request::Up");
         };

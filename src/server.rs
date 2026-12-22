@@ -1834,13 +1834,15 @@ async fn handle_conn_with_auth_and_timeout(
                                 hold: None,
                             }
                         };
-                        let response = dispatch_with_operator_match(
+                        // Boxed: in a debug build this future is so large that an `up`
+                        // overflows the 2 MiB stack of a worker thread.
+                        let response = Box::pin(dispatch_with_operator_match(
                             req,
                             resolved.access,
                             peer_uid,
                             resolved.matched_operator,
                             &backend,
-                        )
+                        ))
                         .await;
                         // The write is done: a waiting profile switch may go ahead.
                         drop(resolved.hold);
@@ -4868,6 +4870,7 @@ async fn dispatch_with_operator_match(
             client_secret,
             id_token,
             audience,
+            expected_profile,
         } => {
             // The data path is a launch setting in Go; see `check_host_setting_caller`.
             // Non-owner operators cannot change TUN settings (or reset them via `--reset`), but
@@ -4945,7 +4948,21 @@ async fn dispatch_with_operator_match(
                 ephemeral,
                 preserve_tun_on_reset,
                 preserve_operator_on_reset,
+                expected_profile,
             };
+            // If the caller pinned an expected profile (e.g. `tnet login` after
+            // `SwitchToEmptyProfile`), check it before `up_revert_guard` so a concurrent switch
+            // neither leaks another profile's prefs nor mutates them. `begin_up_checked` re-checks
+            // under the lock that applies the settings.
+            if let Err(e) = backend
+                .lock()
+                .await
+                .check_expected_profile(opts.expected_profile.as_deref())
+            {
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
             // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
             // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't
             // mention. This is a PURE READ that mutates nothing — done under a brief lock BEFORE
@@ -5005,6 +5022,7 @@ async fn dispatch_with_operator_match(
             report_posture,
             webclient,
             exit_node_allow_lan_access,
+            expected_profile,
         } => {
             let opts = ipn::SetOptions {
                 hostname,
@@ -5024,6 +5042,7 @@ async fn dispatch_with_operator_match(
                 report_posture,
                 webclient,
                 exit_node_allow_lan_access,
+                expected_profile,
             };
             // `tailscale set` with no flags names no prefs: reject it as a usage error before touching
             // the backend, rather than driving a no-op reconcile.
@@ -5979,6 +5998,198 @@ mod tests {
                 .expect("the client is still reading");
             assert!(matches!(reply, Response::Ok { .. }), "{reply:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn login_up_refuses_profile_switch_race_without_storing() {
+        let (dir, backend) = fg_backend("login-profile-race").await;
+        // Seed a second profile (`other`) with its own hostname and nickname.
+        let created = Box::pin(dispatch(
+            Request::CreateProfile { id: "other".into() },
+            Access::ReadWrite,
+            None,
+            &backend,
+        ))
+        .await;
+        assert!(matches!(created, Response::Ok { .. }), "{created:?}");
+        {
+            let mut be = backend.lock().await;
+            be.begin_set(crate::ipn::SetOptions {
+                hostname: Some("prod-host".into()),
+                nickname: Some(Some("prod".into())),
+                ..Default::default()
+            })
+            .await
+            .expect("seed other profile");
+        }
+        // Step 1: `tnet login` switches back to `default` / empty profile.
+        let sw_def = Box::pin(dispatch(
+            Request::SwitchProfile {
+                target: "default".into(),
+            },
+            Access::ReadWrite,
+            None,
+            &backend,
+        ))
+        .await;
+        assert!(matches!(sw_def, Response::Ok { .. }), "{sw_def:?}");
+        let reply = Box::pin(dispatch(
+            Request::SwitchToEmptyProfile,
+            Access::ReadWrite,
+            None,
+            &backend,
+        ))
+        .await;
+        let Response::Ok { message } = reply else {
+            panic!("expected SwitchToEmptyProfile Ok, got {reply:?}");
+        };
+        let empty_profile = crate::ipn::SwitchOutcome::parse_profile_id(&message)
+            .expect("SwitchToEmptyProfile report must carry the active profile id");
+        assert_eq!(empty_profile, backend.lock().await.current_profile_id());
+        assert_ne!(empty_profile, "other");
+
+        // Step 2: another authorised client switches to `other` before `login`'s `set`/`up` arrive.
+        let sw = Box::pin(dispatch(
+            Request::SwitchProfile {
+                target: "other".into(),
+            },
+            Access::ReadWrite,
+            None,
+            &backend,
+        ))
+        .await;
+        assert!(matches!(sw, Response::Ok { .. }), "{sw:?}");
+
+        // Step 3a: `login --nickname=work`'s `set` arrives pinned to `empty_profile` and is refused.
+        let set_nick = Request::Set {
+            hostname: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            ssh: None,
+            advertise_connector: None,
+            auto_update: None,
+            update_check: None,
+            operator: None,
+            nickname: Some(Some("work".into())),
+            report_posture: None,
+            webclient: None,
+            exit_node_allow_lan_access: None,
+            expected_profile: Some(empty_profile.clone()),
+        };
+        let set_reply = Box::pin(dispatch(set_nick, Access::ReadWrite, None, &backend)).await;
+        assert!(
+            matches!(
+                &set_reply,
+                Response::Error { message }
+                    if message.contains(&empty_profile)
+                        && message.contains("other")
+                        && message.contains("tnet login")
+            ),
+            "expected profile mismatch error for set, got {set_reply:?}"
+        );
+        assert_eq!(
+            backend.lock().await.prefs_view().nickname.as_deref(),
+            Some("prod"),
+            "other profile nickname must be untouched"
+        );
+
+        // Step 3b: `login`'s `up` arrives with settings meant for `empty_profile`.
+        let up = Request::Up {
+            authkey: None,
+            control_url: Some("http://127.0.0.1:1".into()),
+            hostname: Some("login-host".into()),
+            tun: None,
+            tun_name: None,
+            tun_mtu: None,
+            exit_node: None,
+            advertise_exit_node: None,
+            advertise_routes: None,
+            advertise_tags: None,
+            accept_routes: None,
+            accept_dns: None,
+            shields_up: None,
+            ssh: None,
+            operator: None,
+            exit_node_allow_lan_access: None,
+            advertise_connector: None,
+            report_posture: None,
+            reset: false,
+            force_reauth: true,
+            ephemeral: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+            expected_profile: Some(empty_profile.clone()),
+        };
+        let reply = Box::pin(dispatch(up, Access::ReadWrite, None, &backend)).await;
+        assert!(
+            matches!(
+                &reply,
+                Response::Error { message }
+                    if message.contains(&empty_profile)
+                        && message.contains("other")
+                        && message.contains("tnet login")
+            ),
+            "expected profile mismatch error, got {reply:?}"
+        );
+        assert_eq!(
+            backend.lock().await.prefs_view().hostname.as_deref(),
+            Some("prod-host"),
+            "other profile must be untouched"
+        );
+        assert!(
+            !backend.lock().await.wants_running(),
+            "other profile must not have been brought up"
+        );
+
+        // Step 4: older clients omitting `expected_profile` on `set` and `up` still work as before.
+        let legacy_set: Request = serde_json::from_str(r#"{"cmd":"set","nickname":"legacy-nick"}"#)
+            .expect("deserialize legacy set without expected_profile");
+        assert!(matches!(
+            &legacy_set,
+            Request::Set {
+                expected_profile: None,
+                ..
+            }
+        ));
+        let legacy_set_reply =
+            Box::pin(dispatch(legacy_set, Access::ReadWrite, None, &backend)).await;
+        assert!(
+            matches!(legacy_set_reply, Response::Ok { .. }),
+            "legacy set without expected_profile must still succeed: {legacy_set_reply:?}"
+        );
+        assert_eq!(
+            backend.lock().await.prefs_view().nickname.as_deref(),
+            Some("legacy-nick")
+        );
+
+        let legacy: Request = serde_json::from_str(
+            r#"{"cmd":"up","control_url":"http://127.0.0.1:1","hostname":"legacy-host","force_reauth":true}"#,
+        )
+        .expect("deserialize legacy up without expected_profile");
+        assert!(matches!(
+            &legacy,
+            Request::Up {
+                expected_profile: None,
+                ..
+            }
+        ));
+        let legacy_reply = Box::pin(dispatch(legacy, Access::ReadWrite, None, &backend)).await;
+        assert!(
+            matches!(legacy_reply, Response::Ok { .. }),
+            "legacy client without expected_profile must still succeed: {legacy_reply:?}"
+        );
+        assert_eq!(
+            backend.lock().await.prefs_view().hostname.as_deref(),
+            Some("legacy-host")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -8062,6 +8273,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         let resolved = resolve_under_profile_hold_with(
             policy,
@@ -8160,6 +8372,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(uid));
         let resolved = resolve_under_profile_hold(policy, Some(uid), &backend, &req).await;
@@ -8476,6 +8689,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         };
         let _ = dispatch(set_op, Access::ReadWrite, Some(0), &backend).await;
 
@@ -8506,6 +8720,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         };
         let _ = dispatch(clear_op, Access::ReadWrite, Some(0), &backend).await;
 
@@ -10274,6 +10489,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         };
         for uid in [Some(other_uid), None] {
             match dispatch(up_tun("eth0"), Access::ReadWrite, uid, &backend).await {

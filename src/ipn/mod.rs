@@ -3591,6 +3591,9 @@ pub struct UpOptions {
     /// so an invoking operator running `up --reset` does not lock themselves out of subsequent
     /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
     pub preserve_operator_on_reset: bool,
+    /// When set, [`Backend::begin_up`] refuses the request unless the active profile id matches
+    /// this value under the lock that applies the settings, before anything is mutated or stored.
+    pub expected_profile: Option<String>,
 }
 
 /// Who asked for a bring-up.
@@ -3820,6 +3823,9 @@ pub struct SetOptions {
     /// [`tailscale::Device::set_exit_node_allow_lan_access`], for both values: since engine v0.68.0
     /// it changes the TUN exit-node routes (no reconnect).
     pub exit_node_allow_lan_access: Option<bool>,
+    /// When set, [`Backend::begin_set`] refuses the request unless the active profile id matches
+    /// this value under the lock that applies the settings, before anything is mutated or stored.
+    pub expected_profile: Option<String>,
 }
 
 impl SetOptions {
@@ -4333,6 +4339,16 @@ impl SwitchOutcome {
                 _ => format!("switched to profile {id:?} (run `tnet up` to connect)"),
             },
         }
+    }
+
+    /// Extract the canonical profile id from a [`Self::report`] message, if it matches.
+    pub fn parse_profile_id(message: &str) -> Option<String> {
+        let rest = message
+            .strip_prefix("switched to profile \"")
+            .or_else(|| message.strip_prefix("already on profile \""))?;
+        let end = rest.find('"')?;
+        let id = &rest[..end];
+        (!id.is_empty()).then(|| id.to_string())
     }
 }
 
@@ -5810,6 +5826,7 @@ impl Backend {
         ssh_gate: Result<()>,
         auto_update_gate: Option<&str>,
     ) -> Result<SetOutcome> {
+        self.check_expected_profile(opts.expected_profile.as_deref())?;
         // Decide the path BEFORE mutating prefs — `needs_rebuild()` inspects which fields the
         // request named, which the apply below would not change, but reading it first keeps the
         // decision crisply about the *request* rather than post-apply state. Also snapshot which
@@ -6402,6 +6419,20 @@ impl Backend {
             .await
     }
 
+    /// Refuse an `up` or `set` whose caller named an `expected_profile` that is no longer active.
+    pub fn check_expected_profile(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected
+            && self.current_profile != expected
+        {
+            return Err(anyhow!(
+                "active profile changed from {expected:?} to {:?}; refusing to apply settings to \
+                 another profile; run `tnet login` again",
+                self.current_profile
+            ));
+        }
+        Ok(())
+    }
+
     async fn begin_up_checked(
         &mut self,
         mut opts: UpOptions,
@@ -6410,6 +6441,7 @@ impl Backend {
         origin: UpOrigin,
         resume: bool,
     ) -> Result<PendingUp> {
+        self.check_expected_profile(opts.expected_profile.as_deref())?;
         // A caller that may not change the TUN settings may still resubmit the saved values. The
         // server compares them before this lock is taken; compare again here, where they would be
         // applied, so an owner change in between refuses the request instead of answering success
@@ -17729,6 +17761,7 @@ mod tests {
             nickname: _,
             report_posture: _,
             webclient: _,
+            expected_profile: _,
         } = SetOptions::default();
 
         // Runtime half: a `set` naming ONLY a LIVE field must NOT need a rebuild; naming ONLY a
@@ -23851,6 +23884,49 @@ mod tests {
         );
         let _ = be.finish_up(third, third_built).await;
         be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn begin_up_and_begin_set_refuse_wrong_expected_profile_under_lock() {
+        let dir = writer_dir("expected-profile-under-lock").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.hostname = Some("kept-host".into());
+        be.prefs.node_nickname = Some("kept-nick".into());
+
+        let up_err = be
+            .begin_up(
+                UpOptions {
+                    hostname: Some("stolen-host".into()),
+                    expected_profile: Some("other-profile".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("begin_up must refuse a mismatched expected_profile under the lock");
+        let up_msg = up_err.to_string();
+        assert!(up_msg.contains("other-profile"), "{up_msg}");
+        assert!(up_msg.contains("tnet login"), "{up_msg}");
+        assert_eq!(be.prefs.hostname.as_deref(), Some("kept-host"));
+        assert!(!be.prefs.want_running);
+
+        let set_err = be
+            .begin_set(SetOptions {
+                nickname: Some(Some("stolen-nick".into())),
+                expected_profile: Some("other-profile".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("begin_set must refuse a mismatched expected_profile under the lock");
+        let set_msg = set_err.to_string();
+        assert!(set_msg.contains("other-profile"), "{set_msg}");
+        assert!(set_msg.contains("tnet login"), "{set_msg}");
+        assert_eq!(be.prefs.node_nickname.as_deref(), Some("kept-nick"));
+
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
