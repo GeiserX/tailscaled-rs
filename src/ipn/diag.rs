@@ -1873,7 +1873,11 @@ async fn admit_cp_target(
             .await
             .map_err(|e| format!("can't send to {peer}: failed to get local status: {e:?}"))?
     };
-    let facts = TaildropTargetFacts::of(&self_node, &node, &peer_caps);
+    let own_ips = dev
+        .tailscale_ips()
+        .await
+        .map_err(|e| format!("can't send to {peer}: failed to get local status: {e:?}"))?;
+    let facts = TaildropTargetFacts::of(&self_node, own_ips, &node, &peer_caps);
     if let Some(reason) = cp_target_refusal(peer, &facts) {
         return Err(reason);
     }
@@ -2006,9 +2010,11 @@ struct TaildropTargetFacts {
 
 impl TaildropTargetFacts {
     /// `peer_caps` is what the packet filter grants `peer` toward this node
-    /// ([`peer_caps_toward_self`]).
+    /// ([`peer_caps_toward_self`]). `own_ips` are the addresses this node can send from
+    /// ([`tailscale_ips`](tailscale::Device::tailscale_ips)).
     fn of(
         self_node: &tailscale::NodeInfo,
+        own_ips: (std::net::Ipv4Addr, Option<std::net::Ipv6Addr>),
         peer: &tailscale::NodeInfo,
         peer_caps: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Self {
@@ -2018,7 +2024,9 @@ impl TaildropTargetFacts {
             os: peer.extra.hostinfo.as_deref().and_then(hostinfo_os),
             same_user: self_node.user_id == peer.user_id,
             file_sharing_target: grants_file_sharing_target(peer_caps),
-            has_peerapi: peer.peerapi_addr().is_some(),
+            has_peerapi: peer
+                .peerapi_addr_for(!own_ips.0.is_unspecified(), own_ips.1.is_some())
+                .is_some(),
         }
     }
 }
@@ -4852,6 +4860,68 @@ mod file_cp_tests {
     /// Go's CLI lets an offline peer through, but the daemon's `file-put` still applies its
     /// `FileTargets` filter (`feature/taildrop/localapi.go:84-117`, `ext.go:360-382`): owner or
     /// grant, OS and peerAPI. Only a peer that passes it is sent to.
+    /// Go `peerAPIBase` (`ipn/ipnlocal/peerapi.go:1128-1153`): the peerAPI counts on each address
+    /// family that both nodes have.
+    #[test]
+    fn a_peerapi_counts_on_every_family_both_nodes_have() {
+        let node = |v4_port, v6_port| tailscale::NodeInfo {
+            id: 1,
+            stable_id: tailscale::StableNodeId("n1".into()),
+            hostname: "laptop".into(),
+            user_id: 1,
+            tailnet: None,
+            tags: vec![],
+            addresses: vec![],
+            tailnet_address: ts_control::TailnetAddress {
+                ipv4: "100.64.0.2/32".parse().unwrap(),
+                ipv6: "fd7a:115c:a1e0::2/128".parse().unwrap(),
+            },
+            node_key: [0; 32].into(),
+            node_key_expiry: None,
+            expired: false,
+            online: Some(true),
+            last_seen: None,
+            key_signature: vec![],
+            machine_key: None,
+            disco_key: None,
+            unsigned_peer_api_only: false,
+            accepted_routes: vec![],
+            underlay_addresses: vec![],
+            ssh_host_keys: vec![],
+            derp_region: None,
+            cap: ts_capabilityversion::CapabilityVersion::CURRENT,
+            cap_map: Default::default(),
+            peerapi_port: v4_port,
+            peerapi_dns_proxy: false,
+            is_wireguard_only: false,
+            exit_node_dns_resolvers: vec![],
+            peer_relay: false,
+            service_vips: Default::default(),
+            stable_tailnet_id: None,
+            extra: ts_control::NodeExtra {
+                peerapi6_port: v6_port,
+                ..Default::default()
+            },
+        };
+        let (none4, own4) = ("0.0.0.0".parse().unwrap(), "100.64.0.1".parse().unwrap());
+        let own6 = Some("fd7a:115c:a1e0::1".parse().unwrap());
+        for (own, v4_port, v6_port, reaches) in [
+            ((own4, None), Some(4242), None, true),
+            ((own4, own6), None, Some(4242), true),
+            ((none4, own6), None, Some(4242), true),
+            ((own4, None), None, Some(4242), false),
+            ((none4, own6), Some(4242), None, false),
+            ((own4, own6), None, None, false),
+        ] {
+            let peer = node(v4_port, v6_port);
+            let facts = TaildropTargetFacts::of(&peer, own, &peer, &Default::default());
+            assert_eq!(
+                facts.has_peerapi, reaches,
+                "{own:?} {v4_port:?} {v6_port:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_offline_peer_still_needs_owner_os_and_peerapi() {
         for online in [Some(false), None] {
