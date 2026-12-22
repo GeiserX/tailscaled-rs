@@ -1808,8 +1808,15 @@ async fn handle_conn_with_auth_and_timeout(
                         let resolved = if auth::requires_write(&req) {
                             resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await
                         } else {
+                            // Every caller may ping, but some probes are kept for those with write
+                            // access. No profile hold: a ping can wait ten seconds.
+                            let access = if matches!(req, Request::Ping { .. }) {
+                                conn_auth.resolve(peer_uid, &backend).await
+                            } else {
+                                Access::ReadOnly
+                            };
                             ResolvedWrite {
-                                access: Access::ReadOnly,
+                                access,
                                 matched_operator: false,
                                 hold: None,
                             }
@@ -9704,11 +9711,27 @@ mod tests {
                 ping_type: None,
                 size: 0,
             };
+            // Over the socket, where the access of the caller is resolved.
+            let (client, server) = UnixStream::pair().unwrap();
             // The uid is neither root's nor the daemon's: an operator has only the access.
-            let reply = dispatch(ping, access, Some(4_000_000), &backend).await;
-            let too_many = matches!(&reply, Response::Error { message }
-                if message.contains("too many pings"));
-            assert_eq!(too_many, refused, "{access:?}: {reply:?}");
+            let task = tokio::spawn(handle_conn(
+                server,
+                access,
+                Some(4_000_000),
+                backend.clone(),
+                Arc::new(ConnPool::new(0, 0)),
+                Arc::new(Notify::new()),
+            ));
+            let mut peer = BufReader::new(client);
+            let request = serde_json::to_string(&ping).unwrap() + "\n";
+            peer.get_mut().write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            peer.read_line(&mut reply).await.unwrap();
+            assert!(reply.contains(r#""kind":"error""#), "{reply}");
+            let too_many = reply.contains("too many pings");
+            assert_eq!(too_many, refused, "{access:?}: {reply}");
+            drop(peer);
+            task.await.unwrap().unwrap();
         }
         backend.lock().await.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

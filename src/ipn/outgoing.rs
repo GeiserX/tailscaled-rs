@@ -2,6 +2,7 @@
 //! `Notify.OutgoingFiles`, `feature/taildrop/ext.go:425-449`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
@@ -13,18 +14,38 @@ const MAX_FINISHED: usize = 128;
 
 /// The list, oldest transfer first. Clones share it. Each change wakes every subscriber.
 #[derive(Clone)]
-pub struct OutgoingFiles(Arc<watch::Sender<Vec<OutgoingFileView>>>);
+pub struct OutgoingFiles {
+    list: Arc<watch::Sender<Vec<OutgoingFileView>>>,
+    /// How often the list was emptied. Changes only under the list's lock.
+    epoch: Arc<AtomicU64>,
+    /// The `epoch` this handle was taken in ([`current`](Self::current)).
+    taken_in: u64,
+}
 
 impl Default for OutgoingFiles {
     fn default() -> Self {
-        Self(Arc::new(watch::Sender::new(Vec::new())))
+        Self {
+            list: Arc::new(watch::Sender::new(Vec::new())),
+            epoch: Arc::default(),
+            taken_in: 0,
+        }
     }
 }
 
 impl OutgoingFiles {
     /// The list and its changes. The current list counts as seen.
     pub fn subscribe(&self) -> watch::Receiver<Vec<OutgoingFileView>> {
-        self.0.subscribe()
+        self.list.subscribe()
+    }
+
+    /// A handle for a send that begins now. Once [`forget`](Self::forget) empties the list, the
+    /// handle adds nothing to it: a send may prepare for a while, and by then the list can belong to
+    /// another profile.
+    pub(super) fn current(&self) -> Self {
+        Self {
+            taken_in: self.epoch.load(Ordering::Relaxed),
+            ..self.clone()
+        }
     }
 
     /// Add a transfer that starts now.
@@ -48,7 +69,10 @@ impl OutgoingFiles {
             finished: false,
             succeeded: false,
         };
-        self.0.send_modify(|files| {
+        self.list.send_if_modified(|files| {
+            if self.epoch.load(Ordering::Relaxed) != self.taken_in {
+                return false;
+            }
             let finished = files.iter().filter(|f| f.finished).count();
             let mut excess = finished.saturating_sub(MAX_FINISHED);
             files.retain(|f| {
@@ -57,18 +81,21 @@ impl OutgoingFiles {
                 !drop
             });
             files.push(file);
+            true
         });
         Ok(OutgoingTransfer {
             files: self.clone(),
             id,
+            pulled: Arc::default(),
             ended: false,
         })
     }
 
     /// Empty the list without a push, as Go drops it when the profile's user goes. A transfer that
-    /// still runs stays off the list.
+    /// still runs or prepares stays off the list.
     pub(super) fn forget(&self) {
-        self.0.send_if_modified(|files| {
+        self.list.send_if_modified(|files| {
+            self.epoch.fetch_add(1, Ordering::Relaxed);
             files.clear();
             false
         });
@@ -80,15 +107,22 @@ impl OutgoingFiles {
 pub(crate) struct OutgoingTransfer {
     files: OutgoingFiles,
     id: String,
+    /// The bytes pulled toward the peer, for the count of a transfer that is dropped.
+    pulled: Arc<AtomicU64>,
     ended: bool,
 }
 
 impl OutgoingTransfer {
     fn update(&self, change: impl FnOnce(&mut OutgoingFileView)) {
-        self.files.0.send_if_modified(|files| {
+        self.files.list.send_if_modified(|files| {
             let file = files.iter_mut().rev().find(|f| f.id == self.id);
             file.map(change).is_some()
         });
+    }
+
+    /// The counter to add every pulled byte to.
+    pub(crate) fn pulled(&self) -> Arc<AtomicU64> {
+        self.pulled.clone()
     }
 
     /// `sent` bytes have been pulled toward the peer so far.
@@ -110,7 +144,11 @@ impl OutgoingTransfer {
 impl Drop for OutgoingTransfer {
     fn drop(&mut self) {
         if !self.ended {
-            self.update(|f| f.finished = true);
+            let pulled = i64::try_from(self.pulled.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+            self.update(|f| {
+                f.sent = f.sent.max(pulled);
+                f.finished = true;
+            });
         }
     }
 }
@@ -193,5 +231,18 @@ mod tests {
         sending.end(10, true);
         assert!(!rx.has_changed().unwrap());
         assert!(rx.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_send_that_began_before_the_list_was_emptied_stays_off_it() {
+        let files = OutgoingFiles::default();
+        let (preparing, rx) = (files.current(), files.subscribe());
+        files.forget();
+        let sending = preparing.start("nPeer", "old.txt", 10).unwrap();
+        sending.end(10, true);
+        assert!(!rx.has_changed().unwrap());
+        assert!(rx.borrow().is_empty());
+        let _sending = files.current().start("nPeer", "new.txt", 10).unwrap();
+        assert_eq!(rx.borrow().len(), 1);
     }
 }

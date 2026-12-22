@@ -1774,7 +1774,8 @@ enum DebugCmd {
             overrides_with = "initial_drive_shares"
         )]
         initial_drive_shares: Option<bool>,
-        /// Set NotifyInitialOutgoingFiles: send current Taildrop OutgoingFiles in first message
+        /// Set NotifyInitialOutgoingFiles: send current Taildrop OutgoingFiles at the start, in a
+        /// message of their own
         /// (Go `cmd/tailscale/cli/debug.go:278,677-679`).
         #[arg(
             long,

@@ -1518,7 +1518,7 @@ where
     R: tokio::io::AsyncRead,
     F: std::future::Future<Output = Result<T, E>>,
 {
-    let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sent = transfer.pulled();
     let send = send(CountingReader::new(file, size, sent.clone()));
     tokio::pin!(send);
     let mut tick = tokio::time::interval_at(
@@ -4929,6 +4929,22 @@ mod file_cp_tests {
         assert_eq!(sent, Err(std::io::ErrorKind::UnexpectedEof));
         let file = outgoing.subscribe().borrow()[0].clone();
         assert_eq!((file.sent, file.finished, file.succeeded), (4, true, false));
+    }
+
+    /// A send that is cancelled before its first progress report still shows what was pulled.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_send_keeps_its_byte_count() {
+        use tokio::io::AsyncReadExt as _;
+        let outgoing = OutgoingFiles::default();
+        let transfer = outgoing.start("nPeer", "f", 5).unwrap();
+        let send = super::send_announced(&b"hello"[..], 5, None, transfer, |mut r| async move {
+            r.read_exact(&mut [0u8; 2]).await.unwrap();
+            std::future::pending::<Result<(), ()>>().await
+        });
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(10), send).await;
+        assert!(cancelled.is_err());
+        let file = outgoing.subscribe().borrow()[0].clone();
+        assert_eq!((file.sent, file.finished, file.succeeded), (2, true, false));
     }
 
     /// A send shows in the watch feed's list while it runs and after it: with its byte count, and
