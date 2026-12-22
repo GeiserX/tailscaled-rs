@@ -8893,9 +8893,29 @@ impl Backend {
         dev: &tailscale::Device,
         path: &str,
         peer: &str,
+        stable_id: Option<&str>,
         name: Option<&str>,
     ) -> crate::localapi::Response {
-        diag::file_cp(dev, path, peer, name).await
+        diag::file_cp(dev, path, peer, stable_id, name).await
+    }
+
+    /// Check a `file cp` target without sending (a `FileCp` with `target_only`). A thin `pub`
+    /// shim over [`diag::file_cp_target`].
+    pub async fn file_cp_target(dev: &tailscale::Device, peer: &str) -> crate::localapi::Response {
+        diag::file_cp_target(dev, peer).await
+    }
+
+    /// [`Backend::file_cp`] with the transfer's progress sent on `lines`, for a `FileCp` that set
+    /// `progress`. A thin `pub` shim over [`diag::file_cp_with_progress`].
+    pub async fn file_cp_with_progress(
+        dev: &tailscale::Device,
+        path: &str,
+        peer: &str,
+        stable_id: Option<&str>,
+        name: Option<&str>,
+        lines: tokio::sync::mpsc::Sender<crate::localapi::Response>,
+    ) -> crate::localapi::Response {
+        diag::file_cp_with_progress(dev, path, peer, stable_id, name, lines).await
     }
 
     /// List the Taildrop files waiting in this node's receive directory (the `tnet file list` / Go

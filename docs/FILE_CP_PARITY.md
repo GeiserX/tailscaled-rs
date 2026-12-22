@@ -19,6 +19,12 @@ not re-read against it): `cmd/tailscale/cli/file.go` (`runCp`,
 `ts_runtime/src/taildrop_send.rs`, `ts_runtime/src/status.rs`, `ts_control/src/node.rs`,
 `ts_runtime/src/peer_tracker/peer_db.rs`.
 
+**Update (Go v1.106.0, engine 0.68.0).** Gaps B, C and D are now closed in the daemon and CLI,
+without an engine change: the engine already shows every input Go's target check reads, and the
+daemon counts the bytes the engine pulls through the file. What changed, and what still differs,
+is in [§9](#9-what-landed-for-b-c-and-d-and-what-still-differs). Gap A (system-DNS fallback) and the
+`--targets` last-seen detail remain open. Sections 2-8 below are kept as the original map.
+
 ---
 
 ## 1. Verdicts at a glance
@@ -266,3 +272,72 @@ Recorded so it is not lost, and deliberately left alone; each wants its own bead
   `PARITY_GAP_ANALYSIS.md` stated the pin as `35e5db22` / v0.41.0 while `Cargo.toml` pinned
   `9d847a6e` / v0.43.0. Both now name the real pin, `eabd2cf2` (engine 0.57.4). The engine claims in
   this document were verified at `9d847a6e`.
+
+---
+
+## 9. What landed for B, C and D, and what still differs
+
+Sources re-read: Go **v1.106.0** `cmd/tailscale/cli/file.go` (`runCp` 94-281, `watchOutgoingFiles`
+289, `progressPrinter` 331, `getTargetStableID` 440, `pickStdinFilename` 536),
+`feature/taildrop/ext.go:345-423` (`FileTargets`, `taildropTargetStatus`),
+`feature/taildrop/localapi.go:84-117,165,317` (the `file-put` target filter and the 1 s progress
+cadence), `tailcfg/peercap/peercap.go:30`, `ipn/ipnlocal/node_backend.go:455-547` (peer capabilities), `tstime/rate/value.go`, `util/truncate/truncate.go`, and Go 1.27.4
+`net/http/internal/sniff.go` and `mime/type.go`. Engine at the 0.68.0 pin.
+
+**B — reason codes.** The engine shows the self node's Taildrop capability (`can_share_files`),
+each node's owner (`user_id`), the peer's `online` bit, its `Hostinfo.OS` (in `extra.hostinfo`)
+and the peerAPI address. The cross-owner grant is the packet-filter peer capability
+`https://tailscale.com/cap/file-sharing-target`, which the daemon reads from the engine's WhoIs
+capability map for the peer (the caps the peer holds toward this node), not from a node attribute.
+That is every input of Go's `taildropTargetStatus`, so `diag::taildrop_target_status` ports it
+check for check and in Go's order, and the refusals carry Go's text behind `can't send to <target>:`.
+An address no peer holds gets Go's two `unknown target;` forms. `NoNetmapAvailable` and
+`IpnStateNotRunning` are answered earlier, by "node is not up" and by the peer lookup; `NoPeerInfo`
+has no analogue.
+
+Go's CLI tries an offline peer anyway, but Go's daemon still refuses one that is outside its
+`FileTargets` list (tvOS, another owner without the grant, or no peerAPI) with "node not found".
+The daemon here applies the same filter, whatever the online bit says.
+
+**C — progress and the warning.** A `FileCp` request may set `progress`. The daemon then answers
+`file_cp_started` (the peer's address, stable id, the size and Go's `isOffline`), one
+`file_cp_progress` per second while the count moves, and the usual final line. The count is what
+the engine has read from the file as it writes the overlay stream, which is the same point Go's
+`OutgoingFile.Sent` measures. The CLI ports Go's three outputs from it: `--verbose`
+(`sending %q to <target>/<ip>/<stable-id> ...`, `sent %q`), the progress line with
+`--update-interval` (default 250ms; zero or negative turns it off; shown only when stderr is a
+terminal), and the 3 s `# warning: <target> is reportedly offline` / `is not replying` line for the
+first file. A daemon that predates the progress reply answers with its single line and the send
+still completes, without those outputs.
+
+**D — stdin.** The CLI first asks the daemon to check the target (a `file_cp` request with
+`target_only`), as Go checks the target before it reads stdin. Only then is `-` read to the end into
+a new mode-0600 file in the caller's temporary directory (made absolute, since the daemon opens it),
+and sent by path. The CLI removes the file as soon as the daemon has opened it, and on Ctrl-C.
+The check returns the stable id of the node it resolved, and the send names that id, so a name or
+address that moves to another node in between cannot redirect the file (Go sends to the stable id,
+`file.go:121,255`). A daemon older than the check refuses its empty path; the CLI then skips the
+check and the send resolves the target itself. The engine's push needs the length up front, so
+this is the shape that works without an engine change. The spool is the caller's own disk, not
+the daemon's. Without `--name`, stdin is named like Go's `pickStdinFilename`: `stdin.txt` for
+under 4 MiB of UTF-8, else `stdin` plus the first extension of the sniffed content type.
+
+**Still different from Go, on purpose or for now:**
+
+- The `--verbose` lines have no log timestamp, like the other Go `log.Printf` lines this CLI ports.
+- The stdin extension uses Go's built-in MIME table only. Go also merges the host's `mime.types`
+  files, so its answer for the same bytes varies by machine (`.conf` instead of `.text` for
+  UTF-16 text on one macOS host, for example).
+- For stdin the progress line shows no percentage and no ETA, as in Go. The size the daemon
+  reports is still the spooled length, because the engine needs it.
+- A `tnet` process killed by a signal other than Ctrl-C (`SIGTERM`, `SIGKILL`) while stdin is being read can
+  leave its spool file behind. Go never writes stdin to disk.
+- A failed file is reported and the rest are still sent; Go stops at the first failure
+  (`file.go:273-275`).
+- A relative source path is made absolute against the CLI's working directory before it is sent,
+  because the daemon opens the path. Before this change the daemon resolved it against its own
+  working directory.
+- The engine computes a peer's grants from its first address only; Go checks every address
+  (`ipn/ipnlocal/node_backend.go:538-542`). A grant that matches only a later address is missed.
+- Gap A (system-DNS fallback for a target name no peer matches) and the `--targets` last-seen
+  detail are still open.

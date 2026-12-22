@@ -1317,51 +1317,232 @@ pub(super) async fn file_cp(
     dev: &tailscale::Device,
     path: &str,
     peer: &str,
+    stable_id: Option<&str>,
     name_override: Option<&str>,
 ) -> Response {
-    // Resolve the peer: a bare IP goes by tailnet-IP lookup, anything else by MagicDNS name —
-    // the same IP-vs-name split the other peer-addressed commands use.
-    let resolved = match peer.parse::<std::net::IpAddr>() {
-        Ok(addr) => dev.peer_by_tailnet_ip(addr).await,
-        Err(_) => dev.peer_by_name(peer).await,
+    let prepared = match prepare_file_cp(dev, path, peer, stable_id, name_override).await {
+        Ok(prepared) => prepared,
+        Err(message) => return Response::Error { message },
     };
-    let peer_node = match resolved {
-        Ok(Some(node)) => node,
-        Ok(None) => {
-            return Response::Error {
-                message: format!("no tailnet peer matches {peer:?}"),
-            };
+    let PreparedCp {
+        node,
+        name,
+        file,
+        size,
+        ..
+    } = prepared;
+    send_result(
+        peer,
+        &name,
+        size,
+        dev.send_file(&node, &name, size, file).await,
+    )
+}
+
+/// [`file_cp`] for a caller that asked for progress ([`Request::FileCp`]`.progress`): the same
+/// checks and the same send, with the transfer reported on the way through `emit`.
+///
+/// `lines` first gets one [`Response::FileCpStarted`] (the resolved target, the size and the
+/// offline bit), then a [`Response::FileCpProgress`] each second in which the byte count moved,
+/// and the final reply is returned for the caller to write after them. This is the daemon half of Go's
+/// `OutgoingFile` progress: Go wraps the request body in a reader that reports its count once a
+/// second (`feature/taildrop/localapi.go:317-320`, `notifyInterval` 1 s at `:165`), so the count is
+/// what has been pulled toward the peer, not what the CLI has written locally
+/// (`cmd/tailscale/cli/file.go:134-141`). Here the engine pulls the file through a counting reader
+/// as it writes the overlay stream, which is the same point in the pipe.
+///
+/// A refusal before the transfer starts is returned with nothing sent on `lines`, so the caller
+/// sees the same one-line reply a caller without progress gets. The caller cancels the transfer,
+/// as Go's request context does, by dropping this future (the client went away).
+///
+/// [`Request::FileCp`]: crate::localapi::Request::FileCp
+pub(crate) async fn file_cp_with_progress(
+    dev: &tailscale::Device,
+    path: &str,
+    peer: &str,
+    stable_id: Option<&str>,
+    name_override: Option<&str>,
+    lines: tokio::sync::mpsc::Sender<Response>,
+) -> Response {
+    let prepared = match prepare_file_cp(dev, path, peer, stable_id, name_override).await {
+        Ok(prepared) => prepared,
+        Err(message) => return Response::Error { message },
+    };
+    let PreparedCp {
+        node,
+        name,
+        file,
+        size,
+        ip,
+        offline,
+    } = prepared;
+    // A closed channel means the caller is gone and is dropping this future; nothing to report.
+    let _ = lines
+        .send(Response::FileCpStarted {
+            name: name.clone(),
+            ip,
+            stable_id: node.stable_id.0.clone(),
+            size,
+            offline,
+        })
+        .await;
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let reader = CountingReader {
+        inner: file,
+        count: sent.clone(),
+    };
+    let send = dev.send_file(&node, &name, size, reader);
+    tokio::pin!(send);
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + FILE_CP_PROGRESS_INTERVAL,
+        FILE_CP_PROGRESS_INTERVAL,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reported = 0u64;
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut send => return send_result(peer, &name, size, result),
+            _ = tick.tick() => {
+                let now = sent.load(std::sync::atomic::Ordering::Relaxed);
+                if now != reported {
+                    reported = now;
+                    let _ = lines.send(Response::FileCpProgress { sent: now }).await;
+                }
+            }
         }
+    }
+}
+
+/// How often a progress-reporting [`file_cp_with_progress`] reports the byte count: Go's
+/// `progresstracking.NewReader(body, time.Second, ..)` and `notifyInterval: time.Second`
+/// (`feature/taildrop/localapi.go:165,317`).
+const FILE_CP_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// An `AsyncRead` that adds every byte it hands out to a shared count, so the progress reporter
+/// can read how far the engine has pulled the file (Go `progresstracking.Reader`).
+struct CountingReader<R> {
+    inner: R,
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &polled {
+            let read = (buf.filled().len() - before) as u64;
+            self.count
+                .fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+/// A Taildrop send that passed every check and is ready to start.
+struct PreparedCp {
+    /// The resolved peer.
+    node: tailscale::NodeInfo,
+    /// The name the file is sent as.
+    name: String,
+    /// The opened source file.
+    file: tokio::fs::File,
+    /// The source file's size.
+    size: u64,
+    /// The peer address the transfer goes to (the literal the caller gave, else the peer's tailnet
+    /// IPv4), for `--verbose`.
+    ip: String,
+    /// Go's `isOffline` (`cmd/tailscale/cli/file.go:481`).
+    offline: bool,
+}
+
+/// Check a `file cp` target without sending anything: the same resolution and refusals as
+/// [`file_cp`], for a [`Request::FileCp`](crate::localapi::Request::FileCp) with `target_only`.
+/// The CLI asks this before it reads stdin, as Go checks the target before it opens any file
+/// (`cmd/tailscale/cli/file.go:116-124` come before `:176-190`).
+pub(super) async fn file_cp_target(dev: &tailscale::Device, peer: &str) -> Response {
+    let target = match resolve_cp_target(dev, peer, None).await {
+        Ok(target) => target,
+        Err(message) => return Response::Error { message },
+    };
+    // The send looks the node up by this id, so the id must name this node and no other, now,
+    // before the CLI reads stdin.
+    let status = match dev.status().await {
+        Ok(status) => status,
         Err(e) => {
             return Response::Error {
                 message: format!("resolve peer {peer:?} failed: {e:?}"),
             };
         }
     };
+    let node = &target.node;
+    match checked_stable_id(
+        &status.peers,
+        peer,
+        &node.stable_id.0,
+        node.tailnet_address.ipv4.addr().into(),
+    ) {
+        Ok(stable_id) => Response::FileCpTarget { stable_id },
+        Err(message) => Response::Error { message },
+    }
+}
+
+/// The stable id a target check may hand the CLI for the resolved node (`id`, at tailnet IPv4
+/// `ip`): the same uniqueness rules as the send ([`stable_id_peer_ip`]), and the one peer with that
+/// id must be this node. Otherwise a node that shares the id could take the send after this node
+/// drops. Pure → unit-testable.
+fn checked_stable_id(
+    peers: &[tailscale::StatusNode],
+    peer: &str,
+    id: &str,
+    ip: std::net::IpAddr,
+) -> Result<String, String> {
+    match stable_id_peer_ip(peers, peer, id)? {
+        Some(row_ip) if row_ip == ip => Ok(id.to_string()),
+        _ => Err(format!(
+            "can't send to {peer}: stable node id {id} does not name the resolved peer"
+        )),
+    }
+}
+
+/// Everything [`file_cp`] does before the transfer: resolve the peer, apply Go's Taildrop target
+/// rules, check the send name, and harden + open the source path. A refusal comes back as its
+/// error message.
+async fn prepare_file_cp(
+    dev: &tailscale::Device,
+    path: &str,
+    peer: &str,
+    stable_id: Option<&str>,
+    name_override: Option<&str>,
+) -> Result<PreparedCp, String> {
+    // Every refusal is a message; the caller wraps it in its `Response::Error`.
+    let error = |message: String| message;
+    let CpTarget {
+        node,
+        literal,
+        offline,
+    } = resolve_cp_target(dev, peer, stable_id).await?;
     // The send name: Go's `--name` override when given, else the path's final component (basename),
     // like Go's `file cp`. A `--name` is itself validated to a single safe component below; a path
     // with no basename (e.g. `/`) and no override has nothing meaningful to name the transfer —
     // reject it.
     let name = match name_override {
         Some(n) => n.to_string(),
-        None => {
-            let Some(base) = std::path::Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-            else {
-                return Response::Error {
-                    message: format!("cannot derive a file name from path {path:?}"),
-                };
-            };
-            base
-        }
+        None => std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| error(format!("cannot derive a file name from path {path:?}")))?,
     };
     // The send name must be a single safe component regardless of source (see [`cp_send_name_ok`]).
     if !cp_send_name_ok(&name) {
-        return Response::Error {
-            message: format!("invalid send name {name:?}: must be a bare file name"),
-        };
+        return Err(error(format!(
+            "invalid send name {name:?}: must be a bare file name"
+        )));
     }
     // Path hardening (see method doc): the daemon opens `path` as root, so first stat it (via
     // `taildrop_source_ok`, which `symlink_metadata`s WITHOUT following a final-component symlink)
@@ -1369,43 +1550,376 @@ pub(super) async fn file_cp(
     // infinite stream), FIFO, socket, directory, or a missing/unreadable path. Done BEFORE the open
     // so a non-regular target is never opened. This predicate is the stat half; the `O_NOFOLLOW` open
     // below is the TOCTOU-closing second half. The same check is unit-tested directly on the predicate.
-    if let Err(message) = taildrop_source_ok(path).await {
-        return Response::Error { message };
-    }
+    taildrop_source_ok(path).await.map_err(error)?;
     // The daemon opens the path (same-host/same-user; see the method doc). A read error here
     // (missing/unreadable file) fails closed, naming the path. `O_NOFOLLOW` closes the stat→open
     // TOCTOU window: the `symlink_metadata` check above already refused an existing symlink, but a
     // symlink swapped in AFTER the stat (the daemon may run as root) would otherwise be followed and
     // its target's contents sent — with O_NOFOLLOW the open fails (ELOOP) instead, so we never read
     // through a planted link. Matches `debug_capture`'s open hardening.
-    let file = match tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return Response::Error {
-                message: format!("cannot read {path}: {e}"),
-            };
-        }
+        .map_err(|e| error(format!("cannot read {path}: {e}")))?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(|e| error(format!("cannot stat {path}: {e}")))?
+        .len();
+    let ip = match literal {
+        Some(addr) => addr.to_string(),
+        None => node.tailnet_address.ipv4.addr().to_string(),
     };
-    let content_length = match file.metadata().await {
-        Ok(m) => m.len(),
-        Err(e) => {
-            return Response::Error {
-                message: format!("cannot stat {path}: {e}"),
-            };
-        }
+    Ok(PreparedCp {
+        offline,
+        node,
+        name,
+        file,
+        size,
+        ip,
+    })
+}
+
+/// A `file cp` target that passed Go's admission checks.
+struct CpTarget {
+    /// The resolved peer.
+    node: tailscale::NodeInfo,
+    /// The target as an IP literal, when the caller gave one.
+    literal: Option<std::net::IpAddr>,
+    /// Go's `isOffline` (`cmd/tailscale/cli/file.go:481`).
+    offline: bool,
+}
+
+/// Resolve a `file cp` target and apply every check Go makes before a byte is sent: the CLI's
+/// `getTargetStableID` (`cmd/tailscale/cli/file.go:119-124,440-517`, over
+/// `feature/taildrop/ext.go:390-423`) and then the daemon's own `FileTargets` filter, which
+/// `file-put` applies whatever the peer's online bit says (`feature/taildrop/localapi.go:84-117`,
+/// `ext.go:345-388`). With `stable_id` (from an earlier `target_only` check) the node is looked up
+/// by that id instead of resolving `peer` again, as Go's `file-put` does
+/// (`feature/taildrop/localapi.go:106-117`). A refusal comes back as its error message.
+async fn resolve_cp_target(
+    dev: &tailscale::Device,
+    peer: &str,
+    stable_id: Option<&str>,
+) -> Result<CpTarget, String> {
+    // Resolve the peer: a bare IP goes by tailnet-IP lookup, anything else by MagicDNS name —
+    // the same IP-vs-name split the other peer-addressed commands use.
+    let literal = peer.parse::<std::net::IpAddr>().ok();
+    if let Some(id) = stable_id {
+        return match peer_by_stable_id(dev, peer, id).await {
+            Ok(Some(node)) => admit_cp_target(dev, peer, node, literal).await,
+            // Go's `file-put` answers an id outside its target list with "node not found"
+            // (`feature/taildrop/localapi.go:115-117`).
+            Ok(None) => Err(format!(
+                "taildrop send failed: node not found: {peer:?} ({id}) is no longer in this node's netmap"
+            )),
+            Err(message) => Err(message),
+        };
+    }
+    let resolved = match literal {
+        Some(addr) => dev.peer_by_tailnet_ip(addr).await,
+        None => dev.peer_by_name(peer).await,
     };
-    match dev.send_file(&peer_node, &name, content_length, file).await {
+    let node = match resolved {
+        Ok(Some(node)) => node,
+        // An address no peer holds: Go's two `unknown target;` forms (`file.go:472-478`), wrapped
+        // like every target refusal (`file.go:121-124`).
+        Ok(None) => {
+            return Err(match literal {
+                Some(addr) => format!("can't send to {peer}: {}", unknown_target(addr)),
+                None => format!("no tailnet peer matches {peer:?}"),
+            });
+        }
+        Err(e) => return Err(format!("resolve peer {peer:?} failed: {e:?}")),
+    };
+    admit_cp_target(dev, peer, node, literal).await
+}
+
+/// The peer with this stable node id, or `None` when the netmap no longer has it. The engine has no
+/// lookup by id, so this finds the id in the status snapshot, looks the node up by its tailnet IPv4
+/// and keeps it only if it still carries the same id.
+async fn peer_by_stable_id(
+    dev: &tailscale::Device,
+    peer: &str,
+    id: &str,
+) -> Result<Option<tailscale::NodeInfo>, String> {
+    let status = dev
+        .status()
+        .await
+        .map_err(|e| format!("resolve peer {peer:?} failed: {e:?}"))?;
+    let Some(ip) = stable_id_peer_ip(&status.peers, peer, id)? else {
+        return Ok(None);
+    };
+    let node = dev
+        .peer_by_tailnet_ip(ip)
+        .await
+        .map_err(|e| format!("resolve peer {peer:?} failed: {e:?}"))?;
+    Ok(node.filter(|n| n.stable_id.0 == id))
+}
+
+/// The tailnet IPv4 of the one peer with stable id `id`, `None` when no peer has it. An empty id
+/// (what a missing one deserializes to) and an id that more than one peer carries (control may
+/// give one stable id to two node ids) name no single node, so both are refused rather than
+/// guessed. Pure → unit-testable.
+fn stable_id_peer_ip(
+    peers: &[tailscale::StatusNode],
+    peer: &str,
+    id: &str,
+) -> Result<Option<std::net::IpAddr>, String> {
+    if id.is_empty() {
+        return Err(format!(
+            "can't send to {peer}: the target check returned an empty stable node id"
+        ));
+    }
+    let mut rows = peers.iter().filter(|p| p.stable_id.0 == id);
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+    if rows.next().is_some() {
+        return Err(format!(
+            "can't send to {peer}: more than one peer has stable node id {id}"
+        ));
+    }
+    Ok(Some(row.ipv4))
+}
+
+/// Go's admission checks for a resolved `node`, see [`resolve_cp_target`].
+async fn admit_cp_target(
+    dev: &tailscale::Device,
+    peer: &str,
+    node: tailscale::NodeInfo,
+    literal: Option<std::net::IpAddr>,
+) -> Result<CpTarget, String> {
+    // The self node carries the node-level Taildrop capability and the owner the peer is compared
+    // with.
+    let self_node = dev
+        .self_node()
+        .await
+        .map_err(|e| format!("can't send to {peer}: failed to get local status: {e:?}"))?;
+    // Go asks the packet filter for the peer's capabilities only when the owners differ
+    // (`ext.go:413-418`, `ext.go:364-370`).
+    let peer_caps = if self_node.user_id == node.user_id {
+        std::collections::BTreeMap::new()
+    } else {
+        peer_caps_toward_self(dev, &node)
+            .await
+            .map_err(|e| format!("can't send to {peer}: failed to get local status: {e:?}"))?
+    };
+    let facts = TaildropTargetFacts::of(&self_node, &node, &peer_caps);
+    if let Some(reason) = cp_target_refusal(peer, &facts) {
+        return Err(reason);
+    }
+    Ok(CpTarget {
+        node,
+        literal,
+        offline: facts.online != Some(true),
+    })
+}
+
+/// The packet-filter capabilities `peer` holds toward this node: Go `nodeBackend.peerCapsLocked`
+/// with the peer as the source and this node as the destination (`ipn/ipnlocal/node_backend.go:455-479`),
+/// which the engine computes for a WhoIs answer ([`tailscale::WhoIs::cap_map`]). These are ACL
+/// grants, not node attributes. Empty when the peer has left the netmap.
+async fn peer_caps_toward_self(
+    dev: &tailscale::Device,
+    peer: &tailscale::NodeInfo,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, tailscale::Error> {
+    let addr = std::net::SocketAddr::new(peer.tailnet_address.ipv4.addr().into(), 0);
+    Ok(dev
+        .whois(addr)
+        .await?
+        .map(|whois| caps_of_same_node(peer.id, whois.node.id, whois.cap_map))
+        .unwrap_or_default())
+}
+
+/// The WhoIs grants, kept only when the answer is about the peer that was resolved: the address
+/// may have moved to another node between the two lookups, and that node's grants are not this
+/// peer's. Compared by the numeric node id: control may give one stable id to two nodes. Pure →
+/// unit-testable.
+fn caps_of_same_node(
+    peer_id: i64,
+    whois_id: i64,
+    caps: std::collections::BTreeMap<String, Vec<String>>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    if peer_id == whois_id {
+        caps
+    } else {
+        std::collections::BTreeMap::new()
+    }
+}
+
+/// Go `peercap.FileSharingTarget` (`tailcfg/peercap/peercap.go:30`): the packet-filter peer
+/// capability that makes another owner's node a Taildrop target.
+const PEER_CAP_FILE_SHARING_TARGET: &str = "https://tailscale.com/cap/file-sharing-target";
+
+/// Go `PeerCapMap.HasCapability(peercap.FileSharingTarget)`: an exact key match, with any value.
+/// Pure → unit-testable.
+fn grants_file_sharing_target(peer_caps: &std::collections::BTreeMap<String, Vec<String>>) -> bool {
+    peer_caps.contains_key(PEER_CAP_FILE_SHARING_TARGET)
+}
+
+/// Go's daemon-side `FileTargets` filter for one peer (`feature/taildrop/ext.go:360-382`): not
+/// tvOS, the same owner or a file-sharing-target grant, and a peerAPI. It ignores the online bit.
+/// `file-put` refuses a peer outside this list with "node not found"
+/// (`feature/taildrop/localapi.go:84-117`). Pure → unit-testable.
+fn file_targets_admits(f: &TaildropTargetFacts) -> bool {
+    f.os.as_deref() != Some("tvOS") && (f.same_user || f.file_sharing_target) && f.has_peerapi
+}
+
+/// Every refusal Go makes for a `file cp` target, in Go's order: the CLI's status check with its
+/// texts (`cmd/tailscale/cli/file.go:119-124,483-516`), then the daemon's `FileTargets` filter.
+/// The CLI lets an offline peer through, but the daemon still applies the owner, OS and peerAPI
+/// rules, so an offline peer that fails them is refused with Go's "node not found". `None` sends.
+/// Pure → unit-testable.
+fn cp_target_refusal(peer: &str, f: &TaildropTargetFacts) -> Option<String> {
+    if let Some(reason) = taildrop_target_status(f).refusal() {
+        return Some(format!("can't send to {peer}: {reason}"));
+    }
+    if !file_targets_admits(f) {
+        return Some(format!(
+            "taildrop send failed: node not found: {peer:?} is not a Taildrop target of this node"
+        ));
+    }
+    None
+}
+
+/// The final reply for a finished Taildrop send.
+fn send_result(
+    peer: &str,
+    name: &str,
+    size: u64,
+    result: Result<(), tailscale::Error>,
+) -> Response {
+    match result {
         Ok(()) => Response::Ok {
-            message: format!("sent {name} ({content_length} bytes) to {peer}"),
+            message: format!("sent {name} ({size} bytes) to {peer}"),
         },
         Err(e) => Response::Error {
             message: taildrop_send_error(peer, &e),
         },
+    }
+}
+
+/// Go's refusal for a target address that no peer holds (`cmd/tailscale/cli/file.go:472-478`):
+/// one form for an address outside Tailscale's ranges (`tsaddr.IsTailscaleIP`), one for an address
+/// inside them. Pure → unit-testable.
+fn unknown_target(addr: std::net::IpAddr) -> String {
+    let tailscale_ip = match addr {
+        std::net::IpAddr::V4(v4) => super::is_tailscale_ipv4(v4),
+        // Tailscale's ULA, fd7a:115c:a1e0::/48 (`net/tsaddr/tsaddr.go` `TailscaleULARange`).
+        std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    };
+    if tailscale_ip {
+        "unknown target; not in your Tailnet".to_string()
+    } else {
+        format!("unknown target; {addr} is not a Tailscale IP address")
+    }
+}
+
+/// The inputs of Go's `taildropTargetStatus` (`feature/taildrop/ext.go:390-423`) that the engine
+/// shows the daemon, read off the self node and the resolved peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaildropTargetFacts {
+    /// The self node holds the Taildrop capability (Go `capFileSharing`, `ext.go:401`).
+    can_share_files: bool,
+    /// The peer's netmap `Online` bit (Go `p.Online().Get()`, `ext.go:407`; unknown reads as
+    /// offline there too).
+    online: Option<bool>,
+    /// The peer's `Hostinfo.OS` (`ext.go:410`).
+    os: Option<String>,
+    /// The peer has the self node's owner (Go `selfUID == p.User()`, `ext.go:413`).
+    same_user: bool,
+    /// The peer holds the file-sharing-target grant in the packet filter (Go
+    /// `nb.PeerHasCap(p, peercap.FileSharingTarget)`, `ext.go:415`).
+    file_sharing_target: bool,
+    /// The peer advertises a peerAPI the engine can send to (Go `PeerHasPeerAPI`, `ext.go:419`).
+    has_peerapi: bool,
+}
+
+impl TaildropTargetFacts {
+    /// `peer_caps` is what the packet filter grants `peer` toward this node
+    /// ([`peer_caps_toward_self`]).
+    fn of(
+        self_node: &tailscale::NodeInfo,
+        peer: &tailscale::NodeInfo,
+        peer_caps: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            can_share_files: self_node.can_share_files(),
+            online: peer.online,
+            os: peer.extra.hostinfo.as_deref().and_then(hostinfo_os),
+            same_user: self_node.user_id == peer.user_id,
+            file_sharing_target: grants_file_sharing_target(peer_caps),
+            has_peerapi: peer.peerapi_addr().is_some(),
+        }
+    }
+}
+
+/// The `OS` member of a peer's `Hostinfo`, as control sent it (compact JSON). `None` when the
+/// member is absent, or the text does not parse. Pure → unit-testable.
+fn hostinfo_os(hostinfo: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Os {
+        #[serde(rename = "OS")]
+        os: Option<String>,
+    }
+    serde_json::from_str::<Os>(hostinfo).ok()?.os
+}
+
+/// Go's `ipnstate.TaildropTargetStatus` (`ipn/ipnstate/ipnstate.go:348-361`), for the cases the
+/// daemon can decide. `NoNetmapAvailable` and `IpnStateNotRunning` are answered before this point:
+/// the LocalAPI refuses a node without an engine with "node is not up", and a node with no netmap
+/// has no peer to resolve. `NoPeerInfo` (an invalid node view) has no analogue here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaildropTarget {
+    Available,
+    MissingCap,
+    Offline,
+    UnsupportedOs,
+    OwnedByOtherUser,
+    NoPeerApi,
+}
+
+/// Go `taildropTargetStatus` (`feature/taildrop/ext.go:397-422`), check for check and in Go's
+/// order. An offline peer is classified before the owner and peerAPI checks, as in Go; the
+/// daemon's `FileTargets` filter ([`file_targets_admits`]) still applies those to it. Pure →
+/// unit-testable.
+fn taildrop_target_status(f: &TaildropTargetFacts) -> TaildropTarget {
+    if !f.can_share_files {
+        return TaildropTarget::MissingCap;
+    }
+    if f.online != Some(true) {
+        return TaildropTarget::Offline;
+    }
+    if f.os.as_deref() == Some("tvOS") {
+        return TaildropTarget::UnsupportedOs;
+    }
+    if !f.same_user && !f.file_sharing_target {
+        return TaildropTarget::OwnedByOtherUser;
+    }
+    if !f.has_peerapi {
+        return TaildropTarget::NoPeerApi;
+    }
+    TaildropTarget::Available
+}
+
+impl TaildropTarget {
+    /// The CLI's refusal for this status, in Go's words (`cmd/tailscale/cli/file.go:483-516`), or
+    /// `None` when the CLI goes on: `Available`, and `Offline`, which Go does not gate on because
+    /// the server-reported bit lags (`file.go:495-499`). The daemon still checks an offline peer
+    /// ([`cp_target_refusal`]).
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Available | Self::Offline => None,
+            Self::MissingCap => Some("cannot send files: missing required Taildrop capability"),
+            Self::UnsupportedOs => Some("cannot send files: target's OS does not support Taildrop"),
+            Self::NoPeerApi => {
+                Some("cannot send files: target is not advertising a file sharing API")
+            }
+            Self::OwnedByOtherUser => Some("cannot send files: peer is owned by a different user"),
+        }
     }
 }
 
@@ -3801,5 +4315,349 @@ mod tests {
                 "expected engine-gated error for {ty}"
             );
         }
+    }
+}
+
+/// Go-parity tests for the `file cp` send path: the target rules, the refusal texts and the
+/// progress count.
+#[cfg(test)]
+mod file_cp_tests {
+    use super::{
+        CountingReader, TaildropTarget, TaildropTargetFacts, caps_of_same_node, checked_stable_id,
+        cp_target_refusal, grants_file_sharing_target, hostinfo_os, stable_id_peer_ip,
+        taildrop_target_status, unknown_target,
+    };
+
+    /// A peer Go would send to: same owner, online, with a peerAPI, on a node with the capability.
+    fn available() -> TaildropTargetFacts {
+        TaildropTargetFacts {
+            can_share_files: true,
+            online: Some(true),
+            os: Some("linux".into()),
+            same_user: true,
+            file_sharing_target: false,
+            has_peerapi: true,
+        }
+    }
+
+    #[test]
+    fn target_status_follows_go_order() {
+        // `feature/taildrop/ext.go:401-422`, one rung at a time.
+        assert_eq!(
+            taildrop_target_status(&available()),
+            TaildropTarget::Available
+        );
+        let f = TaildropTargetFacts {
+            can_share_files: false,
+            online: Some(false),
+            has_peerapi: false,
+            ..available()
+        };
+        assert_eq!(
+            taildrop_target_status(&f),
+            TaildropTarget::MissingCap,
+            "the capability is checked first"
+        );
+        // Offline comes before the owner and peerAPI checks in this status, as in Go; the daemon's
+        // own filter still applies them (`an_offline_peer_still_needs_owner_os_and_peerapi`).
+        for online in [Some(false), None] {
+            let f = TaildropTargetFacts {
+                online,
+                same_user: false,
+                has_peerapi: false,
+                ..available()
+            };
+            assert_eq!(taildrop_target_status(&f), TaildropTarget::Offline);
+        }
+        let f = TaildropTargetFacts {
+            os: Some("tvOS".into()),
+            same_user: false,
+            ..available()
+        };
+        assert_eq!(taildrop_target_status(&f), TaildropTarget::UnsupportedOs);
+        let f = TaildropTargetFacts {
+            same_user: false,
+            has_peerapi: false,
+            ..available()
+        };
+        assert_eq!(
+            taildrop_target_status(&f),
+            TaildropTarget::OwnedByOtherUser,
+            "the owner is checked before the peerAPI"
+        );
+        // Another owner's node is fine when ACLs make it a file-sharing target.
+        let f = TaildropTargetFacts {
+            same_user: false,
+            file_sharing_target: true,
+            ..available()
+        };
+        assert_eq!(taildrop_target_status(&f), TaildropTarget::Available);
+        let f = TaildropTargetFacts {
+            has_peerapi: false,
+            ..available()
+        };
+        assert_eq!(taildrop_target_status(&f), TaildropTarget::NoPeerApi);
+    }
+
+    /// Go's CLI lets an offline peer through, but the daemon's `file-put` still applies its
+    /// `FileTargets` filter (`feature/taildrop/localapi.go:84-117`, `ext.go:360-382`): owner or
+    /// grant, OS and peerAPI. Only a peer that passes it is sent to.
+    #[test]
+    fn an_offline_peer_still_needs_owner_os_and_peerapi() {
+        for online in [Some(false), None] {
+            let offline = TaildropTargetFacts {
+                online,
+                ..available()
+            };
+            assert_eq!(
+                cp_target_refusal("laptop", &offline),
+                None,
+                "an eligible offline peer is tried, as in Go"
+            );
+            for (why, f) in [
+                (
+                    "another owner without the grant",
+                    TaildropTargetFacts {
+                        same_user: false,
+                        ..offline.clone()
+                    },
+                ),
+                (
+                    "tvOS",
+                    TaildropTargetFacts {
+                        os: Some("tvOS".into()),
+                        ..offline.clone()
+                    },
+                ),
+                (
+                    "no peerAPI",
+                    TaildropTargetFacts {
+                        has_peerapi: false,
+                        ..offline.clone()
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    cp_target_refusal("laptop", &f).as_deref(),
+                    Some(
+                        "taildrop send failed: node not found: \"laptop\" is not a Taildrop target of this node"
+                    ),
+                    "offline peer, {why}"
+                );
+            }
+            let granted = TaildropTargetFacts {
+                same_user: false,
+                file_sharing_target: true,
+                ..offline.clone()
+            };
+            assert_eq!(cp_target_refusal("laptop", &granted), None);
+        }
+        // An online peer keeps the CLI's own refusal text.
+        let f = TaildropTargetFacts {
+            same_user: false,
+            ..available()
+        };
+        assert_eq!(
+            cp_target_refusal("laptop", &f).as_deref(),
+            Some("can't send to laptop: cannot send files: peer is owned by a different user")
+        );
+    }
+
+    /// Cross-owner sending is granted by the packet-filter peer capability
+    /// `https://tailscale.com/cap/file-sharing-target` (`tailcfg/peercap/peercap.go:30`,
+    /// `ipn/ipnlocal/node_backend.go:531-547`), matched exactly with any value. A node attribute
+    /// of a similar name grants nothing.
+    #[test]
+    fn the_file_sharing_target_grant_is_the_packet_filter_cap() {
+        let caps = |keys: &[&str]| -> std::collections::BTreeMap<String, Vec<String>> {
+            keys.iter().map(|k| (k.to_string(), Vec::new())).collect()
+        };
+        assert!(grants_file_sharing_target(&caps(&[
+            "https://tailscale.com/cap/file-sharing-target"
+        ])));
+        let mut with_value = caps(&[]);
+        with_value.insert(
+            "https://tailscale.com/cap/file-sharing-target".into(),
+            vec!["{}".into()],
+        );
+        assert!(grants_file_sharing_target(&with_value));
+        // The bare node-attribute spelling, and the sibling send capability, are not the grant.
+        assert!(!grants_file_sharing_target(&caps(&[
+            "tailscale.com/cap/file-sharing-target"
+        ])));
+        assert!(!grants_file_sharing_target(&caps(&[
+            "https://tailscale.com/cap/file-send"
+        ])));
+        assert!(!grants_file_sharing_target(&caps(&[])));
+    }
+
+    /// A WhoIs answer about another node (the address moved between the lookups) lends that
+    /// node's grants to nobody.
+    #[test]
+    fn whois_grants_count_only_for_the_resolved_peer() {
+        let caps: std::collections::BTreeMap<String, Vec<String>> = [(
+            "https://tailscale.com/cap/file-sharing-target".to_string(),
+            Vec::new(),
+        )]
+        .into();
+        assert_eq!(caps_of_same_node(7, 7, caps.clone()), caps);
+        // Two node ids that share a stable id are still two nodes.
+        assert!(caps_of_same_node(7, 8, caps).is_empty());
+    }
+
+    fn status_row(stable_id: &str, ip: &str) -> tailscale::StatusNode {
+        tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId(stable_id.to_string()),
+            display_name: "peer".to_string(),
+            ipv4: ip.parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            tailscale_ips: vec![ip.parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: None,
+            relay: None,
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        }
+    }
+
+    /// The target check refuses an id two nodes share: otherwise it names A, A drops while stdin
+    /// spools, and the send by id finds B.
+    #[test]
+    fn the_target_check_refuses_an_id_the_send_could_swap() {
+        let a: std::net::IpAddr = "100.64.0.2".parse().unwrap();
+        let both = [
+            status_row("nDUP", "100.64.0.2"),
+            status_row("nDUP", "100.64.0.3"),
+        ];
+        assert_eq!(
+            checked_stable_id(&both, "laptop", "nDUP", a),
+            Err("can't send to laptop: more than one peer has stable node id nDUP".to_string())
+        );
+        // The one peer with the id must be the resolved one.
+        let only_b = [status_row("nDUP", "100.64.0.3")];
+        assert!(checked_stable_id(&only_b, "laptop", "nDUP", a).is_err());
+        let only_a = [status_row("nA", "100.64.0.2")];
+        assert_eq!(
+            checked_stable_id(&only_a, "laptop", "nA", a),
+            Ok("nA".to_string())
+        );
+    }
+
+    /// A resolved peer with no stable id is refused by the target check, which the CLI asks
+    /// before it reads stdin.
+    #[test]
+    fn the_target_check_refuses_an_empty_id() {
+        let peers = [status_row("", "100.64.0.2")];
+        assert_eq!(
+            checked_stable_id(&peers, "laptop", "", "100.64.0.2".parse().unwrap()),
+            Err(
+                "can't send to laptop: the target check returned an empty stable node id"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_send_by_stable_id_needs_exactly_one_peer_with_it() {
+        let peers = [
+            status_row("nA", "100.64.0.2"),
+            status_row("nDUP", "100.64.0.3"),
+            status_row("nDUP", "100.64.0.4"),
+            status_row("", "100.64.0.5"),
+        ];
+        assert_eq!(
+            stable_id_peer_ip(&peers, "laptop", "nA"),
+            Ok(Some("100.64.0.2".parse().unwrap()))
+        );
+        assert_eq!(stable_id_peer_ip(&peers, "laptop", "nGONE"), Ok(None));
+        assert_eq!(
+            stable_id_peer_ip(&peers, "laptop", "nDUP"),
+            Err("can't send to laptop: more than one peer has stable node id nDUP".to_string()),
+            "an id two nodes share names neither"
+        );
+        assert_eq!(
+            stable_id_peer_ip(&peers, "laptop", ""),
+            Err(
+                "can't send to laptop: the target check returned an empty stable node id"
+                    .to_string()
+            ),
+            "an empty id never matches a peer whose id is missing"
+        );
+    }
+
+    #[test]
+    fn refusals_are_gos_text() {
+        // `cmd/tailscale/cli/file.go:483-516`.
+        assert_eq!(TaildropTarget::Available.refusal(), None);
+        assert_eq!(TaildropTarget::Offline.refusal(), None, "Go sends anyway");
+        assert_eq!(
+            TaildropTarget::MissingCap.refusal(),
+            Some("cannot send files: missing required Taildrop capability")
+        );
+        assert_eq!(
+            TaildropTarget::UnsupportedOs.refusal(),
+            Some("cannot send files: target's OS does not support Taildrop")
+        );
+        assert_eq!(
+            TaildropTarget::NoPeerApi.refusal(),
+            Some("cannot send files: target is not advertising a file sharing API")
+        );
+        assert_eq!(
+            TaildropTarget::OwnedByOtherUser.refusal(),
+            Some("cannot send files: peer is owned by a different user")
+        );
+    }
+
+    #[test]
+    fn unknown_target_has_gos_two_forms() {
+        // `cmd/tailscale/cli/file.go:472-478`.
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            unknown_target(ip("100.64.0.9")),
+            "unknown target; not in your Tailnet"
+        );
+        assert_eq!(
+            unknown_target(ip("fd7a:115c:a1e0::9")),
+            "unknown target; not in your Tailnet"
+        );
+        assert_eq!(
+            unknown_target(ip("192.168.1.9")),
+            "unknown target; 192.168.1.9 is not a Tailscale IP address"
+        );
+        // The ChromeOS VM range sits inside CGNAT but is not Tailscale's.
+        assert_eq!(
+            unknown_target(ip("100.115.92.4")),
+            "unknown target; 100.115.92.4 is not a Tailscale IP address"
+        );
+    }
+
+    #[test]
+    fn hostinfo_os_reads_the_os_member() {
+        assert_eq!(
+            hostinfo_os(r#"{"Hostname":"tv","OS":"tvOS"}"#).as_deref(),
+            Some("tvOS")
+        );
+        assert_eq!(hostinfo_os(r#"{"Hostname":"x"}"#), None);
+        assert_eq!(hostinfo_os("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn counting_reader_counts_every_byte_handed_out() {
+        use tokio::io::AsyncReadExt as _;
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut reader = CountingReader {
+            inner: &b"hello, taildrop"[..],
+            count: count.clone(),
+        };
+        let mut first = [0u8; 5];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 5);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 15);
     }
 }
