@@ -1070,6 +1070,13 @@ fn service_plan(service: &ServiceConfig, host: &str) -> anyhow::Result<Vec<Endpo
     Ok(plan)
 }
 
+/// Whether writing `new` over `old` deletes every saved service or every drain setting. That is what
+/// a client that does not know these fields does on any edit, because it drops them on decode.
+pub(crate) fn drops_saved_services(old: &ServeConfig, new: &ServeConfig) -> bool {
+    (!old.services.is_empty() && new.services.is_empty())
+        || (!old.drained_services.is_empty() && new.drained_services.is_empty())
+}
+
 // Go cmd/tailscale/cli/serve_v2.go:400-411,478-489. Allow drain and removal even
 // after a transport or tag change. The engine checks the tags again on every bind.
 pub(super) async fn validate_services(
@@ -1126,10 +1133,20 @@ pub(super) async fn validate_services(
 pub(super) fn arm_services(
     cfg: &ServeConfig,
     device: &Arc<tailscale::Device>,
+    tun: bool,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
     for (name, service) in &cfg.services {
         if cfg.drained_services.contains(name) {
+            continue;
+        }
+        // `validate_services` refuses a new activation in TUN mode. A service saved in userspace
+        // mode reaches this point when the profile later comes up with TUN.
+        if tun {
+            tracing::warn!(
+                service = %name,
+                "serve: service hosting requires userspace networking, not TUN mode; not served"
+            );
             continue;
         }
         // The first network map may still be in flight at startup. Group by the

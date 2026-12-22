@@ -10746,8 +10746,14 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
             let (spool, picked) = spooled?;
             (spool.path.clone(), picked, Some(spool))
         } else {
-            let (path, display) = resolve_cp_file(file, name.as_deref())?;
-            (path, display, None)
+            match resolve_cp_file(file, name.as_deref()) {
+                Ok((path, display)) => (path, display, None),
+                Err(e) => {
+                    eprintln!("error: sending {file}: {e:#}");
+                    had_error = true;
+                    continue;
+                }
+            }
         };
         let req = Request::FileCp {
             path,
@@ -16477,6 +16483,7 @@ async fn run_serve_reset(socket: &std::path::Path) -> Result<()> {
         Request::SetServeConfig {
             config: tailscaled_rs::localapi::ServeConfig::default(),
             if_match: None,
+            knows_services: true,
         },
     )
     .await?;
@@ -17111,6 +17118,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
                 Request::SetServeConfig {
                     config: cfg,
                     if_match,
+                    knows_services: true,
                 },
             )
             .await?;
@@ -17124,6 +17132,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
                 Request::SetServeConfig {
                     config: cfg,
                     if_match,
+                    knows_services: true,
                 },
             )
             .await?;
@@ -17256,7 +17265,15 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         }
         _ => cfg,
     };
-    send_ok_or_die(socket, Request::SetServeConfig { config, if_match }).await?;
+    send_ok_or_die(
+        socket,
+        Request::SetServeConfig {
+            config,
+            if_match,
+            knows_services: true,
+        },
+    )
+    .await?;
     // Older daemons already issued session ids but silently discarded Foreground on SET.
     // Confirm this entry before reporting success or waiting indefinitely on an unowned watch.
     if let Some(session) = &session
@@ -17443,6 +17460,7 @@ async fn write_services(
         Request::SetServeConfig {
             config: cfg,
             if_match,
+            knows_services: true,
         },
     )
     .await?;
@@ -17819,6 +17837,7 @@ async fn run_serve(
                 Request::SetServeConfig {
                     config: cfg,
                     if_match,
+                    knows_services: true,
                 },
             )
             .await?;
@@ -17841,6 +17860,7 @@ async fn run_serve(
                 Request::SetServeConfig {
                     config: cfg,
                     if_match,
+                    knows_services: true,
                 },
             )
             .await?;
@@ -17865,6 +17885,7 @@ async fn run_serve(
                 Request::SetServeConfig {
                     config: cfg,
                     if_match,
+                    knows_services: true,
                 },
             )
             .await?;
@@ -17919,6 +17940,7 @@ async fn run_serve(
                 Request::SetServeConfig {
                     config: cfg,
                     if_match,
+                    knows_services: true,
                 },
             )
             .await?;
@@ -18022,6 +18044,7 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
         Request::SetServeConfig {
             config: cfg,
             if_match,
+            knows_services: true,
         },
     )
     .await?;

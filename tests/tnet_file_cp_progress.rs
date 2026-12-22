@@ -383,6 +383,58 @@ async fn relative_source_reaches_the_daemon_absolute() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With the working directory gone a relative file cannot be resolved. That fails the file, not the
+/// batch: a later absolute file is still sent, and the command exits 1.
+#[tokio::test]
+async fn an_unresolvable_file_does_not_stop_the_batch() {
+    let sock = unique_temp_path("filecp-nocwd", ".sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let dir = unique_temp_path("filecp-nocwd-dir", "");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = unique_temp_path("filecp-nocwd", ".txt");
+    std::fs::write(&file, b"x").unwrap();
+    let child = Command::new("sh")
+        .args([
+            "-c",
+            r#"rmdir "$1" && exec "$2" --socket "$3" file cp a.txt "$4" laptop:"#,
+            "sh",
+        ])
+        .arg(&dir)
+        .arg(env!("CARGO_BIN_EXE_tnet"))
+        .arg(&sock)
+        .arg(&file)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let sent = timeout_at(deadline, async {
+        let (req, mut stream) = read_request(&listener).await;
+        reply(
+            &mut stream,
+            serde_json::json!({"kind": "ok", "message": "sent"}),
+        )
+        .await;
+        req["path"].as_str().unwrap().to_string()
+    })
+    .await;
+    let (out, exited) = finish_child(child, deadline).await;
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&dir);
+    let sent = sent.unwrap_or_else(|_| panic!("the absolute file was not sent: {out:?}"));
+    assert_eq!(std::path::Path::new(&sent), file);
+    assert!(exited && out.status.code() == Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("error: sending a.txt: cannot read the working directory"),
+        "{stderr:?}"
+    );
+}
+
 /// A refused target ends the command before stdin is read: nothing is written to disk and no send
 /// is asked for (Go checks the target at `file.go:116-124`, before it reads stdin at `:176-190`).
 #[tokio::test]
