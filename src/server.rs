@@ -1350,6 +1350,13 @@ async fn handle_conn_with_auth_and_timeout(
                         peer_changes,
                         peer_patches,
                         suspend_when_behind,
+                        engine_updates,
+                        initial_drive_shares,
+                        initial_outgoing_files,
+                        initial_health,
+                        health_actions,
+                        initial_client_version,
+                        peer_wireguard_state,
                     }) => {
                         // Judge the SUBSCRIPTION before subscribing it to anything: Go's
                         // `serveWatchIPNBus` runs all of its refusals ahead of `WatchNotifications`,
@@ -1367,6 +1374,13 @@ async fn handle_conn_with_auth_and_timeout(
                             peer_changes,
                             peer_patches,
                             suspend_when_behind,
+                            engine_updates,
+                            initial_drive_shares,
+                            initial_outgoing_files,
+                            initial_health,
+                            health_actions,
+                            initial_client_version,
+                            peer_wireguard_state,
                         }) {
                             write_response(&mut write_half, &Response::Error { message }).await?;
                             continue;
@@ -1402,7 +1416,14 @@ async fn handle_conn_with_auth_and_timeout(
                             || initial_status
                             || peer_changes
                             || peer_patches
-                            || suspend_when_behind;
+                            || suspend_when_behind
+                            || engine_updates
+                            || initial_drive_shares
+                            || initial_outgoing_files
+                            || initial_health
+                            || health_actions
+                            || initial_client_version
+                            || peer_wireguard_state;
                         let session = if masked {
                             match NotifySession::new(initial_state) {
                                 Ok(session) => Some(session),
