@@ -128,6 +128,7 @@ fn without_dash_o_wireshark_gets_the_stream() {
     std::fs::write(
         &fake,
         "#!/bin/sh\necho \"$1 $3 $4 $5\"\n/bin/cat \"${2#lua_script:}\" > script.lua\n\
+         /bin/ls -l \"${2#lua_script:}\" > mode.txt\n\
          /bin/cat > stdin.pcap\nexit 3\n",
     )
     .unwrap();
@@ -138,6 +139,9 @@ fn without_dash_o_wireshark_gets_the_stream() {
     assert_eq!(std::fs::read(dir.0.join("stdin.pcap")).unwrap(), PCAP);
     let script = std::fs::read_to_string(dir.0.join("script.lua")).unwrap();
     assert!(script.contains("Proto(\"tsdebug\""), "{script}");
+    // Nobody else may write to a script that Wireshark runs, whatever the umask allows.
+    let mode = std::fs::read_to_string(dir.0.join("mode.txt")).unwrap();
+    assert!(mode.starts_with("-rw-------"), "{mode}");
     // Wireshark's failure is ours, and the script is gone.
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let left: Vec<_> = std::fs::read_dir(&dir.0)

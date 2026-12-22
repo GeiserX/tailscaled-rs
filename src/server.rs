@@ -3669,7 +3669,7 @@ async fn stream_debug_capture(
             },
         )
         .await?;
-        records.pump(reader, write_half).await?;
+        records.pump(reader, write_half, WRITE_TIMEOUT).await?;
         anyhow::Ok(())
     }
     .await;

@@ -2861,7 +2861,7 @@ pub(super) async fn debug_capture(dev: &tailscale::Device, path: &str, seconds: 
     // Run for the bounded window, then stop (dropping the engine-held writer flushes the tail).
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
     // A newer capture may have taken the hook over, which already flushed this file: leave it alone.
-    crate::capture::stop_own(installed, async {
+    let whole = crate::capture::stop_own(installed, async {
         if let Err(e) = dev.stop_capture().await {
             tracing::warn!(error = ?e, "debug capture: stop_capture failed; the file may be incomplete");
         }
@@ -2874,7 +2874,11 @@ pub(super) async fn debug_capture(dev: &tailscale::Device, path: &str, seconds: 
         .map(|m| m.len())
         .unwrap_or(0);
     Response::Ok {
-        message: format!("captured {bytes} bytes to {path} ({seconds}s)"),
+        message: if whole {
+            format!("captured {bytes} bytes to {path} ({seconds}s)")
+        } else {
+            format!("captured {bytes} bytes to {path} (ended early: another capture took over)")
+        },
     }
 }
 
