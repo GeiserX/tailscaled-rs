@@ -27,6 +27,67 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.72.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.71.0...v0.72.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **funnel:** restart the daemon after the upgrade. Until then the old Funnel rules apply, whatever the new `tnet` says.
+* **funnel:** `ipn::serve::web_proxy_backend(&cfg, port)` is gone. Use `ipn::serve::planned_funnel_routes(&effective(&cfg), name)`, which returns the public routes of a node with that name. `ipn::serve::funnel_nonloopback_backends` takes the node's name as its second argument.
+
+### Features
+
+* **cli:** accept Go flag spellings without leaking secrets ([b9b85b9](https://github.com/GeiserX/tailscaled-rs/commit/b9b85b9852b075b3458f72f5c18628436d887a5f))
+* **cli:** add remaining debug watch-ipn mask flags ([#806](https://github.com/GeiserX/tailscaled-rs/issues/806)) ([100b58f](https://github.com/GeiserX/tailscaled-rs/commit/100b58f82831aaae3b9ec77fd3a3ae3c00daed03))
+* **cli:** match Go up revert guidance without leaking or wiping credentials ([efeceea](https://github.com/GeiserX/tailscaled-rs/commit/efeceeacd90f1adc199dcfddebc7c3e737831331))
+* **cli:** share one Go flag set on up and login so commands stay in lockstep ([85bf1bb](https://github.com/GeiserX/tailscaled-rs/commit/85bf1bb97c39c94fd35cebc7f894391c80061054))
+* **cli:** show login URLs as QR codes, so a phone can finish the login ([#825](https://github.com/GeiserX/tailscaled-rs/issues/825)) ([994f2eb](https://github.com/GeiserX/tailscaled-rs/commit/994f2eb00856e31a92875a76da2e64b781e05d41)), refs [#723](https://github.com/GeiserX/tailscaled-rs/issues/723)
+* **cli:** stream debug captures to the caller with `debug capture -o` ([#826](https://github.com/GeiserX/tailscaled-rs/issues/826)) ([08f38d0](https://github.com/GeiserX/tailscaled-rs/commit/08f38d0953f253c92de6ed8890ea82c35fe17e48)), refs [#723](https://github.com/GeiserX/tailscaled-rs/issues/723)
+* **file:** send stdin with Go's progress line, warnings and refusals ([#812](https://github.com/GeiserX/tailscaled-rs/issues/812)) ([369394c](https://github.com/GeiserX/tailscaled-rs/commit/369394ca3d971c2d4180dc023d260948ecb20e77))
+* **localapi:** emit structured health.State on IPN watch frames ([#809](https://github.com/GeiserX/tailscaled-rs/issues/809)) ([24ab871](https://github.com/GeiserX/tailscaled-rs/commit/24ab871db0fb129746f29f1d3fe372514500fef2))
+* **localapi:** pass peer deltas and self changes through the IPN watch bus ([#803](https://github.com/GeiserX/tailscaled-rs/issues/803)) ([2856ec8](https://github.com/GeiserX/tailscaled-rs/commit/2856ec8c36db67ba9cadef87952f4a2958128548))
+* **localapi:** show the host's own DNS settings, as Go's dns-osconfig does ([#805](https://github.com/GeiserX/tailscaled-rs/issues/805)) ([5eada0e](https://github.com/GeiserX/tailscaled-rs/commit/5eada0e9a4d58f188428638082fbab14b580d4f1))
+* **lock:** let a node stop enforcing Tailnet Lock on its own ([#802](https://github.com/GeiserX/tailscaled-rs/issues/802)) ([da29437](https://github.com/GeiserX/tailscaled-rs/commit/da2943798aff230e6224b2027c49c557147dc205))
+* **serve:** let tagged nodes host and drain VIP services ([#807](https://github.com/GeiserX/tailscaled-rs/issues/807)) ([dff7184](https://github.com/GeiserX/tailscaled-rs/commit/dff71846a4abad1ba667c074df1cace52a0d5f41))
+* tell IPN bus watchers about outgoing Taildrop files ([aae61d6](https://github.com/GeiserX/tailscaled-rs/commit/aae61d6bd95061a8367816bfa34365369b0b6659))
+
+
+### Bug Fixes
+
+* apply the review of train 7 ([e5ae8b4](https://github.com/GeiserX/tailscaled-rs/commit/e5ae8b4d7eb99f53d3eb63e8fd5df2c55001aa98)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* **capture:** keep other users out of the Wireshark script, and drop a client that stops reading ([1700e90](https://github.com/GeiserX/tailscaled-rs/commit/1700e90791daa9db234eaeb1b669b98cfe5e3c7b))
+* **capture:** let a node stop during `debug capture PATH`, and end it with its client ([426761e](https://github.com/GeiserX/tailscaled-rs/commit/426761eba2813bc4c926f481bb53923fd8793a4b)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* **cli:** fix Go quoting, completion filtering, status alignment, ICMP ping labels, and stack headroom ([#808](https://github.com/GeiserX/tailscaled-rs/issues/808)) ([8d7c555](https://github.com/GeiserX/tailscaled-rs/commit/8d7c555470346b834be4da9377f667f0767769a8))
+* **cli:** say a stopped node is stopped, and show the system DNS configuration ([#824](https://github.com/GeiserX/tailscaled-rs/issues/824)) ([d030427](https://github.com/GeiserX/tailscaled-rs/commit/d030427a65186685cf9baf4381369d27b400f022)), refs [#723](https://github.com/GeiserX/tailscaled-rs/issues/723)
+* **config:** a failed --config reload no longer leaves the prefs half-changed ([#813](https://github.com/GeiserX/tailscaled-rs/issues/813)) ([7f27dfa](https://github.com/GeiserX/tailscaled-rs/commit/7f27dfa270ff1dc8e9ea56df8c6d9595756a5e20))
+* **file cp:** find the stdin spool's directory when --socket is a symlink ([f767ae8](https://github.com/GeiserX/tailscaled-rs/commit/f767ae8c81c34f748784d63d5e2579d8baac29bd))
+* **file cp:** make stdin sends work under the shipped systemd units ([a9088cd](https://github.com/GeiserX/tailscaled-rs/commit/a9088cdc158e1fcf61bfbc89dac373b20954a918))
+* **funnel:** say that a daemon from before an upgrade can still publish a port ([c73fde8](https://github.com/GeiserX/tailscaled-rs/commit/c73fde8aed4a3fe6d0b75f83474fec9ff5f2d914)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* **funnel:** send public traffic only where Serve sends it ([852882a](https://github.com/GeiserX/tailscaled-rs/commit/852882a1ff6606408db6e9bf8940b1d6ec0afb40))
+* **ipn:** keep a second network change pending while auto exit node re-selects ([#815](https://github.com/GeiserX/tailscaled-rs/issues/815)) ([d736b2d](https://github.com/GeiserX/tailscaled-rs/commit/d736b2d612b90c04ef68b41ed1fb4d25b8658062))
+* **ipn:** keep losing ping race leg alive through engine cleanup ([#810](https://github.com/GeiserX/tailscaled-rs/issues/810)) ([c17d739](https://github.com/GeiserX/tailscaled-rs/commit/c17d7391a858cb03cb36be368d1ecd725def5f9f))
+* **ipn:** keep two profiles that differ only in case apart on Linux, and settle a rebuild that cannot start ([d473b81](https://github.com/GeiserX/tailscaled-rs/commit/d473b817febd0a513da3a6d96d2ba6758550f9ad))
+* **ipn:** let a down end running ping probes so the engine always shuts down ([#822](https://github.com/GeiserX/tailscaled-rs/issues/822)) ([593dbb4](https://github.com/GeiserX/tailscaled-rs/commit/593dbb4892d672fa5a9559fd4ab0e386cbb6e76a))
+* **ipn:** let a key on a read-only mount pass the rebuild preflight, as the engine loads it ([#820](https://github.com/GeiserX/tailscaled-rs/issues/820)) ([b48a875](https://github.com/GeiserX/tailscaled-rs/commit/b48a875295e0b43834f945204d0114b0c682be3f))
+* **ipn:** match engine key-file parser and chmod repair in preflight ([#800](https://github.com/GeiserX/tailscaled-rs/issues/800)) ([2a9678e](https://github.com/GeiserX/tailscaled-rs/commit/2a9678e26d7a5cde9e8a42bef82fcfb8c905cf48))
+* **ipn:** parse a repairable key file in preflight before allowing teardown ([e94500d](https://github.com/GeiserX/tailscaled-rs/commit/e94500d795389530cfbe1e327fb5a052d26cec62))
+* **ipn:** refuse an up or set that both uses and advertises an exit node, as Go does ([#814](https://github.com/GeiserX/tailscaled-rs/issues/814)) ([b0decc5](https://github.com/GeiserX/tailscaled-rs/commit/b0decc51915ac24f300082441d47cba2a49f1778))
+* **ipn:** settings changed while up is still starting now reach the node ([#816](https://github.com/GeiserX/tailscaled-rs/issues/816)) ([dc52321](https://github.com/GeiserX/tailscaled-rs/commit/dc523219cd42ab6ea6d643023af79234f89c34f7))
+* limit running ping probes, and let root send stdin to another user's daemon ([b274d0b](https://github.com/GeiserX/tailscaled-rs/commit/b274d0bc2a3a0688845fe1e886eeaca781a3e8d7))
+* **localapi:** let a down stop the engine while a watcher stalls, and refuse feeds we cannot send ([12fb051](https://github.com/GeiserX/tailscaled-rs/commit/12fb051d06035bf6bf84ee97ec37951027420aee))
+* **login:** pin login's set and up requests to the empty profile it switched to ([c5a225b](https://github.com/GeiserX/tailscaled-rs/commit/c5a225ba600609cf307dc094e4cca1be8d320a58)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* **serve:** keep an older client from deleting saved services, and cancel a file send nobody waits for ([32e090b](https://github.com/GeiserX/tailscaled-rs/commit/32e090bb48d3b28c8bc8b28e846a326b42a67dd2))
+* **server:** cancel file cp without progress when its client hangs up ([8c9cd85](https://github.com/GeiserX/tailscaled-rs/commit/8c9cd857dd988d2c3eaca89da7f82b4aecb7f2e1)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* skip live diagnostics when the node never converged, and keep the DNS report docs apart ([145a83f](https://github.com/GeiserX/tailscaled-rs/commit/145a83fd09ec938bc87bcba9e929cc6ecd91b3bf))
+* **status:** hide an auth key in the registration failure of the daemon ([79b02eb](https://github.com/GeiserX/tailscaled-rs/commit/79b02eb6c02a5d884b492b2a9dfec956f7ed4222)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* **status:** show every engine health warning, so a dropped filter or lost control link is visible ([#804](https://github.com/GeiserX/tailscaled-rs/issues/804)) ([792bac5](https://github.com/GeiserX/tailscaled-rs/commit/792bac5830141f7767d7f4413df85b97f7585ab2))
+* trust no group beside root's stdin file, and keep a retry from undoing a `down` ([b4ba36f](https://github.com/GeiserX/tailscaled-rs/commit/b4ba36f96d299219cfde2a0cb571cfa2a4968326))
+
+
+### Reverts
+
+* take the detached ping race leg ([#810](https://github.com/GeiserX/tailscaled-rs/issues/810)) out of this train ([53d6ead](https://github.com/GeiserX/tailscaled-rs/commit/53d6ead191c9cf2ace8e0f13201580abfe73e8f3))
+
 ## [0.71.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.70.0...v0.71.0) (2026-12-16)
 
 

@@ -4872,7 +4872,7 @@ dependencies = [
 
 [[package]]
 name = "tailscaled-rs"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "argon2",
