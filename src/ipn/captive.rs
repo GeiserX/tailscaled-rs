@@ -27,14 +27,9 @@
 //!
 //! ## Honest reduced scope vs Go (all deliberate, none silent)
 //!
-//! - **No DERP-node endpoints.** Go builds most of its endpoint list from the live `DERPMap`'s node
-//!   IPv4s (`CanPort80` nodes), and falls back to the baked-in `dnsfallback` static DERP map when the
-//!   netmap has not arrived yet. The engine at this pin exposes neither the live DERP map nor a
-//!   static one to the daemon ([`tailscale::Device`] surfaces only region *ids* + latencies via
-//!   `netcheck()`), and this fork ships no hard-coded DERP IP list of its own. So
-//!   [`available_endpoints`] is called with an empty region set live, and the probe uses the two
-//!   Tailscale endpoints Go *always* appends. The DERP branch is fully ported and unit-tested, so
-//!   wiring a real DERP map in later is a one-argument change at the call site (engine ask #33).
+//! - **No baked-in DERP map.** Go falls back to its `dnsfallback` static DERP map when the netmap has
+//!   not arrived yet. This daemon ships no list of relay addresses, which would go stale, so it then
+//!   probes only the two Tailscale endpoints Go *always* appends.
 //! - **No per-interface socket binding.** Go retries the whole probe once per candidate interface,
 //!   binding the socket to that interface's index (`IP_BOUND_IF`/`SO_BINDTODEVICE`), because on macOS
 //!   no default route exists until the user dismisses the system captive-portal sheet. We keep Go's
@@ -467,6 +462,31 @@ pub(super) struct DerpRegion {
     pub(super) nodes: Vec<DerpNode>,
 }
 
+/// The regions of the DERP map that control sent, as [`available_endpoints`] reads them. A node whose
+/// address is a name to look up, or that has none, gets an empty `ipv4`.
+pub(super) fn regions_of(map: &tailscale::FoldedDerpMap) -> Vec<DerpRegion> {
+    let nodes = |region: &tailscale::GoDerpRegion| {
+        let node = |n: &tailscale::GoDerpNode| DerpNode {
+            ipv4: match n.ipv4 {
+                tailscale::DerpIpUsage::FixedAddr(ip) => ip.to_string(),
+                _ => String::new(),
+            },
+            can_port80: n.can_port_80,
+        };
+        region.nodes.iter().map(node).collect()
+    };
+    map.go_regions
+        .iter()
+        .flat_map(|regions| regions.values())
+        .map(|region| DerpRegion {
+            region_id: region.region_id.0.get(),
+            avoid: region.avoid,
+            no_measure_no_home: region.no_measure_no_home,
+            nodes: nodes(region),
+        })
+        .collect()
+}
+
 /// Go `captivedetection.availableEndpoints`: build the preference-ordered probe list.
 ///
 /// DERP nodes come first (skipping `Avoid`/`NoMeasureNoHome` regions, and nodes with no IPv4 or no
@@ -477,8 +497,6 @@ pub(super) struct DerpRegion {
 ///
 /// Go substitutes its baked-in `dnsfallback` DERP map when `regions` is empty; this fork has no such
 /// static map (see the module docs), so an empty `regions` simply yields the two Tailscale endpoints.
-/// The live caller passes `&[]` today — the DERP branch exists, and is tested, for the engine ask that
-/// will supply a real map.
 pub(super) fn available_endpoints(
     regions: &[DerpRegion],
     preferred_region_id: Option<u32>,
@@ -943,8 +961,7 @@ mod tests {
 
     #[test]
     fn available_endpoints_without_a_derp_map_yields_the_tailscale_pair() {
-        // The live shape today: no DERP map reachable from the daemon, so Go's always-appended pair
-        // is the whole list.
+        // No DERP map yet, so Go's always-appended pair is the whole list.
         let endpoints = available_endpoints(&[], None);
         let urls: Vec<String> = endpoints.iter().map(|e| e.url.to_string()).collect();
         assert_eq!(
@@ -962,6 +979,76 @@ mod tests {
                 "neither Tailscale endpoint echoes the challenge header"
             );
         }
+    }
+
+    #[test]
+    fn regions_of_the_live_derp_map_are_probed_by_address() {
+        use tailscale::{DerpIpUsage, DerpRegionId, GoDerpNode, GoDerpRegion};
+        let id = |id: u32| DerpRegionId(id.try_into().unwrap());
+        let node = |region, ipv4, can_port_80| GoDerpNode {
+            name: "n".into(),
+            region_id: id(region),
+            host_name: "derp.example.com".into(),
+            cert_name: String::new(),
+            ipv4,
+            ipv6: DerpIpUsage::Disable,
+            stun_port: Default::default(),
+            stun_only: false,
+            derp_port: 0,
+            insecure_for_tests: false,
+            stun_test_ip: None,
+            can_port_80,
+        };
+        let region = |region, avoid, no_measure_no_home, nodes| {
+            let region = GoDerpRegion {
+                region_id: id(region),
+                region_code: "tst".into(),
+                region_name: "Test".into(),
+                latitude: 0.0,
+                longitude: 0.0,
+                avoid,
+                no_measure_no_home,
+                nodes,
+            };
+            (region.region_id, region)
+        };
+        let at = |ip: &str| DerpIpUsage::FixedAddr(ip.parse().unwrap());
+        let map = tailscale::FoldedDerpMap {
+            go_regions: Some(std::sync::Arc::new(
+                [
+                    region(1, false, false, vec![node(1, at("192.0.2.10"), true)]),
+                    region(
+                        2,
+                        false,
+                        false,
+                        vec![
+                            node(2, at("192.0.2.20"), true),
+                            node(2, at("192.0.2.21"), false),
+                            node(2, DerpIpUsage::UseDns, true),
+                            node(2, DerpIpUsage::Disable, true),
+                        ],
+                    ),
+                    region(3, true, false, vec![node(3, at("192.0.2.30"), true)]),
+                    region(4, false, true, vec![node(4, at("192.0.2.40"), true)]),
+                ]
+                .into(),
+            )),
+            ..Default::default()
+        };
+        let hosts: Vec<String> = available_endpoints(&regions_of(&map), Some(2))
+            .iter()
+            .map(|e| e.url.host_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                "192.0.2.20",
+                "192.0.2.10",
+                "controlplane.tailscale.com",
+                "login.tailscale.com"
+            ]
+        );
+        assert!(regions_of(&tailscale::FoldedDerpMap::default()).is_empty());
     }
 
     #[test]

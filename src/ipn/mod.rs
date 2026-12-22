@@ -1304,7 +1304,7 @@ pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Back
 
         // Brief lock: read the gate, and on the healthy path clear the warning in the same
         // acquisition. Never hold it across the probe below.
-        let impacted = {
+        let (impacted, dev) = {
             let mut be = backend.lock().await;
             let impacted = if be.should_run_captive_portal_detection() {
                 be.connectivity_impacted().await
@@ -1318,7 +1318,7 @@ pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Back
                 // lock and two field reads.
                 be.set_captive_portal_detected(false);
             }
-            impacted
+            (impacted, be.device_handle())
         };
 
         let Some(warnable) = impacted else {
@@ -1330,11 +1330,12 @@ pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Back
             continue;
         }
 
-        // OFF-LOCK. The endpoint set is empty because the engine exposes no DERP map to the daemon —
-        // see `captive`'s module docs and engine ask #33; `available_endpoints` then yields the two
-        // Tailscale endpoints Go always appends, which need no map. When a map does become available,
-        // this is the one call site that changes.
-        let found = captive::detect(&[], None).await;
+        // OFF-LOCK, and the device handle goes back before the requests start.
+        let (regions, home) = match dev {
+            Some(dev) => derp_regions_to_probe(&dev).await,
+            None => (Vec::new(), None),
+        };
+        let found = captive::detect(&regions, home).await;
 
         // Re-read the gate under the lock before recording: the node may have found a relay (or left
         // `Running` altogether) while we were probing, in which case Go's healthy branch owns the
@@ -1346,6 +1347,22 @@ pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Back
             be.set_captive_portal_detected(false);
         }
     }
+}
+
+/// The relays of the live DERP map that a captive-portal probe may ask, and the home region
+/// (Go `feature/captiveportal/captiveportal.go`, `performCaptiveDetection`). Without an answer the
+/// probe asks the two Tailscale hosts alone.
+async fn derp_regions_to_probe(dev: &tailscale::Device) -> (Vec<captive::DerpRegion>, Option<u32>) {
+    let query = async { tokio::join!(dev.derp_map(), dev.netcheck()) };
+    let Ok((map, report)) = tokio::time::timeout(STATUS_QUERY_TIMEOUT, query).await else {
+        tracing::debug!("captive: the engine gave no DERP map in time");
+        return (Vec::new(), None);
+    };
+    let regions = map.ok().flatten();
+    (
+        regions.map_or_else(Vec::new, |map| captive::regions_of(&map)),
+        report.ok().and_then(|report| report.preferred_derp),
+    )
 }
 
 /// The always-on reconnect timer's runtime half — Go's `b.clock.AfterFunc` callback from

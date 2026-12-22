@@ -1278,7 +1278,10 @@ bump. Tracked in daemon bead tsd-b15. — daemon lane
 
 ---
 
-## 33. Expose the DERP map — `Device::derp_map()` (for full-strength captive-portal detection)
+## 33. ✅ SHIPPED — Expose the DERP map — `Device::derp_map()` (for full-strength captive-portal detection)
+
+**Shipped 2026-12-22:** `Device::derp_map()` returns the folded map with every field Go has, and the
+captive-portal probe asks its relays. The text below is the ask as filed.
 
 **Why:** Go's captive-portal detector (`net/captivedetection/endpoints.go`, `availableEndpoints`)
 builds its probe list from the DERP map: for every non-`Avoid`, non-`NoMeasureNoHome` region it takes
