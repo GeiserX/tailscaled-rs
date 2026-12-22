@@ -1719,10 +1719,10 @@ async fn handle_conn_with_auth_and_timeout(
                     }
                     // Waiting `file_list` (`wait_sec > 0`, Go `GET /localapi/v0/files/?waitsec=N`,
                     // `feature/taildrop/localapi.go:419-435`): runs on the separate `stream_limit`
-                    // budget and cancels immediately on client EOF so a Ctrl-C'd `tnet file get
-                    // --wait` drops its engine waiter and releases its permit at once. `wait_sec`
-                    // of `None` or `Some(0)` falls through to `dispatch` as a non-blocking read
-                    // without taking a stream permit.
+                    // budget and cancels immediately on a full hang-up (not a write-only
+                    // half-close) so a Ctrl-C'd `tnet file get --wait` drops its engine waiter and
+                    // releases its permit at once. `wait_sec` of `None` or `Some(0)` falls through
+                    // to `dispatch` as a non-blocking read without taking a stream permit.
                     Ok(
                         req @ Request::FileList {
                             wait_sec: Some(secs),
@@ -1792,20 +1792,17 @@ async fn handle_conn_with_auth_and_timeout(
                             FileWaitOutcome::ClientDisconnected => break,
                         }
                     }
-                    // `file cp` with progress: the dispatch arm's gates, then the transfer
-                    // reports its byte count on this connection before the final reply (the
+                    // `file cp` (both with and without progress): the dispatch arm's gates, then
+                    // the transfer watched for client hang-up so leaving in the middle cancels the
+                    // send, matching Go cancelling `serveFilePut` when the HTTP request context
+                    // ends (`feature/taildrop/localapi.go:132-135`). With `progress`, the transfer
+                    // also writes its byte counts on this connection before the final reply (the
                     // stand-in for Go's `OutgoingFiles` feed, `cmd/tailscale/cli/file.go:146-172`).
                     // Not terminal: the loop goes on serving this connection afterwards.
-                    Ok(
-                        req @ Request::FileCp {
-                            progress: true,
-                            target_only: false,
-                            ..
-                        },
-                    ) => {
+                    Ok(req) if is_cancellable_file_cp(&req) => {
                         let resolved =
                             resolve_under_profile_hold(conn_auth, peer_uid, &backend, &req).await;
-                        let response = serve_file_cp_with_progress(
+                        let response = serve_file_cp(
                             req,
                             resolved.access,
                             peer_uid,
@@ -1862,13 +1859,27 @@ async fn handle_conn_with_auth_and_timeout(
     Ok(())
 }
 
-/// A `file cp` that asked for progress: the same gates as its `dispatch` arm (write access, then
-/// the caller-uid rule for a path the daemon opens, then a running engine), then
-/// [`Backend::file_cp_with_progress`]. Its start and progress lines are written to `write_half` as
-/// they come, and the final reply is returned for the caller to write after them. A client that goes
-/// away drops the transfer, which cancels it: a failed write is an error, and a hang-up seen while
-/// nothing is written returns `None`. Both end the connection.
-async fn serve_file_cp_with_progress(
+/// Whether `req` is a `file cp` transfer that `handle_conn_with_auth_and_timeout` watches for client
+/// hang-up (both with and without `--progress`; `target_only` is a quick local check handled by
+/// `dispatch`).
+fn is_cancellable_file_cp(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::FileCp {
+            target_only: false,
+            ..
+        }
+    )
+}
+
+/// A `file cp` (with or without progress): the same gates as its `dispatch` arm (write access,
+/// then the caller-uid rule for a path the daemon opens, then a running engine), then either
+/// [`Backend::file_cp_with_progress`] or [`Backend::file_cp`]. When `progress` is set, start and
+/// progress lines are written to `write_half` as they come, and the final reply is returned for the
+/// caller to write after them. In both forms, a client that goes away drops the transfer, which
+/// cancels it: a failed write is an error, and a hang-up seen while nothing is written returns
+/// `None`. Both end the connection.
+async fn serve_file_cp(
     req: Request,
     access: Access,
     peer_uid: Option<u32>,
@@ -1889,6 +1900,7 @@ async fn serve_file_cp_with_progress(
         path,
         peer,
         name,
+        progress: want_progress,
         stable_id,
         ..
     } = req
@@ -1911,36 +1923,56 @@ async fn serve_file_cp_with_progress(
             message: "node is not up".into(),
         }));
     };
-    let (lines, progress) = tokio::sync::mpsc::channel(4);
-    let send = Backend::file_cp_with_progress(
-        &dev,
-        &outgoing,
-        &path,
-        &peer,
-        stable_id.as_deref(),
-        name.as_deref(),
-        lines,
-    );
-    relay_file_cp(reader, write_half, progress, send).await
+    if want_progress {
+        let (lines, progress) = tokio::sync::mpsc::channel(4);
+        let send = Backend::file_cp_with_progress(
+            &dev,
+            &outgoing,
+            &path,
+            &peer,
+            stable_id.as_deref(),
+            name.as_deref(),
+            lines,
+        );
+        relay_file_cp(reader, write_half, Some(progress), send).await
+    } else {
+        let send = Backend::file_cp(
+            &dev,
+            &outgoing,
+            &path,
+            &peer,
+            stable_id.as_deref(),
+            name.as_deref(),
+        );
+        relay_file_cp(reader, write_half, None, send).await
+    }
 }
 
-/// Write a transfer's `progress` lines until `send` ends, and return its reply. `None` means that
-/// the client hung up first. A stalled transfer writes nothing, so only the read side shows that.
+/// Write any `progress` lines until `send` ends, and return its reply. `None` means that the client
+/// hung up first. A stalled transfer (or one without progress) writes nothing, so only the socket
+/// state shows that.
 async fn relay_file_cp(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
-    mut progress: tokio::sync::mpsc::Receiver<Response>,
+    mut progress: Option<tokio::sync::mpsc::Receiver<Response>>,
     send: impl std::future::Future<Output = Response>,
 ) -> Result<Option<Response>> {
     tokio::pin!(send);
     loop {
         tokio::select! {
             biased;
-            Some(line) = progress.recv() => write_response(write_half, &line).await?,
+            Some(line) = async {
+                match progress.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => write_response(write_half, &line).await?,
             response = &mut send => {
                 // Lines the transfer queued before it finished go out before its final reply.
-                while let Ok(line) = progress.try_recv() {
-                    write_response(write_half, &line).await?;
+                if let Some(rx) = progress.as_mut() {
+                    while let Ok(line) = rx.try_recv() {
+                        write_response(write_half, &line).await?;
+                    }
                 }
                 return Ok(Some(response));
             }
@@ -1995,20 +2027,19 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Race a Taildrop wait future against `wait_sec` and client disconnect (EOF on `reader`). A
+/// Race a Taildrop wait future against `wait_sec` and a full client hang-up (`client_hung_up`). A
 /// stopped device ends the wait from inside `wait_fut` (see `Backend::spawn_taildrop_wait`).
 ///
-/// Disconnect is seen by peeking the read buffer, never by consuming it: a request the client sends
-/// behind the wait stays buffered for the connection loop. Once such bytes arrive, EOF can no longer
-/// be seen, and the wait runs to its reply or deadline (Go's HTTP server does the same: its
-/// background read stops watching for close once it reads a byte, `net/http/server.go`
-/// `connReader.backgroundRead`).
+/// Disconnect is seen without consuming buffered input: a request the client sends behind the wait
+/// stays buffered for the connection loop, and a client that only half-closes its write side
+/// (`SHUT_WR`) still waits for its reply until either the deadline expires or it closes the whole
+/// connection.
 ///
 /// Mirrors Go `feature/taildrop/localapi.go:419-435`:
 /// - Arrival before deadline -> `Response::Files { files }`.
 /// - Deadline expiry -> `Response::Files { files: [] }` (never `Response::Error`).
 /// - Store/device error before deadline -> `Response::Error`.
-/// - Client EOF -> drops `wait_fut` immediately and returns `ClientDisconnected`.
+/// - Full hang-up -> drops `wait_fut` immediately and returns `ClientDisconnected`.
 async fn await_file_list_response<F, E>(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     wait_fut: F,
@@ -2051,12 +2082,12 @@ where
     }
 }
 
-/// Resolve when the client closes its end (EOF or a read error) without consuming any byte. If the
-/// client sends more data instead, leave that data buffered for the next read. The end of file is
-/// then hidden behind it, so resolve once the client has closed the whole connection.
+/// Resolve when the client closes the whole connection, without consuming any buffered input.
+/// A client that only half-closed its write side (`SHUT_WR`) or sent more input ahead still waits
+/// for its answers; the write side tells a half-close from a full hang-up.
 async fn client_hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
     use tokio::io::Interest;
-    if matches!(reader.fill_buf().await, Ok([]) | Err(_)) {
+    if reader.fill_buf().await.is_err() {
         return;
     }
     // A client that only stopped sending still waits for its answers. The write side tells the two
@@ -2066,7 +2097,7 @@ async fn client_hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>)
         if ready.is_write_closed() {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -5842,6 +5873,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn file_cp_without_progress_routes_to_cancellable_handler() {
+        let mk = |progress, target_only| Request::FileCp {
+            path: "/tmp/file.bin".into(),
+            peer: "peer".into(),
+            name: None,
+            progress,
+            target_only,
+            stable_id: None,
+        };
+        assert!(
+            is_cancellable_file_cp(&mk(false, false)),
+            "file cp without progress must route through serve_file_cp"
+        );
+        assert!(
+            is_cancellable_file_cp(&mk(true, false)),
+            "file cp with progress must route through serve_file_cp"
+        );
+        assert!(
+            !is_cancellable_file_cp(&mk(false, true)),
+            "target-only check stays on dispatch"
+        );
+    }
+
     #[tokio::test]
     async fn a_client_that_hangs_up_cancels_a_stalled_file_cp() {
         struct Cancelled(Arc<std::sync::atomic::AtomicBool>);
@@ -5850,34 +5905,80 @@ mod tests {
                 self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let (server, client) = tokio::net::UnixStream::pair().unwrap();
-        let (read, mut write) = server.into_split();
-        let mut reader = BufReader::new(read);
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let guard = Cancelled(Arc::clone(&cancelled));
-        // The sender stays open and sends nothing, as in a transfer that makes no progress.
-        let (_lines, progress) = tokio::sync::mpsc::channel(4);
-        let send = async move {
-            let _guard = guard;
-            std::future::pending::<Response>().await
-        };
-        let relay = relay_file_cp(&mut reader, &mut write, progress, send);
-        tokio::pin!(relay);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut relay)
+        for with_progress in [false, true] {
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let (read, mut write) = server.into_split();
+            let mut reader = BufReader::new(read);
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let guard = Cancelled(Arc::clone(&cancelled));
+            // Keep any progress sender open and silent, as in a stalled transfer.
+            let (_lines, progress) = if with_progress {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let send = async move {
+                let _guard = guard;
+                std::future::pending::<Response>().await
+            };
+            let relay = relay_file_cp(&mut reader, &mut write, progress, send);
+            tokio::pin!(relay);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut relay)
+                    .await
+                    .is_err(),
+                "a connected client keeps the transfer (progress={with_progress})"
+            );
+            drop(client);
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut relay)
                 .await
-                .is_err(),
-            "a connected client keeps the transfer"
-        );
-        drop(client);
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut relay)
-            .await
-            .expect("a hang-up ends the relay");
-        assert!(ended.unwrap().is_none());
-        assert!(
-            cancelled.load(std::sync::atomic::Ordering::SeqCst),
-            "the transfer was dropped"
-        );
+                .expect("a hang-up ends the relay");
+            assert!(ended.unwrap().is_none());
+            assert!(
+                cancelled.load(std::sync::atomic::Ordering::SeqCst),
+                "the transfer was dropped (progress={with_progress})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_half_closes_write_does_not_cancel_file_cp() {
+        for with_progress in [false, true] {
+            let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
+            let (read, mut write) = server.into_split();
+            let mut reader = BufReader::new(read);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (_lines, progress) = if with_progress {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let send = async move {
+                let _ = done_rx.await;
+                Response::Ok {
+                    message: "sent".into(),
+                }
+            };
+            // Half-close only the client's write side: the client is still reading its reply.
+            client.shutdown().await.unwrap();
+            let relay = relay_file_cp(&mut reader, &mut write, progress, send);
+            tokio::pin!(relay);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(250), &mut relay)
+                    .await
+                    .is_err(),
+                "a half-closed client must not cancel the transfer (progress={with_progress})"
+            );
+            let _ = done_tx.send(());
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), &mut relay)
+                .await
+                .expect("the transfer finishes")
+                .unwrap()
+                .expect("the client is still reading");
+            assert!(matches!(reply, Response::Ok { .. }), "{reply:?}");
+        }
     }
 
     #[tokio::test]
