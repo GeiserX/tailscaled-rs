@@ -2651,10 +2651,10 @@ pub struct LockLogEntry {
 
 /// The control-pushed MagicDNS configuration in a [`Response::DnsStatus`] reply (Go `tailscale dns
 /// status`, the MagicDNS-configuration sections). Mirrors the engine's `tailscale::DnsConfig`, but
-/// stored as this crate's own wire types (resolver addresses pre-rendered to strings via
-/// [`DnsResolver::udp_addr`](tailscale::DnsResolver::udp_addr)) so the CLI renders our DTO and never
-/// the engine's type. The host's own DNS configuration is a separate request
-/// ([`Request::DnsOsConfig`]), and the accept-dns pref is read through [`Request::GetPrefs`].
+/// stored as this crate's own wire types (resolvers pre-rendered to strings: `addr:port`, or the URL
+/// of an encrypted resolver) so the CLI renders our DTO and never the engine's type. The host's own
+/// DNS configuration is a separate request ([`Request::DnsOsConfig`]), and the accept-dns pref is
+/// read through [`Request::GetPrefs`].
 ///
 /// Container-level `#[serde(default)]`: every field is omittable on the wire and falls back to
 /// [`DnsStatusReport::default`], so a JSON document missing any field deserializes instead of
@@ -2669,16 +2669,16 @@ pub struct DnsStatusReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub search_domains: Vec<String>,
     /// Global upstream resolvers in preference order (engine `resolvers`), each as an `addr:port`
-    /// string via [`DnsResolver::udp_addr`](tailscale::DnsResolver::udp_addr).
+    /// string, or as its URL when it speaks DNS over HTTPS, HTTP or TLS.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resolvers: Vec<String>,
-    /// Split-DNS routes (engine `routes`): DNS suffix → the upstream resolver `addr:port` strings
+    /// Split-DNS routes (engine `routes`): DNS suffix → the upstream resolvers, as in `resolvers`,
     /// that answer that suffix. An empty value list is a negative route (names under the suffix are
     /// not resolved).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub routes: std::collections::BTreeMap<String, Vec<String>>,
     /// Fallback resolvers (engine `fallback_resolvers`), preferred over [`resolvers`](DnsStatusReport::resolvers)
-    /// for names matching no route, each as an `addr:port` string.
+    /// for names matching no route, in the same form.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fallback_resolvers: Vec<String>,
     /// DNS names control will assist provisioning TLS certs for (engine `cert_domains`).

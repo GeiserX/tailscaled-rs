@@ -60,6 +60,42 @@ fn unique_state_dir() -> PathBuf {
     std::env::temp_dir().join(format!("tailnetd-hs-e2e-{}-{}", std::process::id(), n))
 }
 
+/// Bring up a second node, for the tests that need a peer: the engine refuses a ping to an address
+/// that no peer has, as Go does (`wgengine/userspace.go:1284`). Returns it with its address and state
+/// directory.
+async fn join_peer(hs_url: &str, hs_authkey: &str, hostname: &str) -> (Backend, String, PathBuf) {
+    let state_dir = unique_state_dir();
+    let _ = tokio::fs::remove_dir_all(&state_dir).await;
+    tokio::fs::create_dir_all(&state_dir)
+        .await
+        .expect("state dir of the peer");
+    let mut peer = Backend::load(&state_dir).await.expect("Backend::load");
+    peer.up(
+        Some(secrecy::SecretString::from(hs_authkey.to_string())),
+        tailscaled_rs::ipn::UpOptions {
+            hostname: Some(hostname.to_string()),
+            control_url: Some(hs_url.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("up() of the peer against headscale {hs_url} failed: {e:?}"));
+    let settled = {
+        let peer = &peer;
+        wait_until(
+            RUNNING_WAIT,
+            move || peer.status(),
+            |r| r.state == "Running" && r.self_ipv4.is_some(),
+        )
+        .await
+    };
+    let ip = settled
+        .ok()
+        .and_then(|r| r.self_ipv4)
+        .expect("the peer must reach Running with an address");
+    (peer, ip, state_dir)
+}
+
 /// Real end-to-end against a self-hosted Headscale control server.
 ///
 /// `#[ignore]` keeps it out of the default `cargo test` run; the env gate below additionally makes
@@ -199,6 +235,8 @@ async fn headscale_debug_capture_writes_pcap() {
         return;
     }
 
+    let (mut peer, peer_ip, peer_dir) =
+        join_peer(&hs_url, &hs_authkey, "tailscaled-rs-hs-capture-peer").await;
     let state_dir = unique_state_dir();
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
     tokio::fs::create_dir_all(&state_dir)
@@ -220,8 +258,7 @@ async fn headscale_debug_capture_writes_pcap() {
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
     // Wait for Running AND the self address (the datapath is only truly live once the netmap has
-    // arrived — `Running` is published a beat earlier; see the note in the join test). We need the
-    // self address both to know the datapath is live and to ping it (below).
+    // arrived — `Running` is published a beat earlier; see the note in the join test).
     let settled = {
         let backend = &backend;
         wait_until(
@@ -233,20 +270,16 @@ async fn headscale_debug_capture_writes_pcap() {
     };
     let settled = settled_or_reason(settled);
     let running = settled.is_ok();
-    let self_ipv4 = settled.as_ref().ok().and_then(|r| r.self_ipv4.clone());
     let wait_failure = settled.err().unwrap_or_default();
 
-    // Capture to a temp pcap for ~4s. The engine writes the 24-byte global header on start; dataplane
-    // traffic in the window adds records. A freshly-joined, PEERLESS node (this headscale has no other
-    // nodes) generates little incidental dataplane traffic, so we DRIVE deterministic traffic: a
-    // `ping` puts real ICMP/disco packets onto the tapped dataplane (the capture taps the dataplane
-    // packet path, `tstun.Wrapper`-style — empirically a ping during capture grows the pcap past the
-    // header even when the ping gets no reply, because the OUTBOUND packets are recorded). MagicDNS
-    // queries do NOT suffice (they are answered above the dataplane tap), so ping is the right driver.
+    // Capture to a temp pcap for ~4s. The engine writes the 24-byte global header on start. A freshly
+    // joined node has almost no traffic of its own, so the test connects to the second node during the
+    // capture. The connection may fail: its SYN has passed the capture by then. A ping does not work
+    // here: its packets go in below the capture, as in Go (`InjectOutbound`, `net/tstun/wrap.go`).
     let pcap = state_dir.join("capture.pcap");
     let outcome = if running {
         if let Some(dev) = backend.device_handle() {
-            // Spawn the capture, then ping during the window so the dataplane carries packets.
+            // Spawn the capture, then connect during the window so the dataplane carries packets.
             let dev_cap = std::sync::Arc::clone(&dev);
             let pcap_path = pcap.to_str().unwrap().to_string();
             let cap_handle = tokio::spawn(async move {
@@ -255,20 +288,12 @@ async fn headscale_debug_capture_writes_pcap() {
                     .await
                     .expect("a reply, as nobody hangs up")
             });
-            // Let the capture install its hook, then drive ICMP across the dataplane. Pinging the
-            // node's own tailnet IP (and a likely pool address) emits real packets regardless of any
-            // reply — that is what reaches the capture tap.
+            // Let the capture install its hook, then send.
             tokio::time::sleep(Duration::from_millis(400)).await;
-            let targets: Vec<String> = self_ipv4
-                .iter()
-                .cloned()
-                .chain(["100.64.0.1".to_string()])
-                .collect();
+            let peer = std::net::SocketAddr::new(peer_ip.parse().expect("an address"), 9);
             for _ in 0..3 {
-                for t in &targets {
-                    let _ = backend.start_ping(t, Some(500), None, 0, true).await;
-                }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(800), dev.tcp_connect(peer)).await;
             }
             cap_handle
                 .await
@@ -294,7 +319,9 @@ async fn headscale_debug_capture_writes_pcap() {
         .await
         .expect("down()");
     backend.shutdown().await;
+    peer.shutdown().await;
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
+    let _ = tokio::fs::remove_dir_all(&peer_dir).await;
 
     assert!(
         running,
@@ -403,8 +430,8 @@ async fn headscale_rebind_is_non_disruptive() {
 }
 
 /// Live ping teardown test: a `down` while a real probe waits for its answer. The node is
-/// registered, so the ICMP probe opens its raw socket on the overlay and sends an echo to an address
-/// no node owns. `down` must end the probe, shut the engine down and answer the waiting request. Same
+/// registered and pings a peer that has stopped, so no answer comes. `down` must end the probe, shut
+/// the engine down and answer the waiting request. Same
 /// `#[ignore]` + env gate as the join test.
 #[tokio::test]
 #[ignore = "requires a running headscale (test-support/headscale) + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see docs/development.md"]
@@ -430,6 +457,10 @@ async fn headscale_down_during_an_unanswered_ping_stops_the_engine() {
         return;
     }
 
+    let (mut peer, peer_ip, peer_dir) =
+        join_peer(&hs_url, &hs_authkey, "tailscaled-rs-hs-ping-down-peer").await;
+    peer.shutdown().await;
+    let _ = tokio::fs::remove_dir_all(&peer_dir).await;
     let state_dir = unique_state_dir();
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
     tokio::fs::create_dir_all(&state_dir)
@@ -457,7 +488,7 @@ async fn headscale_down_during_an_unanswered_ping_stops_the_engine() {
         .await
     };
 
-    let ping = tokio::spawn(backend.start_ping("100.127.255.254", Some(3_600_000), None, 0, true));
+    let ping = tokio::spawn(backend.start_ping(&peer_ip, Some(3_600_000), None, 0, true));
     tokio::time::sleep(Duration::from_secs(1)).await;
     let waiting = !ping.is_finished();
     let engine = backend

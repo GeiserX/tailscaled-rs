@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `d1428959` (engine 0.68.0, tag `v0.68.0`, since 2026-12-16) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `b9f843c4` (an unreleased commit after v0.68.0, since 2026-12-22) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -24,6 +24,19 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump d1428959 (v0.68.0) → b9f843c4 (unreleased, 208 commits later), 2026-12-22.** One API
+> change reached the daemon: `DnsResolver::udp_addr` returns an `Option`, because the engine now keeps
+> and uses DNS over HTTPS, HTTP and TLS resolvers, and `tnet dns status` prints their URL. The engine
+> now declares capability version 152 and offers hybrid WireGuard handshakes. It keeps registering
+> with backoff after an error, where it stopped before. It sends no persistent keepalives unless asked,
+> as Go. It maps its port over UPnP too, reaches IPv6 peers by name, answers all four ping types in
+> both data-path modes, and falls back to DERP for a disco ping. It resumes a broken Taildrop transfer
+> and sends to peers whose peerAPI is on IPv6 only. It ships what #17, #25, #29, #32, #33,
+> #35 to #38, #40, #41, #42, the relay half of #34 and parts of #21, #31, #43 and #49 ask for; each
+> ask is closed when the daemon uses it. In TUN mode the node now has its IPv6 address on the
+> interface. The lockfile gains the engine's `ts_netmon`, and `windows-registry`, which only a Windows
+> build compiles.
 
 > **Pin bump 4fe08baa (v0.67.0) → d1428959 (v0.68.0), 2026-12-16.** The daemon now accepts an
 > exit node in TUN mode, and `src/ipn/tun_exit.rs` is gone (see the next note). The engine keeps
@@ -2382,7 +2395,7 @@ in the overlay router. When it ships, drop the daemon refusal and its tests in t
 **Why:** Go's IPN bus lets a watcher subscribe to engine updates, the client version, the WireGuard
 state of peers and the Taildrive shares (`ipn/backend.go:86,103,121,212` at v1.106.0). The daemon
 refuses these four selections (`WATCH_FEEDS_WITHOUT_PRODUCER` in `src/localapi.rs`), because the
-engine at the pin (`d1428959`) gives it no data for them. Each part below can ship alone, and the
+engine at the pin (then `d1428959`) gave it no data for them. Each part below can ship alone, and the
 daemon then drops that refusal.
 
 **Ask:**

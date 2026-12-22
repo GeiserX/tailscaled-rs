@@ -460,8 +460,8 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 /// Report the control-pushed MagicDNS configuration (the `tnet dns status` / Go `tailscale dns
 /// status` read-only path). Maps the engine's `Device::dns_config()` → `Option<DnsConfig>` to the
 /// wire [`DnsStatusReport`](crate::localapi::DnsStatusReport): resolver addresses are pre-rendered
-/// to `addr:port` strings via [`udp_addr`](tailscale::DnsResolver::udp_addr) (so the wire DTO stays
-/// plain strings and never has to name the engine's `ResolverTransport` enum), the split-DNS routes
+/// by [`resolver_text`] (so the wire DTO stays plain strings and never has to name the engine's
+/// `ResolverTransport` enum), the split-DNS routes
 /// map its values the same way, and extra records become `(name, addr_string)` pairs; the plain
 /// `Vec<String>` fields
 /// (search/cert/exit-node-filtered) and the `magic_dns` bool are copied through.
@@ -475,26 +475,18 @@ pub(super) async fn dns_status(dev: &tailscale::Device) -> Response {
         Ok(Some(cfg)) => Response::DnsStatus(crate::localapi::DnsStatusReport {
             magic_dns: cfg.magic_dns,
             search_domains: cfg.search_domains,
-            resolvers: cfg
-                .resolvers
-                .iter()
-                .map(|r| r.udp_addr().to_string())
-                .collect(),
+            resolvers: cfg.resolvers.iter().map(resolver_text).collect(),
             routes: cfg
                 .routes
                 .iter()
                 .map(|(suffix, resolvers)| {
                     (
                         suffix.clone(),
-                        resolvers.iter().map(|r| r.udp_addr().to_string()).collect(),
+                        resolvers.iter().map(resolver_text).collect(),
                     )
                 })
                 .collect(),
-            fallback_resolvers: cfg
-                .fallback_resolvers
-                .iter()
-                .map(|r| r.udp_addr().to_string())
-                .collect(),
+            fallback_resolvers: cfg.fallback_resolvers.iter().map(resolver_text).collect(),
             cert_domains: cfg.cert_domains,
             extra_records: cfg
                 .extra_records
@@ -508,6 +500,19 @@ pub(super) async fn dns_status(dev: &tailscale::Device) -> Response {
         Err(e) => Response::Error {
             message: format!("dns config query failed: {e:?}"),
         },
+    }
+}
+
+/// One upstream resolver as `dns status` shows it: `addr:port` for plain DNS, and the URL as control
+/// sent it for DNS over HTTPS, HTTP or TLS (Go `makeDNSResolverInfo`,
+/// `cmd/tailscale/cli/dns-status.go`, copies `dnstype.Resolver.Addr`). Pure → unit-testable.
+fn resolver_text(r: &tailscale::DnsResolver) -> String {
+    use ts_control::ResolverTransport;
+    match &r.transport {
+        ResolverTransport::Udp(addr) => addr.to_string(),
+        ResolverTransport::Doh { url, .. }
+        | ResolverTransport::Http(url)
+        | ResolverTransport::Dot { url, .. } => url.clone(),
     }
 }
 
@@ -3267,6 +3272,43 @@ mod tests {
         );
     }
 
+    /// `tnet dns status` must name an encrypted resolver by its URL: leaving it out would show a
+    /// tailnet that uses only DNS over HTTPS as one with no resolvers.
+    #[test]
+    fn dns_status_names_plain_and_encrypted_resolvers() {
+        use ts_control::ResolverTransport;
+        let text = |transport| {
+            super::resolver_text(&tailscale::DnsResolver {
+                transport,
+                use_with_exit_node: false,
+            })
+        };
+        assert_eq!(
+            text(ResolverTransport::Udp("192.0.2.53:53".parse().unwrap())),
+            "192.0.2.53:53"
+        );
+        assert_eq!(
+            text(ResolverTransport::Doh {
+                url: "https://dns.example/dns-query".to_string(),
+                bootstrap_resolution: vec!["192.0.2.1".parse().unwrap()],
+            }),
+            "https://dns.example/dns-query"
+        );
+        assert_eq!(
+            text(ResolverTransport::Http(
+                "http://100.64.0.9:80/dns".to_string()
+            )),
+            "http://100.64.0.9:80/dns"
+        );
+        assert_eq!(
+            text(ResolverTransport::Dot {
+                url: "tls://dns.example".to_string(),
+                bootstrap_resolution: Vec::new(),
+            }),
+            "tls://dns.example"
+        );
+    }
+
     /// `tnet ping` names the peer-relay path of the peer that owns the pinged address, read from
     /// the same status snapshot as `tnet status`.
     #[test]
@@ -3286,6 +3328,7 @@ mod tests {
             relay: Some("nyc".to_string()),
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
         let peers = vec![
             node("100.64.0.2", None),
@@ -4254,6 +4297,7 @@ mod tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
         let report = super::whois_report_from_status_node(
             ipv6_only,
@@ -4282,6 +4326,7 @@ mod tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
         let v4_report = super::whois_report_from_status_node(
             v4_node,
@@ -4892,6 +4937,7 @@ mod file_cp_tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         }
     }
 
