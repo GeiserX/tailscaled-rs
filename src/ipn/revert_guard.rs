@@ -93,7 +93,7 @@ pub(super) fn check_accidental_reverts(
     {
         reverts.push(RevertedPref {
             key: "control_url".into(),
-            value: v.clone(),
+            value: crate::prefs::redact_url_credentials(v),
         });
     }
     if !opts.preserve_tun_on_reset {
@@ -844,5 +844,29 @@ mod tests {
         assert!(keys.contains(&"tun"), "keys: {keys:?}");
         assert!(keys.contains(&"tun_name"), "keys: {keys:?}");
         assert!(keys.contains(&"tun_mtu"), "keys: {keys:?}");
+    }
+
+    #[test]
+    fn revert_guard_redacts_control_url_credentials() {
+        let prefs = Prefs {
+            control_url: Some("https://alice:s3cr3t@hs.example.com:8443/path".into()),
+            ..Prefs::default()
+        };
+        let opts = UpOptions {
+            hostname: Some("web-01".into()),
+            ..UpOptions::default()
+        };
+        let reverts = check_accidental_reverts(&prefs, &opts, true);
+        assert_eq!(reverts.len(), 1);
+        assert_eq!(reverts[0].key, "control_url");
+        assert!(
+            !reverts[0].value.contains("alice") && !reverts[0].value.contains("s3cr3t"),
+            "control_url revert value must not leak credentials: {}",
+            reverts[0].value
+        );
+        assert_eq!(
+            reverts[0].value, "https://<credentials>@hs.example.com:8443/path",
+            "credentials must be replaced with a visible placeholder, preserving host and path"
+        );
     }
 }

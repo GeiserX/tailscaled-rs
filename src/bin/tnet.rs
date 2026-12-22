@@ -456,8 +456,17 @@ struct UpArgs {
     /// URL (Go `tailscale up --force-reauth`). WARNING: this may bring the Tailscale connection
     /// down while it re-registers, so do NOT run it remotely over SSH/RDP — you may lock yourself
     /// out. It changes no settings (your prefs are kept); it only forces a new login.
-    #[arg(long)]
-    force_reauth: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool,
+        overrides_with = "force_reauth"
+    )]
+    force_reauth: Option<bool>,
     /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
     /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
     /// very session (it re-registers the node), so it is refused unless you pass
@@ -507,27 +516,27 @@ struct QrFlags {
         long,
         num_args = 0..=1,
         require_equals = true,
-        default_value = "false",
         default_missing_value = "true",
         value_name = "BOOL",
         action = clap::ArgAction::Set,
         value_parser = parse_go_bool,
         overrides_with = "qr"
     )]
-    qr: bool,
+    qr: Option<bool>,
     /// QR code formatting: auto, ascii, large or small (Go `--qr-format`).
-    #[arg(long, value_name = "FORMAT", default_value = "auto")]
-    qr_format: String,
+    #[arg(long, value_name = "FORMAT")]
+    qr_format: Option<String>,
 }
 
 impl QrFlags {
     /// Print the QR code of `url` to stderr if `--qr` asked for one. As in Go, a failure is reported
     /// and the login goes on (`cmd/tailscale/cli/up.go:809-814`).
     fn print(&self, url: &str) {
-        if !self.qr {
+        if !self.qr.unwrap_or(false) {
             return;
         }
-        match tailscaled_rs::qrcodes::stderr_text(&self.qr_format, url) {
+        let format = self.qr_format.as_deref().unwrap_or("auto");
+        match tailscaled_rs::qrcodes::stderr_text(format, url) {
             Ok(text) => eprint!("{text}"),
             Err(e) => eprintln!("{}", sanitize_for_terminal(&e)),
         }
@@ -3592,6 +3601,21 @@ fn valid_hostname(hostname: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Refuse a `--login-server` / `--control-url` that still contains the `<credentials>`
+/// placeholder emitted by revert-guard suggestions or redacted diagnostics, so pasting a
+/// suggested command unchanged cannot overwrite saved credentials.
+fn check_login_server_placeholder(url: Option<&str>) -> std::result::Result<(), String> {
+    let placeholder = tailscaled_rs::prefs::REDACTED_URL_CREDENTIALS;
+    if let Some(u) = url
+        && u.contains(placeholder)
+    {
+        return Err(format!(
+            "refusing --login-server containing {placeholder}: replace {placeholder} with your control server credentials before running"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate `--hostname` the way Go's `prefsFromUpArgs` does (`cmd/tailscale/cli/up.go:330`):
 /// empty is allowed (use the OS hostname), non-empty must pass [`valid_hostname`].
 fn check_hostname_flag(hostname: Option<&str>) -> std::result::Result<(), String> {
@@ -5014,6 +5038,7 @@ fn up_usage_refusal(
 /// asks the daemon anything), so a malformed invocation never reaches a risk prompt about a node it
 /// was never going to touch.
 async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
+    let explicit_flags = explicit_up_flags(&up);
     let UpArgs {
         mut shared,
         reset,
@@ -5022,6 +5047,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
         json,
         nickname,
     } = up;
+    let force_reauth = force_reauth.unwrap_or(false);
     // The two Go `up` spellings this build carries with no pref behind them (see `PortedUpFlags`):
     // Go decides both in its flag parser, before `runUp` looks at anything, so they are gated here
     // ahead of every other check.
@@ -5033,6 +5059,10 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
         exit_like_gos_flag_parser(&err);
     }
     if let Err(err) = check_hostname_flag(shared.hostname.as_deref()) {
+        eprintln!("{}", mask_cli_output(&err));
+        std::process::exit(1);
+    }
+    if let Err(err) = check_login_server_placeholder(shared.control_url.as_deref()) {
         eprintln!("{}", mask_cli_output(&err));
         std::process::exit(1);
     }
@@ -5214,7 +5244,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                     )
                 );
             } else {
-                eprint!("{}", format_revert_guard(&reverts));
+                eprint!("{}", format_revert_guard(&explicit_flags, &reverts));
             }
             std::process::exit(1);
         }
@@ -5304,6 +5334,10 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
     }
     // Validate `--hostname` before switching to an empty profile, matching Go `prefsFromUpArgs`.
     if let Err(err) = check_hostname_flag(shared.hostname.as_deref()) {
+        eprintln!("{}", mask_cli_output(&err));
+        std::process::exit(1);
+    }
+    if let Err(err) = check_login_server_placeholder(shared.control_url.as_deref()) {
         eprintln!("{}", mask_cli_output(&err));
         std::process::exit(1);
     }
@@ -5484,7 +5518,10 @@ async fn run_set(
         // not mention (Go's accidental-revert guard). Render Go's guidance + exit non-zero — nothing
         // was changed on the node.
         Response::RevertGuard { reverts } => {
-            eprint!("{}", format_revert_guard(&reverts));
+            eprint!(
+                "{}",
+                format_revert_guard(&ExplicitUpFlags::default(), &reverts)
+            );
             std::process::exit(1);
         }
         Response::Error { message } => {
@@ -14210,79 +14247,353 @@ fn format_version(client: &str, daemon: Option<&str>, cap: u16, json: bool) -> S
     }
 }
 
-/// Map a daemon pref key (from [`Response::RevertGuard`]) to the `tnet up` flag the operator must
-/// re-pass to keep that setting, rendered as a copy-pasteable `--flag` / `--flag=value` token.
-///
-/// The daemon deliberately speaks pref keys, not flag spellings (it has no notion of `--advertise-
-/// routes`); this is the CLI-owned half of that split. Boolean prefs render as a bare `--flag` when
-/// their current value is `true` (the only case the guard reports a bool — a `false` bool equals its
-/// default and so never trips), and as `--no-flag` defensively otherwise. Value prefs render as
-/// `--flag=value`. An unknown key (daemon newer than CLI) falls back to `--key=value` so the message
-/// is still actionable rather than dropping the setting silently.
-fn revert_pref_to_flag(key: &str, value: &str) -> String {
-    match key {
-        // Boolean up-managed prefs. The guard only reports these when non-default (i.e. `true`),
-        // so the keep-it token is the bare enabling flag; `--no-*` is a defensive fallback.
-        "accept_routes" => bool_keep_flag("accept-routes", "no-accept-routes", value),
-        "shields_up" => bool_keep_flag("shields-up", "no-shields-up", value),
-        "advertise_exit_node" => {
-            bool_keep_flag("advertise-exit-node", "no-advertise-exit-node", value)
-        }
-        "ssh" => bool_keep_flag("ssh", "no-ssh", value),
-        "tun" => bool_keep_flag("tun", "no-tun", value),
-        "exit_node_allow_lan_access" => bool_keep_flag(
-            "exit-node-allow-lan-access",
-            "no-exit-node-allow-lan-access",
-            value,
-        ),
-        "advertise_connector" => {
-            bool_keep_flag("advertise-connector", "no-advertise-connector", value)
-        }
-        "report_posture" => bool_keep_flag("report-posture", "no-report-posture", value),
-        // Value-bearing prefs: re-pass the current value verbatim. `advertise_routes` is already a
-        // comma-joined list, which `--advertise-routes` accepts directly.
-        "advertise_routes" => format!("--advertise-routes={value}"),
-        "exit_node" => format!("--exit-node={value}"),
-        "hostname" => format!("--hostname={value}"),
-        "control_url" => format!("--control-url={value}"),
-        "operator" => format!("--operator={value}"),
-        "tun_name" => format!("--tun-name={value}"),
-        "tun_mtu" => format!("--tun-mtu={value}"),
-        // Daemon knows a pref this CLI build doesn't: keep the message actionable.
-        other => format!("--{other}={value}"),
-    }
-}
+/// Go `accidentalUpPrefix` (`cmd/tailscale/cli/up.go:1084-1089`), naming `tnet up`.
+const ACCIDENTAL_UP_PREFIX: &str = "Error: changing settings via 'tnet up' requires mentioning all\n\
+non-default flags. To proceed, either re-run your command with --reset or\n\
+use the command below to explicitly mention the current value of\n\
+all non-default settings:\n\n\
+\ttnet up";
 
-/// Render a boolean "keep this setting" flag: the bare enabling flag when `value == "true"` (the
-/// non-default case the guard reports), else the explicit disabling flag.
-fn bool_keep_flag(enable: &str, disable: &str, value: &str) -> String {
-    if value == "true" {
-        format!("--{enable}")
+/// Format one non-boolean `--flag=val` argument the way Go's `fmtFlagValueArg` does
+/// (`cmd/tailscale/cli/up.go:1280-1288`).
+fn fmt_flag_value_arg(flag_name: &str, value: &str) -> String {
+    if value.is_empty() {
+        format!("--{flag_name}=")
     } else {
-        format!("--{disable}")
+        format!("--{flag_name}={}", shell_quote_arg(value))
     }
 }
 
-/// Render the accidental-revert guard message — the Rust analogue of Go's `accidentalUpPrefix`
-/// guidance — listing the settings that would be lost and a copy-pasteable command to keep them.
-/// Pure (returns the string) so it is unit-testable; the caller prints it to stderr.
-fn format_revert_guard(reverts: &[RevertedPref]) -> String {
-    // Deterministic order regardless of how the daemon happened to enumerate them.
-    let mut flags: Vec<String> = reverts
-        .iter()
-        .map(|r| revert_pref_to_flag(&r.key, &r.value))
-        .collect();
-    flags.sort();
-    let joined = flags.join(" ");
-    let mut out = String::new();
-    out.push_str(
-        "error: this `tnet up` would revert settings you did not mention back to their defaults.\n",
+/// Format a nanosecond duration back into a compact Go duration string (e.g. `30s`, `1m30s`,
+/// `500ms`) for echoing `--timeout` in revert-guard suggestions.
+fn format_go_duration_ns(ns: i64) -> String {
+    if ns == 0 {
+        return "0s".to_string();
+    }
+    let neg = ns < 0;
+    let abs = ns.unsigned_abs();
+    const NS_PER_US: u64 = 1_000;
+    const NS_PER_MS: u64 = 1_000_000;
+    const NS_PER_S: u64 = 1_000_000_000;
+    const NS_PER_M: u64 = 60 * NS_PER_S;
+    const NS_PER_H: u64 = 60 * NS_PER_M;
+
+    let prefix = if neg { "-" } else { "" };
+    if abs < NS_PER_US {
+        return format!("{prefix}{abs}ns");
+    }
+    if abs < NS_PER_MS {
+        if abs.is_multiple_of(NS_PER_US) {
+            return format!("{prefix}{}us", abs / NS_PER_US);
+        }
+        return format!("{prefix}{abs}ns");
+    }
+    if abs < NS_PER_S {
+        if abs.is_multiple_of(NS_PER_MS) {
+            return format!("{prefix}{}ms", abs / NS_PER_MS);
+        }
+        return format!("{prefix}{abs}ns");
+    }
+    let mut rem = abs;
+    let mut out = String::from(prefix);
+    let h = rem / NS_PER_H;
+    if h > 0 {
+        out.push_str(&format!("{h}h"));
+        rem %= NS_PER_H;
+    }
+    let m = rem / NS_PER_M;
+    if m > 0 || (h > 0 && rem > 0) {
+        out.push_str(&format!("{m}m"));
+        rem %= NS_PER_M;
+    }
+    let s = rem / NS_PER_S;
+    let frac = rem % NS_PER_S;
+    if frac == 0 {
+        if s > 0 || out.is_empty() || out == "-" {
+            out.push_str(&format!("{s}s"));
+        }
+    } else {
+        let mut frac_str = format!("{frac:09}");
+        while frac_str.ends_with('0') {
+            frac_str.pop();
+        }
+        out.push_str(&format!("{s}.{frac_str}s"));
+    }
+    out
+}
+
+/// Map a daemon pref key (from [`Response::RevertGuard`]) to `(flag_name, rendered_flag)` the
+/// operator must re-pass to keep that setting, formatted like Go's `fmtFlagValueArg`
+/// (`cmd/tailscale/cli/up.go:1280-1288`). Returning the flag name separately lets the caller sort
+/// by flag name (matching Go), rather than by rendered text where `'='` > `'-'`.
+fn revert_pref_to_named_flag(key: &str, value: &str) -> (String, String) {
+    match key {
+        "accept_routes" => (
+            "accept-routes".into(),
+            bool_keep_flag("accept-routes", value),
+        ),
+        "accept_dns" => ("accept-dns".into(), bool_keep_flag("accept-dns", value)),
+        "shields_up" => ("shields-up".into(), bool_keep_flag("shields-up", value)),
+        "advertise_exit_node" => (
+            "advertise-exit-node".into(),
+            bool_keep_flag("advertise-exit-node", value),
+        ),
+        "ssh" => ("ssh".into(), bool_keep_flag("ssh", value)),
+        "tun" => ("tun".into(), bool_keep_flag("tun", value)),
+        "exit_node_allow_lan_access" => (
+            "exit-node-allow-lan-access".into(),
+            bool_keep_flag("exit-node-allow-lan-access", value),
+        ),
+        "advertise_connector" => (
+            "advertise-connector".into(),
+            bool_keep_flag("advertise-connector", value),
+        ),
+        "report_posture" => (
+            "report-posture".into(),
+            bool_keep_flag("report-posture", value),
+        ),
+        "advertise_routes" => (
+            "advertise-routes".into(),
+            fmt_flag_value_arg("advertise-routes", value),
+        ),
+        "advertise_tags" => (
+            "advertise-tags".into(),
+            fmt_flag_value_arg("advertise-tags", value),
+        ),
+        "exit_node" => ("exit-node".into(), fmt_flag_value_arg("exit-node", value)),
+        "hostname" => ("hostname".into(), fmt_flag_value_arg("hostname", value)),
+        "control_url" => (
+            "login-server".into(),
+            fmt_flag_value_arg(
+                "login-server",
+                &tailscaled_rs::prefs::redact_url_credentials(value),
+            ),
+        ),
+        "operator" => ("operator".into(), fmt_flag_value_arg("operator", value)),
+        "tun_name" => ("tun-name".into(), fmt_flag_value_arg("tun-name", value)),
+        "tun_mtu" => ("tun-mtu".into(), fmt_flag_value_arg("tun-mtu", value)),
+        other => {
+            let name = other.replace('_', "-");
+            let rendered = fmt_flag_value_arg(&name, value);
+            (name, rendered)
+        }
+    }
+}
+
+/// Render a daemon pref key into its `up` flag spelling.
+#[cfg(test)]
+fn revert_pref_to_flag(key: &str, value: &str) -> String {
+    revert_pref_to_named_flag(key, value).1
+}
+
+/// Render a boolean "keep this setting" flag in Go's spelling: bare `--flag` for `true`,
+/// `--flag=false` for `false` (`cmd/tailscale/cli/up.go:1166-1171,1281-1282`).
+fn bool_keep_flag(flag_name: &str, value: &str) -> String {
+    if value == "true" {
+        format!("--{flag_name}")
+    } else {
+        format!("--{flag_name}=false")
+    }
+}
+
+/// Explicit flags captured from a `tnet up` invocation for Go's revert-guard suggestion.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ExplicitUpFlags {
+    /// Non-secret flags rendered in Go's spelling, sorted by flag name.
+    flags: Vec<String>,
+    /// True when any secret flag (`--auth-key`/`--authkey`, `--authkey-file`, `--client-secret`,
+    /// `--id-token`) was passed and omitted from `flags`.
+    omitted_secrets: bool,
+}
+
+/// Render the flags explicitly supplied on this `tnet up` invocation for Go's revert-guard
+/// suggestion (`cmd/tailscale/cli/up.go:1158-1179`). Credentials in `--login-server` /
+/// `--control-url` are replaced with `<credentials>`, and secret flags (`--auth-key`,
+/// `--client-secret`, `--id-token`) are omitted with `omitted_secrets = true` so the guard can
+/// tell the operator they were left out.
+fn explicit_up_flags(up: &UpArgs) -> ExplicitUpFlags {
+    let mut entries: Vec<(&'static str, String)> = Vec::new();
+    let push_bool =
+        |entries: &mut Vec<(&'static str, String)>, name: &'static str, val: Option<bool>| {
+            if let Some(b) = val {
+                entries.push((
+                    name,
+                    if b {
+                        format!("--{name}")
+                    } else {
+                        format!("--{name}=false")
+                    },
+                ));
+            }
+        };
+    let s = &up.shared;
+    push_bool(
+        &mut entries,
+        "accept-dns",
+        resolve_go_bool_tristate(s.accept_dns, s.no_accept_dns),
     );
-    out.push_str("To proceed, either re-run mentioning the current value of every non-default\n");
-    out.push_str("setting, or pass --reset to accept the reverts:\n\n");
-    out.push_str(&format!("    tnet up {joined}\n\n"));
-    out.push_str("Or to reset the unmentioned settings to their defaults:\n\n");
-    out.push_str("    tnet up --reset ...\n");
+    push_bool(
+        &mut entries,
+        "accept-routes",
+        resolve_go_bool_tristate(s.accept_routes, s.no_accept_routes),
+    );
+    if let Some(risk) = &up.accept_risk {
+        entries.push(("accept-risk", fmt_flag_value_arg("accept-risk", risk)));
+    }
+    push_bool(
+        &mut entries,
+        "advertise-connector",
+        resolve_go_bool_tristate(s.advertise_connector, s.no_advertise_connector),
+    );
+    push_bool(
+        &mut entries,
+        "advertise-exit-node",
+        resolve_go_bool_tristate(s.advertise_exit_node, s.no_advertise_exit_node),
+    );
+    if let Some(routes) =
+        resolve_clearable_list(s.advertise_routes.clone(), s.advertise_routes_clear)
+    {
+        entries.push((
+            "advertise-routes",
+            fmt_flag_value_arg("advertise-routes", &routes.join(",")),
+        ));
+    }
+    if let Some(tags) = resolve_clearable_list(s.advertise_tags.clone(), s.advertise_tags_clear) {
+        entries.push((
+            "advertise-tags",
+            fmt_flag_value_arg("advertise-tags", &tags.join(",")),
+        ));
+    }
+    if let Some(audience) = &s.audience {
+        entries.push(("audience", fmt_flag_value_arg("audience", audience)));
+    }
+    if let Some(client_id) = &s.client_id {
+        entries.push(("client-id", fmt_flag_value_arg("client-id", client_id)));
+    }
+    push_bool(
+        &mut entries,
+        "ephemeral",
+        resolve_go_bool_tristate(s.ephemeral, s.no_ephemeral),
+    );
+    if let Some(exit) = resolve_exit_node(s.exit_node.clone(), s.clear_exit_node) {
+        entries.push((
+            "exit-node",
+            fmt_flag_value_arg("exit-node", exit.as_deref().unwrap_or("")),
+        ));
+    }
+    push_bool(
+        &mut entries,
+        "exit-node-allow-lan-access",
+        resolve_go_bool_tristate(
+            s.exit_node_allow_lan_access,
+            s.no_exit_node_allow_lan_access,
+        ),
+    );
+    push_bool(&mut entries, "force-reauth", up.force_reauth);
+    if let Some(hostname) = &s.hostname {
+        entries.push(("hostname", fmt_flag_value_arg("hostname", hostname)));
+    }
+    if let Some(url) = &s.control_url {
+        entries.push((
+            "login-server",
+            fmt_flag_value_arg(
+                "login-server",
+                &tailscaled_rs::prefs::redact_url_credentials(url),
+            ),
+        ));
+    }
+    if let Some(op) = resolve_clearable_string(s.operator.clone()) {
+        entries.push((
+            "operator",
+            fmt_flag_value_arg("operator", op.as_deref().unwrap_or("")),
+        ));
+    }
+    push_bool(&mut entries, "qr", s.qr.qr);
+    if let Some(qr_format) = &s.qr.qr_format {
+        entries.push(("qr-format", fmt_flag_value_arg("qr-format", qr_format)));
+    }
+    push_bool(
+        &mut entries,
+        "report-posture",
+        resolve_go_bool_tristate(s.report_posture, s.no_report_posture),
+    );
+    push_bool(
+        &mut entries,
+        "shields-up",
+        resolve_go_bool_tristate(s.shields_up, s.no_shields_up),
+    );
+    push_bool(
+        &mut entries,
+        "ssh",
+        resolve_go_bool_tristate(s.ssh, s.no_ssh),
+    );
+    if let Some(timeout) = s.timeout {
+        entries.push((
+            "timeout",
+            fmt_flag_value_arg("timeout", &format_go_duration_ns(timeout)),
+        ));
+    }
+    push_bool(
+        &mut entries,
+        "tun",
+        resolve_go_bool_tristate(s.tun, s.no_tun),
+    );
+    if let Some(mtu) = s.tun_mtu {
+        entries.push(("tun-mtu", fmt_flag_value_arg("tun-mtu", &mtu.to_string())));
+    }
+    if let Some(name) = &s.tun_name {
+        entries.push(("tun-name", fmt_flag_value_arg("tun-name", name)));
+    }
+    entries.sort_by_key(|(name, _)| *name);
+    let omitted_secrets = s.authkey.is_some()
+        || s.authkey_file.is_some()
+        || s.client_secret.is_some()
+        || s.id_token.is_some();
+    ExplicitUpFlags {
+        flags: entries.into_iter().map(|(_, rendered)| rendered).collect(),
+        omitted_secrets,
+    }
+}
+
+/// Render the accidental-revert guard message using Go's `accidentalUpPrefix` text
+/// (`cmd/tailscale/cli/up.go:1084-1089,1119,1158-1182`): explicit flags (sorted by flag name)
+/// followed by missing flags (sorted by full rendered text, matching Go `up.go:1119`). Passes the
+/// command line through [`mask_cli_output`] so secrets swallowed into another flag are never
+/// echoed, and appends a short note whenever `<credentials>`, a masked secret, or omitted secret
+/// flags must be filled in before running.
+fn format_revert_guard(explicit: &ExplicitUpFlags, reverts: &[RevertedPref]) -> String {
+    let mut missing: Vec<String> = reverts
+        .iter()
+        .map(|r| revert_pref_to_named_flag(&r.key, &r.value).1)
+        .collect();
+    missing.sort();
+    let mut cmd_line = String::from(ACCIDENTAL_UP_PREFIX);
+    for a in explicit.flags.iter().chain(missing.iter()) {
+        cmd_line.push(' ');
+        cmd_line.push_str(a);
+    }
+    let masked_cmd = mask_cli_output(&cmd_line);
+    let placeholder = format!("{}@", tailscaled_rs::prefs::REDACTED_URL_CREDENTIALS);
+    let has_redacted_creds = masked_cmd.contains(&placeholder);
+    let has_masked_secret = masked_cmd.contains("<redacted>") || masked_cmd.contains("tskey-XXXX");
+
+    let mut out = masked_cmd;
+    out.push_str("\n\n");
+    if has_redacted_creds {
+        out.push_str(
+            "Note: replace <credentials> with your control server credentials before running.\n",
+        );
+    }
+    if has_masked_secret {
+        out.push_str(
+            "Note: a secret value was masked in the command above; fill it in before running.\n",
+        );
+    }
+    if explicit.omitted_secrets {
+        out.push_str(
+            "Note: secret flags (--auth-key, --client-secret, --id-token) were left out; re-supply them if needed.\n",
+        );
+    }
     out
 }
 
@@ -22395,10 +22706,14 @@ mod tests {
         );
         assert_eq!(revert_pref_to_flag("operator", "alice"), "--operator=alice");
         assert_eq!(revert_pref_to_flag("tun", "true"), "--tun");
-        // Defensive: a false bool renders the disabling flag (shouldn't occur from the guard).
-        assert_eq!(revert_pref_to_flag("ssh", "false"), "--no-ssh");
-        // Unknown key (daemon newer than CLI): still actionable, not dropped.
-        assert_eq!(revert_pref_to_flag("future_pref", "x"), "--future_pref=x");
+        // A false bool renders Go's `--flag=false` spelling (e.g. `--accept-dns=false`).
+        assert_eq!(revert_pref_to_flag("ssh", "false"), "--ssh=false");
+        assert_eq!(
+            revert_pref_to_flag("accept_dns", "false"),
+            "--accept-dns=false"
+        );
+        // Unknown key (daemon newer than CLI): still actionable, hyphenated like Go flags.
+        assert_eq!(revert_pref_to_flag("future_pref", "x"), "--future-pref=x");
     }
 
     #[test]
@@ -29783,9 +30098,9 @@ mod tests {
 
     #[test]
     fn format_revert_guard_renders_sorted_copy_pasteable_command() {
-        // The canonical case: `tnet up --ssh` on a node that already advertises routes + accepts
-        // routes. The daemon reports the two reverts; the message must list a `tnet up` line that
-        // re-mentions both, in a deterministic (sorted) order, and offer `--reset`.
+        // Go `TestCheckForAccidentalSettingReverts` (`cmd/tailscale/cli/cli_test.go:220-450`):
+        // exact `accidentalUpPrefix` text (naming `tnet up`), explicit flags first, then missing
+        // flags sorted by flag name.
         let reverts = vec![
             RevertedPref {
                 key: "advertise_routes".to_string(),
@@ -29796,19 +30111,227 @@ mod tests {
                 value: "true".to_string(),
             },
         ];
-        let out = format_revert_guard(&reverts);
-        // Both keep-flags present, sorted: "--accept-routes" < "--advertise-routes=...".
-        assert!(
-            out.contains("tnet up --accept-routes --advertise-routes=10.0.0.0/8"),
-            "expected a sorted copy-pasteable command, got:\n{out}"
+        let out = format_revert_guard(
+            &ExplicitUpFlags {
+                flags: vec!["--ssh".to_string()],
+                omitted_secrets: false,
+            },
+            &reverts,
+        );
+        assert_eq!(
+            out,
+            format!(
+                "{ACCIDENTAL_UP_PREFIX} --ssh --accept-routes --advertise-routes=10.0.0.0/8\n\n"
+            )
         );
         assert!(
-            out.contains("--reset"),
-            "must mention the --reset escape hatch"
+            out.starts_with("Error: changing settings via 'tnet up' requires mentioning all\n"),
+            "prefix must name 'tnet up', got:\n{out}"
         );
-        // It is framed as an error (non-zero exit at the call site) and explains the revert.
-        assert!(out.starts_with("error:"));
-        assert!(out.contains("revert"));
+        assert!(
+            out.contains("\n\ttnet up "),
+            "suggested command line must name 'tnet up', got:\n{out}"
+        );
+
+        // Ported from Go `cli_test.go` `losing_hostname` & `remove_all_implicit`:
+        let losing_hostname = format_revert_guard(
+            &ExplicitUpFlags {
+                flags: vec!["--accept-dns".to_string()],
+                omitted_secrets: false,
+            },
+            &[RevertedPref {
+                key: "hostname".to_string(),
+                value: "foo".to_string(),
+            }],
+        );
+        assert_eq!(
+            losing_hostname,
+            format!("{ACCIDENTAL_UP_PREFIX} --accept-dns --hostname=foo\n\n")
+        );
+
+        let all_implicit = format_revert_guard(
+            &ExplicitUpFlags {
+                flags: vec!["--force-reauth".to_string()],
+                omitted_secrets: false,
+            },
+            &[
+                RevertedPref {
+                    key: "accept_dns".to_string(),
+                    value: "false".to_string(),
+                },
+                RevertedPref {
+                    key: "accept_routes".to_string(),
+                    value: "true".to_string(),
+                },
+                RevertedPref {
+                    key: "advertise_exit_node".to_string(),
+                    value: "true".to_string(),
+                },
+                RevertedPref {
+                    key: "advertise_routes".to_string(),
+                    value: "10.0.0.0/16".to_string(),
+                },
+                RevertedPref {
+                    key: "advertise_tags".to_string(),
+                    value: "tag:foo,tag:bar".to_string(),
+                },
+                RevertedPref {
+                    key: "exit_node".to_string(),
+                    value: "100.64.5.6".to_string(),
+                },
+                RevertedPref {
+                    key: "hostname".to_string(),
+                    value: "myhostname".to_string(),
+                },
+                RevertedPref {
+                    key: "operator".to_string(),
+                    value: "alice".to_string(),
+                },
+                RevertedPref {
+                    key: "shields_up".to_string(),
+                    value: "true".to_string(),
+                },
+            ],
+        );
+        assert_eq!(
+            all_implicit,
+            format!(
+                "{ACCIDENTAL_UP_PREFIX} --force-reauth --accept-dns=false --accept-routes \
+                 --advertise-exit-node --advertise-routes=10.0.0.0/16 \
+                 --advertise-tags=tag:foo,tag:bar --exit-node=100.64.5.6 \
+                 --hostname=myhostname --operator=alice --shields-up\n\n"
+            )
+        );
+    }
+
+    #[test]
+    fn revert_guard_hides_control_url_credentials_with_placeholder_and_note() {
+        // Saved control URL with credentials must use a visible `<credentials>` placeholder that
+        // cannot work if pasted unchanged, plus a note telling the user to fill it in.
+        let out = format_revert_guard(
+            &ExplicitUpFlags::default(),
+            &[RevertedPref {
+                key: "control_url".to_string(),
+                value: "http://alice:s3cr3t@host".to_string(),
+            }],
+        );
+        assert!(
+            !out.contains("alice") && !out.contains("s3cr3t"),
+            "missing control_url suggestion must redact credentials:\n{out}"
+        );
+        assert!(
+            out.contains("--login-server=\"http://<credentials>@host\""),
+            "placeholder must appear in place of credentials:\n{out}"
+        );
+        assert!(
+            out.contains("replace <credentials>"),
+            "must include a note telling the user to fill in credentials:\n{out}"
+        );
+
+        // Explicit `--login-server` with userinfo and `--auth-key` secret:
+        let Command::Up(up) = parse_cli_from([
+            "tnet",
+            "up",
+            "--login-server=https://myuser:myp4ss@ctrl.example.com",
+            "--auth-key=tskey-auth-secret",
+            "--ssh",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Up");
+        };
+        let explicit = explicit_up_flags(&up);
+        let rendered = format_revert_guard(
+            &explicit,
+            &[RevertedPref {
+                key: "hostname".to_string(),
+                value: "box1".to_string(),
+            }],
+        );
+        assert!(
+            !rendered.contains("myuser")
+                && !rendered.contains("myp4ss")
+                && !rendered.contains("tskey-auth-secret"),
+            "explicit flags in revert suggestion must redact URL creds and omit auth keys:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("--login-server=\"https://<credentials>@ctrl.example.com\""),
+            "explicit --login-server placeholder must be kept:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("replace <credentials>"),
+            "must note credentials placeholder:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("secret flags"),
+            "must note omitted secret flags:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn revert_guard_includes_explicit_flags_sorted_by_name_and_shell_quotes_values() {
+        // Explicit non-secret flags (`--timeout`, `--qr=false`, `--qr-format`, `--audience`,
+        // `--client-id`, `--force-reauth=false`) must reach the guard message, ordered by flag
+        // name (`exit-node` before `exit-node-allow-lan-access`, even though `'='` > `'-'`), and
+        // values with spaces or shell metacharacters must be shell-quoted.
+        let Command::Up(up) = parse_cli_from([
+            "tnet",
+            "up",
+            "--timeout=45s",
+            "--qr=false",
+            "--qr-format=ascii",
+            "--audience=aud 1",
+            "--client-id=cid;1",
+            "--force-reauth=false",
+            "--exit-node-allow-lan-access",
+            "--exit-node=100.64.0.9",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Up");
+        };
+        let explicit = explicit_up_flags(&up);
+        assert_eq!(
+            explicit.flags,
+            vec![
+                "--audience=\"aud 1\"",
+                "--client-id=\"cid;1\"",
+                "--exit-node=100.64.0.9",
+                "--exit-node-allow-lan-access",
+                "--force-reauth=false",
+                "--qr=false",
+                "--qr-format=ascii",
+                "--timeout=45s",
+            ]
+        );
+
+        let rendered = format_revert_guard(
+            &explicit,
+            &[
+                RevertedPref {
+                    key: "exit_node_allow_lan_access".to_string(),
+                    value: "true".to_string(),
+                },
+                RevertedPref {
+                    key: "exit_node".to_string(),
+                    value: "exit host".to_string(),
+                },
+            ],
+        );
+        assert!(rendered.contains("--audience=\"aud 1\""));
+        assert!(rendered.contains("--client-id=\"cid;1\""));
+        assert!(rendered.contains("--force-reauth=false"));
+        assert!(rendered.contains("--qr=false"));
+        assert!(rendered.contains("--qr-format=ascii"));
+        assert!(rendered.contains("--timeout=45s"));
+        // Missing flags sort by full rendered text (matching Go `up.go:1119`), so
+        // `--exit-node-allow-lan-access` comes before `--exit-node="exit host"` (`'-'` < `'='`).
+        assert!(
+            rendered.contains("--exit-node-allow-lan-access --exit-node=\"exit host\""),
+            "missing flags must sort by rendered text (matching Go) and shell-quote values:\n{rendered}"
+        );
     }
 
     #[test]
@@ -34798,8 +35321,8 @@ mod file_cp_tests {
         };
         assert_eq!(login.nickname.as_deref(), Some("work"));
         assert_eq!(login.shared.timeout, Some(30_000_000_000));
-        assert!(login.shared.qr.qr);
-        assert_eq!(login.shared.qr.qr_format, "ascii");
+        assert_eq!(login.shared.qr.qr, Some(true));
+        assert_eq!(login.shared.qr.qr_format.as_deref(), Some("ascii"));
         let login_req = login
             .shared
             .into_up_request(None, WifFlags::default(), false, false);
