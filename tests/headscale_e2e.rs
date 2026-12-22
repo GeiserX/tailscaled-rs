@@ -231,8 +231,10 @@ async fn headscale_debug_capture_writes_pcap() {
         )
         .await
     };
+    let settled = settled_or_reason(settled);
     let running = settled.is_ok();
-    let self_ipv4 = settled.ok().and_then(|r| r.self_ipv4);
+    let self_ipv4 = settled.as_ref().ok().and_then(|r| r.self_ipv4.clone());
+    let wait_failure = settled.err().unwrap_or_default();
 
     // Capture to a temp pcap for ~4s. The engine writes the 24-byte global header on start; dataplane
     // traffic in the window adds records. A freshly-joined, PEERLESS node (this headscale has no other
@@ -293,7 +295,7 @@ async fn headscale_debug_capture_writes_pcap() {
 
     assert!(
         running,
-        "node never reached Running against headscale {hs_url}"
+        "node never reached Running against headscale {hs_url} ({wait_failure})"
     );
     assert!(
         matches!(outcome, tailscaled_rs::localapi::Response::Ok { .. }),
@@ -364,7 +366,7 @@ async fn headscale_rebind_is_non_disruptive() {
     let running = is_running(&backend, RUNNING_WAIT).await;
 
     // Call rebind (what the link monitor does on a network change) and check it's non-disruptive.
-    let rebind_ok = if running {
+    let rebind_ok = if running.is_ok() {
         match backend.device_handle() {
             Some(dev) => dev.rebind().await.is_ok(),
             None => false,
@@ -373,7 +375,10 @@ async fn headscale_rebind_is_non_disruptive() {
         false
     };
     // The node must remain Running after a rebind (it re-binds sockets, not the registration).
-    let still_running = running && is_running_now(&backend).await;
+    let still_running = match &running {
+        Ok(()) => is_running_now(&backend).await,
+        Err(_) => Err("never reached Running".to_string()),
+    };
 
     backend
         .down(Actor::Operator { reason: None })
@@ -382,18 +387,16 @@ async fn headscale_rebind_is_non_disruptive() {
     backend.shutdown().await;
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
 
-    assert!(
-        running,
-        "node never reached Running against headscale {hs_url}"
-    );
+    if let Err(reason) = &running {
+        panic!("node never reached Running against headscale {hs_url} ({reason})");
+    }
     assert!(
         rebind_ok,
         "Device::rebind() should return Ok on a Running node"
     );
-    assert!(
-        still_running,
-        "rebind must be non-disruptive — the node should stay Running afterward"
-    );
+    if let Err(reason) = &still_running {
+        panic!("rebind must be non-disruptive — the node should stay Running afterward ({reason})");
+    }
 }
 
 /// Live `set` test (the live-vs-rebuild reconcile dispatch): bring a node up against headscale, then
@@ -461,8 +464,10 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
         )
         .await
     };
+    let settled = settled_or_reason(settled);
     let running = settled.is_ok();
-    let ip_before = settled.ok().and_then(|r| r.self_ipv4);
+    let ip_before = settled.as_ref().ok().and_then(|r| r.self_ipv4.clone());
+    let wait_failure = settled.err().unwrap_or_default();
 
     // 1. LIVE pref: change the hostname. `set` applies it via the engine's `set_hostname` with no
     //    reconnect, so the node stays Running and the tailnet IP is unchanged.
@@ -481,13 +486,14 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
     // (no reconvergence window) and reports the same IP.
     let after_live = {
         let backend = &backend;
-        wait_until(STATUS_CALL, move || backend.status(), |_| true)
-            .await
-            .ok()
+        settled_or_reason(wait_until(STATUS_CALL, move || backend.status(), |_| true).await)
     };
-    let live_still_running =
-        live_set_ok && after_live.as_ref().is_some_and(|r| r.state == "Running");
-    let ip_after_live = after_live.and_then(|r| r.self_ipv4);
+    let after_live_state = match &after_live {
+        Ok(r) => format!("state: {}", r.state),
+        Err(reason) => reason.clone(),
+    };
+    let live_still_running = live_set_ok && after_live.as_ref().is_ok_and(|r| r.state == "Running");
+    let ip_after_live = after_live.ok().and_then(|r| r.self_ipv4);
 
     // 2. REBUILD-only pref: shields_up has no live setter, so `set` rebuilds (brief reconnect). The
     //    node must reconverge to Running. Drive the set, then poll back to Running.
@@ -502,7 +508,11 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
     } else {
         false
     };
-    let rebuild_reconverged = rebuild_set_ok && is_running(&backend, RUNNING_WAIT).await;
+    let rebuild_reconverged = if rebuild_set_ok {
+        is_running(&backend, RUNNING_WAIT).await
+    } else {
+        Err("the rebuild-only set did not run".to_string())
+    };
 
     // ALWAYS tear down + clean up before asserting, so a failure can't leave a registered node behind.
     backend
@@ -514,12 +524,13 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
 
     assert!(
         running,
-        "node never reached Running against headscale {hs_url}"
+        "node never reached Running against headscale {hs_url} ({wait_failure})"
     );
     assert!(live_set_ok, "live `set --hostname` should return Ok");
     assert!(
         live_still_running,
-        "a live (hostname) `set` must NOT reconnect — the node must stay Running immediately after"
+        "a live (hostname) `set` must NOT reconnect — the node must stay Running immediately after \
+         ({after_live_state})"
     );
     // The live path never re-registers, so the self IP must be byte-for-byte unchanged.
     assert_eq!(
@@ -531,11 +542,12 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
         rebuild_set_ok,
         "rebuild-only `set shields_up` should return Ok"
     );
-    assert!(
-        rebuild_reconverged,
-        "a rebuild-only (shields_up) `set` must reconverge the node back to Running after the brief \
-         reconnect"
-    );
+    if let Err(reason) = &rebuild_reconverged {
+        panic!(
+            "a rebuild-only (shields_up) `set` must reconverge the node back to Running after the \
+             brief reconnect ({reason})"
+        );
+    }
 }
 
 /// Live read-only-diagnostics test: bring a node up against headscale, then exercise the read-only
@@ -585,17 +597,19 @@ async fn headscale_readonly_diagnostics_on_running_node() {
         .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
 
     // Wait for Running + the self address (the netmap-arrived signal — see the join test note).
-    let self_ipv4 = {
+    let settled = {
         let backend = &backend;
-        wait_until(
-            RUNNING_WAIT,
-            move || backend.status(),
-            |r| r.state == "Running" && r.self_ipv4.is_some(),
+        settled_or_reason(
+            wait_until(
+                RUNNING_WAIT,
+                move || backend.status(),
+                |r| r.state == "Running" && r.self_ipv4.is_some(),
+            )
+            .await,
         )
-        .await
-        .ok()
-        .and_then(|r| r.self_ipv4)
     };
+    let self_ipv4 = settled.as_ref().ok().and_then(|r| r.self_ipv4.clone());
+    let wait_failure = settled.err().unwrap_or_default();
 
     // Drive each read-only diagnostic against the live node. Capture outcomes, then ALWAYS tear down
     // before asserting (so a failure can't leak a registered node or temp dir).
@@ -626,8 +640,12 @@ async fn headscale_readonly_diagnostics_on_running_node() {
 
     // `ip`: a Running node must have a self tailnet IPv4 from the pool. Checked first, so a node that
     // never converged fails here rather than on the skipped diagnostics.
-    let ip =
-        ip.expect("a Running node must report a self tailnet IPv4 (the data behind `tnet ip`)");
+    let ip = ip.unwrap_or_else(|| {
+        panic!(
+            "a Running node must report a self tailnet IPv4 (the data behind `tnet ip`) \
+             ({wait_failure})"
+        )
+    });
     assert!(
         ip.parse::<std::net::Ipv4Addr>().is_ok(),
         "self address {ip:?} should be a valid IPv4 from the tailnet pool"
@@ -724,14 +742,15 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
     // The deadline also bounds the wait for the lock, not only the status() call.
     let registration = {
         let backend = &backend;
-        wait_until(
-            RUNNING_WAIT,
-            move || async move { backend.lock().await.status().await },
-            |r| r.state == "Running" && r.self_ipv4.is_some() && r.self_name.is_some(),
+        settled_or_reason(
+            wait_until(
+                RUNNING_WAIT,
+                move || async move { backend.lock().await.status().await },
+                |r| r.state == "Running" && r.self_ipv4.is_some() && r.self_name.is_some(),
+            )
+            .await,
         )
-        .await
-        .ok()
-        .and_then(|r| r.self_ipv4.zip(r.self_name))
+        .map(|r| r.self_ipv4.zip(r.self_name))
     };
 
     // Serve the LocalAPI on a socket in the state dir and open a bus watcher on it.
@@ -749,8 +768,11 @@ async fn headscale_self_only_change_reaches_a_bus_watcher() {
     });
 
     let outcome = async {
-        let (self_ipv4, assigned) =
-            registration.ok_or("the node never reached Running with a self address and name")?;
+        let (self_ipv4, assigned) = registration
+            .map_err(|reason| {
+                format!("the node never reached Running with a self address and name ({reason})")
+            })?
+            .ok_or("the node never reached Running with a self address and name")?;
         let mut stream = None;
         for _ in 0..200 {
             if let Ok(s) = tokio::net::UnixStream::connect(&socket).await {
@@ -892,18 +914,29 @@ fn last_state(outcome: &Result<StatusReport, Option<StatusReport>>) -> String {
     }
 }
 
-/// Waits up to `within` for the node to report Running.
-async fn is_running(backend: &Backend, within: Duration) -> bool {
-    wait_until(within, move || backend.status(), |r| r.state == "Running")
-        .await
-        .is_ok()
+/// A settled report, or why the wait failed: the last answered state, or that no call answered.
+fn settled_or_reason(
+    outcome: Result<StatusReport, Option<StatusReport>>,
+) -> Result<StatusReport, String> {
+    outcome.map_err(|last| format!("last state: {}", last_state(&Err(last))))
 }
 
-/// One bounded status read: true only if it answers within `STATUS_CALL` and says Running.
-async fn is_running_now(backend: &Backend) -> bool {
-    wait_until(STATUS_CALL, move || backend.status(), |_| true)
-        .await
-        .is_ok_and(|r| r.state == "Running")
+/// Waits up to `within` for the node to report Running; `Err` says why it did not.
+async fn is_running(backend: &Backend, within: Duration) -> Result<(), String> {
+    settled_or_reason(wait_until(within, move || backend.status(), |r| r.state == "Running").await)
+        .map(|_| ())
+}
+
+/// One bounded status read that must answer within `STATUS_CALL` and say Running; `Err` says what
+/// it got instead.
+async fn is_running_now(backend: &Backend) -> Result<(), String> {
+    let report =
+        settled_or_reason(wait_until(STATUS_CALL, move || backend.status(), |_| true).await)?;
+    if report.state == "Running" {
+        Ok(())
+    } else {
+        Err(format!("state: {}", report.state))
+    }
 }
 
 /// Offline tests of the bounded poll used by the live tests.
