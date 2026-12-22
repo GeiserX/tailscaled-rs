@@ -2608,27 +2608,22 @@ pub struct ProfileEntry {
 ///
 /// ## What Phase 1 carries — and what it deliberately does not
 ///
-/// The engine's [`Notify`](tailscale::Notify) (v0.39.0) has exactly three fields — `state`,
-/// `net_map`, `browse_to_url` — so this view fills exactly those (with `state`'s terminal-failure
-/// reason split out into [`error`](NotifyView::error), mirroring how [`StatusReport`] already
-/// separates `state` from `error`). Four further fields are **daemon-built**, sourced from state the
-/// engine does not hold at all: [`prefs`](NotifyView::prefs) (this fork's prefs are daemon-owned),
+/// The engine's [`Notify`](tailscale::Notify) carries `state`, `net_map`, `browse_to_url`,
+/// `self_change`, `suspended`, `peers_changed`, `peers_removed` and `peer_changed_patch` — so this
+/// view maps all of them (with `state`'s terminal-failure reason split out into
+/// [`error`](NotifyView::error), mirroring how [`StatusReport`] already separates `state` from
+/// `error`). Four further fields are **daemon-built**, sourced from state the engine does not hold
+/// at all: [`prefs`](NotifyView::prefs) (this fork's prefs are daemon-owned),
 /// [`policy`](NotifyView::policy) (the system-policy registry lives in the daemon) and
 /// [`suggested_exit_node`](NotifyView::suggested_exit_node) (the daemon computes the suggestion, and
 /// filters it through the administrator's allow-list, on top of the engine's ranking), plus the
-/// one-shot [`initial_status`](NotifyView::initial_status) snapshot. All four are Go `Notify` fields —
-/// `Notify.Prefs`, `Notify.Policy`, `Notify.SuggestedExitNode` and `Notify.InitialStatus` — so
-/// carrying them here is a port, not an invention; only the plumbing that feeds them differs. A fifth,
-/// [`self_change`](NotifyView::self_change) (Go `Notify.SelfChange`), is daemon-fetched rather than
-/// daemon-owned: the engine's bus carries the peer set but not this node, so the daemon asks the
-/// engine for its self node on every `net_map` frame and rides it on that same frame.
+/// one-shot [`initial_status`](NotifyView::initial_status) snapshot. All four are Go `Notify` fields
+/// — `Notify.Prefs`, `Notify.Policy`, `Notify.SuggestedExitNode` and `Notify.InitialStatus` — so
+/// carrying them here is a port, not an invention; only the plumbing that feeds them differs.
 ///
-/// The richer Go `Notify` fields (`Health`, `PeerChangedPatch`, `Engine`, `FilesWaiting`, …) are
-/// intentionally **absent**: the fork's engine does not surface them on
-/// its bus (there is no incremental peer-patch feed, no engine-status or health stream here), so
-/// faithfully reflecting "what the engine actually knows" means omitting them rather than fabricating
-/// empty values. In particular [`net_map`](NotifyView::net_map) is always the **full** peer set, never
-/// a delta — the engine has no `PeerChangedPatch` analogue.
+/// The remaining Go `Notify` fields (`Health`, `Engine`, `FilesWaiting`, …) are intentionally
+/// **absent**: the fork's engine does not surface them on its bus, so faithfully reflecting what the
+/// engine actually knows means omitting them rather than fabricating empty values.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NotifyView {
@@ -2796,6 +2791,73 @@ pub struct NotifyView {
     /// its size); serde encodes a `Box` exactly like its contents, so the wire is unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_status: Option<Box<StatusReport>>,
+    /// Peers added or replaced since the last notification (Go `Notify.PeersChanged`,
+    /// `ipn/backend.go:422-433`). Populated when [`Request::Watch::peer_changes`] or
+    /// [`Request::Watch::peer_patches`] is set; each entry uses the same [`PeerReport`] shape as
+    /// [`StatusReport::peers`]. Watchers without `peer_patches` receive narrow per-field mutations
+    /// promoted into full entries here (`ipn/backend.go:131-138`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peers_changed: Option<Vec<PeerReport>>,
+    /// Stable node IDs of peers removed since the last notification (Go `Notify.PeersRemoved`,
+    /// `ipn/backend.go:435-439`). Populated when [`Request::Watch::peer_changes`] or
+    /// [`Request::Watch::peer_patches`] is set; each ID matches [`PeerReport::stable_id`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peers_removed: Option<Vec<String>>,
+    /// Narrow per-field peer patches since the last notification (Go `Notify.PeerChangedPatch`,
+    /// `ipn/backend.go:402-420`). Populated only when [`Request::Watch::peer_patches`] is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_changed_patch: Option<Vec<PeerPatchView>>,
+}
+
+/// Deserialize an `Option<Option<T>>` field so that an omitted JSON key yields `None` (via
+/// `#[serde(default)]`), an explicit `null` yields `Some(None)` (cleared), and a value yields
+/// `Some(Some(v))` (updated).
+fn deserialize_some_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Narrow per-field peer delta carried in [`NotifyView::peer_changed_patch`] (Go
+/// `tailcfg.PeerChange`, `ipn/backend.go:170-173,402-420`).
+///
+/// Each patchable field is tri-state: omitted (`None`) when unchanged, `null` (`Some(None)`) when
+/// cleared, and a value (`Some(Some(v))`) when updated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PeerPatchView {
+    /// The peer's stable node ID (matches [`PeerReport::stable_id`]).
+    pub stable_id: String,
+    /// Updated online status, if changed (`None` = unchanged, `Some(None)` = cleared,
+    /// `Some(Some(b))` = updated).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_some_option"
+    )]
+    pub online: Option<Option<bool>>,
+    /// Updated last-seen RFC3339 timestamp, if changed (`None` = unchanged, `Some(None)` = cleared,
+    /// `Some(Some(ts))` = updated).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_some_option"
+    )]
+    pub last_seen: Option<Option<String>>,
+}
+
+impl PeerPatchView {
+    /// Apply this narrow patch in place to `peer`.
+    pub fn apply(&self, peer: &mut PeerReport) {
+        if let Some(online) = self.online {
+            peer.online = online;
+        }
+        if let Some(last_seen) = &self.last_seen {
+            peer.last_seen.clone_from(last_seen);
+        }
+    }
 }
 
 /// This node as a `watch` subscriber sees it: the body of [`NotifyView::self_change`], the wire
@@ -3648,6 +3710,76 @@ mod tests {
             serde_json::from_str::<Response>(&wire).unwrap(),
             Response::Notify(v) if v == susp
         ));
+    }
+
+    #[test]
+    fn notify_peer_deltas_and_tristate_patches_round_trip() {
+        // Go ipn/backend.go:402-439: PeersChanged, PeersRemoved, PeerChangedPatch.
+        let changed = PeerReport {
+            name: "peer-a.tail0123.ts.net".into(),
+            ipv4: "100.64.0.2".into(),
+            stable_id: "nPEER_A".into(),
+            online: Some(true),
+            ..Default::default()
+        };
+        let patch_set = PeerPatchView {
+            stable_id: "nPEER_A".into(),
+            online: Some(Some(false)),
+            last_seen: Some(Some("2026-12-21T20:00:00+00:00".into())),
+        };
+        let patch_clear = PeerPatchView {
+            stable_id: "nPEER_B".into(),
+            online: None,
+            last_seen: Some(None),
+        };
+        let frame = NotifyView {
+            peers_changed: Some(vec![changed.clone()]),
+            peers_removed: Some(vec!["nPEER_OLD".into()]),
+            peer_changed_patch: Some(vec![patch_set.clone(), patch_clear.clone()]),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&Response::Notify(frame.clone())).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let obj = val.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "kind",
+                "peer_changed_patch",
+                "peers_changed",
+                "peers_removed"
+            ],
+            "unset NotifyView fields must be omitted: {wire}"
+        );
+        // Tri-state encoding on patch_clear: `online` omitted, `last_seen` explicit null.
+        let p1 = &val["peer_changed_patch"][1];
+        assert!(
+            p1.get("online").is_none(),
+            "unchanged patch field must be omitted: {p1}"
+        );
+        assert_eq!(
+            p1.get("last_seen"),
+            Some(&serde_json::Value::Null),
+            "cleared patch field must serialize as null: {p1}"
+        );
+        match serde_json::from_str::<Response>(&wire).unwrap() {
+            Response::Notify(back) => assert_eq!(back, frame),
+            other => panic!("expected Notify, got {other:?}"),
+        }
+
+        // PeerPatchView::apply updates and clears only the patched fields.
+        let mut target = changed;
+        patch_set.apply(&mut target);
+        assert_eq!(target.online, Some(false));
+        assert_eq!(
+            target.last_seen.as_deref(),
+            Some("2026-12-21T20:00:00+00:00")
+        );
+        patch_clear.apply(&mut target);
+        assert_eq!(target.online, Some(false), "unchanged online must stay");
+        assert_eq!(target.last_seen, None, "cleared last_seen must become None");
     }
 
     #[test]
