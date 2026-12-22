@@ -2632,9 +2632,8 @@ pub struct LockLogEntry {
 /// status`, the MagicDNS-configuration sections). Mirrors the engine's `tailscale::DnsConfig`, but
 /// stored as this crate's own wire types (resolver addresses pre-rendered to strings via
 /// [`DnsResolver::udp_addr`](tailscale::DnsResolver::udp_addr)) so the CLI renders our DTO and never
-/// the engine's type. The Go "Use Tailscale DNS" accept-dns line + the "System DNS configuration"
-/// section are deliberately NOT carried (no CorpDNS pref / no engine OS-DNS accessor in this fork);
-/// the CLI renderer notes both as not-surfaced-by-this-build.
+/// the engine's type. The host's own DNS configuration is a separate request
+/// ([`Request::DnsOsConfig`]), and the accept-dns pref is read through [`Request::GetPrefs`].
 ///
 /// Container-level `#[serde(default)]`: every field is omittable on the wire and falls back to
 /// [`DnsStatusReport::default`], so a JSON document missing any field deserializes instead of

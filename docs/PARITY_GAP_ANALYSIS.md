@@ -213,7 +213,7 @@ already in §4 and are still open.
 | open (§4) | Incremental peer deltas on the bus | `net_map` is still the full peer set (`src/localapi.rs:2502-2507`) | Ask #28. |
 | open (§4) | `--state` and its backends | only `--statedir` (`src/bin/tailnetd.rs:62-67`) | `tsd-iqq.10`. |
 | open (§4) | LocalAPI over HTTP | one JSON line per request (`src/server.rs:388`), read by a bounded line reader (`src/server.rs:1747`) | `tsd-euv`. |
-| open (§4) | `dns status`'s system-DNS section, from Go's `dns-osconfig` handler (`localapi.go:1694`, consumed at `dns-status.go:161`) | omitted (`src/bin/tnet.rs:9749` says so) | §6. |
+| closed | `dns status`'s system-DNS section, from Go's `dns-osconfig` handler (`localapi.go:1707-1745`, consumed at `dns-status.go:174-187`) | `fetch_system_dns` and `format_system_dns` (`src/bin/tnet.rs`) | §6. |
 | minor | `Notify.LoginFinished`, sent once when login succeeds (`ipn/backend.go:314`, `ipn/ipnlocal/local.go:1888`) | not found: `grep -rn -i 'login_finished\|LoginFinished' src docs` is empty | A watcher has to infer login from the state change. |
 | minor | `Notify.UserProfiles` alongside peer deltas (`ipn/backend.go:416`) | not found in `src/localapi.rs` or `src/server.rs` | Pairs with ask #28. |
 | minor | LocalAPI `user-profile?id=`, read-gated (`ipn/localapi/localapi.go:95, 1204-1220`) | not found: `grep -rniF 'user-profile' src` is empty | Daemon-side lookup by user id. |
@@ -845,7 +845,7 @@ not silently weaker than Go. They are surfaced to the user where relevant.
   doesn't retain it), and `--proto` is parsed but not yet honoured as a flow distinction (ask #35).
 - **`dns query`** decodes the answer records into Go's table (A, AAAA, NS, CNAME, PTR, MX, SRV, TXT
   as Go prints them); any other record type prints its RDATA as hex where Go prints a `GoString()` dump.
-- **`dns status`** omits the "Use Tailscale DNS" accept-dns line + the system-DNS section.
+- **`dns status`** omits the "Use Tailscale DNS" accept-dns line.
 - **Notify stream (`watch`)** carries eleven fields (`src/localapi.rs:2510-2664`): `version`,
   `session_id`, `state`, `error`, `browse_to_url`, `net_map`, `self_change`, `prefs`, `policy`,
   `suggested_exit_node` and `initial_status`. `net_map` is always the **full** peer set (no incremental
