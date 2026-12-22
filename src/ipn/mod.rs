@@ -1292,22 +1292,74 @@ fn connectivity_impacted_from(
 /// runs with the backend lock **released** — the same discipline `reconcile_on_reload` follows — so a
 /// probe can never head-of-line block a concurrent `status`/`up`/`down`. The lock is retaken only to
 /// read the gate and to write the verdict.
+///
+/// ## One device per verdict
+///
+/// The device can be replaced while the lock is free: `down` and `up`, or a switch to another
+/// profile. Go cancels a running detection when the backend leaves `Running`
+/// (`feature/captiveportal/captiveportal.go:117-138`), so its verdict never reaches the next
+/// session. Here a pass belongs to the backend [`generation`](Backend::generation) that it started
+/// in. When the generation moved, the verdict is dropped and the settle time starts again for the
+/// new device. [`Backend::bump_generation`] clears a warning that is already up.
 pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Backend>>) {
+    run_captive_portal_loop(backend, LiveCaptiveProbe).await
+}
+
+/// What [`run_captive_portal_loop`] asks of the engine and the network.
+trait CaptiveProbe {
+    /// [`Backend::connectivity_impacted`].
+    fn impacted(
+        &self,
+        backend: &Backend,
+    ) -> impl std::future::Future<Output = Option<captive::ConnectivityWarnable>> + Send;
+
+    /// One detection pass, with the backend lock free. `true` is a captive portal.
+    fn detect(
+        &self,
+        dev: Option<std::sync::Arc<tailscale::Device>>,
+    ) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// The live engine and network.
+struct LiveCaptiveProbe;
+
+impl CaptiveProbe for LiveCaptiveProbe {
+    async fn impacted(&self, backend: &Backend) -> Option<captive::ConnectivityWarnable> {
+        backend.connectivity_impacted().await
+    }
+
+    async fn detect(&self, dev: Option<std::sync::Arc<tailscale::Device>>) -> bool {
+        // The device handle goes back before the requests start.
+        let (regions, home) = match dev {
+            Some(dev) => derp_regions_to_probe(&dev).await,
+            None => (Vec::new(), None),
+        };
+        captive::detect(&regions, home).await
+    }
+}
+
+/// [`captive_portal_loop`] over any [`CaptiveProbe`].
+async fn run_captive_portal_loop(
+    backend: std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    probe: impl CaptiveProbe,
+) {
     // The episode's schedule: which warnable is being waited out and since when, plus when this
     // episode last probed. Cleared whenever connectivity recovers, so a later episode waits out the
     // settle time again rather than probing instantly. See [`captive::EpisodeTimer`] for why the
     // wait is bound to the warnable rather than to the episode.
     let mut timer = captive::EpisodeTimer::default();
+    // The backend generation that `timer` measures.
+    let mut timed_generation = None;
 
     loop {
         tokio::time::sleep(captive::POLL_INTERVAL).await;
 
         // Brief lock: read the gate, and on the healthy path clear the warning in the same
         // acquisition. Never hold it across the probe below.
-        let (impacted, dev) = {
+        let (impacted, dev, generation) = {
             let mut be = backend.lock().await;
             let impacted = if be.should_run_captive_portal_detection() {
-                be.connectivity_impacted().await
+                probe.impacted(&be).await
             } else {
                 None
             };
@@ -1318,8 +1370,13 @@ pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Back
                 // lock and two field reads.
                 be.set_captive_portal_detected(false);
             }
-            (impacted, be.device_handle())
+            (impacted, be.device_handle(), be.generation)
         };
+
+        // Another device owes its own settle time.
+        if timed_generation.replace(generation) != Some(generation) {
+            timer.recovered();
+        }
 
         let Some(warnable) = impacted else {
             timer.recovered();
@@ -1330,18 +1387,18 @@ pub async fn captive_portal_loop(backend: std::sync::Arc<tokio::sync::Mutex<Back
             continue;
         }
 
-        // OFF-LOCK, and the device handle goes back before the requests start.
-        let (regions, home) = match dev {
-            Some(dev) => derp_regions_to_probe(&dev).await,
-            None => (Vec::new(), None),
-        };
-        let found = captive::detect(&regions, home).await;
+        // OFF-LOCK.
+        let found = probe.detect(dev).await;
 
         // Re-read the gate under the lock before recording: the node may have found a relay (or left
         // `Running` altogether) while we were probing, in which case Go's healthy branch owns the
         // verdict, not a stale one.
         let mut be = backend.lock().await;
-        if be.should_run_captive_portal_detection() && be.connectivity_impacted().await.is_some() {
+        if be.generation != generation {
+            tracing::debug!("captive: the device was replaced during the probe; verdict dropped");
+            continue;
+        }
+        if be.should_run_captive_portal_detection() && probe.impacted(&be).await.is_some() {
             be.set_captive_portal_detected(found);
         } else {
             be.set_captive_portal_detected(false);
@@ -5491,8 +5548,11 @@ impl Backend {
     /// Bump the monotonic [`generation`](Backend::generation) **and** notify lifecycle watchers. The
     /// single place `generation` advances, so the lifecycle signal can never drift from the counter.
     /// A send to zero receivers is a no-op, so this is unconditional.
+    ///
+    /// The captive-portal warning is about the connection of the old device, so it ends here.
     fn bump_generation(&mut self) {
         self.generation += 1;
+        self.set_captive_portal_detected(false);
         let _ = self.lifecycle_tx.send(self.generation);
     }
 
@@ -11546,6 +11606,72 @@ mod tests {
 
         be.prefs.want_running = true;
         assert!(be.should_run_captive_portal_detection());
+    }
+
+    /// A probe of a node that has lost its network. Each pass reports its start time and answers
+    /// what the test sends.
+    struct ScriptedProbe {
+        started: tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>,
+        verdicts: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<bool>>,
+    }
+
+    impl CaptiveProbe for ScriptedProbe {
+        async fn impacted(&self, _: &Backend) -> Option<captive::ConnectivityWarnable> {
+            Some(captive::ConnectivityWarnable::NetworkStatus)
+        }
+
+        async fn detect(&self, _: Option<std::sync::Arc<tailscale::Device>>) -> bool {
+            self.started.send(tokio::time::Instant::now()).unwrap();
+            self.verdicts.lock().await.recv().await.unwrap()
+        }
+    }
+
+    /// A portal found for one device says nothing about the next one, which may belong to another
+    /// profile.
+    #[tokio::test(start_paused = true)]
+    async fn a_captive_portal_verdict_never_reaches_the_next_device() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-captive-gen-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.prefs.want_running = true;
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let (started, mut passes) = tokio::sync::mpsc::unbounded_channel();
+        let (answer, verdicts) = tokio::sync::mpsc::unbounded_channel();
+        let running = tokio::spawn(run_captive_portal_loop(
+            backend.clone(),
+            ScriptedProbe {
+                started,
+                verdicts: tokio::sync::Mutex::new(verdicts),
+            },
+        ));
+        let settle = captive::ConnectivityWarnable::NetworkStatus.settle_time();
+        let tick = captive::POLL_INTERVAL;
+
+        // The device is replaced while its probe runs.
+        passes.recv().await.unwrap();
+        let replaced = tokio::time::Instant::now();
+        backend.lock().await.bump_generation();
+        answer.send(true).unwrap();
+        tokio::time::sleep(tick * 2).await;
+        assert!(
+            !backend.lock().await.captive_portal_detected,
+            "the verdict was about the device before"
+        );
+
+        // The new device waits its own settle time, then its own verdict counts.
+        let next = passes.recv().await.unwrap();
+        assert!(
+            next - replaced >= settle && next - replaced <= settle + tick * 2,
+            "the next pass came after {:?}",
+            next - replaced
+        );
+        answer.send(true).unwrap();
+        tokio::time::sleep(tick).await;
+        assert!(backend.lock().await.captive_portal_detected);
+
+        // A warning that is up ends with its device.
+        backend.lock().await.bump_generation();
+        assert!(!backend.lock().await.captive_portal_detected);
+        running.abort();
     }
 
     /// A `ConnectivityHealth` with every signal observed: `true` = healthy, `false` = the warnable
