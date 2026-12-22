@@ -1385,14 +1385,14 @@ async fn resolve_cp_target(
     // the same IP-vs-name split the other peer-addressed commands use.
     let literal = peer.parse::<std::net::IpAddr>().ok();
     if let Some(id) = stable_id {
-        return match peer_by_stable_id(dev, id).await {
+        return match peer_by_stable_id(dev, peer, id).await {
             Ok(Some(node)) => admit_cp_target(dev, peer, node, literal).await,
             // Go's `file-put` answers an id outside its target list with "node not found"
             // (`feature/taildrop/localapi.go:115-117`).
             Ok(None) => Err(format!(
                 "taildrop send failed: node not found: {peer:?} ({id}) is no longer in this node's netmap"
             )),
-            Err(e) => Err(format!("resolve peer {peer:?} failed: {e:?}")),
+            Err(message) => Err(message),
         };
     }
     let resolved = match literal {
@@ -1419,14 +1419,47 @@ async fn resolve_cp_target(
 /// and keeps it only if it still carries the same id.
 async fn peer_by_stable_id(
     dev: &tailscale::Device,
+    peer: &str,
     id: &str,
-) -> Result<Option<tailscale::NodeInfo>, tailscale::Error> {
-    let status = dev.status().await?;
-    let Some(row) = status.peers.iter().find(|p| p.stable_id.0 == id) else {
+) -> Result<Option<tailscale::NodeInfo>, String> {
+    let status = dev
+        .status()
+        .await
+        .map_err(|e| format!("resolve peer {peer:?} failed: {e:?}"))?;
+    let Some(ip) = stable_id_peer_ip(&status.peers, peer, id)? else {
         return Ok(None);
     };
-    let node = dev.peer_by_tailnet_ip(row.ipv4).await?;
+    let node = dev
+        .peer_by_tailnet_ip(ip)
+        .await
+        .map_err(|e| format!("resolve peer {peer:?} failed: {e:?}"))?;
     Ok(node.filter(|n| n.stable_id.0 == id))
+}
+
+/// The tailnet IPv4 of the one peer with stable id `id`, `None` when no peer has it. An empty id
+/// (what a missing one deserializes to) and an id that more than one peer carries (control may
+/// give one stable id to two node ids) name no single node, so both are refused rather than
+/// guessed. Pure → unit-testable.
+fn stable_id_peer_ip(
+    peers: &[tailscale::StatusNode],
+    peer: &str,
+    id: &str,
+) -> Result<Option<std::net::IpAddr>, String> {
+    if id.is_empty() {
+        return Err(format!(
+            "can't send to {peer}: the target check returned an empty stable node id"
+        ));
+    }
+    let mut rows = peers.iter().filter(|p| p.stable_id.0 == id);
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+    if rows.next().is_some() {
+        return Err(format!(
+            "can't send to {peer}: more than one peer has stable node id {id}"
+        ));
+    }
+    Ok(Some(row.ipv4))
 }
 
 /// Go's admission checks for a resolved `node`, see [`resolve_cp_target`].
@@ -1474,16 +1507,17 @@ async fn peer_caps_toward_self(
     Ok(dev
         .whois(addr)
         .await?
-        .map(|whois| caps_of_same_node(&peer.stable_id.0, &whois.node.stable_id.0, whois.cap_map))
+        .map(|whois| caps_of_same_node(peer.id, whois.node.id, whois.cap_map))
         .unwrap_or_default())
 }
 
 /// The WhoIs grants, kept only when the answer is about the peer that was resolved: the address
 /// may have moved to another node between the two lookups, and that node's grants are not this
-/// peer's. Pure → unit-testable.
+/// peer's. Compared by the numeric node id: control may give one stable id to two nodes. Pure →
+/// unit-testable.
 fn caps_of_same_node(
-    peer_id: &str,
-    whois_id: &str,
+    peer_id: i64,
+    whois_id: i64,
     caps: std::collections::BTreeMap<String, Vec<String>>,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     if peer_id == whois_id {
@@ -3987,7 +4021,8 @@ mod tests {
 mod file_cp_tests {
     use super::{
         CountingReader, TaildropTarget, TaildropTargetFacts, caps_of_same_node, cp_target_refusal,
-        grants_file_sharing_target, hostinfo_os, taildrop_target_status, unknown_target,
+        grants_file_sharing_target, hostinfo_os, stable_id_peer_ip, taildrop_target_status,
+        unknown_target,
     };
 
     /// A peer Go would send to: same owner, online, with a peerAPI, on a node with the capability.
@@ -4162,8 +4197,56 @@ mod file_cp_tests {
             Vec::new(),
         )]
         .into();
-        assert_eq!(caps_of_same_node("nA", "nA", caps.clone()), caps);
-        assert!(caps_of_same_node("nA", "nB", caps).is_empty());
+        assert_eq!(caps_of_same_node(7, 7, caps.clone()), caps);
+        // Two node ids that share a stable id are still two nodes.
+        assert!(caps_of_same_node(7, 8, caps).is_empty());
+    }
+
+    fn status_row(stable_id: &str, ip: &str) -> tailscale::StatusNode {
+        tailscale::StatusNode {
+            stable_id: tailscale::StableNodeId(stable_id.to_string()),
+            display_name: "peer".to_string(),
+            ipv4: ip.parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            tailscale_ips: vec![ip.parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: None,
+            relay: None,
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        }
+    }
+
+    #[test]
+    fn a_send_by_stable_id_needs_exactly_one_peer_with_it() {
+        let peers = [
+            status_row("nA", "100.64.0.2"),
+            status_row("nDUP", "100.64.0.3"),
+            status_row("nDUP", "100.64.0.4"),
+            status_row("", "100.64.0.5"),
+        ];
+        assert_eq!(
+            stable_id_peer_ip(&peers, "laptop", "nA"),
+            Ok(Some("100.64.0.2".parse().unwrap()))
+        );
+        assert_eq!(stable_id_peer_ip(&peers, "laptop", "nGONE"), Ok(None));
+        assert_eq!(
+            stable_id_peer_ip(&peers, "laptop", "nDUP"),
+            Err("can't send to laptop: more than one peer has stable node id nDUP".to_string()),
+            "an id two nodes share names neither"
+        );
+        assert_eq!(
+            stable_id_peer_ip(&peers, "laptop", ""),
+            Err(
+                "can't send to laptop: the target check returned an empty stable node id"
+                    .to_string()
+            ),
+            "an empty id never matches a peer whose id is missing"
+        );
     }
 
     #[test]
