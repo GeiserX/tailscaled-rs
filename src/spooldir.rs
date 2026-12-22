@@ -65,8 +65,8 @@ impl SpoolDir {
             if !trusted(st.st_uid) {
                 return Err(refuse(path, "belongs to another user"));
             }
-            let group_writes = st.st_mode & libc::S_IWGRP != 0 && !system_group(st.st_gid);
-            if group_writes || st.st_mode & libc::S_IWOTH != 0 {
+            // Also when the group is root's: it can have members who are not root.
+            if st.st_mode & (libc::S_IWGRP | libc::S_IWOTH) != 0 {
                 return Err(refuse(path, "other users can write to it"));
             }
             // The mode does not show what an ACL grants.
@@ -138,15 +138,14 @@ impl SpoolDir {
     /// Make a new, empty file `name` that only the directory's daemon (and root) can read.
     pub fn create(&self, name: &str) -> io::Result<(std::fs::File, SpoolFile)> {
         let c_name = c_string(OsStr::new(name))?;
+        // Before the file is made: without this handle nothing could remove it.
+        let dir = self.dir.try_clone()?;
         let fd = openat(
             &self.dir,
             &c_name,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        let made = SpoolFile {
-            dir: self.dir.try_clone()?,
-            name: c_name,
-        };
+        let made = SpoolFile { dir, name: c_name };
         // On the open file, so it cannot be another one by now. `gid_t::MAX` (-1) keeps the group.
         // SAFETY: an open file.
         if unsafe { libc::fchown(fd.as_raw_fd(), self.owner, libc::gid_t::MAX) } != 0 {
@@ -156,12 +155,6 @@ impl SpoolDir {
         }
         Ok((fd.into(), made))
     }
-}
-
-/// A group whose members can act as root anyway: root's own, and on macOS `daemon`, which owns
-/// `/var/run` (mode 0775) and has only root in it.
-fn system_group(gid: u32) -> bool {
-    gid == 0 || (cfg!(target_os = "macos") && gid == 1)
 }
 
 /// Whether `dir` has an ACL: one on the directory itself, or a default one for the files made in it.
@@ -314,7 +307,11 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("spd-{name}-{}", std::process::id()));
+            Self::new_in(&std::env::temp_dir(), name)
+        }
+
+        fn new_in(parent: &Path, name: &str) -> Self {
+            let root = parent.join(format!("spd-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("run/daemon")).unwrap();
             for dir in ["", "run", "run/daemon"] {
@@ -388,17 +385,32 @@ mod tests {
             e.to_string().contains("is not a socket of the daemon"),
             "{e}"
         );
-        for (dir, mode) in [("run/daemon", 0o777), ("run", 0o1777), ("", 0o757)] {
+        for (dir, mode) in [
+            ("run/daemon", 0o777),
+            ("run/daemon", 0o775),
+            ("run", 0o1777),
+            ("", 0o757),
+        ] {
             chmod(&fx.root.join(dir), mode);
             let e = fx.refusal("/run/daemon/s");
             assert!(e.contains("other users can write to it"), "{dir}: {e}");
             chmod(&fx.root.join(dir), 0o755);
         }
+    }
+
+    /// Root's own group can have members who are not root. On macOS a new directory gets the group of
+    /// its parent, and `/tmp` belongs to root's group. The Linux case needs root:
+    /// `tests/tnet_file_cp_root.rs`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_directory_that_the_group_of_root_can_write_to_is_refused() {
+        let fx = Fixture::new_in(Path::new("/private/tmp"), "group");
         let dir = fx.root.join("run/daemon");
         chmod(&dir, 0o775);
-        let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&dir).unwrap());
-        let opened = fx.open("/run/daemon/s", fx.me, fx.me);
-        assert_eq!(opened.is_ok(), system_group(gid), "{opened:?}");
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(std::os::unix::fs::MetadataExt::gid(&meta), 0);
+        let e = fx.refusal("/run/daemon/s");
+        assert!(e.contains("other users can write to it"), "{e}");
     }
 
     /// An ACL does not show in the mode, so its presence is enough to refuse. The mode is one that

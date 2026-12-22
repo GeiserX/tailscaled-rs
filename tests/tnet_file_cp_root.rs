@@ -137,28 +137,42 @@ fn root_leaves_no_stdin_where_a_third_user_is_in_control() {
     let through_their_dir = send_stdin(&theirs.0.join("l"));
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o777)).unwrap();
     let in_an_open_dir = send_stdin(&socket);
+    // Root's own group can have members who are not root.
+    chown(&dir.0, Some(0), Some(0)).unwrap();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let in_a_dir_of_roots_group = send_stdin(&socket);
     let entries = std::fs::read_dir(&dir.0).unwrap().count();
 
     stop(&socket, daemon);
     assert_refused(&through_their_dir, "belongs to another user");
     assert_refused(&in_an_open_dir, "other users can write to it");
+    assert_refused(&in_a_dir_of_roots_group, "other users can write to it");
     assert_eq!(entries, 1, "only the socket is in the directory");
 }
 
-/// A directory of root whose ACL lets a third user write shows as mode 0775 with root's group, which
-/// passes for a directory that only root's group can write to.
+/// An ACL that lets a third user write shows as a group that can write (mode 0775). One that lets that
+/// user only read leaves the mode at 0755, so only the look at the ACL itself finds it.
 #[test]
 #[ignore = "needs root"]
 fn root_leaves_no_stdin_in_a_directory_that_an_acl_opens() {
+    for (perm, mode, why) in [
+        (7, 0o775, "other users can write to it"),
+        (5, 0o755, "has an ACL"),
+    ] {
+        refuses_a_directory_with_an_acl(perm, mode, why);
+    }
+}
+
+fn refuses_a_directory_with_an_acl(perm: u16, shown: u32, why: &str) {
     let dir = RunDir::new("acl", 0);
     let socket = dir.0.join("s");
     // The third user's entry, in the kernel's xattr form: version 2, then tag, permissions and id.
     let mut acl = 2u32.to_le_bytes().to_vec();
     for (tag, perm, id) in [
         (0x01u16, 7u16, u32::MAX),
-        (0x02, 7, OTHER),
+        (0x02, perm, OTHER),
         (0x04, 5, u32::MAX),
-        (0x10, 7, u32::MAX),
+        (0x10, perm, u32::MAX),
         (0x20, 5, u32::MAX),
     ] {
         acl.extend(tag.to_le_bytes());
@@ -178,10 +192,10 @@ fn root_leaves_no_stdin_in_a_directory_that_an_acl_opens() {
     };
     assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     let mode = std::fs::metadata(&dir.0).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o775);
+    assert_eq!(mode & 0o777, shown);
 
     let daemon = daemon(&socket, 0);
-    assert_refused(&send_stdin(&socket), "has an ACL");
+    assert_refused(&send_stdin(&socket), why);
     stop(&socket, daemon);
 }
 

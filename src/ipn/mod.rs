@@ -2940,19 +2940,26 @@ pub async fn drive_up(
 
 /// [`drive_up`] for the auto-start retry after a SIGHUP. No operator asked for it: it resumes the
 /// saved prefs, so a combination that only an operator's `up` is refused for does not keep the node
-/// down.
+/// down. Nothing starts if a `down` or a `logout` got in first: the intent is read in the locked step
+/// that begins the bring-up.
 pub async fn drive_auto_start(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     authkey: Option<secrecy::SecretString>,
 ) -> Result<()> {
-    drive_up_as(
-        backend,
-        authkey,
-        None,
-        UpOptions::default(),
-        UpOrigin::Daemon,
-    )
-    .await
+    let (pending, authkey) = {
+        let mut be = backend.lock().await;
+        if !be.wants_running() {
+            tracing::info!("auto-start retry: the node is meant to be down by now");
+            return Ok(());
+        }
+        // As in `drive_up_as`: policy only when nothing else supplied a key.
+        let authkey = authkey.or_else(|| be.policy_auth_key());
+        let pending = be
+            .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
+            .await?;
+        (pending, authkey)
+    };
+    build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon, "up").await
 }
 
 /// [`drive_up`] for a bring-up of the given [`UpOrigin`]: the always-on reconnect is the daemon's
@@ -8433,8 +8440,9 @@ impl Backend {
     }
 
     /// The Taildrop files this node sends. A send adds itself, and every masked `Watch` subscribes.
+    /// Take it together with the device: a send stays off the list of a later profile.
     pub fn outgoing_files(&self) -> outgoing::OutgoingFiles {
-        self.outgoing_files.clone()
+        self.outgoing_files.current()
     }
 
     /// Forget the last exit-node suggestion WITHOUT telling any watcher. Called wherever the node's
@@ -10768,6 +10776,21 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// A `down` can land after a reload has seen the node's intent and before its retry begins.
+    #[tokio::test]
+    async fn an_auto_start_retry_does_not_undo_a_down() {
+        let dir = suggestion_state_dir("retry-down").await;
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        be.prefs.want_running = false;
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        drive_auto_start(&backend, None).await.expect("no error");
+        let mut be = backend.lock().await;
+        assert!(!be.prefs.want_running && be.device.is_none());
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     /// Go drops the list when the profile's user goes (`feature/taildrop/ext.go:155-160`).
     #[tokio::test]
     async fn a_profile_change_forgets_the_files_the_node_sent() {
@@ -10781,8 +10804,11 @@ mod tests {
         };
         let forgotten = |be: &Backend| be.outgoing_files().subscribe().borrow().is_empty();
         send(&be);
+        let preparing = be.outgoing_files();
         be.create_profile("work").await.expect("create + switch");
         assert!(forgotten(&be), "a switch");
+        let _late = preparing.start("nPeer", "late.txt", 1).unwrap();
+        assert!(forgotten(&be), "a send of the last profile");
         be.ever_configured = true;
         send(&be);
         be.switch_to_empty_profile().await.expect("empty profile");

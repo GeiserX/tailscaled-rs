@@ -849,9 +849,9 @@ not silently weaker than Go. They are surfaced to the user where relevant.
   `session_id`, `state`, `error`, `browse_to_url`, `net_map`, `self_change`, `prefs`, `policy`,
   `suggested_exit_node` and `initial_status`. `net_map` is always the **full** peer set (no incremental
   `PeerChangedPatch`, ask #28). Of Go's remaining `Notify` fields, `Health` waits on the health tracker
-  (§4.5). `Engine` (`NotifyWatchEngineUpdates`), `FilesWaiting`/`IncomingFiles` (the
-  Taildrop file-arrival signal, §4.1) and `PeerState` (`NotifyPeerWireGuardState`) need engine
-  internals (ask #49). `ClientVersion` needs the engine to hand over the version control pushes (ask
+  (§4.5). `Engine` (`NotifyWatchEngineUpdates`) and `PeerState`
+  (`NotifyPeerWireGuardState`) need engine internals (ask #49). `FilesWaiting`/`IncomingFiles` (the
+  Taildrop file-arrival signal, §4.1) are not built, and no ask is filed for them. `ClientVersion` needs the engine to hand over the version control pushes (ask
   #49). `OutgoingFiles` is built. `DriveShares` belongs to Taildrive (`tsd-eka`). `LocalTCPPort` exists only for Go's macOS network extension.
   `LoginFinished` and `UserProfiles` are missing too (see the 2026-10-14 IPN gaps).
 - **The watch mask is named booleans, not Go's integer `NotifyWatchOpt`.** `Request::Watch` carries
