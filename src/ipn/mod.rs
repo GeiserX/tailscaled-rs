@@ -6336,6 +6336,18 @@ impl Backend {
         {
             return Err(anyhow!(TUN_SETTINGS_REFUSAL));
         }
+        // The revert guard shows a saved control URL without its credentials. Sent back as it is, it
+        // would replace them.
+        let placeholder = crate::prefs::REDACTED_URL_CREDENTIALS;
+        if opts
+            .control_url
+            .as_ref()
+            .is_some_and(|url| url.contains(placeholder))
+        {
+            return Err(anyhow!(
+                "the control server URL contains {placeholder}: replace it with the real credentials"
+            ));
+        }
         // PRE-VALIDATE the advertised route SET FIRST — before tearing down the device, mutating, or
         // persisting prefs. Same persist-before-validate gap as `begin_set`: `build_config` (below,
         // the final authority on the CIDR parse) only rejects a malformed CIDR AFTER `stop_device` +
@@ -10936,6 +10948,27 @@ mod tests {
             "",
             "switching back is a profile change too"
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The revert guard sends this URL to clients, and one that sends it back must not lose the
+    /// saved credentials.
+    #[tokio::test]
+    async fn an_up_with_a_redacted_control_url_is_refused() {
+        let dir = suggestion_state_dir("redacted-url").await;
+        let mut be = backend_for(&dir);
+        let saved = "http://alice:pw@127.0.0.1:1".to_string();
+        be.prefs.control_url = Some(saved.clone());
+        let opts = UpOptions {
+            control_url: Some(crate::prefs::redact_url_credentials(&saved)),
+            ..UpOptions::default()
+        };
+        let Err(err) = be.begin_up(opts, None).await else {
+            panic!("must be refused");
+        };
+        assert!(format!("{err:#}").contains("<credentials>"), "{err:#}");
+        assert_eq!(be.prefs.control_url, Some(saved));
+        assert!(!be.prefs.want_running);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

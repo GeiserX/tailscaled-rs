@@ -2009,8 +2009,8 @@ impl Drop for AbortOnDrop {
 /// - Deadline expiry -> `Response::Files { files: [] }` (never `Response::Error`).
 /// - Store/device error before deadline -> `Response::Error`.
 /// - Client EOF -> drops `wait_fut` immediately and returns `ClientDisconnected`.
-async fn await_file_list_response<F, R, E>(
-    reader: &mut R,
+async fn await_file_list_response<F, E>(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     wait_fut: F,
     wait_sec: u64,
 ) -> FileWaitOutcome
@@ -2018,15 +2018,14 @@ where
     F: std::future::Future<
             Output = std::result::Result<Vec<crate::localapi::WaitingFileReport>, E>,
         >,
-    R: tokio::io::AsyncBufRead + Unpin,
     E: std::fmt::Debug,
 {
     let timeout = std::time::Duration::from_secs(wait_sec.min(MAX_FILE_WAIT_SECS));
     await_file_list_response_with_timeout(reader, wait_fut, timeout).await
 }
 
-async fn await_file_list_response_with_timeout<F, R, E>(
-    reader: &mut R,
+async fn await_file_list_response_with_timeout<F, E>(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     wait_fut: F,
     timeout: std::time::Duration,
 ) -> FileWaitOutcome
@@ -2034,7 +2033,6 @@ where
     F: std::future::Future<
             Output = std::result::Result<Vec<crate::localapi::WaitingFileReport>, E>,
         >,
-    R: tokio::io::AsyncBufRead + Unpin,
     E: std::fmt::Debug,
 {
     tokio::select! {
@@ -2054,11 +2052,21 @@ where
 }
 
 /// Resolve when the client closes its end (EOF or a read error) without consuming any byte. If the
-/// client sends more data instead, stay pending and leave that data buffered for the next read.
-async fn client_hung_up<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
-    match reader.fill_buf().await {
-        Ok([]) | Err(_) => {}
-        Ok(_) => std::future::pending().await,
+/// client sends more data instead, leave that data buffered for the next read. The end of file is
+/// then hidden behind it, so resolve once the client has closed the whole connection.
+async fn client_hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
+    use tokio::io::Interest;
+    if matches!(reader.fill_buf().await, Ok([]) | Err(_)) {
+        return;
+    }
+    // A client that only stopped sending still waits for its answers. The write side tells the two
+    // apart. It is ready nearly always, hence the pause.
+    let both = Interest::READABLE | Interest::WRITABLE;
+    while let Ok(ready) = reader.get_ref().ready(both).await {
+        if ready.is_write_closed() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
@@ -9432,6 +9440,30 @@ mod tests {
                 panic!("expected empty Response::Files on timeout")
             }
         }
+    }
+
+    /// Input that the client sent ahead hides its end of file, but not that it left.
+    #[tokio::test]
+    async fn a_client_that_sent_more_and_left_has_hung_up() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
+        client.write_all(b"\n").await.unwrap();
+        reader.fill_buf().await.unwrap();
+        {
+            let gone = client_hung_up(&mut reader);
+            tokio::pin!(gone);
+            tokio::select! {
+                biased;
+                () = &mut gone => panic!("the client is still there"),
+                () = std::future::ready(()) => {}
+            }
+            drop(client);
+            tokio::time::timeout(std::time::Duration::from_secs(10), gone)
+                .await
+                .expect("the hang-up must be seen");
+        }
+        assert_eq!(reader.buffer(), b"\n", "the input stays for the next read");
     }
 
     #[tokio::test]

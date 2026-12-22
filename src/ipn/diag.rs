@@ -14,6 +14,7 @@
 //! these free functions, so the `server.rs` dispatch call sites (`Backend::file_cp(&dev, ..)`, …)
 //! are unchanged by the move.
 
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt;
 
 use super::outgoing::{OutgoingFiles, OutgoingTransfer};
@@ -2999,6 +3000,14 @@ pub(super) async fn open_and_start<T, E: std::fmt::Debug>(
     {
         return Err(format!("refusing to capture to {path}: not a regular file"));
     }
+    // A capture that is replaced still writes out what it has. A second one in the same file would
+    // mix with it. The lock goes with the open file. A filesystem without locks has no such check.
+    // SAFETY: an open file.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    {
+        return Err(format!("another capture still writes to {path}"));
+    }
 
     let started = match start().await {
         Ok(started) => started,
@@ -3530,6 +3539,30 @@ mod tests {
             "100.64.0.1".parse::<std::net::IpAddr>().is_ok(),
             "a well-formed tailnet IP must parse → reaches the engine call"
         );
+    }
+
+    /// A capture that was replaced still writes out what it has, so a second one waits its turn.
+    #[tokio::test]
+    async fn two_captures_do_not_write_to_one_file() {
+        let path = std::env::temp_dir().join(format!("capture-twice-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let name = path.to_str().unwrap();
+        let (_, first) = super::start_capture_file(name, async || Ok::<_, ()>(()))
+            .await
+            .unwrap();
+        let mut started = false;
+        let second = super::start_capture_file(name, async || {
+            started = true;
+            Ok::<_, ()>(())
+        })
+        .await;
+        assert!(second.unwrap_err().contains("still writes to"));
+        assert!(!started, "the first capture goes on");
+        drop(first);
+        super::start_capture_file(name, async || Ok::<_, ()>(()))
+            .await
+            .expect("the file is free again");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A capture that cannot start leaves a file that was there as it was, and leaves no new one.

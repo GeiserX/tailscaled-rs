@@ -1661,6 +1661,8 @@ pub enum Response {
         /// `"control_url"`, `"tun"`) the CLI maps to its flag; `current_value` is the value the
         /// operator must re-mention to keep (already rendered to a flag-value string by the daemon's
         /// pref projection — e.g. `"10.0.0.0/8,192.168.1.0/24"`, `"true"`, an exit-node selector).
+        /// Credentials in a `"control_url"` are shown as `<credentials>`. The daemon refuses an `up`
+        /// that sends this placeholder back.
         reverts: Vec<RevertedPref>,
     },
     /// The sorted list of certificate domains (`DNS.CertDomains`) from the current netmap, or empty

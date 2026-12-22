@@ -93,6 +93,28 @@ async fn up_login_and_set_refuse_invalid_hostname_before_daemon() {
     }
 }
 
+/// Over a Tailscale SSH session, `--ssh` asks the daemon for the current state first. The hostname is
+/// checked before that.
+#[test]
+fn an_invalid_hostname_is_refused_before_the_ssh_risk_check() {
+    for sub in ["up", "set"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tnet"))
+            .args([
+                "--socket",
+                "/nonexistent/s",
+                sub,
+                "--hostname=bad_name",
+                "--ssh",
+            ])
+            .env("SSH_CLIENT", "100.64.0.9 50000 22")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("not a valid DNS label"), "{sub}: {stderr}");
+    }
+}
+
 #[tokio::test]
 async fn swallowed_secrets_never_leak_in_hostname_sudo_hint_or_daemon_errors() {
     let secret = "S3CR3T_VALUE_99";
