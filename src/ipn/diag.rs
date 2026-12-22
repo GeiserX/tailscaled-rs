@@ -2783,10 +2783,10 @@ pub(super) async fn debug_capture(dev: &tailscale::Device, path: &str, seconds: 
             };
         }
     };
-    let writer = std::io::BufWriter::new(file);
+    let (writer, installed) = crate::capture::Watched::new(std::io::BufWriter::new(file));
 
     // Install the tap (writes the global header + starts streaming records into `writer`).
-    if let Err(e) = dev.capture_pcap(writer).await {
+    if let Err(e) = crate::capture::install(dev.capture_pcap(writer)).await {
         // Best-effort cleanup of the (header-less / empty) file so a failed start leaves no stub.
         let _ = tokio::fs::remove_file(path).await;
         return Response::Error {
@@ -2796,9 +2796,13 @@ pub(super) async fn debug_capture(dev: &tailscale::Device, path: &str, seconds: 
 
     // Run for the bounded window, then stop (dropping the engine-held writer flushes the tail).
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
-    if let Err(e) = dev.stop_capture().await {
-        tracing::warn!(error = ?e, "debug capture: stop_capture failed; the file may be incomplete");
-    }
+    // A newer capture may have taken the hook over, which already flushed this file: leave it alone.
+    crate::capture::stop_own(installed, async {
+        if let Err(e) = dev.stop_capture().await {
+            tracing::warn!(error = ?e, "debug capture: stop_capture failed; the file may be incomplete");
+        }
+    })
+    .await;
 
     // The writer was moved into the engine, so read the size back by stat-ing the file.
     let bytes = tokio::fs::metadata(path)

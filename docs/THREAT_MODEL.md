@@ -300,7 +300,8 @@ the DNS fields raw and *is* susceptible to escape/column injection in these list
 
 Three LocalAPI verbs make the daemon — often root — **create or overwrite a file at a path the
 caller names**: `file get <name> <dest>` (Taildrop fetch), `file get <dir>` (inbox drain) and
-`debug capture <path>` (pcap). All three are write-gated by §4.1, so the caller is already root or
+`debug capture <path>` (pcap; `debug capture -o` streams to the client, which opens the file as the
+caller). All three are write-gated by §4.1, so the caller is already root or
 the daemon's own UID; the hardening below is defense-in-depth on top of that, aimed at the case where
 something *else* on the host has planted a link or a special file in the way.
 

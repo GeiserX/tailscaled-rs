@@ -1580,17 +1580,24 @@ enum MacVpnCmd {
 /// `tnet debug` subcommands (Go `tailscale debug`).
 #[derive(Subcommand)]
 enum DebugCmd {
-    /// Capture the dataplane's plaintext packets to a pcap file (Go `tailscale debug capture`). The
-    /// file is a classic pcap (link-type USER0 + Tailscale's per-packet path preamble) — open it in
-    /// Wireshark, with Tailscale's `ts-dissector.lua` for per-packet direction. Captures for
-    /// `--seconds`, then stops.
+    /// Stream pcaps for debugging (Go `tailscale debug capture`,
+    /// `cmd/tailscale/cli/debug-capture.go`). With `-o`, write the capture to a file, or to stdout for
+    /// `-o -`, until you press Ctrl-C. With no arguments, open it live in Wireshark. The packets are
+    /// the dataplane's plaintext, in classic pcap (link type USER0, with Tailscale's per-packet path
+    /// preamble).
+    ///
+    /// Given a PATH, the daemon writes that file itself and the capture stops after `--seconds`.
     Capture {
-        /// Local path to write the pcap to (a fresh path, or an existing regular file to overwrite).
+        /// Path to stream the pcap to (or - for stdout); leave it out to start Wireshark.
+        #[arg(short = 'o', value_name = "FILE", conflicts_with = "path")]
+        out_file: Option<PathBuf>,
+        /// Path the daemon writes the pcap to (a fresh path, or an existing regular file to
+        /// overwrite).
         #[arg(value_name = "PATH")]
-        path: PathBuf,
-        /// How long to capture before stopping, in seconds.
-        #[arg(long, default_value_t = 10)]
-        seconds: u64,
+        path: Option<PathBuf>,
+        /// With PATH: how long to capture before stopping, in seconds [default: 10].
+        #[arg(long, requires = "path")]
+        seconds: Option<u64>,
     },
     /// Dump the node's current preferences as JSON (Go `tailscale debug prefs`,
     /// `cmd/tailscale/cli/debug.go:257-266,631-647`). Pass `--pretty` for Go's single-line
@@ -3523,11 +3530,15 @@ async fn main() -> Result<()> {
         Command::Funnel { cmd, flags } => run_funnel(&socket, cmd, flags)
             .await
             .with_context(|| format!("funnel via {}", socket.display())),
-        // `debug capture`: send DebugCapture (a long-lived write — the daemon taps the dataplane for
-        // `seconds`, then replies with the byte count). Inline early-return like the other subcommand
-        // groups.
         Command::Debug { cmd } => match cmd {
-            DebugCmd::Capture { path, seconds } => run_debug_capture(&socket, path, seconds).await,
+            DebugCmd::Capture {
+                out_file,
+                path,
+                seconds,
+            } => match path {
+                Some(path) => run_debug_capture(&socket, path, seconds.unwrap_or(10)).await,
+                None => run_debug_capture_stream(&socket, out_file).await,
+            },
             DebugCmd::Prefs { pretty } => run_debug_prefs(&socket, pretty.unwrap_or(false)).await,
             // `debug reload-config` (Go `cmd/tailscale/cli/debug.go:244-249`) aliases `reload-config`.
             DebugCmd::ReloadConfig => run_reload_config(&socket).await,
@@ -4981,6 +4992,145 @@ async fn run_debug_capture(
         Response::Error { message } => anyhow::bail!("debug capture failed: {message}"),
         other => anyhow::bail!("unexpected response to debug capture: {other:?}"),
     }
+}
+
+/// `debug capture [-o FILE]` (Go `runCapture`, `cmd/tailscale/cli/debug-capture.go:43-83`): stream the
+/// daemon's pcap to a file, to stdout for `-`, or into Wireshark. The output file is opened here, as
+/// the caller, and only once the daemon has agreed to stream.
+async fn run_debug_capture_stream(
+    socket: &std::path::Path,
+    out_file: Option<PathBuf>,
+) -> Result<()> {
+    // The stream lives as long as this connection, so it is not split: closing our write side is how
+    // the daemon learns that we left.
+    let mut stream = BufReader::new(
+        UnixStream::connect(socket)
+            .await
+            .context("connect (is tailnetd running?)")?,
+    );
+    let mut line = serde_json::to_vec(&Request::DebugCaptureStream)?;
+    line.push(b'\n');
+    stream.get_mut().write_all(&line).await?;
+    let mut ack = String::new();
+    stream.read_line(&mut ack).await?;
+    match serde_json::from_str::<Response>(ack.trim())
+        .with_context(|| format!("parsing debug capture ack: {ack:?}"))?
+    {
+        Response::Ok { .. } => {}
+        Response::Error { message } => {
+            eprintln!("error: {message}");
+            if let Some(hint) = current_sudo_hint(&message) {
+                eprintln!("\n{hint}");
+            }
+            std::process::exit(1);
+        }
+        other => anyhow::bail!("unexpected response to debug capture: {other:?}"),
+    }
+
+    // Go's flag default is the empty string.
+    let Some(path) = out_file.filter(|p| !p.as_os_str().is_empty()) else {
+        return capture_in_wireshark(&mut stream).await;
+    };
+    let mut out: Box<dyn std::io::Write> = if path.as_os_str() == "-" {
+        Box::new(std::io::stdout())
+    } else {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Go's flags and mode (`cmd/tailscale/cli/debug-capture.go:73`).
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&path)
+            .with_context(|| format!("open {}", sanitize_for_terminal(&path.to_string_lossy())))?;
+        Box::new(file)
+    };
+    eprintln!("Press Ctrl-C to stop the capture.");
+    copy_capture(&mut stream, &mut out).await?;
+    Ok(())
+}
+
+/// Copy the pcap stream until the daemon ends it. Every chunk is flushed, so an interrupted capture
+/// keeps all that arrived.
+async fn copy_capture(
+    stream: &mut BufReader<UnixStream>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    loop {
+        let chunk = stream.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        out.write_all(chunk)?;
+        out.flush()?;
+        let n = chunk.len();
+        stream.consume(n);
+    }
+}
+
+/// The Wireshark script that decodes Tailscale's per-packet preamble (Go
+/// `feature/capture/dissector`).
+const TS_DISSECTOR_LUA: &str = include_str!("../ts-dissector.lua");
+
+/// A file removed when it goes out of scope.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Go's default `debug capture`: Wireshark reading the stream live, with the dissector loaded
+/// (`cmd/tailscale/cli/debug-capture.go:55-71`).
+async fn capture_in_wireshark(stream: &mut BufReader<UnixStream>) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|e| anyhow!("reading random bytes: {e}"))?;
+    let path =
+        std::env::temp_dir().join(format!("ts-dissector{:016x}", u64::from_ne_bytes(suffix)));
+    let mut lua = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let temp = TempFile(path);
+    lua.write_all(TS_DISSECTOR_LUA.as_bytes())?;
+    drop(lua);
+
+    // SIGPIPE kills this CLI by default. Closing Wireshark must reach the cleanup below instead.
+    // SAFETY: SIG_IGN installs no handler, and the child gets the default action back from `Command`.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let mut script = std::ffi::OsString::from("lua_script:");
+    script.push(&temp.0);
+    let mut wireshark = std::process::Command::new("wireshark")
+        .arg("-X")
+        .arg(script)
+        .args(["-k", "-i", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .context("starting wireshark (use -o to write the capture to a file)")?;
+    let mut stdin = wireshark.stdin.take().context("wireshark has no stdin")?;
+    let mut exited = tokio::task::spawn_blocking(move || wireshark.wait());
+    let status = tokio::select! {
+        status = &mut exited => status,
+        copied = copy_capture(stream, &mut stdin) => {
+            // End of file for Wireshark, which stays open on what it has.
+            drop(stdin);
+            let status = exited.await;
+            match copied {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+                _ => status,
+            }
+        }
+    }??;
+    if !status.success() {
+        anyhow::bail!("wireshark: {status}");
+    }
+    Ok(())
 }
 
 /// `debug prefs` (Go `tailscale debug prefs`, `cmd/tailscale/cli/debug.go:257-266,631-647`):
