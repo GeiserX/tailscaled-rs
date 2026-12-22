@@ -2771,16 +2771,21 @@ async fn stream_epoch<W: BusWatcher>(
                 // Check non-blocking engine health after each bus event; emit a structured
                 // `NotifyView::health` frame whenever visible warnings changed
                 // (Go `ipn/backend.go:512-515`, `health/state.go:22-55`).
-                if let Some(dev) = epoch_dev.upgrade() {
-                    let cur_health = current_health_state(Some(&dev), health_actions);
-                    if last_health.as_ref().is_some_and(|prev| prev != &cur_health) {
-                        *last_health = Some(cur_health.clone());
-                        if emit_health_frame(write_half, session, cur_health)
-                            .await
-                            .is_err()
-                        {
-                            return EpochEnd::Done; // client hung up
-                        }
+                // The snapshot is taken in its own closure so the upgraded Device is dropped before
+                // the write is awaited: a stalled reader must not keep the engine alive past a
+                // `down` (the epoch-start path above releases its upgrade the same way).
+                let cur_health = epoch_dev
+                    .upgrade()
+                    .map(|dev| current_health_state(Some(&dev), health_actions));
+                if let Some(cur_health) = cur_health
+                    && last_health.as_ref().is_some_and(|prev| prev != &cur_health)
+                {
+                    *last_health = Some(cur_health.clone());
+                    if emit_health_frame(write_half, session, cur_health)
+                        .await
+                        .is_err()
+                    {
+                        return EpochEnd::Done; // client hung up
                     }
                 }
             }

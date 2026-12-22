@@ -1306,6 +1306,10 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
 /// 3. `ObsoleteNotifyInitialNetMap` (`1 << 3`, `initial_netmap`) — refused verbatim.
 /// 4. `NotifySuspendWhenBehind` (`1 << 19`, `suspend_when_behind`) without `NotifyInitialState`
 ///    (`1 << 1`, `initial_state`) — refused verbatim.
+///
+/// After Go's refusals, this daemon also refuses the feeds it has no producer for yet
+/// ([`WATCH_FEEDS_WITHOUT_PRODUCER`]). Go delivers them; accepting the bit here would stream only
+/// unrelated frames, so a `--count` caller would report success without the data it asked for.
 pub fn watch_usage_refusal(req: &Request) -> Option<String> {
     let mask = watch_upstream_mask(req)?;
     // Go ipn/backend.go:313-315: ObsoleteNotifyInitialNetMap.
@@ -1320,8 +1324,30 @@ pub fn watch_usage_refusal(req: &Request) -> Option<String> {
     if mask & (1 << 19) != 0 && mask & (1 << 1) == 0 {
         return Some("NotifySuspendWhenBehind requires NotifyInitialState".into());
     }
+    let missing: Vec<&str> = WATCH_FEEDS_WITHOUT_PRODUCER
+        .iter()
+        .filter(|(bit, _)| mask & bit != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "this daemon does not produce {} notifications yet",
+            missing.join(", ")
+        ));
+    }
     None
 }
+
+/// Go `ipn.NotifyWatchOpt` bits a [`Request::Watch`] can spell but this daemon has no producer
+/// for, with their Go names (`ipn/backend.go:86,103,104,121,212`). [`watch_usage_refusal`] refuses
+/// them instead of accepting a subscription that would never carry the feed.
+pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 5] = [
+    (1 << 0, "NotifyWatchEngineUpdates"),
+    (1 << 5, "NotifyInitialDriveShares"),
+    (1 << 6, "NotifyInitialOutgoingFiles"),
+    (1 << 11, "NotifyInitialClientVersion"),
+    (1 << 18, "NotifyPeerWireGuardState"),
+];
 
 /// The daemon's reply to a [`Request`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2684,9 +2710,12 @@ pub struct ProfileEntry {
 /// — `Notify.Prefs`, `Notify.Policy`, `Notify.SuggestedExitNode` and `Notify.InitialStatus` — so
 /// carrying them here is a port, not an invention; only the plumbing that feeds them differs.
 ///
-/// The remaining Go `Notify` fields (`Health`, `Engine`, `FilesWaiting`, …) are intentionally
-/// **absent**: the fork's engine does not surface them on its bus, so faithfully reflecting what the
-/// engine actually knows means omitting them rather than fabricating empty values.
+/// [`health`](NotifyView::health) is projected by the daemon from the engine's structured health
+/// state (Go `Notify.Health`); it carries the engine's warnings only (see its field doc).
+///
+/// The remaining Go `Notify` fields (`Engine`, `FilesWaiting`, …) are intentionally **absent**: the
+/// fork's engine does not surface them on its bus, so faithfully reflecting what the engine actually
+/// knows means omitting them rather than fabricating empty values.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NotifyView {
@@ -2870,10 +2899,15 @@ pub struct NotifyView {
     /// `ipn/backend.go:402-420`). Populated only when [`Request::Watch::peer_patches`] is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_changed_patch: Option<Vec<PeerPatchView>>,
-    /// Structured health state of the backend (Go `Notify.Health`, `ipn/backend.go:512-515`,
+    /// Structured health state of the **engine** (Go `Notify.Health`, `ipn/backend.go:512-515`,
     /// `health/state.go:22-55`). Front-loaded when [`Request::Watch::initial_health`] is set
-    /// (`ipn/ipnlocal/local.go:4126-4128`) and emitted on subsequent frames whenever the visible
-    /// health state changes.
+    /// (`ipn/ipnlocal/local.go:4126-4128`) and emitted on subsequent frames whenever the engine's
+    /// visible health state changes.
+    ///
+    /// Engine warnings only: the daemon-owned warnings in [`StatusReport::health`] ("Tailscale is
+    /// stopped." and the captive-portal warning) are not in this frame. With no device attached it
+    /// is `{"Warnings": null}`, which does not mean the node is healthy; read `tnet status` for the
+    /// full list.
     ///
     /// Uses [`tailscale::HealthState`] directly so the JSON shape matches Go's
     /// `{"Warnings": { ... } | null}` with `WarnableCode`, `Severity`, `Title`, `Text`,
@@ -4021,13 +4055,31 @@ mod tests {
                 Some(*expected_bit),
                 "{field} must map to bit {expected_bit:#x}"
             );
+            // The health bits have a producer; the other five are refused by name, so a caller
+            // never gets a successful watch that cannot carry the feed it asked for.
+            let expected = WATCH_FEEDS_WITHOUT_PRODUCER
+                .iter()
+                .find(|(bit, _)| bit == expected_bit)
+                .map(|(_, name)| format!("this daemon does not produce {name} notifications yet"));
             assert_eq!(
                 watch_usage_refusal(&req),
-                None,
-                "{field} alone must not be refused"
+                expected,
+                "{field} refusal mismatch"
             );
             assert_eq!(serde_json::to_string(&req).unwrap(), wire);
         }
+        // Several producer-less feeds are named together, in bit order.
+        let req: Request = serde_json::from_str(
+            r#"{"cmd":"watch","initial_state":true,"peer_wireguard_state":true,"engine_updates":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            watch_usage_refusal(&req).as_deref(),
+            Some(
+                "this daemon does not produce NotifyWatchEngineUpdates, NotifyPeerWireGuardState \
+                 notifications yet"
+            )
+        );
     }
 
     #[test]
