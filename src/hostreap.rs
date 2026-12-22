@@ -2,42 +2,39 @@
 //!
 //! ## Why this exists
 //!
-//! The engine's macOS host-net backend programs two things into the *host* when the kernel-TUN data
-//! path comes up: point-to-point IPv4 routes via the `utunN` device (`route(8) … -interface utunN`),
-//! and a scoped MagicDNS resolver as an SCDynamicStore dictionary (`scutil(8)`, the key
-//! `DNS_KEY`). Both are reversed on a **graceful** shutdown, by the engine's own RAII teardown.
+//! In kernel-TUN mode the engine changes the *host*: routes via the `utunN` device
+//! (`route(8) … -interface utunN`), a MagicDNS resolver in the SCDynamicStore (`scutil(8)`), and one
+//! `resolver(5)` file in `/etc/resolver` for each domain that MagicDNS answers. A **graceful**
+//! shutdown reverses all of them.
 //!
-//! A **hard** kill is the gap. `SIGKILL`, a panic-abort, or a power loss never runs `Drop`, so:
+//! A **hard** kill is the gap. After a `SIGKILL`, a panic-abort or a power loss, the resolver and the
+//! files keep pointing at a MagicDNS server that is no longer listening, and any route the kernel did
+//! not purge with the vanished `utunN` keeps **blackholing** its CIDR into a dead interface. Neither
+//! heals until a node with a TUN device starts again.
 //!
-//! - the `scutil` dictionary **survives the process** — SCDynamicStore keys written with `set` are
-//!   not session-scoped, so the key outlives `tailnetd` and keeps pointing the resolver at a
-//!   MagicDNS server that is no longer listening, until it is removed or the host reboots;
-//! - any route the kernel did not purge with the vanished `utunN` keeps **blackholing** its CIDR
-//!   into a dead interface.
+//! So `tailnetd` cleans up at every start, **before the engine is brought up**, also when the node
+//! stays down. Go's `tailscaled` does this for DNS (`cmd/tailscaled/tailscaled.go:561-565`,
+//! `net/dns/manager.go:839-855`, `net/dns/manager_darwin.go:51-56`). Its `router.CleanUp` does nothing
+//! on macOS, because no `HookCleanUp` is registered for darwin, so the route half goes *beyond* Go.
 //!
-//! Neither self-heals until something re-converges the host, so a crashed node can leave the
-//! operator's DNS and a slice of their route table broken *after tailnetd is gone*.
+//! ## DNS
 //!
-//! This module is the daemon-lane fix: on startup, **before the engine is brought up**, remove the
-//! leftovers of a previous life. Go's `tailscaled` does the equivalent on Linux and Windows (its
-//! `router.CleanUp` runs at startup); on darwin Go's `Close()` is a no-op and there is no
-//! `HookCleanUp`, so it merely re-converges on the next `Set` — which never happens if the node is
-//! not brought up again. This reaper is therefore deliberately *beyond* Go's macOS behaviour.
+//! The engine does it (`tailscale::clean_up_dns`): it knows the names it wrote, and it spares the
+//! settings of another node that still runs. This module never opens or deletes those files itself.
 //!
-//! ## Engine coupling: none
+//! ## Routes
 //!
-//! The engine's macOS backend is a private module; nothing here calls into it. The reaper matches
-//! leftovers by their **stable, externally observable markers** — the scutil key string, and the
-//! shape a `route add … -interface utunN` entry has in the host FIB. Those markers are the contract;
-//! they are asserted against real `netstat`/`scutil` output in the tests below, and the module fails
-//! *safe* (reaps nothing) whenever the observed output does not match them.
+//! The engine has no call for routes. The reaper matches leftovers by a **stable, externally
+//! observable marker**: the shape a `route add … -interface utunN` entry has in the host FIB. It is
+//! asserted against real `netstat` output in the tests below, and the module fails *safe* (reaps
+//! nothing) whenever the observed output does not match it.
 //!
 //! ## What it will and will not touch
 //!
 //! A route is reaped only when **all** of these hold (see `is_interface_scoped_utun_route` and
 //! `stale_utun_routes`):
 //!
-//! 1. it is an IPv4 route (the engine's macOS host-net path is IPv4-only — `route … -inet`);
+//! 1. it is an IPv4 or IPv6 route without a scope;
 //! 2. its output interface is a `utun*` device (the macOS TUN naming the engine uses);
 //! 3. its gateway *is* that interface name — the exact form `route add -interface <if>` produces,
 //!    as opposed to an IP gateway or a kernel `link#N` cloning route;
@@ -47,51 +44,52 @@
 //!    converse is equally deliberate — if some *other* VPN has since taken the recycled `utunN`
 //!    name, its live routes are indistinguishable from ours, so we leave them alone.
 //!
-//! The `scutil` key needs no such interlock: `DNS_KEY` is namespaced to this fork, and at daemon
-//! startup no engine of ours has installed it yet, so its presence is by definition a leftover. (The
-//! engine writes one host-global key, so two `tailnetd` instances on one host already contend for
-//! it; the second to start wins here, as it would anyway on the first DNS apply.)
-//!
 //! Everything is **best-effort and non-fatal**: a missing binary, an unparsable table or a failed
 //! delete is logged and the daemon starts anyway. Losing the cleanup is never a reason to refuse to
 //! bring the node up. The whole pass can be skipped with `TAILNETD_NO_REAP=1`.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 
 /// Env var that, when set to `1`, skips the entire reap pass. Intended for debugging, and for the
 /// operator who deliberately keeps hand-made static routes on a `utun` device and wants them left
 /// strictly alone.
 pub const NO_REAP_VAR: &str = "TAILNETD_NO_REAP";
 
-/// The SCDynamicStore DNS key the engine's macOS host-net backend writes for the MagicDNS resolver.
-///
-/// This is the **stable marker** the reaper matches on, not an import: the engine's macOS module is
-/// private, so the daemon restates the key here. It is namespaced to this fork (`tailscale-rs`), so
-/// it can never collide with a real Tailscale install's `State:/Network/Service/<serviceID>/DNS`.
-/// If the engine ever renames it, the reaper degrades to "reaps nothing" — never to reaping
-/// somebody else's key.
-const DNS_KEY: &str = "State:/Network/Service/tailscale-rs/DNS";
-
 /// `route(8)`. On macOS it lives in `/sbin` (`/usr/sbin/route` is the Linux path and does not exist).
 const ROUTE_BIN: &str = "/sbin/route";
-/// `scutil(8)`.
-const SCUTIL_BIN: &str = "/usr/sbin/scutil";
-/// `netstat(8)`, used read-only to dump the IPv4 FIB.
+/// `netstat(8)`, used read-only to dump the FIB.
 const NETSTAT_BIN: &str = "/usr/sbin/netstat";
 /// Interface-name prefix of a macOS TUN device (the engine's `tun_name` default on darwin).
 const TUN_IF_PREFIX: &str = "utun";
 
-/// One IPv4 entry of the host FIB, as printed by `netstat -rn -f inet`.
+/// The two address families of the FIB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    /// The name `netstat -f` takes.
+    fn name(self) -> &'static str {
+        match self {
+            Self::V4 => "inet",
+            Self::V6 => "inet6",
+        }
+    }
+}
+
+/// One entry of the host FIB, as printed by `netstat -rn -f inet` or `-f inet6`.
 ///
 /// Only the four columns the reaper decides on are kept; `Expire` is ignored. `destination` is
 /// canonicalised out of netstat's abbreviated form (`100.64/10`, `default`, a bare host address)
-/// into a real [`Ipv4Net`] by [`parse_destination`].
+/// into a real [`IpNet`] by [`parse_destination`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FibEntry {
     /// Destination prefix, canonicalised (netstat prints it abbreviated).
-    destination: Ipv4Net,
+    destination: IpNet,
     /// Gateway column verbatim: an IP, a `link#N`, or — for an `-interface` route — the interface name.
     gateway: String,
     /// Flags column verbatim (e.g. `USc`); `S` is `RTF_STATIC`.
@@ -110,16 +108,6 @@ pub struct ReapReport {
     pub routes_reaped: Vec<String>,
     /// Rendered `<cidr> via <ifname>` for each stale route that could not be deleted (best-effort).
     pub routes_failed: Vec<String>,
-    /// A leftover `DNS_KEY` dictionary was found and removed.
-    pub dns_key_reaped: bool,
-}
-
-impl ReapReport {
-    /// Whether anything was actually removed — the "this host was left dirty" signal the daemon logs
-    /// at `info` (a clean host reaps nothing and stays quiet).
-    pub fn reaped_anything(&self) -> bool {
-        self.dns_key_reaped || !self.routes_reaped.is_empty()
-    }
 }
 
 /// Remove host network state left behind by a previous, hard-killed `tailnetd`.
@@ -131,6 +119,9 @@ impl ReapReport {
 /// A no-op off macOS (Go's `router.CleanUp` already covers Linux/Windows and the engine's Linux
 /// backend is not part of this bead's scope), a no-op when not root (every mutation here needs it),
 /// and a no-op under [`NO_REAP_VAR`]. Never fails: the return value is a report, not a `Result`.
+///
+/// It blocks: it runs other programs, and the engine can wait a few seconds for another process that
+/// changes its DNS settings.
 pub fn reap_stale_host_state() -> ReapReport {
     if reap_disabled(std::env::var(NO_REAP_VAR).ok().as_deref()) {
         tracing::info!(
@@ -143,7 +134,7 @@ pub fn reap_stale_host_state() -> ReapReport {
     }
 
     // Platform gate. `cfg!` (a runtime constant), NOT `#[cfg]`: the whole module — the marker
-    // matching, the argv builders, the `scutil` scripts — is then compiled, linted and unit-tested
+    // matching, the argv builders, the parsers — is then compiled, linted and unit-tested
     // on **every** target, including the Linux CI runner, instead of rotting behind a macOS-only
     // attribute nothing in CI ever type-checks. Only a macOS host reaches the shell-outs. Off macOS
     // there is nothing to do anyway: Go's `router.CleanUp` already covers the Linux/Windows startup
@@ -158,8 +149,7 @@ pub fn reap_stale_host_state() -> ReapReport {
 
     let mut report = ReapReport::default();
 
-    // Every mutation below (`route delete`, `scutil remove` of a `State:` key) requires root, and
-    // the read side is pointless without it. A non-root daemon runs in userspace-netstack mode and
+    // Every mutation below requires root, and the read side is pointless without it. A non-root daemon runs in userspace-netstack mode and
     // never programmed the host in the first place. SAFETY: `geteuid` takes no arguments,
     // dereferences no pointers and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
@@ -168,24 +158,24 @@ pub fn reap_stale_host_state() -> ReapReport {
         return report;
     }
 
-    reap_routes(&mut report);
-    reap_dns_key(&mut report);
+    reap_routes(Family::V4, &mut report);
+    reap_routes(Family::V6, &mut report);
+    clean_up_dns();
 
-    if report.reaped_anything() {
+    if report.routes_reaped.is_empty() {
+        tracing::debug!("host-reap: no stale routes found");
+    } else {
         tracing::info!(
             routes = ?report.routes_reaped,
-            dns_key_reaped = report.dns_key_reaped,
-            "host-reap: removed host network state left by a previous hard kill (SIGKILL/abort \
-             skips the engine's graceful teardown)"
+            "host-reap: removed routes left by a previous hard kill (SIGKILL/abort skips the \
+             engine's graceful teardown)"
         );
-    } else {
-        tracing::debug!("host-reap: no stale routes or DNS key found");
     }
     if !report.routes_failed.is_empty() {
         tracing::warn!(
             routes = ?report.routes_failed,
             "host-reap: could not delete some stale routes; they still blackhole into a dead \
-             interface (delete them by hand with `route -n delete -inet <cidr>`)"
+             interface (delete them by hand with `route -n delete -inet <cidr>`, or `-inet6`)"
         );
     }
     report
@@ -198,18 +188,32 @@ fn reap_disabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-/// Scan the IPv4 FIB and delete every stale, `utun`-scoped static route (see the module docs for the
+/// Remove the engine's DNS settings of nodes that no longer run. A build without TUN never writes any,
+/// but an earlier build on this host may have; that build's next start cleans them up.
+fn clean_up_dns() {
+    #[cfg(feature = "tun")]
+    if let Err(error) = tailscale::clean_up_dns() {
+        tracing::warn!(
+            %error,
+            "host-reap: could not remove the DNS settings of an earlier run; host DNS may still \
+             point at a dead MagicDNS server"
+        );
+    }
+}
+
+/// Scan the FIB of one address family and delete every stale, `utun`-scoped static route (see the module docs for the
 /// five-part match). Best-effort throughout: an unavailable `netstat` just means nothing is reaped.
-fn reap_routes(report: &mut ReapReport) {
+fn reap_routes(family: Family, report: &mut ReapReport) {
+    let family = family.name();
     let table = match std::process::Command::new(NETSTAT_BIN)
-        .args(["-rn", "-f", "inet"])
+        .args(["-rn", "-f", family])
         .output()
     {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         Ok(out) => {
             tracing::warn!(
                 status = %out.status,
-                "host-reap: {NETSTAT_BIN} -rn -f inet failed; not reaping routes"
+                "host-reap: {NETSTAT_BIN} -rn -f {family} failed; not reaping routes"
             );
             return;
         }
@@ -219,7 +223,7 @@ fn reap_routes(report: &mut ReapReport) {
         }
     };
 
-    for entry in stale_utun_routes(&parse_netstat_inet(&table), interface_exists) {
+    for entry in stale_utun_routes(&parse_netstat(&table), interface_exists) {
         let rendered = format!("{} via {}", entry.destination, entry.netif);
         if delete_route(&entry) {
             report.routes_reaped.push(rendered);
@@ -231,7 +235,7 @@ fn reap_routes(report: &mut ReapReport) {
 
 /// Delete one stale route, returning whether it is gone.
 ///
-/// Tries the exact inverse of the install first (`… delete -inet <cidr> -interface <if>`), then
+/// Tries the exact inverse of the install first (`… delete -inet <cidr> -interface <if>`, or `-inet6`), then
 /// falls back to a destination-only delete. The fallback is what makes this work for the case that
 /// *defines* a stale route: the interface named in the entry no longer exists, so `route(8)` may
 /// refuse to resolve it as a link-level gateway. A destination-only delete is unambiguous here —
@@ -260,49 +264,6 @@ fn run_route(argv: &[String]) -> bool {
     }
 }
 
-/// Probe for a leftover [`DNS_KEY`] dictionary and remove it if present.
-fn reap_dns_key(report: &mut ReapReport) {
-    match run_scutil(&scutil_show_script()) {
-        Some(stdout) => match scutil_key_state(&stdout) {
-            KeyState::Absent => {}
-            KeyState::Present => {
-                if run_scutil(&scutil_remove_script()).is_some() {
-                    report.dns_key_reaped = true;
-                } else {
-                    tracing::warn!(
-                        "host-reap: found the leftover {DNS_KEY} resolver dictionary but could not \
-                         remove it; host DNS may still point at a dead MagicDNS server"
-                    );
-                }
-            }
-            KeyState::Unknown => {
-                // Fail safe: `scutil` said something we do not recognise, so we do not guess and we
-                // do not remove. A leftover key costs DNS resolution for the tailnet suffixes; a
-                // wrong removal could take out state we do not own.
-                tracing::debug!("host-reap: unrecognised `scutil show` output; leaving DNS alone");
-            }
-        },
-        None => tracing::debug!("host-reap: cannot probe {DNS_KEY} via {SCUTIL_BIN}"),
-    }
-}
-
-/// Feed `script` to `scutil` on stdin, returning its stdout on a successful exit (`None` otherwise).
-fn run_scutil(script: &str) -> Option<String> {
-    use std::io::Write as _;
-
-    let mut child = std::process::Command::new(SCUTIL_BIN)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .inspect_err(|e| tracing::debug!(error = %e, "host-reap: cannot spawn {SCUTIL_BIN}"))
-        .ok()?;
-    child.stdin.take()?.write_all(script.as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// Whether `name` is currently a real interface on this host — the staleness interlock.
 ///
 /// `if_nametoindex` returns 0 for an unknown name, which is exactly the "the `utun` this route
@@ -318,22 +279,28 @@ fn interface_exists(name: &str) -> bool {
     unsafe { libc::if_nametoindex(c_name.as_ptr()) != 0 }
 }
 
-/// Parse the IPv4 routing table as printed by `netstat -rn -f inet`.
+/// Parse a routing table as printed by `netstat -rn -f inet` or `-f inet6`.
 ///
-/// Lines that are not FIB rows (the banner, the blank line, the `Internet:` heading, the column
-/// header) are dropped simply by failing to parse — the destination column of a real row is always
+/// Lines that are not FIB rows (the banner, the blank line, the `Internet:` or `Internet6:` heading,
+/// the column header) are dropped simply by failing to parse — the destination column of a real row is always
 /// an address, `default`, or an abbreviated prefix. Robust to the trailing `Expire` column being
 /// present, absent, or `!`.
-fn parse_netstat_inet(output: &str) -> Vec<FibEntry> {
+fn parse_netstat(output: &str) -> Vec<FibEntry> {
     let mut entries = Vec::new();
+    let mut family = Family::V4;
     for line in output.lines() {
+        match line.trim_end() {
+            "Internet:" => family = Family::V4,
+            "Internet6:" => family = Family::V6,
+            _ => {}
+        }
         let mut fields = line.split_whitespace();
         let (Some(dest), Some(gateway), Some(flags), Some(netif)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let Some(destination) = parse_destination(dest) else {
+        let Some(destination) = parse_destination(family, dest) else {
             continue;
         };
         entries.push(FibEntry {
@@ -346,16 +313,33 @@ fn parse_netstat_inet(output: &str) -> Vec<FibEntry> {
     entries
 }
 
-/// Canonicalise netstat's abbreviated destination column into an [`Ipv4Net`].
+/// The width of netstat's IPv6 destination column. It cuts a longer entry off, so a `/64` can lose a
+/// digit and read as a `/6`.
+const V6_COLUMN: usize = 39;
+
+/// Canonicalise netstat's destination column into an [`IpNet`].
 ///
-/// macOS prints `default` for the default route, drops trailing zero octets (`100.64/10`,
-/// `192.0.2` = `192.0.2.0/24`), and omits the prefix length when it equals the printed octet count
-/// times eight (so a bare `192.0.2` is a `/24` and a bare host address is a `/32`). Anything that is
-/// not an IPv4 destination in that grammar — a column header, an IPv6 address, a `link#N` — returns
-/// `None` and is skipped by the caller.
-fn parse_destination(token: &str) -> Option<Ipv4Net> {
+/// macOS prints `default` for the default route. For IPv4 it drops trailing zero octets
+/// (`100.64/10`, `192.0.2` = `192.0.2.0/24`), and omits the prefix length when it equals the printed
+/// octet count times eight (so a bare `192.0.2` is a `/24` and a bare host address is a `/32`). An
+/// IPv6 network is in the usual form, and a bare address is a `/128`. Anything else — a column
+/// header, an address with a scope (`fe80::%utun7/64`), a `link#N` — returns `None` and is skipped by
+/// the caller.
+fn parse_destination(family: Family, token: &str) -> Option<IpNet> {
+    if family == Family::V6 {
+        if token == "default" {
+            return IpNet::new(Ipv6Addr::UNSPECIFIED.into(), 0).ok();
+        }
+        if let Ok(addr) = token.parse::<Ipv6Addr>() {
+            return Some(IpNet::from(std::net::IpAddr::V6(addr)));
+        }
+        if token.len() >= V6_COLUMN {
+            return None;
+        }
+        return token.parse::<ipnet::Ipv6Net>().ok().map(IpNet::V6);
+    }
     if token == "default" {
-        return Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).ok();
+        return IpNet::new(Ipv4Addr::UNSPECIFIED.into(), 0).ok();
     }
     let (addr_part, explicit_prefix) = match token.split_once('/') {
         Some((addr, len)) => (addr, Some(len.parse::<u8>().ok()?)),
@@ -377,10 +361,12 @@ fn parse_destination(token: &str) -> Option<Ipv4Net> {
 
     // No explicit `/len` ⇒ netstat elided it because it equals the printed octet count × 8.
     let prefix_len = explicit_prefix.unwrap_or((count * 8) as u8);
-    Ipv4Net::new(Ipv4Addr::from(octets), prefix_len).ok()
+    Ipv4Net::new(Ipv4Addr::from(octets), prefix_len)
+        .ok()
+        .map(IpNet::V4)
 }
 
-/// Whether this FIB entry has the shape the engine's `route add … -inet <net> -interface <utunN>`
+/// Whether this FIB entry has the shape the engine's `route add … <net> -interface <utunN>`
 /// leaves behind: a static route out of a `utun` device whose gateway *is* that device.
 ///
 /// This is marker-matching, not ownership proof — the staleness interlock in [`stale_utun_routes`]
@@ -403,13 +389,21 @@ fn stale_utun_routes(entries: &[FibEntry], iface_exists: impl Fn(&str) -> bool) 
         .collect()
 }
 
+/// The family flag of `route(8)`.
+fn inet_flag(net: &IpNet) -> &'static str {
+    match net {
+        IpNet::V4(_) => "-inet",
+        IpNet::V6(_) => "-inet6",
+    }
+}
+
 /// Argv deleting `net` as a point-to-point route via `if_name` — the exact inverse of the install.
-fn route_delete_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
+fn route_delete_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     vec![
         "-n".to_owned(),
         "-q".to_owned(),
         "delete".to_owned(),
-        "-inet".to_owned(),
+        inet_flag(net).to_owned(),
         net.to_string(),
         "-interface".to_owned(),
         if_name.to_owned(),
@@ -418,48 +412,14 @@ fn route_delete_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
 
 /// Argv deleting `net` by destination only — the fallback for when the interface named in the FIB
 /// entry no longer exists and `route(8)` will not resolve it as a link-level gateway.
-fn route_delete_dest_argv(net: &Ipv4Net) -> Vec<String> {
+fn route_delete_dest_argv(net: &IpNet) -> Vec<String> {
     vec![
         "-n".to_owned(),
         "-q".to_owned(),
         "delete".to_owned(),
-        "-inet".to_owned(),
+        inet_flag(net).to_owned(),
         net.to_string(),
     ]
-}
-
-/// The `scutil` script that *probes* for the leftover resolver dictionary (read-only).
-fn scutil_show_script() -> String {
-    format!("open\nshow {DNS_KEY}\nquit\n")
-}
-
-/// The `scutil` script that removes the leftover resolver dictionary.
-fn scutil_remove_script() -> String {
-    format!("open\nremove {DNS_KEY}\nquit\n")
-}
-
-/// What a `scutil show <key>` said about the key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyState {
-    /// `scutil` printed a dictionary — the key is there.
-    Present,
-    /// `scutil` printed `No such key` — nothing to reap.
-    Absent,
-    /// Neither: do not guess, do not remove (see [`reap_dns_key`]).
-    Unknown,
-}
-
-/// Classify `scutil show` stdout. Deliberately three-state and fail-safe: only an explicit
-/// dictionary counts as present, so a future `scutil` output change degrades to "leave it alone"
-/// rather than to a blind removal.
-fn scutil_key_state(stdout: &str) -> KeyState {
-    if stdout.contains("No such key") {
-        KeyState::Absent
-    } else if stdout.contains("<dictionary>") {
-        KeyState::Present
-    } else {
-        KeyState::Unknown
-    }
 }
 
 #[cfg(test)]
@@ -516,35 +476,38 @@ default            192.168.10.1       UGScg                 en0
     fn parse_destination_handles_every_netstat_abbreviation() {
         // `default` is the only non-numeric destination netstat prints.
         assert_eq!(
-            parse_destination("default"),
+            parse_destination(Family::V4, "default"),
             Some("0.0.0.0/0".parse().unwrap())
         );
         // Trailing zero octets are dropped and the prefix length elided when it is octets × 8.
         assert_eq!(
-            parse_destination("127"),
+            parse_destination(Family::V4, "127"),
             Some("127.0.0.0/8".parse().unwrap())
         );
         assert_eq!(
-            parse_destination("192.0.2"),
+            parse_destination(Family::V4, "192.0.2"),
             Some("192.0.2.0/24".parse().unwrap())
         );
         // An explicit `/len` wins over the octet-count rule (the abbreviated CGNAT case).
         assert_eq!(
-            parse_destination("100.64/10"),
+            parse_destination(Family::V4, "100.64/10"),
             Some("100.64.0.0/10".parse().unwrap())
         );
-        assert_eq!(parse_destination("0/1"), Some("0.0.0.0/1".parse().unwrap()));
         assert_eq!(
-            parse_destination("128/1"),
+            parse_destination(Family::V4, "0/1"),
+            Some("0.0.0.0/1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_destination(Family::V4, "128/1"),
             Some("128.0.0.0/1".parse().unwrap())
         );
         // A bare host address is a /32; a spelled-out net route keeps its printed length.
         assert_eq!(
-            parse_destination("100.100.100.100"),
+            parse_destination(Family::V4, "100.100.100.100"),
             Some("100.100.100.100/32".parse().unwrap())
         );
         assert_eq!(
-            parse_destination("203.0.113.0/24"),
+            parse_destination(Family::V4, "203.0.113.0/24"),
             Some("203.0.113.0/24".parse().unwrap())
         );
     }
@@ -552,25 +515,80 @@ default            192.168.10.1       UGScg                 en0
     #[test]
     fn parse_destination_rejects_everything_that_is_not_an_ipv4_destination() {
         // Header/banner tokens — this is what keeps non-row lines out of the parse.
-        assert_eq!(parse_destination("Destination"), None);
-        assert_eq!(parse_destination("Internet:"), None);
+        assert_eq!(parse_destination(Family::V4, "Destination"), None);
+        assert_eq!(parse_destination(Family::V4, "Internet:"), None);
         // Gateway-column shapes must never be mistaken for a destination.
-        assert_eq!(parse_destination("link#11"), None);
-        assert_eq!(parse_destination("utun7"), None);
-        assert_eq!(parse_destination("aa:bb:cc:dd:ee:ff"), None);
-        // IPv6 (only reachable if someone drops `-f inet`) and malformed input.
-        assert_eq!(parse_destination("fe80::%utun3/64"), None);
-        assert_eq!(parse_destination(""), None);
-        assert_eq!(parse_destination("192.0.2."), None);
-        assert_eq!(parse_destination("192.0.2.1.5"), None);
-        assert_eq!(parse_destination("192.0.2.999"), None);
-        assert_eq!(parse_destination("192.0.2.0/33"), None);
-        assert_eq!(parse_destination("192.0.2.0/x"), None);
+        assert_eq!(parse_destination(Family::V4, "link#11"), None);
+        assert_eq!(parse_destination(Family::V4, "utun7"), None);
+        assert_eq!(parse_destination(Family::V4, "aa:bb:cc:dd:ee:ff"), None);
+        // IPv6 and malformed input.
+        assert_eq!(parse_destination(Family::V4, "fe80::%utun3/64"), None);
+        assert_eq!(parse_destination(Family::V4, ""), None);
+        assert_eq!(parse_destination(Family::V4, "192.0.2."), None);
+        assert_eq!(parse_destination(Family::V4, "192.0.2.1.5"), None);
+        assert_eq!(parse_destination(Family::V4, "192.0.2.999"), None);
+        assert_eq!(parse_destination(Family::V4, "192.0.2.0/33"), None);
+        assert_eq!(parse_destination(Family::V4, "192.0.2.0/x"), None);
+    }
+
+    /// Built like macOS prints it: an exit node's split default, the tailnet range, a host route
+    /// and the interface's own link-local entries, which are scoped and never the engine's.
+    const NETSTAT6_FIXTURE: &str = "\
+Routing tables
+
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+default                                 fe80::%utun3                            UGcIg               utun3
+::1                                     ::1                                     UHL                   lo0
+::/1                                    utun7                                   USc                 utun7
+8000::/1                                utun7                                   USc                 utun7
+fd7a:115c:a1e0::/48                     utun7                                   USc                 utun7
+fd7a:115c:a1e0::53                      utun7                                   UHS                 utun7
+2001:db80:1111:2222:3333:4444:5555::/11 utun7                                   USc                 utun7
+fd7a:115c:a1e0::/48                     utun3                                   USc                 utun3
+fe80::%utun7/64                         fe80::1%utun7                           UcI                 utun7
+";
+
+    #[test]
+    fn stale_ipv6_routes_go_too() {
+        let entries = parse_netstat(NETSTAT6_FIXTURE);
+        let stale: Vec<String> = stale_utun_routes(&entries, fixture_iface_exists)
+            .iter()
+            .map(|e| e.destination.to_string())
+            .collect();
+        // The /112 whose length is cut off at the column's edge stays: it would name a /11.
+        assert_eq!(
+            stale,
+            [
+                "::/1",
+                "8000::/1",
+                "fd7a:115c:a1e0::/48",
+                "fd7a:115c:a1e0::53/128"
+            ]
+        );
+        assert!(entries.iter().any(|e| e.destination.to_string() == "::/0"));
+        let net: IpNet = "::/1".parse().unwrap();
+        assert_eq!(
+            route_delete_argv("utun7", &net),
+            [
+                "-n",
+                "-q",
+                "delete",
+                "-inet6",
+                "::/1",
+                "-interface",
+                "utun7"
+            ]
+        );
+        assert_eq!(
+            route_delete_dest_argv(&net),
+            ["-n", "-q", "delete", "-inet6", "::/1"]
+        );
     }
 
     #[test]
-    fn parse_netstat_inet_reads_rows_and_drops_the_banner() {
-        let entries = parse_netstat_inet(NETSTAT_FIXTURE);
+    fn parse_netstat_reads_rows_and_drops_the_banner() {
+        let entries = parse_netstat(NETSTAT_FIXTURE);
         // The banner, blank line, `Internet:` heading and column header must all fall out.
         assert!(
             !entries.iter().any(|e| e.gateway == "Gateway"),
@@ -594,7 +612,7 @@ default            192.168.10.1       UGScg                 en0
 
     #[test]
     fn stale_utun_routes_reaps_the_dead_devices_routes_and_nothing_else() {
-        let entries = parse_netstat_inet(NETSTAT_FIXTURE);
+        let entries = parse_netstat(NETSTAT_FIXTURE);
         let stale = stale_utun_routes(&entries, fixture_iface_exists);
 
         let mut reaped: Vec<String> = stale.iter().map(|e| e.destination.to_string()).collect();
@@ -623,7 +641,7 @@ default            192.168.10.1       UGScg                 en0
         // The interlock: `utun3` carries a byte-identical `100.64/10` route, but its interface is
         // live, so it is indistinguishable from another VPN's and must survive. Prove it by flipping
         // *only* the interface predicate — the FIB rows are unchanged.
-        let entries = parse_netstat_inet(NETSTAT_FIXTURE);
+        let entries = parse_netstat(NETSTAT_FIXTURE);
         assert!(
             !stale_utun_routes(&entries, fixture_iface_exists)
                 .iter()
@@ -701,7 +719,7 @@ default            192.168.10.1       UGScg                 en0
     fn route_delete_argv_is_the_exact_inverse_of_the_install() {
         // The engine installs with `route -n -q add -inet <net> -interface <if>`; the reaper's
         // primary delete must be that argv with `add` → `delete` and nothing else changed.
-        let net: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let net: IpNet = "100.64.0.0/10".parse().unwrap();
         assert_eq!(
             route_delete_argv("utun7", &net),
             vec![
@@ -720,7 +738,7 @@ default            192.168.10.1       UGScg                 en0
             route_delete_dest_argv(&net),
             vec!["-n", "-q", "delete", "-inet", "100.64.0.0/10"]
         );
-        // Both forms are IPv4-only and quiet/numeric: never a name lookup, never a v6 family.
+        // Both forms name the family once and are quiet/numeric: never a name lookup.
         for argv in [
             route_delete_argv("utun7", &net),
             route_delete_dest_argv(&net),
@@ -730,66 +748,17 @@ default            192.168.10.1       UGScg                 en0
         }
     }
 
+    /// This pass runs as root, and only the engine can tell whose a file in `/etc/resolver` is. So it
+    /// must not open or delete files itself. A unit test cannot run the pass (it would change the
+    /// host), so this reads the code.
     #[test]
-    fn scutil_scripts_target_only_this_forks_key() {
-        // Pin both scripts byte-for-byte: the key is the marker the whole DNS half rests on, and the
-        // probe must stay read-only (`show`), never a `set`/`d.add` that could install anything.
-        assert_eq!(
-            scutil_show_script(),
-            "open\nshow State:/Network/Service/tailscale-rs/DNS\nquit\n"
-        );
-        assert_eq!(
-            scutil_remove_script(),
-            "open\nremove State:/Network/Service/tailscale-rs/DNS\nquit\n"
-        );
-        assert!(!scutil_show_script().contains("set "));
-        assert!(!scutil_show_script().contains("d.add"));
-        // The key is namespaced to this fork, so it can never name a real Tailscale service's key.
-        assert!(DNS_KEY.contains("tailscale-rs"));
-    }
-
-    #[test]
-    fn scutil_key_state_is_fail_safe() {
-        // The literal `scutil` says for a missing key (verified live on Darwin 25).
-        assert_eq!(scutil_key_state("  No such key\n"), KeyState::Absent);
-        // A real dictionary — the only thing that authorises a removal.
-        assert_eq!(
-            scutil_key_state(
-                "<dictionary> {\n  ServerAddresses : <array> {\n    0 : 100.100.100.100\n  }\n}\n"
-            ),
-            KeyState::Present
-        );
-        // Anything else must NOT be read as "present": no output, or a shape we do not recognise,
-        // leaves the key alone rather than guessing.
-        assert_eq!(scutil_key_state(""), KeyState::Unknown);
-        assert_eq!(scutil_key_state("something new\n"), KeyState::Unknown);
-    }
-
-    #[test]
-    fn reaped_anything_reflects_only_actual_removals() {
-        assert!(!ReapReport::default().reaped_anything());
-        // A failed delete is not a removal.
-        assert!(
-            !ReapReport {
-                routes_failed: vec!["192.0.2.0/24 via utun7".to_owned()],
-                ..ReapReport::default()
-            }
-            .reaped_anything()
-        );
-        assert!(
-            ReapReport {
-                routes_reaped: vec!["192.0.2.0/24 via utun7".to_owned()],
-                ..ReapReport::default()
-            }
-            .reaped_anything()
-        );
-        assert!(
-            ReapReport {
-                dns_key_reaped: true,
-                ..ReapReport::default()
-            }
-            .reaped_anything()
-        );
+    fn the_pass_touches_no_files() {
+        let (code, _) = include_str!("hostreap.rs")
+            .split_once("#[cfg(test)]")
+            .expect("the module has tests");
+        for fs_call in ["std::fs", "remove_file", "read_dir", "unlink"] {
+            assert!(!code.contains(fs_call), "{fs_call} in the startup pass");
+        }
     }
 
     /// Off macOS the whole pass is a no-op, so calling it here is free of side effects. It is NOT
@@ -799,7 +768,7 @@ default            192.168.10.1       UGScg                 en0
     fn reap_is_a_skipped_no_op_off_macos() {
         let report = reap_stale_host_state();
         assert!(report.skipped);
-        assert!(!report.reaped_anything());
+        assert!(report.routes_reaped.is_empty());
         assert!(report.routes_failed.is_empty());
     }
 
@@ -819,7 +788,7 @@ default            192.168.10.1       UGScg                 en0
             return;
         }
         let table = String::from_utf8_lossy(&out.stdout);
-        let entries = parse_netstat_inet(&table);
+        let entries = parse_netstat(&table);
         assert!(
             !entries.is_empty(),
             "a live macOS host always has IPv4 routes; the parser matched none:\n{table}"
@@ -831,24 +800,19 @@ default            192.168.10.1       UGScg                 en0
         );
         // Every parsed row must have come from a real data line, never the header.
         assert!(entries.iter().all(|e| !e.flags.is_empty()));
+        // The IPv6 table has the same shape, with loopback in it wherever IPv6 is on.
+        let out = std::process::Command::new(NETSTAT_BIN)
+            .args(["-rn", "-f", "inet6"])
+            .output()
+            .unwrap();
+        let table = String::from_utf8_lossy(&out.stdout);
+        let v6 = parse_netstat(&table);
+        assert!(
+            v6.iter().any(|e| e.destination.to_string() == "::1/128") || !table.contains("::1 "),
+            "{table}"
+        );
         // And the live host's own interfaces must read back as existing — the interlock's other half.
         assert!(interface_exists("lo0"));
         assert!(!interface_exists("utun-nonexistent"));
-    }
-
-    /// **Live probe contract (macOS).** The DNS half hinges on being able to tell "key present" from
-    /// "key absent" out of real `scutil` output. Read-only (`show`), root-free, mutates nothing.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn live_scutil_probe_is_classifiable() {
-        let Some(stdout) = run_scutil(&scutil_show_script()) else {
-            return; // No scutil / it failed: the reaper degrades to "leave DNS alone" too.
-        };
-        assert_ne!(
-            scutil_key_state(&stdout),
-            KeyState::Unknown,
-            "the live `scutil show` output must be classifiable as Present or Absent, otherwise the \
-             reaper silently stops removing leftover DNS keys:\n{stdout}"
-        );
     }
 }

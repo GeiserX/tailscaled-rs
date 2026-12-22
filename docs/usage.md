@@ -183,10 +183,10 @@ than printing an empty map that would read as "learned nothing yet".
 State (node keys + prefs) lives in `$XDG_STATE_HOME/tailnetd` (override with `TAILNETD_STATE_DIR`);
 the control socket is `<state-dir>/tailnetd.sock` (override with `TAILNETD_SOCKET`).
 
-**Crash cleanup (macOS).** In kernel-TUN mode the daemon programs host routes and a scoped MagicDNS
-resolver; both are reversed on a clean shutdown. A `SIGKILL`/panic skips that teardown, so on macOS
-they can outlive the daemon — a `scutil` resolver dictionary pointing at a MagicDNS server that is no
-longer listening, and routes blackholing into a `utun` that no longer exists. `tailnetd` therefore
-reaps that leftover state at startup, before it brings the node up: it removes its own `scutil` key
-and any of its static routes whose `utun` device is gone, and touches nothing else. Set
-`TAILNETD_NO_REAP=1` to skip the pass.
+**Crash cleanup (macOS).** In kernel-TUN mode the daemon programs host routes, a MagicDNS resolver and
+files in `/etc/resolver`, and reverses them on a clean shutdown. A `SIGKILL`/panic skips that teardown,
+so they can outlive the daemon: DNS then points at a MagicDNS server that is no longer listening, and
+routes blackhole into a `utun` that no longer exists. `tailnetd` therefore removes that leftover state
+at every start as root, before it brings the node up and also when the node stays down. It removes the
+DNS settings of its nodes that no longer run, and any static route whose `utun` device is gone, and
+touches nothing else. Set `TAILNETD_NO_REAP=1` to skip the pass.
