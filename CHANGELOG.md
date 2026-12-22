@@ -30,10 +30,50 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 ## [0.72.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.71.0...v0.72.0) (2026-12-22)
 
 
+### Security
+
+**Funnel could send public traffic to a different backend than Serve uses for the same port.** A service that was meant for the tailnet only, or one that was replaced long ago, could be reachable from the internet. Upgrade, then **restart the daemon**. Until the restart the old rules apply, and the old daemon can still publish a port that the new `tnet` calls not published.
+
+**Who should check.** Nodes on v0.41.0 to v0.71.0 that have Funnel on for a port, where the stored serve config also has one of these forms:
+
+1. **v0.41.0 to v0.71.0:** the port has a backend in the older per-port form (`TCPForward` on an HTTPS port) and a web entry that points to another backend. Tailnet clients got the web entry. Public clients got the older backend.
+2. **v0.46.0 to v0.71.0:** the port has a single web entry that Serve does not use. The entry is under a name that the node had before, the port is now a plain TCP forward, or Serve refuses the port. Funnel could still publish that entry.
+
+You can have such a config without editing it by hand. `tnet` up to v0.45.0 left the web entry in place when a web port became a TCP forward, and later versions keep what is stored. A rename of the node leaves entries under the old name. Configs from another client can have these forms too.
+
+**How to check.** Run `tnet serve status --json`. Compare each port under `AllowFunnel` with its entries under `TCP` and `Web`. Compare by port number, because the name in front of it can be an old one. An entry of this kind does not prove that anyone could connect.
+
+**What to do until you upgrade.** If a port has one of the two forms, or if you are not sure:
+
+1. Run `tnet funnel <port> off`.
+2. Run `tnet serve status --json` again. The port must be gone from `AllowFunnel`. In v0.41.0 to v0.47.1 this command leaves an entry under an old name in place, and Funnel stays on.
+3. If the port is still there, run `tnet serve reset`. This removes the whole serve config, so note first what you need to set up again.
+
+Connections that are already open can last up to ten more minutes.
+
 ### ⚠ BREAKING CHANGES
 
 * **funnel:** restart the daemon after the upgrade. Until then the old Funnel rules apply, whatever the new `tnet` says.
-* **funnel:** `ipn::serve::web_proxy_backend(&cfg, port)` is gone. Use `ipn::serve::planned_funnel_routes(&effective(&cfg), name)`, which returns the public routes of a node with that name. `ipn::serve::funnel_nonloopback_backends` takes the node's name as its second argument.
+* **funnel:** a port with more than one mount is no longer published through Funnel. Funnel cannot follow a second path, so before this release it sent every path to the backend of `/`. Use a separate port for Funnel.
+* **funnel:** an `AllowFunnel` entry under a name that the node had before no longer publishes anything. Run `tnet serve --https=<port> off`, then set the port up again. `tnet serve status` and `tnet funnel status` say when a port is not published, and why.
+* **funnel (Rust API):** `ipn::serve::web_proxy_backend(&cfg, port)` is gone. Use `ipn::serve::planned_funnel_routes(&effective(&cfg), name)`, which returns the public routes of a node with that name. `ipn::serve::funnel_nonloopback_backends` takes the node's name as its second argument.
+* **capture (Rust API):** `Backend::debug_capture` takes the engine handle by value and a future that ends the capture. It returns `None` when that future ends it.
+
+### Changes that can affect a script
+
+* `--advertise-routes` and `--advertise-tags` can be given only once in `up`, `login` and `set`. Put several values in one flag, separated by commas. Before, `tnet` joined the values of repeated flags.
+* A true or false value needs `=`. `tnet status --browser false` is now `--browser=false`. In `tnet debug check-prefs` this applies to `--ssh`, `--advertise-exit-node` and `--auto-update`.
+* An invalid `--hostname` is refused before anything is saved.
+* A `--login-server` that contains the text `<credentials>` is refused. `tnet` prints that text in place of a user name and password when it suggests a command. A URL with a real user name and password still works.
+* `tnet status` on a node that is stopped or logged out prints that state in place of the node table and exits with code 1. `tnet status --json` works as before.
+* An auth key or URL password that is part of the reason for a failed registration is hidden in `tnet status`, the status web page, `tnet debug watch-ipn` and `tnet bugreport --diagnose`.
+* `tnet debug capture PATH`:
+  * It ends when its client leaves or the node stops.
+  * A new file has mode `0600`. A file that was there before keeps its mode.
+  * A capture to a file that another capture still writes is refused.
+  * If the disk is too slow, packets are missing from the file, and the reply says how many.
+  * It counts against the limit of 32 long-lived connections.
+* `tnet file cp -`, which sends stdin, is new. When root runs it, it refuses a daemon socket in a directory where another user or a group can write, such as `/tmp`, or that has an ACL. On macOS this includes `/var/run` and every home directory. Sending a named file is not affected.
 
 ### Features
 
@@ -54,7 +94,7 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 
 ### Bug Fixes
 
-* apply the review of train 7 ([e5ae8b4](https://github.com/GeiserX/tailscaled-rs/commit/e5ae8b4d7eb99f53d3eb63e8fd5df2c55001aa98)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
+* **cli:** hide the whole credentials of a URL in the output, and end the capture of a client that sent more input and left ([e5ae8b4](https://github.com/GeiserX/tailscaled-rs/commit/e5ae8b4d7eb99f53d3eb63e8fd5df2c55001aa98)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
 * **capture:** keep other users out of the Wireshark script, and drop a client that stops reading ([1700e90](https://github.com/GeiserX/tailscaled-rs/commit/1700e90791daa9db234eaeb1b669b98cfe5e3c7b))
 * **capture:** let a node stop during `debug capture PATH`, and end it with its client ([426761e](https://github.com/GeiserX/tailscaled-rs/commit/426761eba2813bc4c926f481bb53923fd8793a4b)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
 * **cli:** fix Go quoting, completion filtering, status alignment, ICMP ping labels, and stack headroom ([#808](https://github.com/GeiserX/tailscaled-rs/issues/808)) ([8d7c555](https://github.com/GeiserX/tailscaled-rs/commit/8d7c555470346b834be4da9377f667f0767769a8))
@@ -65,7 +105,6 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 * **funnel:** say that a daemon from before an upgrade can still publish a port ([c73fde8](https://github.com/GeiserX/tailscaled-rs/commit/c73fde8aed4a3fe6d0b75f83474fec9ff5f2d914)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
 * **funnel:** send public traffic only where Serve sends it ([852882a](https://github.com/GeiserX/tailscaled-rs/commit/852882a1ff6606408db6e9bf8940b1d6ec0afb40))
 * **ipn:** keep a second network change pending while auto exit node re-selects ([#815](https://github.com/GeiserX/tailscaled-rs/issues/815)) ([d736b2d](https://github.com/GeiserX/tailscaled-rs/commit/d736b2d612b90c04ef68b41ed1fb4d25b8658062))
-* **ipn:** keep losing ping race leg alive through engine cleanup ([#810](https://github.com/GeiserX/tailscaled-rs/issues/810)) ([c17d739](https://github.com/GeiserX/tailscaled-rs/commit/c17d7391a858cb03cb36be368d1ecd725def5f9f))
 * **ipn:** keep two profiles that differ only in case apart on Linux, and settle a rebuild that cannot start ([d473b81](https://github.com/GeiserX/tailscaled-rs/commit/d473b817febd0a513da3a6d96d2ba6758550f9ad))
 * **ipn:** let a down end running ping probes so the engine always shuts down ([#822](https://github.com/GeiserX/tailscaled-rs/issues/822)) ([593dbb4](https://github.com/GeiserX/tailscaled-rs/commit/593dbb4892d672fa5a9559fd4ab0e386cbb6e76a))
 * **ipn:** let a key on a read-only mount pass the rebuild preflight, as the engine loads it ([#820](https://github.com/GeiserX/tailscaled-rs/issues/820)) ([b48a875](https://github.com/GeiserX/tailscaled-rs/commit/b48a875295e0b43834f945204d0114b0c682be3f))
@@ -82,11 +121,6 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 * **status:** hide an auth key in the registration failure of the daemon ([79b02eb](https://github.com/GeiserX/tailscaled-rs/commit/79b02eb6c02a5d884b492b2a9dfec956f7ed4222)), refs [#773](https://github.com/GeiserX/tailscaled-rs/issues/773)
 * **status:** show every engine health warning, so a dropped filter or lost control link is visible ([#804](https://github.com/GeiserX/tailscaled-rs/issues/804)) ([792bac5](https://github.com/GeiserX/tailscaled-rs/commit/792bac5830141f7767d7f4413df85b97f7585ab2))
 * trust no group beside root's stdin file, and keep a retry from undoing a `down` ([b4ba36f](https://github.com/GeiserX/tailscaled-rs/commit/b4ba36f96d299219cfde2a0cb571cfa2a4968326))
-
-
-### Reverts
-
-* take the detached ping race leg ([#810](https://github.com/GeiserX/tailscaled-rs/issues/810)) out of this train ([53d6ead](https://github.com/GeiserX/tailscaled-rs/commit/53d6ead191c9cf2ace8e0f13201580abfe73e8f3))
 
 ## [0.71.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.70.0...v0.71.0) (2026-12-16)
 
