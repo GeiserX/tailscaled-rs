@@ -276,10 +276,11 @@ pub struct Prefs {
     /// `ipn.NewPrefs()` (`AutoUpdate: {Check: true, Apply: unset}`). Maps to the engine
     /// `Config.auto_update_check`.
     ///
-    /// **Carried pref.** Neither the engine nor this daemon runs a background update-check loop (the
-    /// engine's own doc says so; `tnet update` is the manual command), and it is not part of
-    /// `Hostinfo` — it never crosses the control wire in Go either. It is persisted and threaded to
-    /// the engine so the node's pref state is the faithful mirror of Go's, and so `tnet get` reports
+    /// **Carried pref.** This daemon runs no background update-check loop (`tnet update` is the manual
+    /// command), and the pref is not part of `Hostinfo`, in Go either. The engine uses it to warn
+    /// about newer Tailscale clients, which `status` leaves out because they are not updates of this
+    /// daemon. It is persisted and threaded to the engine so the node's pref state is the faithful
+    /// mirror of Go's (control can read it over c2n `/debug/prefs`), and so `tnet get` reports
     /// what Go's `tailscale get` would. Default `true` is honored on upgrade by the container-level
     /// `#[serde(default)]` above, exactly like [`accept_dns`](Prefs::accept_dns).
     pub auto_update_check: bool,
