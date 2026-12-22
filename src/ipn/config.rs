@@ -904,6 +904,9 @@ pub(super) fn build_config_with_key(
     // auth key — `tailnetd`'s auto-start logging surfaces that honestly. Either way it is a
     // registration-time *intent* carried verbatim from prefs, never flipped silently by the daemon.
     config.ephemeral = prefs.ephemeral;
+    // On Windows in TUN mode, the engine refuses exit nodes and accepted subnet routes. Refuse
+    // saved prefs here with the clear way out before building an engine Config.
+    super::check_windows_tun_prefs(prefs, std::env::consts::OS)?;
     config.accept_routes = prefs.accept_routes;
     // Accept-MagicDNS (Go `CorpDNS` / `--accept-dns`, default-on): gate the engine's MagicDNS
     // responder on the control-pushed DNS config. `false` ignores the pushed config.

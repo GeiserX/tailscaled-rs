@@ -628,6 +628,9 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // An absent optional source deliberately leaves the backend's config source UNSET: there is
     // nothing to re-read, so `reload-config` says so plainly — `config mode not in use`, exit 1 (Go
     // leaves `sys.InitialConfig` nil the same way).
+    let tun_override = tun_transport
+        .as_ref()
+        .map(|t| !matches!(t, tailscaled_rs::tunflag::TunTransport::Netstack));
     let config_authkey = match args.config.as_deref().and_then(conffile::ConfigFlag::parse) {
         Some(flag) => {
             match flag
@@ -636,7 +639,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
             {
                 Some(config) => {
                     tracing::info!(source = %flag.source, version = %config.version, "applying --config");
-                    let authkey = backend.apply_config(&config).await?;
+                    let authkey = backend.apply_config_with_tun(&config, tun_override).await?;
                     // Record the config source on the backend so the `reload-config` LocalAPI verb (Go
                     // `tailscaled`'s `reload-config`) can re-read this exact source and re-adopt its
                     // fields into the running node. Done only when a config actually loaded — a
