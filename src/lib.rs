@@ -38,6 +38,8 @@
 //!   `--advertise-routes` and `--advertise-exit-node` become the prefixes this node offers to
 //!   route, so the rules that are properties of the set — a default route needs its other-family
 //!   counterpart, a 4via6 prefix must decode — are asked once, for every path that writes prefs.
+//! - [`spooldir`] — where root puts a file for a daemon that runs as another user: the directory of
+//!   the daemon's socket, checked so that no third user can redirect the file.
 //!
 //! Two binaries consume it: `tailnetd` (the daemon) and `tnet` (the thin CLI client).
 
@@ -62,6 +64,7 @@ pub mod qrcodes;
 pub mod routes;
 pub mod server;
 pub mod socks5;
+pub mod spooldir;
 pub mod tunflag;
 
 use std::path::PathBuf;

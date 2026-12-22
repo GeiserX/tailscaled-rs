@@ -1264,7 +1264,7 @@ async fn auto_start(backend: &mut Backend, config_authkey: Option<secrecy::Secre
 }
 
 /// SIGHUP-path counterpart to [`auto_start`] that runs against the shared `Arc<Mutex<Backend>>` and
-/// drives the bring-up **off-lock** via [`ipn::drive_up`], so a reload-triggered re-auth never
+/// drives the bring-up **off-lock** via [`ipn::drive_auto_start`], so a reload-triggered re-auth never
 /// head-of-line blocks concurrent `status`/`down`. The caller ([`reconcile_on_reload`]) has already
 /// established that the intent is up, no device is running, and this process attempted bring-up at
 /// boot (`boot_attempted_up`); this fn re-reads the key material under a brief lock, then handshakes
@@ -1281,7 +1281,7 @@ async fn auto_start_arc(backend: &Arc<Mutex<Backend>>) {
 
     // The SIGHUP reload resume carries no workload-identity creds (it resumes from the persisted key
     // or the env auth key) → `None`.
-    if let Err(e) = ipn::drive_up(backend, authkey, None, ipn::UpOptions::default()).await {
+    if let Err(e) = ipn::drive_auto_start(backend, authkey).await {
         tracing::warn!(error = %format!("{e:#}"), "SIGHUP auto-start retry failed; awaiting `tnet up`");
     }
 }
@@ -1777,6 +1777,39 @@ fn verbose_to_level(level: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The auto-start retry after a SIGHUP is the daemon's own, not an operator's `up`: a pair of
+    /// saved prefs that an operator's `up` is refused for must not keep the node down.
+    #[tokio::test]
+    async fn the_reload_auto_start_is_not_judged_as_an_operator_up() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-hup-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A control server that accepts and never answers: the engine stays registering.
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tailscaled_rs::prefs::Prefs {
+            want_running: true,
+            control_url: Some(format!("http://{}", control.local_addr().unwrap())),
+            exit_node: Some("100.64.0.7".to_string()),
+            advertise_exit_node: true,
+            ..Default::default()
+        }
+        .save(&dir.join("prefs.json"))
+        .await
+        .unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+
+        auto_start_arc(&backend).await;
+
+        let mut be = backend.lock().await;
+        assert!(
+            be.device_handle().is_some(),
+            "the retry must be let through"
+        );
+        be.shutdown().await;
+        drop(be);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A blocking job stuck at exit (a save stalled in `fsync`) must not hold the process: the
     /// runtime is shut down with a bounded wait instead of the unbounded wait of a plain drop.
