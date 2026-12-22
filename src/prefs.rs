@@ -70,6 +70,60 @@ pub fn redact_url_credentials(raw: &str) -> String {
     raw.to_owned()
 }
 
+/// Replace embedded userinfo credentials in any `scheme://userinfo@host` URL inside `text` with
+/// [`REDACTED_URL_CREDENTIALS`].
+///
+/// The credentials may hold punctuation that also ends a URL in a sentence, such as `,` or `)`. So
+/// everything up to the last `@` before the path is taken as credentials. In a rare text that hides
+/// too much, which is the safe side.
+pub fn redact_url_credentials_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(sep) = rest.find("://") {
+        let (before, authority) = rest.split_at(sep + 3);
+        out.push_str(before);
+        let end = authority
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(authority.len());
+        rest = match authority[..end].rfind('@') {
+            Some(at) => {
+                out.push_str(REDACTED_URL_CREDENTIALS);
+                &authority[at..]
+            }
+            None => authority,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Mask every `tskey-[A-Za-z0-9_-]+` token in `s` as `tskey-XXXX...` (same length), matching Go's
+/// `sanitizeWriter` (`cmd/tailscale/cli/cli.go:606-633`).
+pub fn mask_tskey_in_output(s: &str) -> String {
+    const PREFIX: &str = "tskey-";
+    let mut bytes = s.as_bytes().to_vec();
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..]
+        .windows(PREFIX.len())
+        .position(|w| w == PREFIX.as_bytes())
+    {
+        let start = pos + rel + PREFIX.len();
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                bytes[i] = b'X';
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        pos = i;
+    }
+    // Replacing ASCII bytes with ASCII `b'X'` always preserves UTF-8 validity.
+    String::from_utf8(bytes).expect("ASCII replacement preserves UTF-8")
+}
+
 /// Format a stored [`Prefs::auto_exit_node`] expression back into its CLI / `get` wire string
 /// (Go `ipn.AutoExitNodePrefix + string(prefs.AutoExitNode)`, `cmd/tailscale/cli/get.go:139`).
 pub fn format_auto_exit_node_string(expr: &str) -> String {
