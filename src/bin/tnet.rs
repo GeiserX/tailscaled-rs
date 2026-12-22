@@ -19219,6 +19219,10 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
     Ok(())
 }
 
+/// `tnet` judges a Funnel target by its own rules. A daemon from before an upgrade has others.
+const FUNNEL_OLD_DAEMON_NOTE: &str = "If the daemon has not been restarted since an upgrade, \
+     restart it: an older daemon can still publish such a port.";
+
 /// What a command that switched Funnel on for `host:port` says: the line for stdout, and a warning
 /// when the daemon will not publish the port. `cfg` is the whole config as it is stored, foreground
 /// sessions included. The line never claims that the address is reachable: the certificate and the
@@ -19235,7 +19239,7 @@ fn funnel_on_report(
         Some(reason) => (
             format!("funnel enabled for {target}"),
             Some(sanitize_for_terminal(&format!(
-                "warning: {target} is NOT published: {reason}"
+                "warning: {target} is NOT published: {reason}. {FUNNEL_OLD_DAEMON_NOTE}"
             ))),
         ),
     }
@@ -19497,6 +19501,7 @@ fn format_serve_status(cfg: &tailscaled_rs::localapi::ServeConfig, name: Option<
     if !unpublished.is_empty() {
         out.push_str("Funnel (enabled, but NOT published):\n");
         out.push_str(&unpublished);
+        out.push_str(&format!("  {FUNNEL_OLD_DAEMON_NOTE}\n"));
     }
     out
 }

@@ -4950,43 +4950,42 @@ async fn dispatch_with_operator_match(
                 preserve_operator_on_reset,
                 expected_profile,
             };
-            // If the caller pinned an expected profile (e.g. `tnet login` after
-            // `SwitchToEmptyProfile`), check it before `up_revert_guard` so a concurrent switch
-            // neither leaks another profile's prefs nor mutates them. `begin_up_checked` re-checks
-            // under the lock that applies the settings.
-            if let Err(e) = backend
-                .lock()
-                .await
-                .check_expected_profile(opts.expected_profile.as_deref())
+            // Three pure reads, all BEFORE `drive_up`, so a refusal leaves the node exactly as it was
+            // (no teardown, no persist). They share one lock: a profile switch between them would let
+            // the later ones answer with another profile's settings. `begin_up_checked` checks the
+            // profile again under the lock that applies the settings.
             {
-                return Response::Error {
-                    message: format!("{e:#}"),
-                };
-            }
-            // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
-            // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't
-            // mention. This is a PURE READ that mutates nothing — done under a brief lock BEFORE
-            // `drive_up` so a tripped guard leaves the node exactly as it was (no teardown, no
-            // persist). On a non-empty result we return the structured reverts and the CLI renders
-            // Go's "re-mention the current value of all non-default settings / pass --reset" message.
-            // `--reset` opts out of the guard by construction (the operator accepts the reverts).
-            if !opts.reset {
-                let reverts = { backend.lock().await.up_revert_guard(&opts) };
-                if !reverts.is_empty() {
-                    return Response::RevertGuard { reverts };
+                let be = backend.lock().await;
+                // A caller can pin the profile that it means, as `tnet login` does after
+                // `SwitchToEmptyProfile`.
+                if let Err(e) = be.check_expected_profile(opts.expected_profile.as_deref()) {
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
                 }
-            }
-            // Control-URL change guard (Go `up`'s `can't change --login-server without
-            // --force-reauth`): changing which control server a Running node talks to is a
-            // re-registration, so refuse it unless `--force-reauth` (which performs that fresh
-            // registration) is also set. A PURE READ under the brief lock, BEFORE `drive_up`, so a
-            // tripped guard leaves the node exactly as it was (Go returns the error before applying).
-            // Unaffected: a bare `up`, a change on a down node, a default-synonym swap, or `up
-            // --control-url X --force-reauth`.
-            if backend.lock().await.up_control_url_guard(&opts) {
-                return Response::Error {
-                    message: "can't change --login-server without --force-reauth".to_string(),
-                };
+                // Accidental-revert guard (Go `checkForAccidentalSettingReverts`): unless this is a
+                // `--reset` up, refuse an `up` that would silently revert a non-default pref it didn't
+                // mention. On a non-empty result we return the structured reverts and the CLI renders
+                // Go's "re-mention the current value of all non-default settings / pass --reset"
+                // message. `--reset` opts out of the guard by construction (the operator accepts the
+                // reverts).
+                if !opts.reset {
+                    let reverts = be.up_revert_guard(&opts);
+                    if !reverts.is_empty() {
+                        return Response::RevertGuard { reverts };
+                    }
+                }
+                // Control-URL change guard (Go `up`'s `can't change --login-server without
+                // --force-reauth`): changing which control server a Running node talks to is a
+                // re-registration, so refuse it unless `--force-reauth` (which performs that fresh
+                // registration) is also set. Go returns the error before applying too. Unaffected: a
+                // bare `up`, a change on a down node, a default-synonym swap, or `up --control-url X
+                // --force-reauth`.
+                if be.up_control_url_guard(&opts) {
+                    return Response::Error {
+                        message: "can't change --login-server without --force-reauth".to_string(),
+                    };
+                }
             }
             match ipn::drive_up(backend, authkey, wif, opts).await {
                 Ok(()) => {
@@ -5998,6 +5997,52 @@ mod tests {
                 .expect("the client is still reading");
             assert!(matches!(reply, Response::Ok { .. }), "{reply:?}");
         }
+    }
+
+    /// A switch that waits while the checks of an `up` run must not get between them: the answer
+    /// would then show the settings of the other profile.
+    #[tokio::test]
+    async fn a_profile_switch_does_not_get_between_the_checks_of_an_up() {
+        let (dir, backend) = fg_backend("up-checks-race").await;
+        let created = Box::pin(dispatch(
+            Request::CreateProfile { id: "other".into() },
+            Access::ReadWrite,
+            None,
+            &backend,
+        ))
+        .await;
+        assert!(matches!(created, Response::Ok { .. }), "{created:?}");
+        let mut be = backend.lock().await;
+        be.begin_set(crate::ipn::SetOptions {
+            hostname: Some("prod-host".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        be.switch_profile("default").await.unwrap();
+        // Only a profile that has logged in has settings that an `up` can revert by accident.
+        let file = dir.join("profiles/other/prefs.json");
+        let mut prefs: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        prefs["has_logged_in"] = true.into();
+        std::fs::write(&file, prefs.to_string()).unwrap();
+        // While the lock is held, the `up` queues for it first and the switch second.
+        let up = serde_json::from_str(
+            r#"{"cmd":"up","accept_routes":true,"expected_profile":"default"}"#,
+        )
+        .unwrap();
+        let (reply, (), ()) = tokio::join!(
+            Box::pin(dispatch(up, Access::ReadWrite, None, &backend)),
+            async {
+                backend.lock().await.switch_profile("other").await.unwrap();
+            },
+            async { drop(be) },
+        );
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("tnet login")),
+            "{reply:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

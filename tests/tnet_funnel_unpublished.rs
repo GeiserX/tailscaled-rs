@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
+const NOTE: &str = "If the daemon has not been restarted since an upgrade, restart it: an older daemon can still publish such a port.";
 const MOUNTS: &str = "this build needs a single proxy at `/`, and this port has 2 mounts; use a \
                       separate port for Funnel: `tnet funnel --https=<port> <target>`";
 const RENAMED: &str = "this node is named host.ts.net, and the port is stored under another name; \
@@ -108,15 +109,17 @@ async fn status_gives_a_url_only_for_a_target_that_the_daemon_publishes() {
         ),
         (
             web("host.ts.net", here, two_mounts()),
-            format!("Funnel (enabled, but NOT published):\n  {here}: {MOUNTS}\n"),
+            format!("Funnel (enabled, but NOT published):\n  {here}: {MOUNTS}\n  {NOTE}\n"),
         ),
         (
             web("before.ts.net", "before.ts.net:443", proxy()),
-            format!("Funnel (enabled, but NOT published):\n  before.ts.net:443: {RENAMED}\n"),
+            format!(
+                "Funnel (enabled, but NOT published):\n  before.ts.net:443: {RENAMED}\n  {NOTE}\n"
+            ),
         ),
         (
             tcp_forward(),
-            format!("Funnel (enabled, but NOT published):\n  {here}: {TCP}\n"),
+            format!("Funnel (enabled, but NOT published):\n  {here}: {TCP}\n  {NOTE}\n"),
         ),
     ] {
         for verb in ["serve", "funnel"] {
@@ -175,7 +178,7 @@ async fn switching_funnel_on_says_whether_the_port_gets_published() {
             None => ("funnel configured: https://host.ts.net:443", String::new()),
             Some(reason) => (
                 "funnel enabled for host.ts.net:443",
-                format!("warning: host.ts.net:443 is NOT published: {reason}\n"),
+                format!("warning: host.ts.net:443 is NOT published: {reason}. {NOTE}\n"),
             ),
         };
         if out.lines().last() != Some(line) || err != warning {
