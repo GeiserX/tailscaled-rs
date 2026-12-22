@@ -284,20 +284,17 @@ Sources re-read: Go **v1.106.0** `cmd/tailscale/cli/file.go` (`runCp` 94-281, `w
 cadence), `tailcfg/peercap/peercap.go:30`, `ipn/ipnlocal/node_backend.go:455-547` (peer capabilities), `tstime/rate/value.go`, `util/truncate/truncate.go`, and Go 1.27.4
 `net/http/internal/sniff.go` and `mime/type.go`. Engine at the 0.68.0 pin.
 
-**B — reason codes.** The engine shows the self node's Taildrop capability (`can_share_files`),
-each node's owner (`user_id`), the peer's `online` bit, its `Hostinfo.OS` (in `extra.hostinfo`)
-and the peerAPI address. The cross-owner grant is the packet-filter peer capability
-`https://tailscale.com/cap/file-sharing-target`, which the daemon reads from the engine's WhoIs
-capability map for the peer (the caps the peer holds toward this node), not from a node attribute.
-That is every input of Go's `taildropTargetStatus`, so `diag::taildrop_target_status` ports it
-check for check and in Go's order, and the refusals carry Go's text behind `can't send to <target>:`.
-An address no peer holds gets Go's two `unknown target;` forms. `NoNetmapAvailable` and
-`IpnStateNotRunning` are answered earlier, by "node is not up" and by the peer lookup; `NoPeerInfo`
-has no analogue.
+**B — reason codes.** Go decides twice, and the engine answers both questions: the
+`taildrop_target` status of a peer (Go `taildropTargetStatus`) and the `file_targets` list (Go
+`FileTargets`). Both read the packet-filter grant `https://tailscale.com/cap/file-sharing-target`
+on every address of the peer. The daemon has no copy of these rules. It turns the status into Go's
+text behind `can't send to <target>:` (`diag::target_refusal`), then looks for the peer in the list
+by its node id (`diag::admitted_target`). It is the list that `file cp --targets` prints, so a
+listed peer is one a send accepts. An address no peer holds gets Go's two `unknown target;` forms.
 
 Go's CLI tries an offline peer anyway, but Go's daemon still refuses one that is outside its
 `FileTargets` list (tvOS, another owner without the grant, or no peerAPI) with "node not found".
-The daemon here applies the same filter, whatever the online bit says.
+The daemon here does the same, whatever the online bit says.
 
 **C — progress and the warning.** A `FileCp` request may set `progress`. The daemon then answers
 `file_cp_started` (the peer's address, stable id, the size and Go's `isOffline`), one
