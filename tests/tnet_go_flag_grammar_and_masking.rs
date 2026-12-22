@@ -67,8 +67,8 @@ async fn run_against_stub(args: &[&str], reply: &str) -> (Output, Vec<String>) {
 }
 
 #[tokio::test]
-async fn up_and_set_refuse_invalid_hostname_before_daemon() {
-    for sub in ["up", "set"] {
+async fn up_login_and_set_refuse_invalid_hostname_before_daemon() {
+    for sub in ["up", "login", "set"] {
         let (out, requests) = run_against_stub(
             &[sub, "--hostname", "--shields-up"],
             r#"{"kind":"ok","message":"done"}"#,
@@ -95,10 +95,11 @@ async fn swallowed_secrets_never_leak_in_hostname_sudo_hint_or_daemon_errors() {
     let secret = "S3CR3T_VALUE_99";
     let tskey = "tskey-auth-S3CR3T_VALUE_99";
 
-    // Swallowed into `--hostname` on `up` and `set`: hostname error must mask the secret.
+    // Swallowed into `--hostname` on `up`, `login`, and `set`: hostname error must mask the secret.
     for (sub, flag_val) in [
         ("up", format!("--auth-key={tskey}")),
         ("set", format!("--auth-key={tskey}")),
+        ("login", format!("--client-secret={secret}")),
         ("up", format!("--client-secret={secret}")),
     ] {
         let (out, requests) = run_against_stub(
@@ -177,6 +178,23 @@ async fn swallowed_secrets_never_leak_in_hostname_sudo_hint_or_daemon_errors() {
         assert!(
             !combined.contains(secret),
             "daemon error leaked secret after {front}:\n{combined}"
+        );
+    }
+
+    // `login` with `--login-server --auth-key=S` and `--nickname --auth-key=S`: daemon error must mask.
+    for front in ["--login-server", "--nickname"] {
+        let auth = format!("--auth-key={secret}");
+        let err_reply = format!(r#"{{"kind":"error","message":"invalid value {auth}"}}"#);
+        let (out, _) = run_against_stub(&["login", front, &auth], &err_reply).await;
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains(secret),
+            "login daemon error leaked secret after {front}:\n{combined}"
         );
     }
 

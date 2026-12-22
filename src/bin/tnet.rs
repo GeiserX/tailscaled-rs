@@ -38,15 +38,20 @@ struct Cli {
     command: Command,
 }
 
-// NB: neither `Cli`, `Command`, `UpArgs`, nor `SetArgs` derives `Debug`. That is deliberate — it
-// keeps the parsed `authkey` off any accidental `{:?}` / debug-log path. Keep it that way (the
-// secret is held in a `SecretString` once resolved; see `resolve_authkey`).
+// NB: neither `Cli`, `Command`, `UpLoginFlags`, `UpArgs`, `LoginArgs`, nor `SetArgs` derives
+// `Debug`. That is deliberate — it keeps the parsed `authkey` off any accidental `{:?}` / debug-log
+// path. Keep it that way (the secret is held in a `SecretString` once resolved; see
+// `resolve_authkey`).
 //
-// `UpArgs` and `SetArgs` are extracted into boxed `clap::Args` structs so clap's derived
-// `Command::augment_subcommands` builds each large flag set in its own stack frame instead of
-// overflowing the 2 MiB debug test-thread stack.
+// `UpArgs`, `LoginArgs`, and `SetArgs` are extracted into boxed `clap::Args` structs so clap's
+// derived `Command::augment_subcommands` builds each large flag set in its own stack frame instead
+// of overflowing the 2 MiB debug test-thread stack.
+//
+// `UpLoginFlags` is the shared flag set Go registers in `newUpFlagSet` for both `up` and `login`
+// (`cmd/tailscale/cli/up.go:90-138`, `cmd/tailscale/cli/login.go:21-23`). `--auth-exchange-attempts`
+// is left out for now until the engine exposes retry hooks.
 #[derive(Args)]
-struct UpArgs {
+struct UpLoginFlags {
     /// Pre-auth key for non-interactive registration, or `file:<path>` to read the key from a
     /// file. Exposes a bare key in argv/shell history; prefer `file:`, `--authkey-file` or the
     /// `TS_AUTH_KEY` env var. Precedence: `--authkey-file` > `--authkey` > `$TS_AUTH_KEY`.
@@ -80,8 +85,17 @@ struct UpArgs {
     /// Enable kernel-TUN mode (`TransportMode::Tun`) instead of the userspace netstack. Requires
     /// a daemon built with the `tun` feature and run as root; the daemon fails loudly otherwise.
     /// Mutually exclusive with `--no-tun`; omitting both leaves the persisted setting unchanged.
-    #[arg(long, conflicts_with = "no_tun")]
-    tun: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "tun",
+        conflicts_with = "no_tun"
+    )]
+    tun: Option<bool>,
     /// Disable kernel-TUN mode, forcing the userspace netstack. Mutually exclusive with `--tun`;
     /// omitting both leaves the persisted setting unchanged.
     #[arg(long)]
@@ -102,49 +116,65 @@ struct UpArgs {
         conflicts_with = "clear_exit_node"
     )]
     exit_node: Option<String>,
-    /// Stop routing through any exit node (clears the exit-node setting). Use this instead of an
-    /// empty `--exit-node`, which clap can't tell apart from the flag being unset. Mutually
-    /// exclusive with `--exit-node`.
+    /// Stop routing through any exit node (clears the exit-node setting). Equivalent to
+    /// `--exit-node=`. Mutually exclusive with `--exit-node`.
     #[arg(long)]
     clear_exit_node: bool,
     /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
     /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
     /// persisted setting unchanged.
-    #[arg(long, conflicts_with = "no_advertise_exit_node")]
-    advertise_exit_node: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "advertise_exit_node",
+        conflicts_with = "no_advertise_exit_node"
+    )]
+    advertise_exit_node: Option<bool>,
     /// Stop offering this node as an exit node. Mutually exclusive with
     /// `--advertise-exit-node`; omitting both leaves the persisted setting unchanged.
     #[arg(long)]
     no_advertise_exit_node: bool,
     /// Advertise these subnet routes (comma-separated CIDRs, e.g.
     /// `192.168.1.0/24,10.0.0.0/8`) so other tailnet nodes can reach those subnets through this
-    /// node. Replaces the whole advertised set. Use `--clear-advertise-routes` to advertise
-    /// none; passing neither leaves the persisted set unchanged.
-    #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
-    advertise_routes: Vec<String>,
-    /// Stop advertising any subnet routes (clears the advertised set). Use this instead of an
-    /// empty `--advertise-routes`, since clap can't distinguish "advertise none" from the flag
-    /// being unset.
+    /// node. Replaces the whole advertised set. Pass `--advertise-routes=` or
+    /// `--clear-advertise-routes` to advertise none; passing neither leaves the persisted set
+    /// unchanged.
+    #[arg(long, value_name = "CIDR,...")]
+    advertise_routes: Option<String>,
+    /// Stop advertising any subnet routes (clears the advertised set). Equivalent to
+    /// `--advertise-routes=`.
     // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
     // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
     #[arg(long = "clear-advertise-routes", alias = "advertise-routes-clear")]
     advertise_routes_clear: bool,
     /// Advertise these ACL tags (comma-separated `tag:<name>`, e.g. `tag:server,tag:ci`) at
     /// registration (Go `--advertise-tags`). The `tag:` prefix may be omitted on a value with no
-    /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Use
-    /// `--clear-advertise-tags` to request none; passing neither leaves the persisted set
-    /// unchanged.
-    #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
-    advertise_tags: Vec<String>,
-    /// Stop advertising any ACL tags (clears the set). Use this instead of an empty
-    /// `--advertise-tags`, since clap can't distinguish "request none" from the flag being unset.
+    /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Pass
+    /// `--advertise-tags=` or `--clear-advertise-tags` to request none; passing neither leaves
+    /// the persisted set unchanged.
+    #[arg(long, value_name = "tag:NAME,...")]
+    advertise_tags: Option<String>,
+    /// Stop advertising any ACL tags (clears the set). Equivalent to `--advertise-tags=`.
     #[arg(long = "clear-advertise-tags")]
     advertise_tags_clear: bool,
     /// Accept (and route to) subnet routes advertised by peers (Go `tailscale up
     /// --accept-routes`). Mutually exclusive with `--no-accept-routes`; omitting both leaves the
     /// persisted setting unchanged.
-    #[arg(long, conflicts_with = "no_accept_routes")]
-    accept_routes: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "accept_routes",
+        conflicts_with = "no_accept_routes"
+    )]
+    accept_routes: Option<bool>,
     /// Stop accepting subnet routes advertised by peers. Mutually exclusive with
     /// `--accept-routes`; omitting both leaves the persisted setting unchanged.
     #[arg(long)]
@@ -152,16 +182,34 @@ struct UpArgs {
     /// Accept the tailnet's MagicDNS configuration (Go `tailscale up --accept-dns`; on by
     /// default). Mutually exclusive with `--no-accept-dns`; omitting both leaves the persisted
     /// setting unchanged.
-    #[arg(long, conflicts_with = "no_accept_dns")]
-    accept_dns: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "accept_dns",
+        conflicts_with = "no_accept_dns"
+    )]
+    accept_dns: Option<bool>,
     /// Ignore the tailnet's MagicDNS configuration (keep the system resolver). Mutually exclusive
     /// with `--accept-dns`; omitting both leaves the persisted setting unchanged.
     #[arg(long)]
     no_accept_dns: bool,
     /// Block incoming connections from other nodes (Go `tailscale up --shields-up`). Mutually
     /// exclusive with `--no-shields-up`; omitting both leaves the persisted setting unchanged.
-    #[arg(long, conflicts_with = "no_shields_up")]
-    shields_up: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "shields_up",
+        conflicts_with = "no_shields_up"
+    )]
+    shields_up: Option<bool>,
     /// Allow incoming connections from other nodes (default). Mutually exclusive with
     /// `--shields-up`; omitting both leaves the persisted setting unchanged.
     #[arg(long)]
@@ -169,8 +217,17 @@ struct UpArgs {
     /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
     /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
     /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
-    #[arg(long, conflicts_with = "no_ssh")]
-    ssh: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "ssh",
+        conflicts_with = "no_ssh"
+    )]
+    ssh: Option<bool>,
     /// Stop running the Tailscale SSH server on this node. Mutually exclusive with `--ssh`;
     /// omitting both leaves the setting unchanged.
     #[arg(long)]
@@ -186,8 +243,17 @@ struct UpArgs {
     /// `tailscale up --exit-node-allow-lan-access`). Mutually exclusive with
     /// `--no-exit-node-allow-lan-access`; omitting both leaves the setting unchanged. It shapes
     /// the host routes, so it takes effect in TUN mode only.
-    #[arg(long, conflicts_with = "no_exit_node_allow_lan_access")]
-    exit_node_allow_lan_access: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "exit_node_allow_lan_access",
+        conflicts_with = "no_exit_node_allow_lan_access"
+    )]
+    exit_node_allow_lan_access: Option<bool>,
     /// Send local-network traffic through the exit node too. Mutually exclusive with
     /// `--exit-node-allow-lan-access`; omitting both leaves the setting unchanged.
     #[arg(long)]
@@ -197,8 +263,17 @@ struct UpArgs {
     /// control that it runs one. `--no-advertise-connector` is accepted, and clears a profile an
     /// older version saved with the flag on. Mutually exclusive with `--no-advertise-connector`;
     /// omitting both leaves the setting unchanged.
-    #[arg(long, conflicts_with = "no_advertise_connector")]
-    advertise_connector: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "advertise_connector",
+        conflicts_with = "no_advertise_connector"
+    )]
+    advertise_connector: Option<bool>,
     /// Stop advertising this node as an app connector. Mutually exclusive with
     /// `--advertise-connector`; omitting both leaves the setting unchanged.
     #[arg(long)]
@@ -207,32 +282,37 @@ struct UpArgs {
     /// --report-posture`). Recorded only: posture is a control-to-node pull this build does not
     /// answer, so control never collects anything. Mutually exclusive with
     /// `--no-report-posture`; omitting both leaves the setting unchanged.
-    #[arg(long, conflicts_with = "no_report_posture")]
-    report_posture: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "report_posture",
+        conflicts_with = "no_report_posture"
+    )]
+    report_posture: Option<bool>,
     /// Stop allowing device-posture collection. Mutually exclusive with `--report-posture`;
     /// omitting both leaves the setting unchanged.
     #[arg(long)]
     no_report_posture: bool,
-    /// Reset every setting this command does not mention back to its default (Go `tailscale up
-    /// --reset`). By default `tnet up` refuses to silently revert a non-default setting you did
-    /// not re-mention (it tells you to re-state it or pass `--reset`); `--reset` is how you opt
-    /// into "anything I didn't mention goes back to default". This is the only form of `up` that
-    /// is a true wholesale replace rather than a patch of just the flags you passed.
-    #[arg(long)]
-    reset: bool,
-    /// Force re-authentication: discard this node's key and register fresh, surfacing a new login
-    /// URL (Go `tailscale up --force-reauth`). WARNING: this may bring the Tailscale connection
-    /// down while it re-registers, so do NOT run it remotely over SSH/RDP — you may lock yourself
-    /// out. It changes no settings (your prefs are kept); it only forces a new login.
-    #[arg(long)]
-    force_reauth: bool,
     /// Register as an ephemeral node: control garbage-collects it shortly after it disconnects
     /// (Go `tailscale up --ephemeral`). Useful for short-lived CI jobs / containers. WARNING: an
     /// ephemeral node will NOT rejoin after a reboot without a fresh auth key (control will have
     /// GC'd it). Mutually exclusive with `--no-ephemeral`; omitting both leaves the setting
     /// unchanged. The default for a fresh node is PERSISTENT (survives reboots).
-    #[arg(long, conflicts_with = "no_ephemeral")]
-    ephemeral: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "ephemeral",
+        conflicts_with = "no_ephemeral"
+    )]
+    ephemeral: Option<bool>,
     /// Register as a persistent node (the default): keeps its registration across reboots and
     /// resumes from its key alone. Mutually exclusive with `--ephemeral`; omitting both leaves the
     /// setting unchanged.
@@ -252,13 +332,6 @@ struct UpArgs {
         value_parser = parse_go_duration
     )]
     timeout: Option<i64>,
-    /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
-    /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
-    /// very session (it re-registers the node), so it is refused unless you pass
-    /// `--accept-risk=lose-ssh` (or `--accept-risk=all`). Unlike Go's interactive y/N prompt, this
-    /// daemon CLI refuses non-interactively — pass the flag to override.
-    #[arg(long, value_name = "RISK")]
-    accept_risk: Option<String>,
     /// OAuth client ID for generating an auth key via workload-identity federation (Go
     /// `tailscale up --client-id`). Used with `--client-secret`, or with `--id-token`/`--audience`
     /// for the OIDC-exchange path. Registration-time only — NOT a stored pref. Requires a daemon
@@ -284,15 +357,6 @@ struct UpArgs {
     /// pref. Requires the `identity-federation` daemon feature.
     #[arg(long, value_name = "AUDIENCE")]
     audience: Option<String>,
-    /// Emit machine-readable JSON instead of the human-readable output (Go `tailscale up
-    /// --json`). WARNING: the format is subject to change — Go labels it the same way, so do not
-    /// treat the shape as a stable interface. With `--json`, every human line (the `ok:` line, the
-    /// "To authenticate…" auth-URL block, the timeout/revert-guide text) is suppressed and the only
-    /// thing written is one JSON object: `{AuthURL, QR, BackendState, Error}`, with empty fields
-    /// omitted (matching Go's `,omitempty`). A login URL comes with `QR`, the same URL as a QR code
-    /// in a PNG `data:` URL.
-    #[arg(long)]
-    json: bool,
     #[command(flatten)]
     qr: QrFlags,
     /// Install host routes to other Tailscale nodes (Go `up --host-routes`, hidden there too).
@@ -315,6 +379,101 @@ struct UpArgs {
         value_name = "true"
     )]
     host_routes: Option<String>,
+}
+
+impl UpLoginFlags {
+    /// Resolve these shared `up`/`login` flags into a wire [`Request::Up`].
+    fn into_up_request(
+        self,
+        authkey: Option<SecretString>,
+        wif: WifFlags,
+        reset: bool,
+        force_reauth: bool,
+    ) -> Request {
+        Request::Up {
+            authkey: authkey.map(|k| k.expose_secret().to_owned()),
+            control_url: self.control_url,
+            hostname: self.hostname,
+            tun: resolve_go_bool_tristate(self.tun, self.no_tun),
+            tun_name: self.tun_name,
+            tun_mtu: self.tun_mtu,
+            exit_node: resolve_exit_node(self.exit_node, self.clear_exit_node),
+            advertise_exit_node: resolve_go_bool_tristate(
+                self.advertise_exit_node,
+                self.no_advertise_exit_node,
+            ),
+            advertise_routes: resolve_clearable_list(
+                self.advertise_routes,
+                self.advertise_routes_clear,
+            ),
+            advertise_tags: resolve_clearable_list(self.advertise_tags, self.advertise_tags_clear),
+            accept_routes: resolve_go_bool_tristate(self.accept_routes, self.no_accept_routes),
+            accept_dns: resolve_go_bool_tristate(self.accept_dns, self.no_accept_dns),
+            shields_up: resolve_go_bool_tristate(self.shields_up, self.no_shields_up),
+            ssh: resolve_go_bool_tristate(self.ssh, self.no_ssh),
+            operator: resolve_clearable_string(self.operator),
+            exit_node_allow_lan_access: resolve_go_bool_tristate(
+                self.exit_node_allow_lan_access,
+                self.no_exit_node_allow_lan_access,
+            ),
+            advertise_connector: resolve_go_bool_tristate(
+                self.advertise_connector,
+                self.no_advertise_connector,
+            ),
+            report_posture: resolve_go_bool_tristate(self.report_posture, self.no_report_posture),
+            reset,
+            force_reauth,
+            ephemeral: resolve_go_bool_tristate(self.ephemeral, self.no_ephemeral),
+            client_id: wif.client_id,
+            client_secret: wif
+                .client_secret
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+            id_token: wif.id_token.as_ref().map(|s| s.expose_secret().to_owned()),
+            audience: wif.audience,
+        }
+    }
+
+    /// Resolve these shared flags into the wire [`Request::Up`] sent by `tnet login`:
+    /// `reset: false` and `force_reauth: true`.
+    fn into_login_request(self, authkey: Option<SecretString>, wif: WifFlags) -> Request {
+        self.into_up_request(authkey, wif, false, true)
+    }
+}
+
+#[derive(Args)]
+struct UpArgs {
+    #[command(flatten)]
+    shared: UpLoginFlags,
+    /// Reset every setting this command does not mention back to its default (Go `tailscale up
+    /// --reset`). By default `tnet up` refuses to silently revert a non-default setting you did
+    /// not re-mention (it tells you to re-state it or pass `--reset`); `--reset` is how you opt
+    /// into "anything I didn't mention goes back to default". This is the only form of `up` that
+    /// is a true wholesale replace rather than a patch of just the flags you passed.
+    #[arg(long)]
+    reset: bool,
+    /// Force re-authentication: discard this node's key and register fresh, surfacing a new login
+    /// URL (Go `tailscale up --force-reauth`). WARNING: this may bring the Tailscale connection
+    /// down while it re-registers, so do NOT run it remotely over SSH/RDP — you may lock yourself
+    /// out. It changes no settings (your prefs are kept); it only forces a new login.
+    #[arg(long)]
+    force_reauth: bool,
+    /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`). Currently the one
+    /// enforced risk is `lose-ssh`: `--force-reauth` over a Tailscale SSH session can drop that
+    /// very session (it re-registers the node), so it is refused unless you pass
+    /// `--accept-risk=lose-ssh` (or `--accept-risk=all`). Unlike Go's interactive y/N prompt, this
+    /// daemon CLI refuses non-interactively — pass the flag to override.
+    #[arg(long, value_name = "RISK")]
+    accept_risk: Option<String>,
+    /// Emit machine-readable JSON instead of the human-readable output (Go `tailscale up
+    /// --json`). WARNING: the format is subject to change — Go labels it the same way, so do not
+    /// treat the shape as a stable interface. With `--json`, every human line (the `ok:` line, the
+    /// "To authenticate…" auth-URL block, the timeout/revert-guide text) is suppressed and the only
+    /// thing written is one JSON object: `{AuthURL, QR, BackendState, Error}`, with empty fields
+    /// omitted (matching Go's `,omitempty`). A login URL comes with `QR`, the same URL as a QR code
+    /// in a PNG `data:` URL.
+    #[arg(long)]
+    json: bool,
     /// NOT a `tnet up` flag, carried only so a ported command line reaches a refusal that names
     /// where profile naming lives (`tnet set --nickname`) instead of clap's "unexpected
     /// argument". Go does not register `--nickname` on `up` either — `up.go`'s shared flag set
@@ -322,6 +481,21 @@ struct UpArgs {
     /// refusal keeps the exit status Go's flag parser gives an unregistered flag (2), so only
     /// the sentence differs. See [`check_ported_up_flags`].
     #[arg(long, hide = true, value_name = "NAME")]
+    nickname: Option<String>,
+}
+
+/// `tnet login` flags: the shared `up`/`login` flag set (`UpLoginFlags`) plus `login`-only
+/// `--nickname` (Go `cmd/tailscale/cli/up.go:139-141`, `login.go:21-23`).
+#[derive(Args)]
+struct LoginArgs {
+    #[command(flatten)]
+    shared: UpLoginFlags,
+    /// Short name for this login profile (Go `login --nickname` / `ipn.Prefs.ProfileName`): the
+    /// name `tnet switch --list` prints and `tnet switch <NAME>` resolves against. Pass an EMPTY
+    /// value (`--nickname=`) to clear it; omitting the flag leaves it unchanged. This is a
+    /// `login` flag and not an `up` flag here for the reason it is upstream — `up.go` registers
+    /// it inside `if cmd == "login"`.
+    #[arg(long, value_name = "NAME")]
     nickname: Option<String>,
 }
 
@@ -374,6 +548,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "accept_routes",
         conflicts_with = "no_accept_routes"
     )]
     accept_routes: Option<bool>,
@@ -390,6 +565,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "accept_dns",
         conflicts_with = "no_accept_dns"
     )]
     accept_dns: Option<bool>,
@@ -406,6 +582,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "shields_up",
         conflicts_with = "no_shields_up"
     )]
     shields_up: Option<bool>,
@@ -436,6 +613,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "advertise_exit_node",
         conflicts_with = "no_advertise_exit_node"
     )]
     advertise_exit_node: Option<bool>,
@@ -445,10 +623,11 @@ struct SetArgs {
     no_advertise_exit_node: bool,
     /// Advertise these subnet routes (comma-separated CIDRs, e.g.
     /// `192.168.1.0/24,10.0.0.0/8`) so other tailnet nodes can reach those subnets through this
-    /// node. Replaces the whole advertised set. Use `--clear-advertise-routes` to advertise
-    /// none; passing neither leaves the persisted set unchanged.
-    #[arg(long, value_name = "CIDR,...", value_delimiter = ',')]
-    advertise_routes: Vec<String>,
+    /// node. Replaces the whole advertised set. Pass `--advertise-routes=` or
+    /// `--clear-advertise-routes` to advertise none; passing neither leaves the persisted set
+    /// unchanged.
+    #[arg(long, value_name = "CIDR,...")]
+    advertise_routes: Option<String>,
     /// Stop advertising any subnet routes. Equivalent to `--advertise-routes=`.
     // `--clear-advertise-routes` is the canonical spelling (consistent with `--clear-exit-node`);
     // `--advertise-routes-clear` is kept as an alias for backward-compatibility.
@@ -456,11 +635,11 @@ struct SetArgs {
     advertise_routes_clear: bool,
     /// Advertise these ACL tags (comma-separated `tag:<name>`, e.g. `tag:server,tag:ci`) at
     /// registration (Go `--advertise-tags`). The `tag:` prefix may be omitted on a value with no
-    /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Use
-    /// `--clear-advertise-tags` to request none; passing neither leaves the persisted set
-    /// unchanged.
-    #[arg(long, value_name = "tag:NAME,...", value_delimiter = ',')]
-    advertise_tags: Vec<String>,
+    /// colon in it — `server,ci` means `tag:server,tag:ci`. Replaces the whole set. Pass
+    /// `--advertise-tags=` or `--clear-advertise-tags` to request none; passing neither leaves
+    /// the persisted set unchanged.
+    #[arg(long, value_name = "tag:NAME,...")]
+    advertise_tags: Option<String>,
     /// Stop advertising any ACL tags. Equivalent to `--advertise-tags=`.
     #[arg(long = "clear-advertise-tags")]
     advertise_tags_clear: bool,
@@ -474,6 +653,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "ssh",
         conflicts_with = "no_ssh"
     )]
     ssh: Option<bool>,
@@ -493,6 +673,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "advertise_connector",
         conflicts_with = "no_advertise_connector"
     )]
     advertise_connector: Option<bool>,
@@ -516,6 +697,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "auto_update",
         conflicts_with = "no_auto_update"
     )]
     auto_update: Option<bool>,
@@ -534,6 +716,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "update_check",
         conflicts_with = "no_update_check"
     )]
     update_check: Option<bool>,
@@ -566,6 +749,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "report_posture",
         conflicts_with = "no_report_posture"
     )]
     report_posture: Option<bool>,
@@ -583,6 +767,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "webclient",
         conflicts_with = "no_webclient"
     )]
     webclient: Option<bool>,
@@ -601,6 +786,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "exit_node_allow_lan_access",
         conflicts_with = "no_exit_node_allow_lan_access"
     )]
     exit_node_allow_lan_access: Option<bool>,
@@ -645,6 +831,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "remote_config",
         conflicts_with = "no_remote_config"
     )]
     remote_config: Option<bool>,
@@ -665,6 +852,7 @@ struct SetArgs {
         default_missing_value = "true",
         value_name = "BOOL",
         value_parser = parse_go_bool,
+        overrides_with = "sync",
         conflicts_with = "no_sync"
     )]
     sync: Option<bool>,
@@ -893,57 +1081,9 @@ enum Command {
     ///
     /// Like Go's `login`, it first moves to a new, empty profile, so the account you were logged in to
     /// stays as it was (`tnet switch` back to it); if the current profile has never logged in, it is
-    /// used as is. It changes no prefs other than the profile name Go gives `login` alone
-    /// (`--nickname`), which names the new profile. Brings the node up (sets want-running).
-    Login {
-        /// Pre-auth key for non-interactive login, or `file:<path>` to read the key from a file.
-        /// Prefer `--authkey-file` or `$TS_AUTH_KEY` (a bare `--authkey` is visible in `ps`/shell
-        /// history). Precedence: `--authkey-file` > `--authkey` > `$TS_AUTH_KEY`. With none of them,
-        /// the login is interactive (an auth URL is printed).
-        //
-        // `--auth-key` is Go's canonical spelling and it is registered for BOTH commands: `up.go`'s
-        // `newUpFlagSet` builds one flag set for `up` and `login`, and `cli.go`'s `CleanUpArgs`
-        // rewrites `--authkey` to `--auth-key` whatever the subcommand. So `tailscale login
-        // --auth-key=...` works upstream and must work here — the same alias, and the same `file:`
-        // handling (`resolve_authkey`), that `up` already carries.
-        #[arg(long, visible_alias = "auth-key", conflicts_with = "authkey_file")]
-        authkey: Option<String>,
-        /// Read the pre-auth key from a file (avoids argv/shell-history exposure). Takes precedence
-        /// over `--authkey`.
-        #[arg(long, value_name = "PATH")]
-        authkey_file: Option<PathBuf>,
-        /// Control server URL to log in against (Go `--login-server`), e.g. a self-hosted Headscale.
-        /// Changing the control server is itself a fresh registration, which is exactly what `login`
-        /// does, so unlike `up` this needs no `--force-reauth`.
-        #[arg(long, value_name = "URL")]
-        login_server: Option<String>,
-        /// Short name for this login profile (Go `login --nickname` / `ipn.Prefs.ProfileName`): the
-        /// name `tnet switch --list` prints and `tnet switch <NAME>` resolves against. Pass an EMPTY
-        /// value (`--nickname=`) to clear it; omitting the flag leaves it unchanged. This is a
-        /// `login` flag and not an `up` flag here for the reason it is upstream — `up.go` registers
-        /// it inside `if cmd == "login"`.
-        #[arg(long, value_name = "NAME")]
-        nickname: Option<String>,
-        /// Install host routes to other Tailscale nodes (Go `--host-routes`, hidden there too, and
-        /// registered for `login` as well as `up` because the flag set is shared). Accepted and
-        /// inert, exactly as on `tnet up`: `--host-routes=false` is refused with Go's own message —
-        /// see [`check_host_routes`].
-        //
-        // Same `notFalseVar` shape as `up`'s: bare `--host-routes` is the flag's presence (Go's
-        // `IsBoolFlag` never consumes the next argument) and a value can only arrive as
-        // `--host-routes=<v>`.
-        #[arg(
-            long,
-            hide = true,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            value_name = "true"
-        )]
-        host_routes: Option<String>,
-        #[command(flatten)]
-        qr: QrFlags,
-    },
+    /// used as is. Shares its flag set with `up` (Go `cmd/tailscale/cli/up.go:90-138`,
+    /// `login.go:21-23`), plus `login`-only `--nickname`. Brings the node up (sets want-running).
+    Login(Box<LoginArgs>),
     /// Switch between profiles (separate accounts/tailnets), or list/remove them. Mirrors Go
     /// `tailscale switch`. Each profile keeps its own prefs + node key; switching tears down the
     /// current connection and activates the target (run `tnet up` to connect it).
@@ -2705,48 +2845,27 @@ impl From<ConflictArg> for tailscaled_rs::localapi::ConflictPolicy {
 }
 
 /// Map the `--exit-node` / `--clear-exit-node` flag pair to the wire field's double `Option`.
-/// `--exit-node <sel>` → `Some(Some(sel))` (set it); `--clear-exit-node` → `Some(None)` (stop using
-/// an exit node); neither → `None` (leave the persisted pref unchanged). A set value wins if both
-/// somehow arrive, though clap's `conflicts_with` already guarantees they are never both present.
+/// `--exit-node <sel>` → `Some(Some(sel))` (set it); `--exit-node=` or `--clear-exit-node` →
+/// `Some(None)` (stop using an exit node); neither → `None` (leave the persisted pref unchanged).
+/// A non-empty set value wins if both somehow arrive, though clap's `conflicts_with` already
+/// guarantees they are never both present.
 fn resolve_exit_node(set: Option<String>, clear: bool) -> Option<Option<String>> {
-    match (set, clear) {
-        (Some(s), _) => Some(Some(s)),
-        (_, true) => Some(None),
-        _ => None,
-    }
+    resolve_clearable_string(set).or(clear.then_some(None))
 }
 
-/// Map the `--accept-routes` / `--no-accept-routes` flag pair to a tri-state `Option<bool>`.
-/// Enable → `Some(true)`; disable → `Some(false)`; neither → `None` (leave the persisted pref
-/// unchanged). Mirrors the `--tun`/`--no-tun` mapping; clap's `conflicts_with` guarantees the two
-/// are never both set.
-fn resolve_accept_routes(accept: bool, no_accept: bool) -> Option<bool> {
-    match (accept, no_accept) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// Map the `--accept-dns` / `--no-accept-dns` flag pair to a tri-state `Option<bool>`.
-/// Enable → `Some(true)`; disable → `Some(false)`; neither → `None` (leave the persisted pref
-/// unchanged). clap's `conflicts_with` guarantees the two are never both set.
-fn resolve_accept_dns(accept: bool, no_accept: bool) -> Option<bool> {
-    match (accept, no_accept) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// Map the `--ephemeral` / `--no-ephemeral` flag pair to a tri-state `Option<bool>`.
-/// Enable → `Some(true)`; disable → `Some(false)`; neither → `None` (leave the persisted pref
-/// unchanged). clap's `conflicts_with` guarantees the two are never both set.
-fn resolve_ephemeral(ephemeral: bool, no_ephemeral: bool) -> Option<bool> {
-    match (ephemeral, no_ephemeral) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
+/// Resolve a comma-separated clearable list flag (`--advertise-routes`, `--advertise-tags`) paired
+/// with its `--clear-advertise-*` switch.
+/// - `--flag=a,b` → `Some(vec!["a", "b"])` (replaces the set; never cleared even if `--clear-*`
+///   was also given on the same request).
+/// - `--flag=` → `Some(vec![])` (clears the set, matching Go).
+/// - `--clear-*` alone → `Some(vec![])` (clears the set).
+/// - neither → `None` (leave unchanged).
+fn resolve_clearable_list(value: Option<String>, clear: bool) -> Option<Vec<String>> {
+    match value {
+        Some(s) if s.is_empty() => Some(Vec::new()),
+        Some(s) => Some(s.split(',').map(str::to_owned).collect()),
+        None if clear => Some(Vec::new()),
+        None => None,
     }
 }
 
@@ -2801,55 +2920,6 @@ fn parse_cp_target(arg: &str) -> Result<String> {
         _ => {}
     }
     Ok(inner.to_string())
-}
-
-/// Map the `--shields-up` / `--no-shields-up` flag pair to a tri-state `Option<bool>`.
-/// Enable → `Some(true)`; disable → `Some(false)`; neither → `None` (leave the persisted pref
-/// unchanged). Mirrors the `--tun`/`--no-tun` mapping; clap's `conflicts_with` guarantees the two
-/// are never both set.
-fn resolve_shields_up(shields_up: bool, no_shields_up: bool) -> Option<bool> {
-    match (shields_up, no_shields_up) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// Map the `--tun` / `--no-tun` flag pair to a tri-state `Option<bool>` — enable → `Some(true)`,
-/// disable → `Some(false)`, neither → `None` (leave the persisted pref unchanged). A named helper
-/// for symmetry with the other tri-state resolvers (`resolve_accept_routes` / `resolve_ssh` / …),
-/// rather than inlining the same `match` at the call site. clap's `conflicts_with` guarantees the
-/// two flags are never both set.
-fn resolve_tun(tun: bool, no_tun: bool) -> Option<bool> {
-    match (tun, no_tun) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// Map the `--advertise-exit-node` / `--no-advertise-exit-node` flag pair to a tri-state
-/// `Option<bool>`. Enable → `Some(true)`; disable → `Some(false)`; neither → `None` (leave the
-/// persisted pref unchanged). Mirrors the `--tun`/`--no-tun` mapping; clap's `conflicts_with`
-/// guarantees the two are never both set.
-fn resolve_advertise_exit_node(advertise: bool, no_advertise: bool) -> Option<bool> {
-    match (advertise, no_advertise) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// Map the `--ssh` / `--no-ssh` flag pair to a tri-state `Option<bool>`. Enable → `Some(true)` (run
-/// the Tailscale SSH server); disable → `Some(false)`; neither → `None` (leave the persisted pref
-/// unchanged). Mirrors the `--tun`/`--no-tun` mapping; clap's `conflicts_with` guarantees the two
-/// are never both set.
-fn resolve_ssh(ssh: bool, no_ssh: bool) -> Option<bool> {
-    match (ssh, no_ssh) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
 }
 
 /// Whether `status --web` should open a browser, from the two spellings of the same switch: this
@@ -3109,7 +3179,7 @@ fn ssh_toggle_refusal(
 /// session AND the risk wasn't pre-accepted — so the common path (no `--ssh`/`--no-ssh`, or not over
 /// SSH) makes no extra daemon call. On a real refusal it prints the direction-appropriate message +
 /// the `--accept-risk=lose-ssh` override and exits non-zero, before the caller builds/sends its
-/// request. `want_ssh` is `resolve_ssh(ssh, no_ssh)` (the mentioned toggle, or `None`).
+/// request. `want_ssh` is `resolve_go_bool_tristate(ssh, no_ssh)` (the mentioned toggle, or `None`).
 async fn refuse_ssh_toggle_risk_if_needed(
     socket: &std::path::Path,
     want_ssh: Option<bool>,
@@ -3162,25 +3232,6 @@ async fn refuse_ssh_toggle_risk_if_needed(
             std::process::exit(1);
         }
         None => Ok(()),
-    }
-}
-
-/// Map a `--<list>` / `--<list>-clear` flag pair to the wire field's `Option<Vec<String>>` — a
-/// **value-neutral** "replace, clear, or leave unchanged" resolver shared by every set-a-list pref
-/// (`--advertise-routes`, `--advertise-tags`, …). A non-empty `items` → `Some(items)` (replace the
-/// set); else `clear` → `Some(vec![])` (set to empty); else `None` (leave the persisted set
-/// unchanged). A non-empty list takes precedence over the clear flag. The name is deliberately NOT
-/// `*_routes` — it carries no route/tag-specific semantics, so reusing it for tags is correct, not a
-/// footgun. (Any value VALIDATION — CIDR parsing for routes, `tag:` form for tags — happens elsewhere,
-/// daemon-side, as does the `tag:`-prefix completion for a colon-less tag; this only resolves the
-/// three-way replace/clear/unchanged intent.)
-fn resolve_list_or_clear(items: Vec<String>, clear: bool) -> Option<Vec<String>> {
-    if !items.is_empty() {
-        Some(items)
-    } else if clear {
-        Some(vec![])
-    } else {
-        None
     }
 }
 
@@ -4059,112 +4110,7 @@ async fn main() -> Result<()> {
     let _ = HINT_SOCKET.set(socket.clone());
 
     let result = match cli.command {
-        Command::Up(up) => {
-            let UpArgs {
-                authkey,
-                authkey_file,
-                hostname,
-                control_url,
-                tun,
-                no_tun,
-                tun_name,
-                tun_mtu,
-                exit_node,
-                clear_exit_node,
-                advertise_exit_node,
-                no_advertise_exit_node,
-                advertise_routes,
-                advertise_routes_clear,
-                advertise_tags,
-                advertise_tags_clear,
-                accept_routes,
-                no_accept_routes,
-                accept_dns,
-                no_accept_dns,
-                shields_up,
-                no_shields_up,
-                ssh,
-                no_ssh,
-                operator,
-                exit_node_allow_lan_access,
-                no_exit_node_allow_lan_access,
-                advertise_connector,
-                no_advertise_connector,
-                report_posture,
-                no_report_posture,
-                reset,
-                force_reauth,
-                ephemeral,
-                no_ephemeral,
-                timeout,
-                accept_risk,
-                client_id,
-                client_secret,
-                id_token,
-                audience,
-                json,
-                qr,
-                host_routes,
-                nickname,
-            } = *up;
-            // Resolve the newer pref flags into their wire sentinels HERE and pass them as one named
-            // struct (see `UpPrefFlags`): `run_up`'s positional list is long enough that another four
-            // bare `Option<bool>`s would be a transposition waiting to happen.
-            let up_prefs = UpPrefFlags {
-                operator: resolve_clearable_string(operator),
-                exit_node_allow_lan_access: resolve_tristate(
-                    exit_node_allow_lan_access,
-                    no_exit_node_allow_lan_access,
-                ),
-                advertise_connector: resolve_tristate(advertise_connector, no_advertise_connector),
-                report_posture: resolve_tristate(report_posture, no_report_posture),
-            };
-            // The two Go `up` spellings this CLI carries on the parser without a pref behind them
-            // (see `PortedUpFlags`); `run_up` gates them where Go's flag parser does — first.
-            let ported = PortedUpFlags {
-                host_routes,
-                nickname,
-            };
-            run_up(
-                &socket,
-                authkey,
-                authkey_file,
-                hostname,
-                control_url,
-                tun,
-                no_tun,
-                tun_name,
-                tun_mtu,
-                exit_node,
-                clear_exit_node,
-                advertise_exit_node,
-                no_advertise_exit_node,
-                advertise_routes,
-                advertise_routes_clear,
-                advertise_tags,
-                advertise_tags_clear,
-                accept_routes,
-                no_accept_routes,
-                accept_dns,
-                no_accept_dns,
-                shields_up,
-                no_shields_up,
-                ssh,
-                no_ssh,
-                up_prefs,
-                reset,
-                force_reauth,
-                ephemeral,
-                no_ephemeral,
-                timeout,
-                accept_risk,
-                resolve_wif(client_id, client_secret, id_token, audience).await?,
-                json,
-                qr,
-                ported,
-            )
-            .await
-        }
+        Command::Up(up) => run_up(&socket, *up).await,
         Command::Set(set) => {
             let SetArgs {
                 hostname,
@@ -4434,30 +4380,9 @@ async fn main() -> Result<()> {
         // daemon. A dedicated renderer (not `dispatch_simple`) because the connection is EXPECTED to
         // die under a successful call — see `run_shutdown`.
         Command::Shutdown => run_shutdown(&socket).await,
-        // `login` (Go `tailscale login`): switch to an empty profile, then interactive (or authkey)
-        // authentication that changes no prefs — `up`'s auth half on its own. Reuses the
-        // interactive-login machinery.
-        Command::Login {
-            authkey,
-            authkey_file,
-            login_server,
-            nickname,
-            host_routes,
-            qr,
-        } => {
-            run_login(
-                &socket,
-                authkey,
-                authkey_file,
-                login_server,
-                // Go's clear-by-empty-value form (`--nickname=`), resolved into the wire sentinel by
-                // the same helper `set` uses.
-                resolve_clearable_string(nickname),
-                host_routes,
-                qr,
-            )
-            .await
-        }
+        // `login` (Go `tailscale login`): switch to an empty profile, then authenticate with the
+        // shared `up`/`login` flag set (`UpLoginFlags`) plus `login`-only `--nickname`.
+        Command::Login(login) => run_login(&socket, *login).await,
         // `switch` (Go `tailscale switch`): --list renders a table; `remove <id>` deletes; a bare
         // `<target>` switches. Handled inline — `--list` renders the Profiles reply, and the three
         // modes map to different requests.
@@ -5088,73 +5013,43 @@ fn up_usage_refusal(
 /// is the only one that judges the command line alone (Go decides it in `prefsFromUpArgs`, before it
 /// asks the daemon anything), so a malformed invocation never reaches a risk prompt about a node it
 /// was never going to touch.
-#[allow(clippy::too_many_arguments)]
-async fn run_up(
-    socket: &std::path::Path,
-    authkey: Option<String>,
-    authkey_file: Option<std::path::PathBuf>,
-    hostname: Option<String>,
-    control_url: Option<String>,
-    tun: bool,
-    no_tun: bool,
-    tun_name: Option<String>,
-    tun_mtu: Option<u16>,
-    exit_node: Option<String>,
-    clear_exit_node: bool,
-    advertise_exit_node: bool,
-    no_advertise_exit_node: bool,
-    advertise_routes: Vec<String>,
-    advertise_routes_clear: bool,
-    advertise_tags: Vec<String>,
-    advertise_tags_clear: bool,
-    accept_routes: bool,
-    no_accept_routes: bool,
-    accept_dns: bool,
-    no_accept_dns: bool,
-    shields_up: bool,
-    no_shields_up: bool,
-    ssh: bool,
-    no_ssh: bool,
-    up_prefs: UpPrefFlags,
-    reset: bool,
-    force_reauth: bool,
-    ephemeral: bool,
-    no_ephemeral: bool,
-    timeout: Option<i64>,
-    accept_risk: Option<String>,
-    wif: WifFlags,
-    json: bool,
-    qr: QrFlags,
-    ported: PortedUpFlags,
-) -> Result<()> {
+async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
+    let UpArgs {
+        mut shared,
+        reset,
+        force_reauth,
+        accept_risk,
+        json,
+        nickname,
+    } = up;
     // The two Go `up` spellings this build carries with no pref behind them (see `PortedUpFlags`):
     // Go decides both in its flag parser, before `runUp` looks at anything, so they are gated here
-    // ahead of every other check — a `--host-routes=false` command line must not first be told
-    // about some other flag it also got wrong. Refused at the flag parser's own exit status, not
-    // this function's (see `exit_like_gos_flag_parser`).
+    // ahead of every other check.
+    let ported = PortedUpFlags {
+        host_routes: shared.host_routes.take(),
+        nickname,
+    };
     if let Err(err) = check_ported_up_flags(&ported) {
         exit_like_gos_flag_parser(&err);
     }
-    if let Err(err) = check_hostname_flag(hostname.as_deref()) {
+    if let Err(err) = check_hostname_flag(shared.hostname.as_deref()) {
         eprintln!("{}", mask_cli_output(&err));
         std::process::exit(1);
     }
-    // Go's own flag refusal first (stderr + exit 1), before any risk gate or daemon round-trip —
-    // see `up_usage_refusal` for the ported check and why it is `up`-only.
+    // Go's own flag refusal first (stderr + exit 1), before any risk gate or daemon round-trip.
+    let exit_node_allow_lan_access = resolve_go_bool_tristate(
+        shared.exit_node_allow_lan_access,
+        shared.no_exit_node_allow_lan_access,
+    );
     if let Some(message) = up_usage_refusal(
-        exit_node.as_deref(),
-        clear_exit_node,
-        up_prefs.exit_node_allow_lan_access,
+        shared.exit_node.as_deref(),
+        shared.clear_exit_node,
+        exit_node_allow_lan_access,
     ) {
         eprintln!("{message}");
         std::process::exit(1);
     }
-    // Risk gate (Go `--accept-risk`/`riskLoseSSH`): `--force-reauth` re-registers the node,
-    // which can drop the very Tailscale-SSH session you're typing from. Refuse it over such a
-    // session unless the operator pre-accepted `lose-ssh` (or `all`). Detected entirely
-    // CLI-side from `$SSH_CLIENT` (like Go's `isSSHOverTailscale`), BEFORE anything reaches the
-    // daemon. Unlike Go's interactive y/N, this daemon CLI refuses non-interactively (it has no
-    // TTY-prompt path) — faithful to Go's own non-interactive branch + the same flag/values.
+    // Risk gate (Go `--accept-risk`/`riskLoseSSH`): `--force-reauth` over a Tailscale SSH session.
     if force_reauth
         && is_ssh_over_tailscale()
         && !risk_accepted(accept_risk.as_deref().unwrap_or(""), "lose-ssh")
@@ -5166,86 +5061,22 @@ async fn run_up(
         eprintln!("To override, re-run with --accept-risk=lose-ssh");
         std::process::exit(1);
     }
-    // Risk gate 2 (Go `presentSSHToggleRisk`): toggling the Tailscale SSH server over a
-    // Tailscale SSH session reroutes/drops that session. Refuse unless `--accept-risk=lose-ssh`.
-    // Short-circuits (no daemon call) unless `--ssh`/`--no-ssh` is mentioned, we're over SSH,
-    // and the risk wasn't accepted; only then does it read `haveSSH` to compare. Runs before
-    // the request is built, so a refusal changes nothing on the node. (bead tsd-eqx)
-    refuse_ssh_toggle_risk_if_needed(socket, resolve_ssh(ssh, no_ssh), accept_risk.as_deref())
-        .await?;
-    // `--timeout` is a CLIENT-SIDE wait, not a pref and not a wire field: capture it so the
-    // post-`up` success path waits for Running (Go `up --timeout`). `None` here means the post-up
-    // path will not wait; `Some(secs)` arms the wait (0 = forever, per `wait_for_running`).
-    let up_timeout = timeout;
-    // Resolve the secret through the precedence chain and hold it as a `SecretString`
-    // (zeroized on drop, never `Debug`-printed). Expose it only here, at the moment we
-    // serialize the wire `Request` — the field on the wire stays a plain `Option<String>`.
-    let authkey = resolve_authkey(authkey, authkey_file).await?;
-    // `--force-reauth` re-registers fresh; with no authkey that is an interactive login (the
-    // daemon wipes the key, the engine reaches NeedsLogin, and the poll below surfaces the new
-    // auth URL) — exactly the keyless-up interactive path, so the same `interactive_up` gate
-    // (authkey absent) drives it. No separate polling logic is needed for force-reauth.
+    // Risk gate 2 (Go `presentSSHToggleRisk`): toggling the Tailscale SSH server over SSH.
+    let want_ssh = resolve_go_bool_tristate(shared.ssh, shared.no_ssh);
+    refuse_ssh_toggle_risk_if_needed(socket, want_ssh, accept_risk.as_deref()).await?;
+
+    let up_timeout = shared.timeout;
+    let qr = shared.qr.clone();
+    let wif = resolve_wif(
+        shared.client_id.take(),
+        shared.client_secret.take(),
+        shared.id_token.take(),
+        shared.audience.take(),
+    )
+    .await?;
+    let authkey = resolve_authkey(shared.authkey.take(), shared.authkey_file.take()).await?;
     let interactive_up = authkey.is_none();
-    let request = Request::Up {
-        authkey: authkey.map(|k| k.expose_secret().to_owned()),
-        control_url,
-        hostname,
-        // `--tun` → Some(true) (enable); `--no-tun` → Some(false) (disable); neither →
-        // None (leave the pref unchanged), so `tnet up` without either flag never silently
-        // flips a TUN node. clap's `conflicts_with` guarantees the two are never both set.
-        tun: resolve_tun(tun, no_tun),
-        tun_name,
-        tun_mtu,
-        // `--exit-node <sel>` sets, `--clear-exit-node` stops using one, neither leaves it
-        // unchanged; clap's `conflicts_with` guarantees the two are never both set.
-        exit_node: resolve_exit_node(exit_node, clear_exit_node),
-        // `--advertise-exit-node`/`--no-advertise-exit-node` tri-state (mirrors `--tun`).
-        advertise_exit_node: resolve_advertise_exit_node(
-            advertise_exit_node,
-            no_advertise_exit_node,
-        ),
-        // Passed routes replace the set; `--advertise-routes-clear` empties it; neither
-        // leaves the persisted set unchanged.
-        advertise_routes: resolve_list_or_clear(advertise_routes, advertise_routes_clear),
-        // Passed tags replace the set; `--clear-advertise-tags` empties it; neither leaves it
-        // unchanged. Reuses the same Vec+clear→Option resolver as advertise-routes.
-        advertise_tags: resolve_list_or_clear(advertise_tags, advertise_tags_clear),
-        // `--accept-routes`/`--no-accept-routes` tri-state (mirrors `--tun`); reuses the same
-        // resolver as the `set` arm.
-        accept_routes: resolve_accept_routes(accept_routes, no_accept_routes),
-        // `--accept-dns`/`--no-accept-dns` tri-state (default-on; mirrors the `set` arm).
-        accept_dns: resolve_accept_dns(accept_dns, no_accept_dns),
-        // `--shields-up`/`--no-shields-up` tri-state (mirrors `--tun`); reuses the same
-        // resolver as the `set` arm.
-        shields_up: resolve_shields_up(shields_up, no_shields_up),
-        // `--ssh`/`--no-ssh` tri-state (mirrors `--tun`).
-        ssh: resolve_ssh(ssh, no_ssh),
-        // The four Go pref flags `up` shares with `set`, already resolved into their wire sentinels
-        // in `main`'s `Command::Up` arm and carried here by name (see `UpPrefFlags`).
-        operator: up_prefs.operator,
-        exit_node_allow_lan_access: up_prefs.exit_node_allow_lan_access,
-        advertise_connector: up_prefs.advertise_connector,
-        report_posture: up_prefs.report_posture,
-        // `--reset`: reset unmentioned settings to default + bypass the accidental-revert
-        // guard. A plain bool flag (Go's `--reset`), passed straight through.
-        reset,
-        // `--force-reauth`: discard the node key so the bring-up re-registers fresh (new
-        // login). A plain bool flag (Go's `--force-reauth`), passed straight through.
-        force_reauth,
-        // `--ephemeral`/`--no-ephemeral` tri-state (registration-time intent; default persistent).
-        ephemeral: resolve_ephemeral(ephemeral, no_ephemeral),
-        // Workload-identity-federation creds (Go `--client-id/--client-secret/--id-token/--audience`):
-        // registration-time only, NOT prefs. Expose the two secrets only here, at wire-serialize time
-        // (the wire field is a plain `Option<String>`, like `authkey` above); `client_id`/`audience`
-        // are non-secret identifiers. All absent in the common (authkey/interactive) case.
-        client_id: wif.client_id,
-        client_secret: wif
-            .client_secret
-            .as_ref()
-            .map(|s| s.expose_secret().to_owned()),
-        id_token: wif.id_token.as_ref().map(|s| s.expose_secret().to_owned()),
-        audience: wif.audience,
-    };
+    let request = shared.into_up_request(authkey, wif, reset, force_reauth);
     let response = round_trip(socket, &request)
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
@@ -5456,40 +5287,39 @@ fn up_json_string(
     serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// `login` (Go `tailscale login`): (re)authenticate this node, changing no pref but the one Go lets
-/// `login` change — the auth half of `up` on its own. Resolves the auth key through the usual
-/// precedence (`--authkey-file` > `--authkey` > `$TS_AUTH_KEY`); with none, it is an interactive
-/// login (the control auth URL is printed). Sends an `up` request that **mentions no pref** (so the
-/// accidental-revert guard never fires — a no-pref `up` is exempt) with `force_reauth: true` so the
-/// node re-authenticates even if it already holds a key (mirroring Go `login` →
-/// `StartLoginInteractive`). Reuses `poll_for_auth_url` to surface the URL, exactly like an
-/// interactive `up`.
-///
-/// Before any of that, as Go's `loginCmd.Exec` does, it switches to an empty profile, then applies
-/// `--nickname` there — the two requests [`login_profile_requests`] lists. `--nickname` is Go's own:
-/// `up.go` registers it on the shared flag set when `cmd == "login"`, so naming the profile is part
-/// of logging in. It is deliberately NOT folded into the `up` request below — that request has to
-/// keep mentioning no pref.
-async fn run_login(
-    socket: &std::path::Path,
-    authkey: Option<String>,
-    authkey_file: Option<std::path::PathBuf>,
-    login_server: Option<String>,
-    nickname: Option<Option<String>>,
-    host_routes: Option<String>,
-    qr: QrFlags,
-) -> Result<()> {
+/// `login` (Go `tailscale login`): switch to an empty profile, apply optional `--nickname`, and
+/// authenticate with the shared `up`/`login` flag set (`UpLoginFlags`). Validates `--host-routes`,
+/// `--hostname`, and `--exit-node-allow-lan-access` before switching profiles so a malformed
+/// invocation leaves the active profile untouched. Sends `Request::Up` with `reset: false` and
+/// `force_reauth: true`, surfaces any interactive auth URL / QR code, and honors `--timeout`.
+async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
+    let LoginArgs {
+        mut shared,
+        nickname,
+    } = login;
     // `--host-routes` is on `login` because Go's flag set is shared (`newUpFlagSet` registers it for
-    // both commands). Go decides it in the flag parser, before `Exec` runs, so — as on `up` — it is
-    // gated ahead of every other check, including the risk gate below, and refused at the flag
-    // parser's exit status (see `exit_like_gos_flag_parser`).
-    if let Err(err) = check_host_routes(host_routes.as_deref()) {
+    // both commands).
+    if let Err(err) = check_host_routes(shared.host_routes.as_deref()) {
         exit_like_gos_flag_parser(&err);
     }
-    // Refuse a re-auth that could drop the very Tailscale-SSH session we're on (same gate as `up
-    // --force-reauth`): `login` re-registers the node. Without an explicit accept-risk flag on
-    // `login` (Go's `login` has no such flag — it always StartLoginInteractive), we mirror `up`'s
-    // safety by refusing over a detected Tailscale SSH session.
+    // Validate `--hostname` before switching to an empty profile, matching Go `prefsFromUpArgs`.
+    if let Err(err) = check_hostname_flag(shared.hostname.as_deref()) {
+        eprintln!("{}", mask_cli_output(&err));
+        std::process::exit(1);
+    }
+    let exit_node_allow_lan_access = resolve_go_bool_tristate(
+        shared.exit_node_allow_lan_access,
+        shared.no_exit_node_allow_lan_access,
+    );
+    if let Some(message) = up_usage_refusal(
+        shared.exit_node.as_deref(),
+        shared.clear_exit_node,
+        exit_node_allow_lan_access,
+    ) {
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
+    // Refuse a re-auth that could drop the very Tailscale-SSH session we're on.
     if is_ssh_over_tailscale() {
         eprintln!(
             "refusing `login`: you appear to be connected over a Tailscale SSH session, and \
@@ -5498,20 +5328,25 @@ async fn run_login(
         );
         std::process::exit(1);
     }
-    // Resolve the secret (zeroized `SecretString`); `None` → interactive login. Before the profile
-    // switch, so a `file:`/`--authkey-file` that cannot be read fails with the node untouched.
-    let authkey = resolve_authkey(authkey, authkey_file).await?;
+    // Resolve secrets before the profile switch, so an unreadable `file:` fails with the node
+    // untouched.
+    let login_timeout = shared.timeout;
+    let qr = shared.qr.clone();
+    let wif = resolve_wif(
+        shared.client_id.take(),
+        shared.client_secret.take(),
+        shared.id_token.take(),
+        shared.audience.take(),
+    )
+    .await?;
+    let authkey = resolve_authkey(shared.authkey.take(), shared.authkey_file.take()).await?;
     let interactive = authkey.is_none();
-    // Go `login`: `SwitchToEmptyProfile`, then `runUp`, whose prefs carry `ipn.Prefs.ProfileName`.
-    // So the switch comes first and the nickname lands on the profile being logged in, before it
-    // authenticates. A failure at either step aborts the login rather than half-applying it.
-    for request in login_profile_requests(nickname) {
+    // Go `login`: `SwitchToEmptyProfile`, then `runUp` with the shared `up`/`login` flags.
+    for request in login_profile_requests(resolve_clearable_string(nickname)) {
         match round_trip(socket, &request)
             .await
             .with_context(|| format!("talking to daemon at {}", socket.display()))?
         {
-            // Both are steps of `login`, not commands of their own: their lines would only be noise
-            // before the login's own `ok:`. Go prints nothing for them either.
             Response::Ok { .. } => {}
             Response::Error { message } => {
                 eprintln!("error: {message}");
@@ -5520,50 +5355,23 @@ async fn run_login(
                 }
                 std::process::exit(1);
             }
-            // Neither step can draw another reply: the switch answers `Ok` or `Error` only, and
-            // `set --nickname` names one pref and reverts none, so the guard cannot fire on it.
             other => anyhow::bail!("unexpected response to login: {other:?}"),
         }
     }
-    // An `up` that mentions NO pref (every override `None`) + force_reauth: just (re)authenticate.
-    // `force_reauth` is not a "mentioned pref", so the no-pref shape keeps the accidental-revert
-    // guard from firing — `login` must never refuse-to-revert; it changes nothing but auth state.
-    let request = Request::Up {
-        authkey: authkey.as_ref().map(|k| k.expose_secret().to_owned()),
-        control_url: login_server,
-        hostname: None,
-        tun: None,
-        tun_name: None,
-        tun_mtu: None,
-        exit_node: None,
-        advertise_exit_node: None,
-        advertise_routes: None,
-        advertise_tags: None,
-        accept_routes: None,
-        accept_dns: None,
-        shields_up: None,
-        ssh: None,
-        operator: None,
-        exit_node_allow_lan_access: None,
-        advertise_connector: None,
-        report_posture: None,
-        reset: false,
-        force_reauth: true,
-        ephemeral: None,
-        client_id: None,
-        client_secret: None,
-        id_token: None,
-        audience: None,
-    };
+    let request = shared.into_login_request(authkey, wif);
     match round_trip(socket, &request)
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?
     {
         Response::Ok { message } => {
             println!("ok: {message}");
-            // Interactive login → surface the control auth URL once the engine reaches NeedsLogin.
+            let deadline = WaitDeadline::new(login_timeout)?;
             if interactive {
-                match poll_for_auth_url(socket).await {
+                match deadline
+                    .run(poll_for_auth_url(socket))
+                    .await
+                    .unwrap_or(AuthOutcome::None)
+                {
                     AuthOutcome::Url(url) => {
                         println!();
                         println!("To authenticate this node, visit:");
@@ -5583,6 +5391,12 @@ async fn run_login(
                     AuthOutcome::None => {}
                 }
             }
+            if login_timeout.is_some()
+                && let Err(e) = wait_for_running(socket, deadline).await
+            {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
             Ok(())
         }
         Response::Error { message } => {
@@ -5592,18 +5406,7 @@ async fn run_login(
             }
             std::process::exit(1);
         }
-        // `login` mentions no pref, so the revert guard never triggers; any other reply is unexpected.
         other => anyhow::bail!("unexpected response to login: {other:?}"),
-    }
-}
-
-/// Clap splits `--advertise-routes=` and `--advertise-tags=` into one empty item.
-/// Only that exact spelling means clear. Leave malformed mixed lists for validation.
-fn resolve_set_list(items: Vec<String>, clear: bool) -> Option<Vec<String>> {
-    if matches!(items.as_slice(), [item] if item.is_empty()) {
-        Some(Vec::new())
-    } else {
-        resolve_list_or_clear(items, clear)
     }
 }
 
@@ -5623,9 +5426,9 @@ async fn run_set(
     exit_node: Option<String>,
     clear_exit_node: bool,
     advertise_exit_node: Option<bool>,
-    advertise_routes: Vec<String>,
+    advertise_routes: Option<String>,
     advertise_routes_clear: bool,
-    advertise_tags: Vec<String>,
+    advertise_tags: Option<String>,
     advertise_tags_clear: bool,
     ssh: Option<bool>,
     set_prefs: SetPrefFlags,
@@ -5653,10 +5456,10 @@ async fn run_set(
         accept_dns,
         shields_up,
         // Go cmd/tailscale/cli/set.go:80-85 accepts an empty selector or route list to clear.
-        exit_node: resolve_clearable_string(exit_node).or(clear_exit_node.then_some(None)),
+        exit_node: resolve_exit_node(exit_node, clear_exit_node),
         advertise_exit_node,
-        advertise_routes: resolve_set_list(advertise_routes, advertise_routes_clear),
-        advertise_tags: resolve_set_list(advertise_tags, advertise_tags_clear),
+        advertise_routes: resolve_clearable_list(advertise_routes, advertise_routes_clear),
+        advertise_tags: resolve_clearable_list(advertise_tags, advertise_tags_clear),
         ssh,
         // The eight newer Go `set` pref flags, already resolved into their wire sentinels in `main`'s
         // `Command::Set` arm and carried here by name (see `SetPrefFlags`).
@@ -15877,22 +15680,6 @@ async fn read_secret_file(path: impl AsRef<std::path::Path>, what: &str) -> Resu
 /// identifiers; `client_secret`/`id_token` are secrets (held in [`SecretString`]). All four are
 /// registration-time-only and never persisted as prefs — they ride the same one-shot channel as the
 /// auth key.
-/// The Go pref flags `tailscale up` shares with `tailscale set` (`up.go` `newUpFlagSet`), already
-/// resolved from their CLI flag pairs into the wire sentinels. Grouped into one named value — the
-/// same shape as [`WifFlags`] — so [`run_up`]'s already-long positional list does not grow four more
-/// interchangeable `Option<bool>`s that a transposition could silently swap.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct UpPrefFlags {
-    /// `--operator <user>` / `--operator=` (clear). `None` = flag absent = leave unchanged.
-    operator: Option<Option<String>>,
-    /// `--exit-node-allow-lan-access` / `--no-exit-node-allow-lan-access`.
-    exit_node_allow_lan_access: Option<bool>,
-    /// `--advertise-connector` / `--no-advertise-connector`.
-    advertise_connector: Option<bool>,
-    /// `--report-posture` / `--no-report-posture`.
-    report_posture: Option<bool>,
-}
-
 /// The Go `up` flag spellings this CLI carries on the parser with **no pref behind them**, so a
 /// command line copied from `tailscale up` reaches an answer that names what happened instead of
 /// clap's "unexpected argument" (the same treatment the unmodelled `set` flags get — see
@@ -16040,9 +15827,9 @@ fn login_nickname_request(nickname: Option<Option<String>>) -> Option<Request> {
 }
 
 /// The Go pref flags `tailscale set` carries (`set.go` `newSetFlagSet`) beyond the ones this CLI
-/// already had — a superset of [`UpPrefFlags`], because Go registers `--webclient`, `--auto-update`
-/// and `--update-check` on `set` only, and `--nickname` on `set` and `login` but never on `up`.
-/// Resolved and grouped for the same reason.
+/// already had — a superset of the pref flags on [`UpLoginFlags`], because Go registers
+/// `--webclient`, `--auto-update` and `--update-check` on `set` only, and `--nickname` on `set` and
+/// `login` but never on `up`. Resolved and grouped into one named value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SetPrefFlags {
     /// `--advertise-connector` / `--no-advertise-connector` (reaches control; rebuilds a live node).
@@ -16242,25 +16029,10 @@ fn parse_go_bool(s: &str) -> std::result::Result<bool, String> {
 /// the same acceptance. clap's `conflicts_with` guarantees at most one of the pair is given (and,
 /// defensively, `--no-flag` wins).
 ///
-/// The [`resolve_tristate`] of a flag whose positive half carries Go's optional value — the shape
+/// The shared tri-state resolver for every `--x[=BOOL]` / `--no-x` flag pair — the shape
 /// [`resolve_browser`] already uses for `status --browser` / `--no-browser`. Pure → unit-testable.
 fn resolve_go_bool_tristate(flag: Option<bool>, no_flag: bool) -> Option<bool> {
     if no_flag { Some(false) } else { flag }
-}
-
-/// Map an `--x` / `--no-x` pref flag pair to the tri-state `Option<bool>` the wire uses: enable →
-/// `Some(true)`, disable → `Some(false)`, neither → `None` (leave the persisted pref unchanged).
-///
-/// The general form of the older per-flag resolvers (`resolve_tun`, `resolve_shields_up`,
-/// `resolve_ssh`, …), which each open-code this identical match; the flags added since share this
-/// one. clap's `conflicts_with` guarantees the two are never both set (and, defensively, `on` wins).
-/// Pure → unit-testable.
-fn resolve_tristate(on: bool, off: bool) -> Option<bool> {
-    match (on, off) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
 }
 
 /// Map a string-valued pref flag that Go clears with an EMPTY value (`--operator=`, `--nickname=`,
@@ -16271,6 +16043,7 @@ fn resolve_clearable_string(value: Option<String>) -> Option<Option<String>> {
     value.map(|v| if v.is_empty() { None } else { Some(v) })
 }
 
+#[derive(Default)]
 struct WifFlags {
     client_id: Option<String>,
     client_secret: Option<SecretString>,
@@ -20776,54 +20549,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_advertise_exit_node_tristate() {
-        // Enable → Some(true); disable → Some(false); neither → None (unchanged).
-        assert_eq!(resolve_advertise_exit_node(true, false), Some(true));
-        assert_eq!(resolve_advertise_exit_node(false, true), Some(false));
-        assert_eq!(resolve_advertise_exit_node(false, false), None);
-        // Enable wins if both are somehow set (clap's conflicts_with prevents this in practice).
-        assert_eq!(resolve_advertise_exit_node(true, true), Some(true));
-    }
-
-    #[test]
-    fn resolve_accept_routes_tristate() {
-        // Enable → Some(true); disable → Some(false); neither → None (unchanged).
-        assert_eq!(resolve_accept_routes(true, false), Some(true));
-        assert_eq!(resolve_accept_routes(false, true), Some(false));
-        assert_eq!(resolve_accept_routes(false, false), None);
-        // Enable wins if both are somehow set (clap's conflicts_with prevents this in practice).
-        assert_eq!(resolve_accept_routes(true, true), Some(true));
-    }
-
-    #[test]
-    fn resolve_ephemeral_tristate() {
-        // --ephemeral → Some(true); --no-ephemeral → Some(false); neither → None (unchanged, so a
-        // fresh node keeps the persistent default).
-        assert_eq!(resolve_ephemeral(true, false), Some(true));
-        assert_eq!(resolve_ephemeral(false, true), Some(false));
-        assert_eq!(resolve_ephemeral(false, false), None);
-        assert_eq!(resolve_ephemeral(true, true), Some(true));
-    }
-
-    #[test]
-    fn resolve_shields_up_tristate() {
-        // Enable → Some(true); disable → Some(false); neither → None (unchanged).
-        assert_eq!(resolve_shields_up(true, false), Some(true));
-        assert_eq!(resolve_shields_up(false, true), Some(false));
-        assert_eq!(resolve_shields_up(false, false), None);
-        // Enable wins if both are somehow set (clap's conflicts_with prevents this in practice).
-        assert_eq!(resolve_shields_up(true, true), Some(true));
-    }
-
-    #[test]
-    fn resolve_ssh_tristate() {
-        // `--ssh` → Some(true) (run the SSH server); `--no-ssh` → Some(false); neither → None
-        // (leave the persisted pref unchanged).
-        assert_eq!(resolve_ssh(true, false), Some(true));
-        assert_eq!(resolve_ssh(false, true), Some(false));
-        assert_eq!(resolve_ssh(false, false), None);
-        // Enable wins if both are somehow set (clap's conflicts_with prevents this in practice).
-        assert_eq!(resolve_ssh(true, true), Some(true));
+    fn resolve_go_bool_tristate_handles_flag_and_negation() {
+        // Shared tri-state resolver used by all `--x[=BOOL]` / `--no-x` pref flags.
+        assert_eq!(resolve_go_bool_tristate(Some(true), false), Some(true));
+        assert_eq!(resolve_go_bool_tristate(Some(false), false), Some(false));
+        assert_eq!(resolve_go_bool_tristate(None, true), Some(false));
+        assert_eq!(resolve_go_bool_tristate(None, false), None);
+        // Defensive precedence when both are set (clap's conflicts_with prevents this in practice).
+        assert_eq!(resolve_go_bool_tristate(Some(true), true), Some(false));
     }
 
     #[test]
@@ -21093,14 +20826,14 @@ mod tests {
         // must map to `None` (unchanged), not a silent clear.
         let req = Request::Set {
             hostname: Some("laptop".to_string()),
-            accept_routes: resolve_accept_routes(true, false),
-            accept_dns: resolve_accept_dns(false, false),
-            shields_up: resolve_shields_up(false, false),
+            accept_routes: resolve_go_bool_tristate(Some(true), false),
+            accept_dns: resolve_go_bool_tristate(None, false),
+            shields_up: resolve_go_bool_tristate(None, false),
             exit_node: resolve_exit_node(Some("100.64.0.9".to_string()), false),
-            advertise_exit_node: resolve_advertise_exit_node(false, false),
-            advertise_routes: resolve_list_or_clear(vec![], false),
+            advertise_exit_node: resolve_go_bool_tristate(None, false),
+            advertise_routes: resolve_clearable_list(None, false),
             advertise_tags: None,
-            ssh: resolve_ssh(false, false),
+            ssh: resolve_go_bool_tristate(None, false),
             advertise_connector: None,
             auto_update: None,
             update_check: None,
@@ -21145,226 +20878,68 @@ mod tests {
 
     #[test]
     fn command_up_maps_accept_routes_tristate() {
-        // `tnet up` now carries `--accept-routes`/`--no-accept-routes` (Go parity), reusing the same
-        // `resolve_accept_routes` tri-state helper as `set`. Pin all three states map into the wire
-        // `Request::Up.accept_routes`: enable → Some(true), disable → Some(false), neither → None
-        // (leave unchanged). Built from the same resolver the `Command::Up` arm in `main` uses.
-        let enabled = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: resolve_accept_routes(true, false),
-            accept_dns: None,
-            shields_up: None,
-            ssh: None,
-            operator: None,
-            exit_node_allow_lan_access: None,
-            advertise_connector: None,
-            report_posture: None,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
-        };
-        match enabled {
-            Request::Up { accept_routes, .. } => {
-                assert_eq!(accept_routes, Some(true), "--accept-routes → Some(true)")
+        // `tnet up` carries `--accept-routes`/`--no-accept-routes` (Go parity). Pin all three
+        // states map through `UpLoginFlags::into_up_request` into `Request::Up.accept_routes`.
+        let parse_accept_routes = |args: &[&str]| {
+            let Command::Up(up) = parse_cli_from(args).unwrap().command else {
+                panic!("expected Command::Up");
+            };
+            match up
+                .shared
+                .into_up_request(None, WifFlags::default(), false, false)
+            {
+                Request::Up { accept_routes, .. } => accept_routes,
+                other => panic!("expected Request::Up, got {other:?}"),
             }
-            other => panic!("expected Request::Up, got {other:?}"),
-        }
-
-        let disabled = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: resolve_accept_routes(false, true),
-            accept_dns: None,
-            shields_up: None,
-            ssh: None,
-            operator: None,
-            exit_node_allow_lan_access: None,
-            advertise_connector: None,
-            report_posture: None,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
         };
-        match disabled {
-            Request::Up { accept_routes, .. } => {
-                assert_eq!(
-                    accept_routes,
-                    Some(false),
-                    "--no-accept-routes → Some(false)"
-                )
-            }
-            other => panic!("expected Request::Up, got {other:?}"),
-        }
-
-        let unchanged = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: resolve_accept_routes(false, false),
-            accept_dns: None,
-            shields_up: None,
-            ssh: None,
-            operator: None,
-            exit_node_allow_lan_access: None,
-            advertise_connector: None,
-            report_posture: None,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
-        };
-        match unchanged {
-            Request::Up { accept_routes, .. } => assert_eq!(
-                accept_routes, None,
-                "neither flag → None (leave the persisted pref unchanged)"
-            ),
-            other => panic!("expected Request::Up, got {other:?}"),
-        }
+        assert_eq!(
+            parse_accept_routes(&["tnet", "up", "--accept-routes"]),
+            Some(true),
+            "--accept-routes → Some(true)"
+        );
+        assert_eq!(
+            parse_accept_routes(&["tnet", "up", "--no-accept-routes"]),
+            Some(false),
+            "--no-accept-routes → Some(false)"
+        );
+        assert_eq!(
+            parse_accept_routes(&["tnet", "up"]),
+            None,
+            "neither flag → None (leave the persisted pref unchanged)"
+        );
     }
 
     #[test]
     fn command_up_maps_shields_up_tristate() {
-        // `tnet up` carries `--shields-up`/`--no-shields-up` (Go parity), reusing the same
-        // `resolve_shields_up` tri-state helper as `set`. Pin all three states map into the wire
-        // `Request::Up.shields_up`: enable → Some(true), disable → Some(false), neither → None
-        // (leave unchanged). Built from the same resolver the `Command::Up` arm in `main` uses.
-        let enabled = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: None,
-            accept_dns: None,
-            shields_up: resolve_shields_up(true, false),
-            ssh: None,
-            operator: None,
-            exit_node_allow_lan_access: None,
-            advertise_connector: None,
-            report_posture: None,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
-        };
-        match enabled {
-            Request::Up { shields_up, .. } => {
-                assert_eq!(shields_up, Some(true), "--shields-up → Some(true)")
+        // `tnet up` carries `--shields-up`/`--no-shields-up` (Go parity). Pin all three states map
+        // through `UpLoginFlags::into_up_request` into `Request::Up.shields_up`.
+        let parse_shields_up = |args: &[&str]| {
+            let Command::Up(up) = parse_cli_from(args).unwrap().command else {
+                panic!("expected Command::Up");
+            };
+            match up
+                .shared
+                .into_up_request(None, WifFlags::default(), false, false)
+            {
+                Request::Up { shields_up, .. } => shields_up,
+                other => panic!("expected Request::Up, got {other:?}"),
             }
-            other => panic!("expected Request::Up, got {other:?}"),
-        }
-
-        let disabled = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: None,
-            accept_dns: None,
-            shields_up: resolve_shields_up(false, true),
-            ssh: None,
-            operator: None,
-            exit_node_allow_lan_access: None,
-            advertise_connector: None,
-            report_posture: None,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
         };
-        match disabled {
-            Request::Up { shields_up, .. } => {
-                assert_eq!(shields_up, Some(false), "--no-shields-up → Some(false)")
-            }
-            other => panic!("expected Request::Up, got {other:?}"),
-        }
-
-        let unchanged = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: None,
-            accept_dns: None,
-            shields_up: resolve_shields_up(false, false),
-            ssh: None,
-            operator: None,
-            exit_node_allow_lan_access: None,
-            advertise_connector: None,
-            report_posture: None,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
-        };
-        match unchanged {
-            Request::Up { shields_up, .. } => assert_eq!(
-                shields_up, None,
-                "neither flag → None (leave the persisted pref unchanged)"
-            ),
-            other => panic!("expected Request::Up, got {other:?}"),
-        }
+        assert_eq!(
+            parse_shields_up(&["tnet", "up", "--shields-up"]),
+            Some(true),
+            "--shields-up → Some(true)"
+        );
+        assert_eq!(
+            parse_shields_up(&["tnet", "up", "--no-shields-up"]),
+            Some(false),
+            "--no-shields-up → Some(false)"
+        );
+        assert_eq!(
+            parse_shields_up(&["tnet", "up"]),
+            None,
+            "neither flag → None (leave the persisted pref unchanged)"
+        );
     }
 
     #[test]
@@ -21374,14 +20949,14 @@ mod tests {
         // the clear flags exist. Built via the same resolvers as `main`'s `Command::Set` arm.
         let req = Request::Set {
             hostname: None,
-            accept_routes: resolve_accept_routes(false, true),
-            accept_dns: resolve_accept_dns(false, false),
-            shields_up: resolve_shields_up(true, false),
+            accept_routes: resolve_go_bool_tristate(None, true),
+            accept_dns: resolve_go_bool_tristate(None, false),
+            shields_up: resolve_go_bool_tristate(Some(true), false),
             exit_node: resolve_exit_node(None, true),
-            advertise_exit_node: resolve_advertise_exit_node(false, true),
-            advertise_routes: resolve_list_or_clear(vec![], true),
+            advertise_exit_node: resolve_go_bool_tristate(None, true),
+            advertise_routes: resolve_clearable_list(None, true),
             advertise_tags: None,
-            ssh: resolve_ssh(true, false),
+            ssh: resolve_go_bool_tristate(Some(true), false),
             advertise_connector: None,
             auto_update: None,
             update_check: None,
@@ -21432,22 +21007,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_list_or_clear_set_clear_unchanged() {
-        // A non-empty list replaces the set.
+    fn resolve_clearable_list_set_clear_unchanged() {
+        // A non-empty comma-separated value replaces the set.
         assert_eq!(
-            resolve_list_or_clear(
-                vec!["192.168.1.0/24".to_string(), "10.0.0.0/8".to_string()],
-                false
-            ),
+            resolve_clearable_list(Some("192.168.1.0/24,10.0.0.0/8".to_string()), false),
             Some(vec!["192.168.1.0/24".to_string(), "10.0.0.0/8".to_string()])
         );
-        // No routes + clear flag → advertise none (empty set).
-        assert_eq!(resolve_list_or_clear(vec![], true), Some(vec![]));
+        // Empty value or clear flag → advertise none (empty set).
+        assert_eq!(
+            resolve_clearable_list(Some(String::new()), false),
+            Some(vec![])
+        );
+        assert_eq!(resolve_clearable_list(None, true), Some(vec![]));
         // Neither → leave the persisted set unchanged.
-        assert_eq!(resolve_list_or_clear(vec![], false), None);
+        assert_eq!(resolve_clearable_list(None, false), None);
         // A passed list takes precedence over the clear flag.
         assert_eq!(
-            resolve_list_or_clear(vec!["172.16.0.0/12".to_string()], true),
+            resolve_clearable_list(Some("172.16.0.0/12".to_string()), true),
             Some(vec!["172.16.0.0/12".to_string()]),
             "an explicit list wins over the clear flag"
         );
@@ -22974,15 +22550,15 @@ mod tests {
         else {
             panic!("expected up")
         };
-        let UpArgs {
+        let UpLoginFlags {
             exit_node,
             clear_exit_node,
             exit_node_allow_lan_access,
             ..
-        } = *up;
+        } = up.shared;
         assert_eq!(exit_node.as_deref(), Some("auto:any"));
         assert!(!clear_exit_node);
-        assert!(exit_node_allow_lan_access);
+        assert_eq!(exit_node_allow_lan_access, Some(true));
         assert_eq!(
             up_usage_refusal(exit_node.as_deref(), clear_exit_node, Some(true)),
             None,
@@ -23069,9 +22645,12 @@ mod tests {
         assert_eq!(accept_routes, Some(true));
         assert_eq!(accept_dns, Some(false));
         assert_eq!(auto_update, Some(false));
-        assert_eq!(resolve_clearable_string(exit_node), Some(None));
-        assert_eq!(resolve_set_list(advertise_routes, false), Some(vec![]));
-        assert_eq!(resolve_set_list(advertise_tags, false), Some(vec![]));
+        assert_eq!(resolve_exit_node(exit_node, false), Some(None));
+        assert_eq!(
+            resolve_clearable_list(advertise_routes, false),
+            Some(vec![])
+        );
+        assert_eq!(resolve_clearable_list(advertise_tags, false), Some(vec![]));
     }
 
     #[test]
@@ -28485,7 +28064,7 @@ mod tests {
         // fire-and-return default — no wait).
         let up_timeout_of = |argv: &[&str]| -> Option<i64> {
             match Cli::try_parse_from(argv).expect("parses").command {
-                Command::Up(up) => up.timeout,
+                Command::Up(up) => up.shared.timeout,
                 _ => panic!("expected Command::Up from {argv:?}"),
             }
         };
@@ -28872,18 +28451,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_tristate_maps_the_flag_pair() {
-        // The shared `--x`/`--no-x` → `Option<bool>` mapping every pref flag added since the
-        // per-flag resolvers uses. Neither flag must leave the persisted pref UNCHANGED, never
-        // flipped to the flag's zero value — the bug this sentinel exists to prevent.
-        assert_eq!(resolve_tristate(true, false), Some(true));
-        assert_eq!(resolve_tristate(false, true), Some(false));
-        assert_eq!(resolve_tristate(false, false), None);
-        // clap's `conflicts_with` makes both-set unreachable; enable wins defensively.
-        assert_eq!(resolve_tristate(true, true), Some(true));
-    }
-
-    #[test]
     fn resolve_clearable_string_distinguishes_absent_from_empty() {
         // Go clears `--operator`/`--nickname` by passing an EMPTY value (its own `fmtFlagValueArg`
         // renders exactly `--operator=`). Absent → unchanged; empty → clear; value → set. Collapsing
@@ -28915,7 +28482,7 @@ mod tests {
         .command
         {
             Command::Up(up) => {
-                let UpArgs {
+                let UpLoginFlags {
                     operator,
                     exit_node_allow_lan_access,
                     no_exit_node_allow_lan_access,
@@ -28924,21 +28491,24 @@ mod tests {
                     report_posture,
                     no_report_posture,
                     ..
-                } = *up;
+                } = up.shared;
                 assert_eq!(
                     resolve_clearable_string(operator),
                     Some(Some("alice".to_string()))
                 );
                 assert_eq!(
-                    resolve_tristate(exit_node_allow_lan_access, no_exit_node_allow_lan_access),
+                    resolve_go_bool_tristate(
+                        exit_node_allow_lan_access,
+                        no_exit_node_allow_lan_access
+                    ),
                     Some(true)
                 );
                 assert_eq!(
-                    resolve_tristate(advertise_connector, no_advertise_connector),
+                    resolve_go_bool_tristate(advertise_connector, no_advertise_connector),
                     Some(true)
                 );
                 assert_eq!(
-                    resolve_tristate(report_posture, no_report_posture),
+                    resolve_go_bool_tristate(report_posture, no_report_posture),
                     Some(false)
                 );
             }
@@ -28947,7 +28517,7 @@ mod tests {
         // A bare `up` mentions none of them → every sentinel is "unchanged".
         match Cli::try_parse_from(["tnet", "up"]).expect("parses").command {
             Command::Up(up) => {
-                let UpArgs {
+                let UpLoginFlags {
                     operator,
                     exit_node_allow_lan_access,
                     no_exit_node_allow_lan_access,
@@ -28956,17 +28526,23 @@ mod tests {
                     report_posture,
                     no_report_posture,
                     ..
-                } = *up;
+                } = up.shared;
                 assert_eq!(resolve_clearable_string(operator), None);
                 assert_eq!(
-                    resolve_tristate(exit_node_allow_lan_access, no_exit_node_allow_lan_access),
+                    resolve_go_bool_tristate(
+                        exit_node_allow_lan_access,
+                        no_exit_node_allow_lan_access
+                    ),
                     None
                 );
                 assert_eq!(
-                    resolve_tristate(advertise_connector, no_advertise_connector),
+                    resolve_go_bool_tristate(advertise_connector, no_advertise_connector),
                     None
                 );
-                assert_eq!(resolve_tristate(report_posture, no_report_posture), None);
+                assert_eq!(
+                    resolve_go_bool_tristate(report_posture, no_report_posture),
+                    None
+                );
             }
             _ => panic!("expected Command::Up"),
         }
@@ -28976,7 +28552,7 @@ mod tests {
             .command
         {
             Command::Up(up) => {
-                assert_eq!(resolve_clearable_string(up.operator), Some(None))
+                assert_eq!(resolve_clearable_string(up.shared.operator), Some(None))
             }
             _ => panic!("expected Command::Up"),
         }
@@ -29463,17 +29039,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("`tnet up {argv:?}` should parse: {e}"))
             .command
         {
-            Command::Up(up) => {
-                let UpArgs {
-                    host_routes,
-                    nickname,
-                    ..
-                } = *up;
-                PortedUpFlags {
-                    host_routes,
-                    nickname,
-                }
-            }
+            Command::Up(up) => PortedUpFlags {
+                host_routes: up.shared.host_routes,
+                nickname: up.nickname,
+            },
             _ => panic!("expected Command::Up"),
         }
     }
@@ -29496,11 +29065,11 @@ mod tests {
         else {
             panic!("expected Command::Up")
         };
-        let UpArgs {
+        let UpLoginFlags {
             authkey,
             control_url,
             ..
-        } = *up;
+        } = up.shared;
         assert_eq!(authkey.as_deref(), Some("tskey-auth-example"));
         assert_eq!(
             control_url.as_deref(),
@@ -29602,12 +29171,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("`tnet login {argv:?}` should parse: {e}"))
             .command
         {
-            Command::Login {
-                authkey,
-                nickname,
-                host_routes,
-                ..
-            } => (authkey, resolve_clearable_string(nickname), host_routes),
+            Command::Login(login) => (
+                login.shared.authkey,
+                resolve_clearable_string(login.nickname),
+                login.shared.host_routes,
+            ),
             _ => panic!("expected Command::Login"),
         }
     }
@@ -29858,42 +29426,25 @@ mod tests {
 
     #[test]
     fn new_pref_flags_reach_the_wire_requests() {
-        // The wire mapping, built from the same `UpPrefFlags`/`SetPrefFlags` groups `main` hands to
-        // `run_up`/`run_set`. Proves each flag lands on its OWN wire field (a mis-wired pair would
-        // otherwise only show up against a live daemon).
-        let up_prefs = UpPrefFlags {
-            operator: Some(Some("alice".to_string())),
-            exit_node_allow_lan_access: Some(true),
-            advertise_connector: Some(false),
-            report_posture: Some(true),
+        // The wire mapping, built via `UpLoginFlags::into_up_request` and `SetPrefFlags` as `main`
+        // does. Proves each flag lands on its OWN wire field (a mis-wired pair would otherwise only
+        // show up against a live daemon).
+        let Command::Up(up_args) = parse_cli_from([
+            "tnet",
+            "up",
+            "--operator=alice",
+            "--exit-node-allow-lan-access",
+            "--no-advertise-connector",
+            "--report-posture",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Up");
         };
-        let up = Request::Up {
-            authkey: None,
-            control_url: None,
-            hostname: None,
-            tun: None,
-            tun_name: None,
-            tun_mtu: None,
-            exit_node: None,
-            advertise_exit_node: None,
-            advertise_routes: None,
-            advertise_tags: None,
-            accept_routes: None,
-            accept_dns: None,
-            shields_up: None,
-            ssh: None,
-            operator: up_prefs.operator,
-            exit_node_allow_lan_access: up_prefs.exit_node_allow_lan_access,
-            advertise_connector: up_prefs.advertise_connector,
-            report_posture: up_prefs.report_posture,
-            reset: false,
-            force_reauth: false,
-            ephemeral: None,
-            client_id: None,
-            client_secret: None,
-            id_token: None,
-            audience: None,
-        };
+        let up = up_args
+            .shared
+            .into_up_request(None, WifFlags::default(), false, false);
         match up {
             Request::Up {
                 operator,
@@ -34783,7 +34334,7 @@ mod file_cp_tests {
         else {
             panic!("expected Command::Up");
         };
-        assert_eq!(up.authkey.as_deref(), Some(secret));
+        assert_eq!(up.shared.authkey.as_deref(), Some(secret));
 
         // Even when another flag fails parsing, the secret value must not appear in the error.
         for flag in ["--auth-key", "-authkey", "--client-secret", "--id-token"] {
@@ -35031,19 +34582,28 @@ mod file_cp_tests {
     #[test]
     fn hostname_validation_matches_go_dnsname_valid_hostname() {
         // `--hostname --shields-up` binds `--shields-up` as the hostname value in Go's flag
-        // grammar and must then be refused as an invalid DNS label.
+        // grammar and must then be refused as an invalid DNS label on `up`, `login`, and `set`.
         let Command::Up(up) = parse_cli_from(["tnet", "up", "--hostname", "--shields-up"])
             .unwrap()
             .command
         else {
             panic!("expected Command::Up");
         };
-        assert_eq!(up.hostname.as_deref(), Some("--shields-up"));
-        let err = check_hostname_flag(up.hostname.as_deref()).unwrap_err();
+        assert_eq!(up.shared.hostname.as_deref(), Some("--shields-up"));
+        let err = check_hostname_flag(up.shared.hostname.as_deref()).unwrap_err();
         assert!(
             err.contains("must start with a letter or number"),
             "unexpected hostname error: {err}"
         );
+
+        let Command::Login(login) = parse_cli_from(["tnet", "login", "--hostname", "--shields-up"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Login");
+        };
+        assert_eq!(login.shared.hostname.as_deref(), Some("--shields-up"));
+        assert!(check_hostname_flag(login.shared.hostname.as_deref()).is_err());
 
         // Valid hostnames (including empty / None and one optional leading dot like Go `ToFQDN`).
         for ok in [
@@ -35186,6 +34746,342 @@ mod file_cp_tests {
         assert!(
             !parse_err.contains("URLSECRET"),
             "parse error must redact URL credentials:\n{parse_err}"
+        );
+    }
+
+    #[test]
+    fn up_and_login_share_flag_set_and_go_bool_grammar() {
+        // Go `cmd/tailscale/cli/up.go:90-154`, `login.go:21-23`: `up` and `login` share one flag
+        // set, with `--nickname` only on `login` and `--reset`/`--json`/`--force-reauth`/
+        // `--accept-risk` only on `up`.
+        let shared_args = [
+            "--hostname=web-01",
+            "--login-server=https://hs.example.com",
+            "--accept-routes=1",
+            "--accept-dns=false",
+            "--shields-up=T",
+            "--ssh=0",
+            "--exit-node=auto:any",
+            "--exit-node-allow-lan-access=true",
+            "--advertise-exit-node=F",
+            "--advertise-routes=10.0.0.0/8,192.168.1.0/24",
+            "--advertise-tags=tag:web,ci",
+            "--advertise-connector=false",
+            "--report-posture=1",
+            "--operator=alice",
+            "--timeout=30s",
+            "--client-id=cid-1",
+            "--audience=aud-1",
+            "--qr=true",
+            "--qr-format=ascii",
+        ];
+
+        let Command::Up(up) = parse_cli_from(["tnet", "up"].into_iter().chain(shared_args))
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Up");
+        };
+        let up_req = up
+            .shared
+            .into_up_request(None, WifFlags::default(), false, false);
+
+        let Command::Login(login) = parse_cli_from(
+            ["tnet", "login", "--nickname=work"]
+                .into_iter()
+                .chain(shared_args),
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Login");
+        };
+        assert_eq!(login.nickname.as_deref(), Some("work"));
+        assert_eq!(login.shared.timeout, Some(30_000_000_000));
+        assert!(login.shared.qr.qr);
+        assert_eq!(login.shared.qr.qr_format, "ascii");
+        let login_req = login
+            .shared
+            .into_up_request(None, WifFlags::default(), false, false);
+
+        assert_eq!(
+            serde_json::to_value(&up_req).unwrap(),
+            serde_json::to_value(&login_req).unwrap(),
+            "shared flags must produce the exact same Request::Up for `up` and `login`"
+        );
+        let Request::Up {
+            hostname,
+            control_url,
+            accept_routes,
+            accept_dns,
+            shields_up,
+            ssh,
+            exit_node,
+            exit_node_allow_lan_access,
+            advertise_exit_node,
+            advertise_routes,
+            advertise_tags,
+            advertise_connector,
+            report_posture,
+            operator,
+            ..
+        } = login_req
+        else {
+            panic!("expected Request::Up");
+        };
+        assert_eq!(hostname.as_deref(), Some("web-01"));
+        assert_eq!(control_url.as_deref(), Some("https://hs.example.com"));
+        assert_eq!(accept_routes, Some(true));
+        assert_eq!(accept_dns, Some(false));
+        assert_eq!(shields_up, Some(true));
+        assert_eq!(ssh, Some(false));
+        assert_eq!(exit_node, Some(Some("auto:any".to_string())));
+        assert_eq!(exit_node_allow_lan_access, Some(true));
+        assert_eq!(advertise_exit_node, Some(false));
+        assert_eq!(
+            advertise_routes,
+            Some(vec!["10.0.0.0/8".to_string(), "192.168.1.0/24".to_string()])
+        );
+        assert_eq!(
+            advertise_tags,
+            Some(vec!["tag:web".to_string(), "ci".to_string()])
+        );
+        assert_eq!(advertise_connector, Some(false));
+        assert_eq!(report_posture, Some(true));
+        assert_eq!(operator, Some(Some("alice".to_string())));
+
+        // `up`-only flags are refused on `login`.
+        for up_only in ["--reset", "--json", "--force-reauth", "--accept-risk=all"] {
+            assert!(
+                parse_cli_from(["tnet", "login", up_only]).is_err(),
+                "{up_only} must remain `up`-only"
+            );
+        }
+    }
+
+    #[test]
+    fn login_request_sets_force_reauth_and_never_reset() {
+        let Command::Login(login) = parse_cli_from(["tnet", "login", "--hostname=box-1"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Login");
+        };
+        let Request::Up {
+            reset,
+            force_reauth,
+            hostname,
+            ..
+        } = login.shared.into_login_request(None, WifFlags::default())
+        else {
+            panic!("expected Request::Up");
+        };
+        assert!(!reset, "`login` must send reset: false");
+        assert!(force_reauth, "`login` must send force_reauth: true");
+        assert_eq!(hostname.as_deref(), Some("box-1"));
+    }
+
+    #[test]
+    fn tun_flag_reaches_up_request() {
+        for (argv, expected) in [
+            (vec!["tnet", "up"], None),
+            (vec!["tnet", "up", "--tun"], Some(true)),
+            (vec!["tnet", "up", "--tun=false"], Some(false)),
+            (vec!["tnet", "up", "--no-tun"], Some(false)),
+        ] {
+            let Command::Up(up) = parse_cli_from(argv.clone()).unwrap().command else {
+                panic!("expected Command::Up");
+            };
+            let Request::Up { tun, .. } =
+                up.shared
+                    .into_up_request(None, WifFlags::default(), false, false)
+            else {
+                panic!("expected Request::Up");
+            };
+            assert_eq!(tun, expected, "wrong tun wire field for {argv:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_value_flags_refused_and_bools_last_wins_on_up_login_set() {
+        // Repeated value flags must be refused on `up`, `login`, and `set` (matching Go's
+        // "flag provided multiple times" rule).
+        for sub in ["up", "login", "set"] {
+            for (flag, a, b) in [
+                ("--advertise-routes", "10.0.0.0/8", "192.168.0.0/16"),
+                ("--advertise-tags", "tag:a", "tag:b"),
+                ("--exit-node", "100.64.0.1", "100.64.0.2"),
+            ] {
+                let err = parse_cli_from(["tnet", sub, flag, a, flag, b]);
+                assert!(err.is_err(), "{sub} must refuse repeated value flag {flag}");
+            }
+        }
+
+        // Bool flags use last-wins consistently across `up`, `login`, and `set`.
+        for sub in ["up", "login", "set"] {
+            let cli = parse_cli_from([
+                "tnet",
+                sub,
+                "--accept-routes",
+                "--accept-routes=false",
+                "--ssh=false",
+                "--ssh=true",
+            ])
+            .unwrap_or_else(|e| panic!("{sub} should allow repeated bool flags: {e}"));
+            match cli.command {
+                Command::Up(up) => {
+                    assert_eq!(up.shared.accept_routes, Some(false));
+                    assert_eq!(up.shared.ssh, Some(true));
+                }
+                Command::Login(login) => {
+                    assert_eq!(login.shared.accept_routes, Some(false));
+                    assert_eq!(login.shared.ssh, Some(true));
+                }
+                Command::Set(set) => {
+                    assert_eq!(set.accept_routes, Some(false));
+                    assert_eq!(set.ssh, Some(true));
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+    }
+
+    #[test]
+    fn empty_exit_node_and_advertise_flags_clear_on_up_login_and_set() {
+        // Go `cmd/tailscale/cli/up.go:113-118`, `set.go:80-85`: empty `--exit-node=`,
+        // `--advertise-routes=`, and `--advertise-tags=` clear the value.
+        for sub in ["up", "login"] {
+            let cli = parse_cli_from([
+                "tnet",
+                sub,
+                "--exit-node=",
+                "--advertise-routes=",
+                "--advertise-tags=",
+            ])
+            .unwrap();
+            let shared = match cli.command {
+                Command::Up(up) => up.shared,
+                Command::Login(login) => login.shared,
+                _ => panic!("expected up/login"),
+            };
+            let Request::Up {
+                exit_node,
+                advertise_routes,
+                advertise_tags,
+                ..
+            } = shared.into_up_request(None, WifFlags::default(), false, false)
+            else {
+                panic!("expected Request::Up");
+            };
+            assert_eq!(exit_node, Some(None), "{sub} --exit-node= must clear");
+            assert_eq!(
+                advertise_routes,
+                Some(vec![]),
+                "{sub} --advertise-routes= must clear"
+            );
+            assert_eq!(
+                advertise_tags,
+                Some(vec![]),
+                "{sub} --advertise-tags= must clear"
+            );
+        }
+
+        let Command::Set(set) = parse_cli_from([
+            "tnet",
+            "set",
+            "--exit-node=",
+            "--advertise-routes=",
+            "--advertise-tags=",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Set");
+        };
+        assert_eq!(
+            resolve_exit_node(set.exit_node, set.clear_exit_node),
+            Some(None)
+        );
+        assert_eq!(
+            resolve_clearable_list(set.advertise_routes, set.advertise_routes_clear),
+            Some(vec![])
+        );
+        assert_eq!(
+            resolve_clearable_list(set.advertise_tags, set.advertise_tags_clear),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn do_not_clear_routes_or_tags_that_same_request_sets() {
+        // A request that sets routes or tags must not clear them when `--clear-advertise-*` is
+        // also present on the same invocation.
+        for sub in ["up", "login"] {
+            for argv in [
+                vec![
+                    "tnet",
+                    sub,
+                    "--advertise-routes=10.0.0.0/8",
+                    "--clear-advertise-routes",
+                    "--advertise-tags=tag:web",
+                    "--clear-advertise-tags",
+                ],
+                vec![
+                    "tnet",
+                    sub,
+                    "--clear-advertise-routes",
+                    "--advertise-routes=10.0.0.0/8",
+                    "--clear-advertise-tags",
+                    "--advertise-tags=tag:web",
+                ],
+            ] {
+                let shared = match parse_cli_from(argv.clone()).unwrap().command {
+                    Command::Up(up) => up.shared,
+                    Command::Login(login) => login.shared,
+                    _ => panic!("expected up/login"),
+                };
+                let Request::Up {
+                    advertise_routes,
+                    advertise_tags,
+                    ..
+                } = shared.into_up_request(None, WifFlags::default(), false, false)
+                else {
+                    panic!("expected Request::Up");
+                };
+                assert_eq!(
+                    advertise_routes,
+                    Some(vec!["10.0.0.0/8".to_string()]),
+                    "must not clear routes set by {argv:?}"
+                );
+                assert_eq!(
+                    advertise_tags,
+                    Some(vec!["tag:web".to_string()]),
+                    "must not clear tags set by {argv:?}"
+                );
+            }
+        }
+
+        // Same guarantee on `set`.
+        let Command::Set(set) = parse_cli_from([
+            "tnet",
+            "set",
+            "--advertise-routes=10.0.0.0/8",
+            "--clear-advertise-routes",
+            "--advertise-tags=tag:web",
+            "--clear-advertise-tags",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Set");
+        };
+        assert_eq!(
+            resolve_clearable_list(set.advertise_routes, set.advertise_routes_clear),
+            Some(vec!["10.0.0.0/8".to_string()])
+        );
+        assert_eq!(
+            resolve_clearable_list(set.advertise_tags, set.advertise_tags_clear),
+            Some(vec!["tag:web".to_string()])
         );
     }
 }
