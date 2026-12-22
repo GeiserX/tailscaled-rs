@@ -7,11 +7,16 @@
 //! argv those commands get. This test checks what the host actually ends up with:
 //!
 //! 1. the node's tailnet IPv4 is on the TUN interface;
-//! 2. table 52 routes `100.100.100.100` into the interface;
+//! 2. table 52 routes `100.100.100.100` into the interface, and the four policy rules (5210, 5230,
+//!    5250, 5270) are in for IPv4, and for IPv6 when the host and the node have it;
 //! 3. systemd-resolved lists `100.100.100.100` as the interface's DNS server;
 //! 4. the host resolver answers the node's own MagicDNS name with its tailnet address. That query
 //!    goes from systemd-resolved through the route into the TUN, and the engine answers it;
-//! 5. after shutdown the interface, its table 52 routes and rules and its resolver settings are gone.
+//! 5. after shutdown the interface, its table 52 routes, the policy rules of both families and
+//!    its resolver settings are gone.
+//!
+//! Every inspection must exit 0, so a failed command never counts as a clean host, and each
+//! check polls until the state settles. Every host command runs under coreutils `timeout`.
 //!
 //! `tun_host_routes_and_dns_are_programmed_and_removed` covers 1-3 and 5.
 //! `tun_host_magicdns_answers_through_the_tun` covers 4, and also asks quad-100 directly over UDP
@@ -52,9 +57,16 @@ const TABLE: &str = "52";
 const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(500);
 
-/// Runs a host command and returns its exit status and combined output.
+/// The longest a single host command may run. coreutils `timeout` kills it after that.
+const COMMAND_TIMEOUT: &str = "10";
+
+/// Runs a host command under a hard timeout and returns its exit status and combined output.
 fn host(cmd: &str, args: &[&str]) -> (bool, String) {
-    match Command::new(cmd).args(args).output() {
+    match Command::new("timeout")
+        .args(["--kill-after=2", COMMAND_TIMEOUT, cmd])
+        .args(args)
+        .output()
+    {
         Ok(out) => (
             out.status.success(),
             format!(
@@ -132,6 +144,38 @@ async fn diagnose(fqdn: &str) -> String {
     report.join("\n")
 }
 
+/// The four policy rules the engine installs per family, by priority, as `ip rule` prints them
+/// (Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1601-1635`).
+const POLICY_RULES: [(&str, &[&str]); 4] = [
+    ("5210", &["fwmark", "0x80000/0xff0000", "lookup", "main"]),
+    ("5230", &["fwmark", "0x80000/0xff0000", "lookup", "default"]),
+    ("5250", &["fwmark", "0x80000/0xff0000", "unreachable"]),
+    ("5270", &["lookup", TABLE]),
+];
+
+/// The words of the `ip rule` line at priority `pref`, if there is one.
+fn rule_at<'a>(ip_rule_output: &'a str, pref: &str) -> Option<Vec<&'a str>> {
+    ip_rule_output.lines().find_map(|line| {
+        let (p, rest) = line.trim().split_once(':')?;
+        (p == pref).then(|| rest.split_whitespace().collect())
+    })
+}
+
+/// Whether all four policy rules are there, each with its own selector and action.
+fn has_policy_rules(ip_rule_output: &str) -> bool {
+    POLICY_RULES.iter().all(|(pref, want)| {
+        rule_at(ip_rule_output, pref)
+            .is_some_and(|words| words.windows(want.len()).any(|w| w == *want))
+    })
+}
+
+/// Whether any of the four policy priorities is still in use.
+fn any_policy_rule(ip_rule_output: &str) -> bool {
+    POLICY_RULES
+        .iter()
+        .any(|(pref, _)| rule_at(ip_rule_output, pref).is_some())
+}
+
 /// Whether `ip -o addr` output holds `addr` as an address (not as a prefix of a longer one).
 fn has_address(ip_addr_output: &str, addr: &str) -> bool {
     ip_addr_output
@@ -198,39 +242,43 @@ where
     F: FnOnce(String, String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    // Whether the kernel has IPv6 policy routing. The engine installs IPv6 rules only then.
+    let v6_policy_routing = host("ip", &["-6", "rule"]).0;
+
     let state_dir = unique_state_dir();
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
     tokio::fs::create_dir_all(&state_dir)
         .await
         .expect("state dir");
     let mut backend = Backend::load(&state_dir).await.expect("Backend::load");
-    backend
-        .up(
-            Some(secrecy::SecretString::from(hs_authkey)),
-            UpOptions {
-                hostname: Some(format!("tsd-tun-{}", std::process::id())),
-                control_url: Some(hs_url.clone()),
-                tun: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("up(tun) against headscale {hs_url} failed: {e:?}"));
 
     let outcome = async {
+        backend
+            .up(
+                Some(secrecy::SecretString::from(hs_authkey)),
+                UpOptions {
+                    hostname: Some(format!("tsd-tun-{}", std::process::id())),
+                    control_url: Some(hs_url.clone()),
+                    tun: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("up(tun) against headscale {hs_url} failed: {e:?}"))?;
+
         // Each status() call is bounded by the same deadline, so a hung call fails the test.
         let deadline = tokio::time::Instant::now() + WAIT;
         let mut last = String::from("no status() call answered");
-        let (self_ipv4, self_name) = loop {
+        let (self_ipv4, self_name, self_ipv6) = loop {
             let Ok(report) = tokio::time::timeout_at(deadline, backend.status()).await else {
                 return Err(format!(
                     "the node never reached Running in TUN mode (last state: {last})"
                 ));
             };
             if report.state == "Running"
-                && let Some(node) = report.self_ipv4.clone().zip(report.self_name.clone())
+                && let Some((ipv4, name)) = report.self_ipv4.clone().zip(report.self_name.clone())
             {
-                break node;
+                break (ipv4, name, report.self_ipv6.clone());
             }
             last = report.state;
             if tokio::time::Instant::now() + POLL >= deadline {
@@ -246,12 +294,32 @@ where
                 "self name {self_name:?} has no domain: is MagicDNS on in the headscale config?"
             ));
         }
+
+        // The four policy rules of each family (Go v1.106.0
+        // wgengine/router/osrouter/router_linux.go:1601-1635). The engine adds the IPv6 set when
+        // the kernel has IPv6 policy routing and IPv6 is enabled on the interface, as Go does
+        // (router_linux.go:972-996).
+        host_until("ip", &["-4", "rule"], |ok, out| ok && has_policy_rules(out)).await?;
+        let v6_on_link =
+            std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{IF_NAME}/disable_ipv6"))
+                .is_ok_and(|v| v.trim() == "0");
+        if v6_policy_routing && v6_on_link && self_ipv6.is_some() {
+            eprintln!("IPv6 policy rules expected: checking install and removal of both families");
+            host_until("ip", &["-6", "rule"], |ok, out| ok && has_policy_rules(out)).await?;
+        } else {
+            eprintln!(
+                "IPv6 policy rules not expected (kernel policy routing {v6_policy_routing}, IPv6 \
+                 on {IF_NAME} {v6_on_link}, self IPv6 {self_ipv6:?}): checking IPv4 only, and \
+                 that no IPv6 rule is left"
+            );
+        }
+
         checks(self_ipv4, fqdn).await
     }
     .await;
 
-    // Always tear down, then check the host was put back.
-    let _ = backend.down(Actor::Operator { reason: None }).await;
+    // Always tear down, also when `up` failed, and keep the errors.
+    let down = backend.down(Actor::Operator { reason: None }).await;
     backend.shutdown().await;
     drop(backend);
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
@@ -259,28 +327,35 @@ where
     if let Err(why) = outcome {
         panic!("{why}");
     }
+    if let Err(e) = down {
+        panic!("down() failed: {e:?}");
+    }
 
-    // The reverse: nothing is left on the host.
-    host_until("ip", &["link", "show", "dev", IF_NAME], |ok, _| !ok)
-        .await
-        .unwrap_or_else(|e| panic!("{IF_NAME} outlived the shutdown: {e}"));
-    host_until("ip", &["-4", "route", "show", "table", TABLE], |_, out| {
-        !out.split_whitespace().any(|w| w == IF_NAME)
+    // The reverse: nothing is left on the host. Each check polls until the state settles, and a
+    // failed inspection command never counts as clean.
+    host_until("ip", &["link", "show", "dev", IF_NAME], |ok, out| {
+        !ok && out.contains("does not exist")
+    })
+    .await
+    .unwrap_or_else(|e| panic!("{IF_NAME} outlived the shutdown: {e}"));
+    host_until("ip", &["-4", "route", "show", "table", TABLE], |ok, out| {
+        ok && !out.split_whitespace().any(|w| w == IF_NAME)
     })
     .await
     .unwrap_or_else(|e| panic!("table {TABLE} still routes into {IF_NAME}: {e}"));
-    let (_, rules) = host("ip", &["rule"]);
-    assert!(
-        !rules
-            .lines()
-            .any(|l| l.contains(&format!("lookup {TABLE}"))),
-        "the table {TABLE} policy rules outlived the shutdown:\n{rules}"
-    );
-    let (_, global) = host("resolvectl", &["dns"]);
-    assert!(
-        !global.contains(IF_NAME),
-        "systemd-resolved still lists {IF_NAME} after the shutdown:\n{global}"
-    );
+    host_until("ip", &["-4", "rule"], |ok, out| ok && !any_policy_rule(out))
+        .await
+        .unwrap_or_else(|e| panic!("IPv4 policy rules outlived the shutdown: {e}"));
+    if v6_policy_routing {
+        host_until("ip", &["-6", "rule"], |ok, out| ok && !any_policy_rule(out))
+            .await
+            .unwrap_or_else(|e| panic!("IPv6 policy rules outlived the shutdown: {e}"));
+    }
+    host_until("resolvectl", &["dns"], |ok, out| {
+        ok && !out.contains(IF_NAME)
+    })
+    .await
+    .unwrap_or_else(|e| panic!("systemd-resolved still lists {IF_NAME} after the shutdown: {e}"));
 }
 
 /// Checks 1-3 and 5 of the module docs: what the engine programs on the host, and its removal.
@@ -342,7 +417,16 @@ async fn tun_host_magicdns_answers_through_the_tun() {
         let queries: [(&str, Vec<&str>); 3] = [
             (
                 "dig",
-                vec!["+short", "+time=2", "+tries=1", &at_quad_100, &fqdn, "A"],
+                vec![
+                    "+short",
+                    "+notcp",
+                    "+ignore",
+                    "+time=2",
+                    "+tries=1",
+                    &at_quad_100,
+                    &fqdn,
+                    "A",
+                ],
             ),
             (
                 "dig",
@@ -374,7 +458,53 @@ async fn tun_host_magicdns_answers_through_the_tun() {
 
 /// Offline tests of the output parsers, so the live checks cannot pass on a misread.
 mod parsers {
-    use super::{has_address, routes_into};
+    use super::{any_policy_rule, has_address, has_policy_rules, routes_into};
+
+    /// `ip -4 rule` on a Linux runner with the engine's rules in.
+    const RULES_IN: &str = "0:\tfrom all lookup local\n\
+        5210:\tfrom all fwmark 0x80000/0xff0000 lookup main\n\
+        5230:\tfrom all fwmark 0x80000/0xff0000 lookup default\n\
+        5250:\tfrom all fwmark 0x80000/0xff0000 unreachable\n\
+        5270:\tfrom all lookup 52\n\
+        32766:\tfrom all lookup main\n\
+        32767:\tfrom all lookup default\n";
+    const RULES_OUT: &str = "0:\tfrom all lookup local\n\
+        32766:\tfrom all lookup main\n\
+        32767:\tfrom all lookup default\n";
+
+    #[test]
+    fn all_four_policy_rules_must_be_in() {
+        assert!(has_policy_rules(RULES_IN));
+        assert!(!has_policy_rules(RULES_OUT));
+        for pref in ["5210:", "5230:", "5250:", "5270:"] {
+            let missing: String = RULES_IN
+                .lines()
+                .filter(|l| !l.starts_with(pref))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert!(!has_policy_rules(&missing), "{pref} missing must fail");
+            assert!(any_policy_rule(&missing), "the other three are still left");
+        }
+    }
+
+    #[test]
+    fn a_policy_rule_needs_its_own_action() {
+        let wrong_table = RULES_IN.replace("lookup 52", "lookup 520");
+        assert!(!has_policy_rules(&wrong_table));
+        let no_mark = RULES_IN.replace(
+            "5250:\tfrom all fwmark 0x80000/0xff0000 unreachable",
+            "5250:\tfrom all unreachable",
+        );
+        assert!(!has_policy_rules(&no_mark));
+    }
+
+    #[test]
+    fn any_leftover_priority_counts() {
+        assert!(!any_policy_rule(RULES_OUT));
+        assert!(!any_policy_rule(""));
+        assert!(any_policy_rule("5250:\tfrom all unreachable\n"));
+        assert!(!any_policy_rule("52500:\tfrom all lookup main\n"));
+    }
 
     #[test]
     fn an_address_matches_whole_not_by_prefix() {
