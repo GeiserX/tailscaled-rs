@@ -207,6 +207,12 @@ tar = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pemfile = "2"
+
+# HTTP/1 service endpoints on the engine's VIP streams.
+hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+webpki-roots = "1"
 # Unicode general categories, for the one place a ported Go regexp needs them: `serve
 # --accept-app-caps` validates each capability against `^([\pL\pN-]+\.)+[\pL\pN-]+\/[\pL\pN-/]+$`,
 # and `\pL` is the Letter general CATEGORY. `char::is_alphabetic` is the Alphabetic derived
