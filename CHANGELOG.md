@@ -49,7 +49,7 @@ You can have such a config without editing it by hand. `tnet` up to v0.45.0 left
 2. Run `tnet serve status --json` again. The port must be gone from `AllowFunnel`. In v0.41.0 to v0.47.1 this command leaves an entry under an old name in place, and Funnel stays on.
 3. If the port is still there, run `tnet serve reset`. This removes the whole serve config, so note first what you need to set up again.
 
-Connections that are already open can last up to ten more minutes.
+Connections that are already open can last up to ten minutes from the moment when Funnel reached the backend, so one that still waits for its backend can last longer.
 
 ### ⚠ BREAKING CHANGES
 
