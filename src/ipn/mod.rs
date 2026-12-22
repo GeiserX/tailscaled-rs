@@ -813,6 +813,41 @@ struct LinkRefresh {
     baseline: Option<tailscale::NetcheckReport>,
 }
 
+/// The poll's decision, made under the tracker lock after the netcheck report was read: `Some` with
+/// the accepted refresh's [`LinkRefresh::since`] (`None` inside when no refresh is pending) when a
+/// [`SuggestionTrigger::NetInfo`] recompute is due, else `None`.
+///
+/// `seen` is the pending refresh as it was BEFORE the report was read. If a link change replaced it
+/// during that read, the report may come from the earlier network yet differ from the newer
+/// baseline, so it is dropped and the next poll decides on a fresh report. Go makes the whole
+/// decision under one lock (`ipn/ipnlocal/local.go:7547-7574`); here the read is an engine round trip
+/// that cannot hold the lock.
+fn accept_link_refresh(
+    unresolved: bool,
+    seen: Option<tokio::time::Instant>,
+    link_refresh: Option<&LinkRefresh>,
+    report: Option<&tailscale::NetcheckReport>,
+    last_fired: Option<&tailscale::NetcheckReport>,
+    now: tokio::time::Instant,
+) -> Option<Option<tokio::time::Instant>> {
+    let current = link_refresh.map(|r| r.since);
+    if current != seen {
+        return None;
+    }
+    auto_exit_node_refresh_due(unresolved, link_refresh, report, last_fired, now).then_some(current)
+}
+
+/// After a [`SuggestionTrigger::NetInfo`] recompute, clear the link refresh it served: the one the
+/// poll accepted (`accepted`, its [`LinkRefresh::since`]). A refresh recorded after that decision
+/// (the link changed again while the recompute ran) is a different one; it waits for a report from
+/// the newer network, as Go's `refreshAutoExitNode` does for each link change
+/// (`ipn/ipnlocal/local.go:1254-1256,7552-7574`).
+fn consume_link_refresh(tracker: &mut AutoExitNodeTracker, accepted: Option<tokio::time::Instant>) {
+    if accepted.is_some() && tracker.link_refresh.as_ref().map(|r| r.since) == accepted {
+        tracker.link_refresh = None;
+    }
+}
+
 /// How often the suggestion loop looks at the engine's netcheck report while auto mode waits for
 /// one (an unresolved selection, or a link change). Go is called back per report (`setNetInfo`);
 /// the engine has no such event, so the loop polls the cheap last-report read instead.
@@ -908,8 +943,12 @@ fn resolve_auto_exit_node_target(
 }
 
 /// Apply the outcome of a suggestion pass to the live device when `AutoExitNode` is active.
-async fn reconcile_auto_exit_node(
-    device: &tailscale::Device,
+///
+/// `set_exit_node` is the device's setter (`Device::set_exit_node(Some(sel))` in production), taken
+/// as a function so the tests drive this exact code. It is called only when the target moved, and
+/// `resolved_id` advances only when it succeeds, so a failed apply is retried on the next pass.
+async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
+    set_exit_node: impl AsyncFnOnce(tailscale::ExitNodeSelector) -> std::result::Result<(), E>,
     tracker: &tokio::sync::Mutex<AutoExitNodeTracker>,
     suggested: std::result::Result<Option<&str>, ()>,
     allow_list: Option<&std::collections::BTreeSet<String>>,
@@ -927,7 +966,7 @@ async fn reconcile_auto_exit_node(
         return;
     }
     let sel = tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(target.clone()));
-    match device.set_exit_node(Some(sel)).await {
+    match set_exit_node(sel).await {
         Ok(()) => {
             tracing::info!(
                 auto_exit_node = guard.expr.as_deref().unwrap_or(""),
@@ -972,6 +1011,7 @@ async fn suggested_exit_node_loop(
             cell,
             auto_tracker,
             last_fired: None,
+            fired_refresh: None,
         },
         Some(syspolicy::watch_policy()),
         syspolicy::allowed_suggested_exit_nodes,
@@ -999,6 +1039,10 @@ struct EngineSuggestions {
     auto_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
     /// The netcheck report the last [`SuggestionTrigger::NetInfo`] recompute ran on.
     last_fired: Option<tailscale::NetcheckReport>,
+    /// The link refresh (its [`LinkRefresh::since`]) that [`refresh_due`](SuggestionHost::refresh_due)
+    /// accepted for the [`SuggestionTrigger::NetInfo`] recompute it is about to cause. Only that
+    /// refresh is consumed by the recompute (see [`consume_link_refresh`]).
+    fired_refresh: Option<tokio::time::Instant>,
 }
 
 impl SuggestionHost for EngineSuggestions {
@@ -1019,13 +1063,7 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) {
-        let started_refresh = self
-            .auto_tracker
-            .lock()
-            .await
-            .link_refresh
-            .as_ref()
-            .map(|r| r.since);
+        let accepted_refresh = self.fired_refresh.take();
         let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
         publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
@@ -1036,18 +1074,16 @@ impl SuggestionHost for EngineSuggestions {
                 Some(id) => Ok(Some(id)),
                 None => Err(()),
             };
+            let device = &self.device;
             reconcile_auto_exit_node(
-                &self.device,
+                async |sel| device.set_exit_node(Some(sel)).await,
                 &self.auto_tracker,
                 suggested,
                 allow_list.as_ref(),
             )
             .await;
             if trigger == SuggestionTrigger::NetInfo {
-                let mut tracker = self.auto_tracker.lock().await;
-                if tracker.link_refresh.as_ref().map(|r| r.since) == started_refresh {
-                    tracker.link_refresh = None;
-                }
+                consume_link_refresh(&mut *self.auto_tracker.lock().await, accepted_refresh);
             }
         }
     }
@@ -1055,7 +1091,7 @@ impl SuggestionHost for EngineSuggestions {
     async fn refresh_due(&mut self) {
         loop {
             tokio::time::sleep(AUTO_EXIT_NODE_POLL).await;
-            let (unresolved, waiting_on_link) = {
+            let (unresolved, waiting_on_link, seen_refresh) = {
                 let t = self.auto_tracker.lock().await;
                 if t.expr.is_none() {
                     continue;
@@ -1063,6 +1099,7 @@ impl SuggestionHost for EngineSuggestions {
                 (
                     t.resolved_id.as_deref() == Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
                     t.link_refresh.is_some(),
+                    t.link_refresh.as_ref().map(|r| r.since),
                 )
             };
             if !unresolved && !waiting_on_link {
@@ -1074,17 +1111,21 @@ impl SuggestionHost for EngineSuggestions {
                 .await
                 .ok()
                 .and_then(Result::ok);
-            let due = {
+            let accepted = {
                 let t = self.auto_tracker.lock().await;
-                auto_exit_node_refresh_due(
+                accept_link_refresh(
                     unresolved,
+                    seen_refresh,
                     t.link_refresh.as_ref(),
                     report.as_ref(),
                     self.last_fired.as_ref(),
                     tokio::time::Instant::now(),
                 )
             };
-            if due {
+            if let Some(accepted) = accepted {
+                // Remember WHICH refresh this decision accepted: a newer one recorded before the
+                // recompute runs must stay pending for the next report.
+                self.fired_refresh = accepted;
                 self.last_fired = report;
                 return;
             }
@@ -14251,47 +14292,170 @@ mod tests {
         );
     }
 
+    /// One pass of the suggestion loop's apply rule, through the production
+    /// [`reconcile_auto_exit_node`] with a recording setter in place of the device. `fail` makes
+    /// the setter refuse, as a device whose runtime is gone does.
+    async fn reconcile_pass(
+        tracker: &tokio::sync::Mutex<AutoExitNodeTracker>,
+        applied: &std::sync::Mutex<Vec<String>>,
+        suggested: std::result::Result<Option<&str>, ()>,
+        fail: bool,
+    ) {
+        reconcile_auto_exit_node(
+            async |sel| {
+                let tailscale::ExitNodeSelector::StableId(id) = sel else {
+                    panic!("auto mode applies stable ids only, got {sel:?}");
+                };
+                applied.lock().unwrap().push(id.0);
+                if fail { Err("actor gone") } else { Ok(()) }
+            },
+            tracker,
+            suggested,
+            None,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn auto_exit_node_reselects_when_chosen_node_goes_away_and_stops_when_cleared() {
-        // Replays the loop's apply rule (`reconcile_auto_exit_node` without a device) across
-        // netmap answers:
+        // The loop's apply rule across netmap answers:
         // 1. Initial netmap suggests `nExit1` -> live exit node set to `nExit1`.
         // 2. Same suggestion on next netmap -> no redundant `set_exit_node` call.
         // 3. `nExit1` goes away, netmap suggests `nExit2` -> live exit node re-selected to `nExit2`.
         // 4. All exit nodes disappear (`Ok(None)`) -> `nExit2` is kept (Go `local.go:3046-3051`);
         //    it is gone from the netmap, so it routes nothing.
         // 5. Auto mode is turned off (`expr = None`) -> next netmap does not touch `set_exit_node`.
-        let mut tracker = AutoExitNodeTracker {
+        let tracker = tokio::sync::Mutex::new(AutoExitNodeTracker {
             expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
             link_refresh: None,
-        };
-        let mut applied: Vec<String> = Vec::new();
+        });
+        let applied = std::sync::Mutex::new(Vec::<String>::new());
 
-        let step = |tracker: &mut AutoExitNodeTracker,
-                    applied: &mut Vec<String>,
-                    suggested: std::result::Result<Option<&str>, ()>| {
-            if let Some(target) = resolve_auto_exit_node_target(
-                tracker.expr.as_deref(),
-                suggested,
-                tracker.resolved_id.as_deref(),
+        reconcile_pass(&tracker, &applied, Ok(Some("nExit1")), false).await;
+        reconcile_pass(&tracker, &applied, Ok(Some("nExit1")), false).await;
+        reconcile_pass(&tracker, &applied, Ok(Some("nExit2")), false).await;
+        reconcile_pass(&tracker, &applied, Ok(None), false).await;
+        assert_eq!(tracker.lock().await.resolved_id.as_deref(), Some("nExit2"));
+        {
+            let mut t = tracker.lock().await;
+            t.expr = None;
+            t.resolved_id = None;
+        }
+        reconcile_pass(&tracker, &applied, Ok(Some("nExit3")), false).await;
+
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec!["nExit1".to_string(), "nExit2".to_string()]
+        );
+    }
+
+    /// A setter failure leaves `resolved_id` where it was, so the next pass with the same answer
+    /// tries again instead of believing the device already uses the pick.
+    #[tokio::test]
+    async fn auto_exit_node_retries_a_pick_the_device_refused() {
+        let tracker = tokio::sync::Mutex::new(AutoExitNodeTracker {
+            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+            link_refresh: None,
+        });
+        let applied = std::sync::Mutex::new(Vec::<String>::new());
+
+        reconcile_pass(&tracker, &applied, Ok(Some("nExit1")), true).await;
+        assert_eq!(
+            tracker.lock().await.resolved_id.as_deref(),
+            Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
+            "a refused apply must not be recorded as applied"
+        );
+        reconcile_pass(&tracker, &applied, Ok(Some("nExit1")), false).await;
+        assert_eq!(tracker.lock().await.resolved_id.as_deref(), Some("nExit1"));
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec!["nExit1".to_string(), "nExit1".to_string()]
+        );
+    }
+
+    /// A link change recorded while the poll reads the netcheck report voids that report: it may
+    /// come from the earlier network and still differ from the newer baseline. The poll decides on
+    /// the next report instead, and only then accepts the newer refresh.
+    #[test]
+    fn a_link_change_during_the_report_read_voids_the_report() {
+        let report = |derp: u32| tailscale::NetcheckReport {
+            preferred_derp: Some(derp),
+            ..Default::default()
+        };
+        let first = tokio::time::Instant::now();
+        let second = first + Duration::from_secs(1);
+        let old_network = report(1);
+        let newer = LinkRefresh {
+            since: second,
+            baseline: Some(report(2)),
+        };
+        // The report from the old network was read while `first` was pending; `second` landed
+        // meanwhile. It differs from `second`'s baseline, yet must not be accepted.
+        assert_eq!(
+            accept_link_refresh(
+                false,
+                Some(first),
+                Some(&newer),
+                Some(&old_network),
                 None,
-            ) && tracker.resolved_id.as_deref() != Some(target.as_str())
-            {
-                applied.push(target.clone());
-                tracker.resolved_id = Some(target);
-            }
+                second
+            ),
+            None
+        );
+        // The next poll saw `second` before its read: a report that differs from its baseline is
+        // accepted, and names `second` as the refresh it serves.
+        assert_eq!(
+            accept_link_refresh(
+                false,
+                Some(second),
+                Some(&newer),
+                Some(&report(3)),
+                None,
+                second
+            ),
+            Some(Some(second))
+        );
+        // An unresolved pick with no refresh pending is accepted with no refresh to consume.
+        assert_eq!(
+            accept_link_refresh(true, None, None, Some(&report(3)), None, second),
+            Some(None)
+        );
+    }
+
+    /// A NetInfo recompute clears only the link refresh its poll accepted. A second link change
+    /// recorded while the recompute ran stays pending, so the loop still waits for a report from
+    /// the newest network (Go re-resolves once per link change, `local.go:1254-1256,7552-7574`).
+    #[test]
+    fn netinfo_recompute_consumes_only_the_refresh_it_accepted() {
+        let first = tokio::time::Instant::now();
+        let second = first + Duration::from_secs(1);
+        let refresh = |since| LinkRefresh {
+            since,
+            baseline: None,
         };
-
-        step(&mut tracker, &mut applied, Ok(Some("nExit1")));
-        step(&mut tracker, &mut applied, Ok(Some("nExit1")));
-        step(&mut tracker, &mut applied, Ok(Some("nExit2")));
-        step(&mut tracker, &mut applied, Ok(None));
-        tracker.expr = None;
-        tracker.resolved_id = None;
-        step(&mut tracker, &mut applied, Ok(Some("nExit3")));
-
-        assert_eq!(applied, vec!["nExit1".to_string(), "nExit2".to_string()]);
+        let mut tracker = AutoExitNodeTracker {
+            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            resolved_id: Some("nExit1".to_string()),
+            link_refresh: Some(refresh(second)),
+        };
+        consume_link_refresh(&mut tracker, Some(first));
+        assert_eq!(
+            tracker.link_refresh.as_ref().map(|r| r.since),
+            Some(second),
+            "a refresh recorded after the poll's decision must survive the recompute"
+        );
+        consume_link_refresh(&mut tracker, None);
+        assert!(
+            tracker.link_refresh.is_some(),
+            "a recompute for an unresolved pick accepted no refresh and clears none"
+        );
+        consume_link_refresh(&mut tracker, Some(second));
+        assert!(
+            tracker.link_refresh.is_none(),
+            "the accepted refresh is consumed"
+        );
     }
 
     // --- `--exit-node` value resolution (Go `exitNodeIPOfArg`, ipn/prefs.go) ----------------------
