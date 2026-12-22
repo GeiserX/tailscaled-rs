@@ -42,7 +42,7 @@ use std::process::Output;
 /// registered by `newUpFlagSet` unconditionally. `newUpFlagSet` registers many more — this constant
 /// makes no claim about them, in either direction: some already parse here under Go's own name
 /// (`--accept-routes`, `--exit-node`, `--hostname`, …) and some this fork does not carry at all
-/// (`--qr`, and the `goos == "linux"` router knobs). Reading it as the whole of `up`'s flag
+/// (the `goos == "linux"` router knobs). Reading it as the whole of `up`'s flag
 /// surface, or as the whole of what this fork is missing, would be wrong both times.
 const GO_UP_FLAGS: [&str; 3] = ["--auth-key", "--login-server", "--host-routes"];
 

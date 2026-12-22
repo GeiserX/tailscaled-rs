@@ -57,6 +57,7 @@ pub mod ipn;
 pub mod localapi;
 pub mod portmap;
 pub mod prefs;
+pub mod qrcodes;
 pub mod routes;
 pub mod server;
 pub mod socks5;
