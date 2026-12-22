@@ -24,6 +24,7 @@ use tailscaled_rs::ipn::selfupdate::{
     homebrew_update_refusal, host_release_triple, running_binary_homebrew_formula,
 };
 use tailscaled_rs::localapi::{Request, Response, RevertedPref};
+use tailscaled_rs::prefs::{mask_tskey_in_output, redact_url_credentials_in_text};
 
 /// Env var consulted for the auth key when neither `--authkey` nor `--authkey-file` is given.
 const AUTHKEY_ENV: &str = "TS_AUTH_KEY";
@@ -3283,60 +3284,6 @@ fn shell_quote_arg(arg: &str) -> String {
         return format!("\"{arg}\"");
     }
     format!("'{}'", arg.replace('\'', "'\\''"))
-}
-
-/// Mask every `tskey-[A-Za-z0-9_-]+` token in `s` as `tskey-XXXX...` (same length), matching Go's
-/// `sanitizeWriter` (`cmd/tailscale/cli/cli.go:606-633`).
-fn mask_tskey_in_output(s: &str) -> String {
-    const PREFIX: &str = "tskey-";
-    let mut bytes = s.as_bytes().to_vec();
-    let mut pos = 0;
-    while let Some(rel) = bytes[pos..]
-        .windows(PREFIX.len())
-        .position(|w| w == PREFIX.as_bytes())
-    {
-        let start = pos + rel + PREFIX.len();
-        let mut i = start;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-                bytes[i] = b'X';
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        pos = i;
-    }
-    // Replacing ASCII bytes with ASCII `b'X'` always preserves UTF-8 validity.
-    String::from_utf8(bytes).expect("ASCII replacement preserves UTF-8")
-}
-
-/// Replace embedded userinfo credentials in any `scheme://userinfo@host` URL inside `text` with
-/// [`REDACTED_URL_CREDENTIALS`](tailscaled_rs::prefs::REDACTED_URL_CREDENTIALS).
-///
-/// The credentials may hold punctuation that also ends a URL in a sentence, such as `,` or `)`. So
-/// everything up to the last `@` before the path is taken as credentials. In a rare text that hides
-/// too much, which is the safe side.
-fn redact_url_credentials_in_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(sep) = rest.find("://") {
-        let (before, authority) = rest.split_at(sep + 3);
-        out.push_str(before);
-        let end = authority
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
-            .unwrap_or(authority.len());
-        rest = match authority[..end].rfind('@') {
-            Some(at) => {
-                out.push_str(tailscaled_rs::prefs::REDACTED_URL_CREDENTIALS);
-                &authority[at..]
-            }
-            None => authority,
-        };
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The text for a registration that failed for `reason`. The reason comes from the control server,

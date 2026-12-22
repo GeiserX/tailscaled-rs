@@ -226,7 +226,10 @@ pub(super) fn state_from_device(
             // field), but carry the reason in `error` so the daemon/CLI can tell a hard failure
             // (error set, no auth_url) apart from interactive login (auth_url set, no error). No
             // auth_url: a hard failure is not an interactive-login prompt.
-            (State::NeedsLogin, None, Some(e.to_string()))
+            // The control server can repeat the key it refused, and any local user can read `error`.
+            let reason = crate::prefs::redact_url_credentials_in_text(&e.to_string());
+            let reason = crate::prefs::mask_tskey_in_output(&reason);
+            (State::NeedsLogin, None, Some(reason))
         }
         // TRANSIENT (`NetworkUnreachable` / `Timeout`): the engine keeps retrying, so this is NOT
         // terminal and NOT a login problem — surface it as `Starting` (still converging), with no
@@ -505,6 +508,21 @@ mod tests {
         assert!(
             reason.contains("bad auth key"),
             "the error must carry the rejection reason, got {reason:?}"
+        );
+    }
+
+    /// Status, its web page and the notify stream all show this reason to local users.
+    #[test]
+    fn device_failed_hides_the_key_that_control_repeats() {
+        let (_, _, err) = state_from_device(tailscale::DeviceState::Failed(
+            tailscale::RegistrationError::AuthRejected(
+                "invalid key tskey-auth-kSECRET, see https://u:SECRET@h.example/".into(),
+            ),
+        ));
+        let reason = err.unwrap();
+        assert!(
+            reason.contains("invalid key") && !reason.contains("SECRET"),
+            "{reason}"
         );
     }
 
