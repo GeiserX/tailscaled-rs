@@ -1278,11 +1278,47 @@ struct PreparedCp {
 /// The CLI asks this before it reads stdin, as Go checks the target before it opens any file
 /// (`cmd/tailscale/cli/file.go:116-124` come before `:176-190`).
 pub(super) async fn file_cp_target(dev: &tailscale::Device, peer: &str) -> Response {
-    match resolve_cp_target(dev, peer, None).await {
-        Ok(target) => Response::FileCpTarget {
-            stable_id: target.node.stable_id.0,
-        },
+    let target = match resolve_cp_target(dev, peer, None).await {
+        Ok(target) => target,
+        Err(message) => return Response::Error { message },
+    };
+    // The send looks the node up by this id, so the id must name this node and no other, now,
+    // before the CLI reads stdin.
+    let status = match dev.status().await {
+        Ok(status) => status,
+        Err(e) => {
+            return Response::Error {
+                message: format!("resolve peer {peer:?} failed: {e:?}"),
+            };
+        }
+    };
+    let node = &target.node;
+    match checked_stable_id(
+        &status.peers,
+        peer,
+        &node.stable_id.0,
+        node.tailnet_address.ipv4.addr().into(),
+    ) {
+        Ok(stable_id) => Response::FileCpTarget { stable_id },
         Err(message) => Response::Error { message },
+    }
+}
+
+/// The stable id a target check may hand the CLI for the resolved node (`id`, at tailnet IPv4
+/// `ip`): the same uniqueness rules as the send ([`stable_id_peer_ip`]), and the one peer with that
+/// id must be this node. Otherwise a node that shares the id could take the send after this node
+/// drops. Pure → unit-testable.
+fn checked_stable_id(
+    peers: &[tailscale::StatusNode],
+    peer: &str,
+    id: &str,
+    ip: std::net::IpAddr,
+) -> Result<String, String> {
+    match stable_id_peer_ip(peers, peer, id)? {
+        Some(row_ip) if row_ip == ip => Ok(id.to_string()),
+        _ => Err(format!(
+            "can't send to {peer}: stable node id {id} does not name the resolved peer"
+        )),
     }
 }
 
@@ -4020,9 +4056,9 @@ mod tests {
 #[cfg(test)]
 mod file_cp_tests {
     use super::{
-        CountingReader, TaildropTarget, TaildropTargetFacts, caps_of_same_node, cp_target_refusal,
-        grants_file_sharing_target, hostinfo_os, stable_id_peer_ip, taildrop_target_status,
-        unknown_target,
+        CountingReader, TaildropTarget, TaildropTargetFacts, caps_of_same_node, checked_stable_id,
+        cp_target_refusal, grants_file_sharing_target, hostinfo_os, stable_id_peer_ip,
+        taildrop_target_status, unknown_target,
     };
 
     /// A peer Go would send to: same owner, online, with a peerAPI, on a node with the capability.
@@ -4219,6 +4255,43 @@ mod file_cp_tests {
             ssh_host_keys: Vec::new(),
             expired: false,
         }
+    }
+
+    /// The target check refuses an id two nodes share: otherwise it names A, A drops while stdin
+    /// spools, and the send by id finds B.
+    #[test]
+    fn the_target_check_refuses_an_id_the_send_could_swap() {
+        let a: std::net::IpAddr = "100.64.0.2".parse().unwrap();
+        let both = [
+            status_row("nDUP", "100.64.0.2"),
+            status_row("nDUP", "100.64.0.3"),
+        ];
+        assert_eq!(
+            checked_stable_id(&both, "laptop", "nDUP", a),
+            Err("can't send to laptop: more than one peer has stable node id nDUP".to_string())
+        );
+        // The one peer with the id must be the resolved one.
+        let only_b = [status_row("nDUP", "100.64.0.3")];
+        assert!(checked_stable_id(&only_b, "laptop", "nDUP", a).is_err());
+        let only_a = [status_row("nA", "100.64.0.2")];
+        assert_eq!(
+            checked_stable_id(&only_a, "laptop", "nA", a),
+            Ok("nA".to_string())
+        );
+    }
+
+    /// A resolved peer with no stable id is refused by the target check, which the CLI asks
+    /// before it reads stdin.
+    #[test]
+    fn the_target_check_refuses_an_empty_id() {
+        let peers = [status_row("", "100.64.0.2")];
+        assert_eq!(
+            checked_stable_id(&peers, "laptop", "", "100.64.0.2".parse().unwrap()),
+            Err(
+                "can't send to laptop: the target check returned an empty stable node id"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
