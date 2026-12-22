@@ -10665,8 +10665,8 @@ struct CpFlags {
 /// file is sent under that name. `--name` is rejected with multiple files (matching Go).
 ///
 /// `-` is stdin. Go streams it with no length (`file.go:176-186`); the engine's Taildrop push needs
-/// the length first, so stdin is read to the end into a private temporary file, which is sent and
-/// then removed. Without `--name` it is named like Go's `pickStdinFilename` (`file.go:536-542`).
+/// the length first, so stdin is read to the end into a private temporary file beside the daemon's
+/// socket, which is sent and then removed. Without `--name` it is named like Go's `pickStdinFilename` (`file.go:536-542`).
 ///
 /// Each send asks the daemon for progress, which gives Go's three outputs: the `--verbose` log lines
 /// (`file.go:218-220,276-278`), the progress line on a terminal (`file.go:249-253`), and the
@@ -10736,7 +10736,7 @@ async fn run_file_cp(socket: &std::path::Path, args: Vec<String>, flags: CpFlags
         // spooling future is dropped, which removes the file, before the process exits.
         let (path, send_name, spool) = if file == "-" {
             let spooled = tokio::select! {
-                spooled = spool_stdin(name.as_deref()) => Some(spooled),
+                spooled = spool_stdin(socket, name.as_deref()) => Some(spooled),
                 _ = tokio::signal::ctrl_c() => None,
             };
             // The `select!` has dropped the spooling future by now, so the file is gone.
@@ -11254,9 +11254,12 @@ const STDIN_MAX_SNIFF: usize = 4 << 20;
 /// Read all of stdin into a new temporary file only this user can read, and pick the name it is
 /// sent as: `name` when given, else Go's `pickStdinFilename` over its first 4 MiB
 /// (`file.go:536-542`).
-async fn spool_stdin(name: Option<&str>) -> Result<(SpooledStdin, String)> {
+async fn spool_stdin(
+    socket: &std::path::Path,
+    name: Option<&str>,
+) -> Result<(SpooledStdin, String)> {
     use tokio::io::AsyncReadExt as _;
-    let (file, path) = create_spool_file()?;
+    let (file, path) = create_spool_file(socket)?;
     let spool = SpooledStdin { path };
     let mut file = tokio::fs::File::from_std(file);
     let mut stdin = tokio::io::stdin();
@@ -11280,14 +11283,20 @@ async fn spool_stdin(name: Option<&str>) -> Result<(SpooledStdin, String)> {
     Ok((spool, picked))
 }
 
-/// Create a new, empty, mode-0600 file in the temporary directory. Its path must be UTF-8 to
-/// travel in the request.
-fn create_spool_file() -> Result<(std::fs::File, String)> {
+/// Create a new, empty, mode-0600 file in the directory of the daemon's `socket`. Its path must be
+/// UTF-8 to travel in the request.
+///
+/// The daemon opens the file by path, so both processes must see the same directory. The temporary
+/// directory is not one: the shipped systemd units set `PrivateTmp`, which gives the daemon its own.
+/// The socket's directory always is, and the callers whose paths the daemon accepts (root and its
+/// own user) can write there.
+fn create_spool_file(socket: &std::path::Path) -> Result<(std::fs::File, String)> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    // The daemon opens this path from its own working directory, so a relative `TMPDIR` is made
+    // The daemon opens this path from its own working directory, so a relative `--socket` is made
     // absolute here.
-    let dir = std::path::absolute(std::env::temp_dir())
-        .context("cannot buffer stdin: cannot resolve the temporary directory")?;
+    let mut dir = std::path::absolute(socket)
+        .context("cannot buffer stdin: cannot resolve the daemon socket's directory")?;
+    dir.pop();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -11299,7 +11308,7 @@ fn create_spool_file() -> Result<(std::fs::File, String)> {
         ));
         let Some(path_str) = path.to_str().map(str::to_string) else {
             anyhow::bail!(
-                "cannot buffer stdin: the temporary directory {} is not valid UTF-8",
+                "cannot buffer stdin: the daemon socket's directory {} is not valid UTF-8",
                 dir.display()
             );
         };

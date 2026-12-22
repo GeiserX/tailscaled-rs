@@ -1387,10 +1387,7 @@ pub(crate) async fn file_cp_with_progress(
         })
         .await;
     let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let reader = CountingReader {
-        inner: file,
-        count: sent.clone(),
-    };
+    let reader = CountingReader::new(file, size, sent.clone());
     let send = dev.send_file(&node, &name, size, reader);
     tokio::pin!(send);
     let mut tick = tokio::time::interval_at(
@@ -1422,8 +1419,19 @@ const FILE_CP_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from
 /// An `AsyncRead` that adds every byte it hands out to a shared count, so the progress reporter
 /// can read how far the engine has pulled the file (Go `progresstracking.Reader`).
 struct CountingReader<R> {
-    inner: R,
+    inner: tokio::io::Take<R>,
     count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: tokio::io::AsyncRead> CountingReader<R> {
+    /// Read at most `size` bytes of `inner`, the size announced to the caller and the peer, so a
+    /// file that grows during the send cannot report more than its total.
+    fn new(inner: R, size: u64, count: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            inner: tokio::io::AsyncReadExt::take(inner, size),
+            count,
+        }
+    }
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingReader<R> {
@@ -4649,15 +4657,24 @@ mod file_cp_tests {
     async fn counting_reader_counts_every_byte_handed_out() {
         use tokio::io::AsyncReadExt as _;
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut reader = CountingReader {
-            inner: &b"hello, taildrop"[..],
-            count: count.clone(),
-        };
+        let mut reader = CountingReader::new(&b"hello, taildrop"[..], 15, count.clone());
         let mut first = [0u8; 5];
         reader.read_exact(&mut first).await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 5);
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 15);
+    }
+
+    /// A file that grew after its size was announced is sent and counted up to that size only.
+    #[tokio::test]
+    async fn counting_reader_stops_at_the_announced_size() {
+        use tokio::io::AsyncReadExt as _;
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut reader = CountingReader::new(&b"hello, grown"[..], 5, count.clone());
+        let mut sent = Vec::new();
+        reader.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent, b"hello");
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 5);
     }
 }

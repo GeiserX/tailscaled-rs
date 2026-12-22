@@ -62,7 +62,37 @@ async fn finish_child(
     }
 }
 
-/// The stdin spool files a `tnet` process with this pid has in the temporary directory.
+/// Collect `child`'s stderr on a thread. The receiver fires once `needle` has been printed, and the
+/// thread returns everything when stderr closes.
+fn watch_stderr(
+    child: &mut std::process::Child,
+    needle: &'static str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::thread::JoinHandle<String>,
+) {
+    use std::io::Read as _;
+    let mut pipe = child.stderr.take().unwrap();
+    let (seen, on_seen) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let mut seen = Some(seen);
+        let mut all = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n @ 1..) = pipe.read(&mut buf) {
+            all.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&all).contains(needle)
+                && let Some(seen) = seen.take()
+            {
+                let _ = seen.send(());
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    (on_seen, thread)
+}
+
+/// The stdin spool files a `tnet` process with this pid has beside its socket (the test sockets sit
+/// in the temporary directory).
 fn spool_files(pid: u32) -> Vec<std::path::PathBuf> {
     let prefix = format!("tnet-file-cp-{pid}-");
     std::fs::read_dir(std::env::temp_dir())
@@ -260,7 +290,8 @@ async fn first_file_warns_when_no_bytes_move_for_three_seconds() {
     let listener = UnixListener::bind(&sock).unwrap();
     let file = unique_temp_path("filecp-warn-src", ".bin");
     std::fs::write(&file, b"payload").unwrap();
-    let child = spawn_cp(&sock, &[file.to_str().unwrap(), "laptop:"], None);
+    let mut child = spawn_cp(&sock, &[file.to_str().unwrap(), "laptop:"], None);
+    let (warned, stderr) = watch_stderr(&mut child, "trying anyway\n");
 
     let deadline = Instant::now() + Duration::from_secs(15);
     timeout_at(deadline, async {
@@ -270,13 +301,15 @@ async fn first_file_warns_when_no_bytes_move_for_three_seconds() {
             req["name"].is_null(),
             "no --name, the daemon derives it: {req}"
         );
+        let started = Instant::now();
         reply(
             &mut stream,
             serde_json::json!({"kind": "file_cp_started", "name": "x.bin",
                 "ip": "100.64.0.9", "stable_id": "nS", "size": 7, "offline": true}),
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(3600)).await;
+        warned.await.expect("the CLI must print the warning");
+        assert!(started.elapsed() >= Duration::from_secs(3), "too early");
         reply(
             &mut stream,
             serde_json::json!({"kind": "error", "message": "taildrop send failed: Timeout"}),
@@ -291,7 +324,7 @@ async fn first_file_warns_when_no_bytes_move_for_three_seconds() {
     let _ = std::fs::remove_file(&file);
     assert!(exited, "{out:?}");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = stderr.join().unwrap();
     assert!(
         stderr.contains("\r\x1b[K# warning: laptop is reportedly offline; trying anyway\n"),
         "{stderr:?}"
@@ -489,19 +522,19 @@ async fn a_refused_target_never_spools_stdin() {
     assert!(spool_files(pid).is_empty());
 }
 
-/// A relative `TMPDIR` still gives the daemon an absolute spool path, because the daemon opens it
-/// from its own working directory.
+/// Stdin spools beside the daemon's socket, not in the temporary directory: the shipped systemd
+/// units set `PrivateTmp`, so the daemon cannot see the caller's. The path is absolute even for a
+/// relative `--socket`, because the daemon opens it from its own working directory.
 #[tokio::test]
-async fn a_relative_tmpdir_spools_to_an_absolute_path() {
-    let sock = unique_temp_path("filecp-reltmp", ".sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-    let dir = unique_temp_path("filecp-reltmp-dir", "");
-    std::fs::create_dir_all(dir.join("spool")).unwrap();
+async fn stdin_spools_beside_the_socket() {
+    let dir = unique_temp_path("filecp-spool", "");
+    std::fs::create_dir_all(dir.join("tmp")).unwrap();
+    let listener = UnixListener::bind(dir.join("d.sock")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tnet"));
-    cmd.current_dir(&dir).env("TMPDIR", "spool");
+    cmd.current_dir(&dir).env("TMPDIR", dir.join("tmp"));
     let child = spawn_cp_with(
         cmd,
-        &sock,
+        std::path::Path::new("d.sock"),
         &["--name", "n.bin", "-", "laptop:"],
         Some(b"abc"),
     );
@@ -528,15 +561,14 @@ async fn a_relative_tmpdir_spools_to_an_absolute_path() {
     .expect("the mock daemon's script must finish in time");
 
     let (out, exited) = finish_child(child, deadline).await;
-    let _ = std::fs::remove_file(&sock);
     assert!(exited && out.status.success(), "{out:?}");
     let sent_path = std::path::Path::new(&sent_path);
     assert!(sent_path.is_absolute(), "{sent_path:?}");
-    let want_dir = std::fs::canonicalize(dir.join("spool")).unwrap();
     assert_eq!(
         std::fs::canonicalize(sent_path.parent().unwrap()).unwrap(),
-        want_dir
+        std::fs::canonicalize(&dir).unwrap()
     );
+    assert!(!sent_path.exists(), "the spool file is removed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
