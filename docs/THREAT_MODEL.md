@@ -118,7 +118,9 @@ matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go
   3. the user named by the active profile's `--operator` pref (`Prefs.operator_user`, looked up
      by username only, as Go's `OperatorUserID` does, so `--operator=1000` names a user called
      `1000`, not uid 1000; re-read per request so setting/clearing `--operator` or switching
-     profiles takes effect immediately even on an open connection), or
+     profiles takes effect immediately even on an open connection. A stream that is already
+     running, `nc` or `debug capture -o`, keeps the permission it started with, as in Go; a
+     `down` or a profile switch ends it), or
   4. on macOS (`darwin`), members of the local `admin` group.
 - **Cert-only access (`Access::ReadAndCert`):** the user named or numbered by
   `TS_PERMIT_CERT_UID` (re-read per request) may call `cert` (and read verbs) without gaining

@@ -5178,6 +5178,7 @@ impl Drop for TempFile {
 /// (`cmd/tailscale/cli/debug-capture.go:55-71`).
 async fn capture_in_wireshark(stream: &mut BufReader<UnixStream>) -> Result<()> {
     use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     let mut suffix = [0u8; 8];
     getrandom::fill(&mut suffix).map_err(|e| anyhow!("reading random bytes: {e}"))?;
@@ -5186,6 +5187,8 @@ async fn capture_in_wireshark(stream: &mut BufReader<UnixStream>) -> Result<()> 
     let mut lua = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        // As Go's `os.CreateTemp`: Wireshark runs this script, so nobody else may write to it.
+        .mode(0o600)
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
     let temp = TempFile(path);

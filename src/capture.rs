@@ -5,6 +5,7 @@
 use std::io::{Error, ErrorKind, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex, mpsc};
@@ -27,12 +28,18 @@ pub(crate) async fn install<T>(install: impl Future<Output = T>) -> T {
     install.await
 }
 
-/// Run `stop`, which clears the engine's hook, if the hook is still this capture's.
-pub(crate) async fn stop_own(installed: impl FnOnce() -> bool, stop: impl Future<Output = ()>) {
+/// Run `stop`, which clears the engine's hook, if the hook is still this capture's. Returns whether
+/// it was: `false` means that the capture had already ended.
+pub(crate) async fn stop_own(
+    installed: impl FnOnce() -> bool,
+    stop: impl Future<Output = ()>,
+) -> bool {
     let _hook = HOOK.lock().await;
-    if installed() {
+    let own = installed();
+    if own {
         stop.await;
     }
+    own
 }
 
 /// A writer that can tell, through [`Watched::new`]'s second value, whether the engine still holds it.
@@ -144,17 +151,27 @@ impl Records {
     }
 
     /// Send records to `client` until it hangs up (Go `<-ctx.Done()`) or the capture ends (Go
-    /// `<-s.WaitCh()`). `from_client` carries nothing but its end of file.
+    /// `<-s.WaitCh()`). `from_client` carries nothing but its end of file. A client that takes no
+    /// byte for `stall` is given up, or it would hold the stream and its queue for good.
     pub(crate) async fn pump(
         &mut self,
         from_client: &mut (impl AsyncRead + Unpin),
         client: &mut (impl AsyncWrite + Unpin),
+        stall: Duration,
     ) -> std::io::Result<()> {
         let send = async {
             let mut batch = Vec::new();
             while self.queue.recv_many(&mut batch, 256).await > 0 {
-                client.write_all(&batch.concat()).await?;
-                client.flush().await?;
+                let bytes = batch.concat();
+                let mut rest = &bytes[..];
+                while !rest.is_empty() {
+                    let n = tokio::time::timeout(stall, client.write(rest)).await??;
+                    if n == 0 {
+                        return Err(Error::from(ErrorKind::WriteZero));
+                    }
+                    rest = &rest[n..];
+                }
+                tokio::time::timeout(stall, client.flush()).await??;
                 batch.clear();
             }
             Ok(())
@@ -169,8 +186,6 @@ impl Records {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
@@ -230,7 +245,7 @@ mod tests {
         drop(w);
         tokio::time::timeout(
             Duration::from_secs(5),
-            records.pump(&mut from_client, &mut to_client),
+            records.pump(&mut from_client, &mut to_client, Duration::from_secs(5)),
         )
         .await
         .expect("the stream must end with the capture")
@@ -272,13 +287,31 @@ mod tests {
     async fn a_replaced_capture_stops_nothing() {
         let (writer, installed) = Watched::new(Vec::<u8>::new());
         drop(writer); // the engine let go: another capture took over
-        stop_own(installed, async { panic!("stopped another capture") }).await;
+        let own = stop_own(installed, async { panic!("stopped another capture") }).await;
+        assert!(!own, "the capture had ended before its stop");
 
         let (writer, installed) = Watched::new(Vec::<u8>::new());
         let mut stopped = false;
-        stop_own(installed, async { stopped = true }).await;
-        assert!(stopped);
+        let own = stop_own(installed, async { stopped = true }).await;
+        assert!(own && stopped);
         drop(writer);
+    }
+
+    /// A client that keeps its socket open and stops reading does not hold the capture.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_given_up() {
+        let (mut w, mut records) = channel();
+        let (_client, daemon) = tokio::io::duplex(8);
+        let (mut from_client, mut to_client) = tokio::io::split(daemon);
+        w.write_all(&HEADER).unwrap();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            records.pump(&mut from_client, &mut to_client, Duration::from_millis(50)),
+        )
+        .await
+        .expect("a stalled client must end the stream");
+        assert_eq!(ended.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(records.installed(), "the caller still has a tap to remove");
     }
 
     #[tokio::test]
@@ -289,7 +322,7 @@ mod tests {
         drop(client);
         tokio::time::timeout(
             Duration::from_secs(5),
-            records.pump(&mut from_client, &mut to_client),
+            records.pump(&mut from_client, &mut to_client, Duration::from_secs(5)),
         )
         .await
         .expect("a hung-up client must end the stream")
