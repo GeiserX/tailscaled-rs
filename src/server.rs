@@ -3393,14 +3393,27 @@ fn apply_health_actions(
     state
 }
 
+/// The engine's warnings as a watch reports them: without those that are not about this daemon, which
+/// `status` leaves out as well ([`crate::ipn::concerns_this_daemon`]), and with Go's
+/// `NotifyHealthActions` transformation.
+fn reported_health(
+    mut state: tailscale::HealthState,
+    include_actions: bool,
+) -> tailscale::HealthState {
+    state
+        .warnings
+        .retain(|code, _| crate::ipn::concerns_this_daemon(code));
+    apply_health_actions(state, include_actions)
+}
+
 /// Snapshot the engine's current structured [`tailscale::HealthState`] (non-blocking; empty when
-/// no device is attached) and apply Go's `NotifyHealthActions` transformation.
+/// no device is attached) as [`reported_health`] shows it.
 fn current_health_state(
     dev: Option<&tailscale::Device>,
     include_actions: bool,
 ) -> tailscale::HealthState {
     let state = dev.map(tailscale::Device::health_state).unwrap_or_default();
-    apply_health_actions(state, include_actions)
+    reported_health(state, include_actions)
 }
 
 /// Emit one structured `NotifyView::health` frame (Go `Notify.Health`, `ipn/backend.go:512-515`).
@@ -11051,6 +11064,43 @@ mod tests {
 
         assert!(read_notify_line_or_eof(&mut reader).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The update offers are about Tailscale's own releases, so a health frame leaves them out, as
+    /// `status` does, with and without actions. Every other warning stays.
+    #[test]
+    fn a_health_frame_leaves_out_what_status_leaves_out() {
+        use tailscale::health::codes;
+        let warning = |code: &str| tailscale::UnhealthyState {
+            warnable_code: code.into(),
+            severity: tailscale::Severity::Low,
+            title: code.into(),
+            text: code.into(),
+            broken_since: None,
+            args: Default::default(),
+            depends_on: Vec::new(),
+            impacts_connectivity: false,
+            primary_action: None,
+            etag: String::new(),
+        };
+        let state = tailscale::HealthState {
+            warnings: [
+                codes::UPDATE_AVAILABLE,
+                codes::SECURITY_UPDATE_AVAILABLE,
+                "no-derp-home",
+            ]
+            .into_iter()
+            .map(|code| (code.to_string(), warning(code)))
+            .collect(),
+        };
+        for actions in [false, true] {
+            let shown = reported_health(state.clone(), actions);
+            assert_eq!(
+                shown.warnings.keys().collect::<Vec<_>>(),
+                ["no-derp-home"],
+                "actions: {actions}"
+            );
+        }
     }
 
     /// Without `NotifyHealthActions`, `PrimaryAction` is appended to `Text` and cleared; with it,
