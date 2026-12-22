@@ -1077,6 +1077,11 @@ pub enum Request {
         #[serde(default)]
         seconds: Option<u64>,
     },
+    /// Stream a pcap of the dataplane's plaintext packets to the caller (Go `debug-capture`,
+    /// `feature/capture/capture.go:29-58`). A write, like [`DebugCapture`](Self::DebugCapture), but the
+    /// daemon opens no path. Replies with one [`Response::Ok`] line and then raw pcap bytes until the
+    /// client hangs up or the capture ends, or with a [`Response::Error`] and no takeover.
+    DebugCaptureStream,
     /// Force the engine to rebind its UDP sockets (Go `tailscale debug rebind`), rendered by
     /// `tnet debug rebind`. A connectivity-recovery knob — tears down and re-creates magicsock's
     /// underlying sockets to clear a wedged NAT binding or recover after a link change, without a
@@ -4449,6 +4454,10 @@ mod tests {
     #[test]
     fn request_debug_capture_wire_format() {
         // Pin the `debug_capture` discriminant + field names so daemon + CLI agree.
+        assert_eq!(
+            serde_json::to_string(&Request::DebugCaptureStream).unwrap(),
+            r#"{"cmd":"debug_capture_stream"}"#
+        );
         assert_eq!(
             serde_json::to_string(&Request::DebugCapture {
                 path: "/tmp/x.pcap".into(),

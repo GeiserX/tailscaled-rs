@@ -1571,6 +1571,49 @@ async fn handle_conn_with_auth_and_timeout(
                             break;
                         }
                     }
+                    // `debug capture -o` takes over the connection like `nc`: one ack line, then raw
+                    // pcap bytes. It is a WRITE (it taps all plaintext traffic), so it is authorized
+                    // here, and a refusal keeps the request loop alive.
+                    Ok(req @ Request::DebugCaptureStream) => {
+                        // The grant and the device are read under one profile hold, as for `nc`.
+                        let granted = grant_stream(
+                            conn_auth,
+                            peer_uid,
+                            &backend,
+                            &req,
+                            &stream_limit,
+                            async |b| b.lock().await.device_handle(),
+                        )
+                        .await;
+                        let refusal = match granted {
+                            Ok((_stream_permit, Some(dev))) => {
+                                // Audit the GRANT of a sensitive op (a dataplane packet tap).
+                                tracing::info!(peer_uid = ?peer_uid, "debug capture stream started");
+                                if stream_debug_capture(&mut reader, &mut write_half, dev).await? {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Ok((_, None)) => "node is not up",
+                            Err(StreamRefusal::Denied) => {
+                                tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug capture: caller lacks write permission");
+                                auth::denied_message(&req)
+                            }
+                            Err(StreamRefusal::AtCap) => {
+                                tracing::warn!(
+                                    "LocalAPI: stream cap reached; refusing debug capture"
+                                );
+                                "too many concurrent watch/nc streams; try again"
+                            }
+                        };
+                        write_response(
+                            &mut write_half,
+                            &Response::Error {
+                                message: refusal.into(),
+                            },
+                        )
+                        .await?;
+                    }
                     // `debug portmap` is terminal for this connection like `Watch`: it takes over
                     // the socket and streams one log line per frame until the run ends. It is a
                     // WRITE (it asks the LAN gateway to forward traffic inward), so it is authorized
@@ -3591,6 +3634,63 @@ fn project_notify(
     Some(view)
 }
 
+/// Tap the dataplane and stream the pcap to the client (Go `serveLocalAPIDebugCapture`,
+/// `feature/capture/capture.go:29-58`). `Ok(true)` means the connection was taken over; `Ok(false)`
+/// that only an error line was written, so the request loop goes on.
+///
+/// The engine has one capture hook, so a newer capture ends this one. Go shares one sink among its
+/// clients, and any of them leaving ends them all.
+async fn stream_debug_capture(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    dev: Arc<tailscale::Device>,
+) -> Result<bool> {
+    let (writer, mut records) = crate::capture::channel();
+    // The stream can run for hours: do not keep a teardown from reclaiming the device.
+    let (dev, started) = released_after(dev, async |d| {
+        crate::capture::install(d.capture_pcap(writer)).await
+    })
+    .await;
+    if let Err(e) = started {
+        write_response(
+            write_half,
+            &Response::Error {
+                message: format!("failed to start capture: {e:?}"),
+            },
+        )
+        .await?;
+        return Ok(false);
+    }
+    let streamed = async {
+        write_response(
+            write_half,
+            &Response::Ok {
+                message: "capturing".into(),
+            },
+        )
+        .await?;
+        records.pump(reader, write_half).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    // Remove this client's tap, but never the one that replaced it.
+    crate::capture::stop_own(|| records.installed(), async {
+        if let Some(dev) = dev.upgrade()
+            && let Err(e) = dev.stop_capture().await
+        {
+            tracing::warn!(error = ?e, "debug capture: stop_capture failed");
+        }
+    })
+    .await;
+    if records.dropped() > 0 {
+        tracing::warn!(
+            dropped = records.dropped(),
+            "debug capture: the client was too slow; some packets are missing from its stream"
+        );
+    }
+    streamed.map(|()| true)
+}
+
 /// Connect to `host:port` over the tailnet and, on success, splice the LocalAPI connection to the
 /// overlay TCP stream bidirectionally (the `tnet nc` path). Returns `Ok(true)` if it hijacked the
 /// connection (spliced until EOF — the caller must stop serving this peer), or `Ok(false)` if it only
@@ -3931,6 +4031,11 @@ async fn dispatch_with_operator_match(
         // `dispatch`; this arm exists only for match exhaustiveness.
         Request::Nc { .. } => Response::Error {
             message: "internal error: nc must be handled by the connection splicer".into(),
+        },
+        // `debug capture -o` is intercepted in `handle_conn` (it takes over the connection) and never
+        // reaches `dispatch`; this arm exists only for match exhaustiveness.
+        Request::DebugCaptureStream => Response::Error {
+            message: "internal error: debug capture must be handled by the pcap streamer".into(),
         },
         // `debug portmap` is intercepted in `handle_conn` (it takes over the connection to stream its
         // log) and never reaches `dispatch`; this arm exists only for match exhaustiveness.

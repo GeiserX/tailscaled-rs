@@ -578,6 +578,14 @@ async fn debug_capture_on_offline_node_is_node_not_up() {
         }
         other => panic!("expected Response::Error for offline capture, got {other:?}"),
     }
+    // The streaming form refuses with the same line and takes nothing over.
+    match harness
+        .round_trip(r#"{"cmd":"debug_capture_stream"}"#)
+        .await
+    {
+        Response::Error { message } => assert_eq!(message, "node is not up"),
+        other => panic!("expected Response::Error for an offline capture stream, got {other:?}"),
+    }
     // The device-absent branch must not have created the file.
     assert!(
         !path.exists(),

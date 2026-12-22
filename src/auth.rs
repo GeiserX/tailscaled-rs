@@ -503,6 +503,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // `DebugPortmap` asks the LAN gateway to forward traffic inward
         // (`feature/debugportmapper/debugportmapper.go:34-37`).
         Request::DebugCapture { .. }
+        | Request::DebugCaptureStream
         | Request::DebugRebind
         | Request::DebugReStun
         | Request::DebugStateDir
@@ -1251,6 +1252,7 @@ mod tests {
                 },
                 Some("debug access denied"),
             ),
+            (Request::DebugCaptureStream, Some("debug access denied")),
             (Request::DebugRebind, Some("debug access denied")),
             (Request::DebugReStun, Some("debug access denied")),
             (Request::DebugStateDir, Some("debug access denied")),

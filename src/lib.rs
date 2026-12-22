@@ -42,6 +42,7 @@
 //! Two binaries consume it: `tailnetd` (the daemon) and `tnet` (the thin CLI client).
 
 pub mod auth;
+pub(crate) mod capture;
 pub mod conffile;
 pub mod debugmode;
 pub mod debugserver;
