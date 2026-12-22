@@ -175,17 +175,33 @@ pub(super) fn same_profile(a: &str, b: &str) -> bool {
     a == b || (a != DEFAULT_PROFILE_ID && b != DEFAULT_PROFILE_ID && a.eq_ignore_ascii_case(b))
 }
 
-/// The key [`same_profile`] compares by: two ids get the same key exactly when they name the same
-/// files. Maps that hold per-profile state about those files (the netmap-cache coordinators and
-/// in-flight builds) key on this, so `Work` and a deleted `work`, which share one directory on a
-/// case-insensitive file system, also share their entry. The reserved [`DEFAULT_PROFILE_ID`] keeps
-/// its own key, as `same_profile` keeps it apart from a named `DEFAULT`.
-pub(super) fn profile_files_key(id: &str) -> String {
+/// The key for per-profile state about files (the netmap-cache coordinators and in-flight builds):
+/// two ids get the same key exactly when they name the same files under `state_dir`. On a
+/// case-insensitive file system `Work` and a deleted `work` share one directory, so they share
+/// their entry. On a case-sensitive one they are two directories, so clearing one must not clear
+/// the other. The reserved [`DEFAULT_PROFILE_ID`] keeps its own key, apart from a named `DEFAULT`.
+pub(super) fn profile_files_key(state_dir: &Path, id: &str) -> String {
     if id == DEFAULT_PROFILE_ID {
         id.to_string()
-    } else {
+    } else if ignores_case(state_dir) {
         format!("profiles/{}", id.to_ascii_lowercase())
+    } else {
+        format!("profiles/{id}")
     }
+}
+
+/// Whether the file system that holds `state_dir` ignores case: `PROFILES` then names the
+/// `profiles` directory. Without that directory no named profile has files yet, so the answer does
+/// not matter, and the safe one (share the entry) is given.
+fn ignores_case(state_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |name: &str| {
+        std::fs::metadata(state_dir.join(name))
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let real = id("profiles");
+    real.is_none() || id("PROFILES") == real
 }
 
 /// The `(prefs.json, node.key.json)` paths for profile `id` under `state_dir`. The default profile
@@ -316,22 +332,26 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// `profile_files_key` agrees with `same_profile` on every pair: equal keys exactly when the
-    /// two ids name the same files.
+    /// Two ids get one key exactly when they name the same files, on the file system the test runs
+    /// on: ids that differ only in case are one profile on macOS and two on Linux.
     #[test]
-    fn profile_files_key_matches_same_profile() {
+    fn profile_files_key_follows_the_file_system() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-files-key-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("profiles/work")).unwrap();
+        let ignores_case = dir.join("profiles/WORK").exists();
         let ids = [
             "default", "DEFAULT", "Default", "work", "Work", "WORK", "home", "a1b2", "A1B2",
         ];
         for a in ids {
             for b in ids {
                 assert_eq!(
-                    profile_files_key(a) == profile_files_key(b),
-                    same_profile(a, b),
-                    "{a} vs {b}"
+                    profile_files_key(&dir, a) == profile_files_key(&dir, b),
+                    a == b || (ignores_case && same_profile(a, b)),
+                    "{a} vs {b}, ignores case: {ignores_case}"
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
