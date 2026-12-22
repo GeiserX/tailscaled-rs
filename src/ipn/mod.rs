@@ -85,6 +85,7 @@ pub mod doctor;
 pub mod exitnodepolicy;
 pub mod install;
 pub(crate) mod linkmon;
+pub mod outgoing;
 mod profile;
 mod revert_guard;
 pub mod selfupdate;
@@ -3936,6 +3937,8 @@ pub struct Backend {
     /// store — when there are no receivers, which is the common case (nobody is watching), and would
     /// leave the cell empty so that every later suggestion looked like a change.
     suggested_exit_node_tx: tokio::sync::watch::Sender<String>,
+    /// The Taildrop files this node sends, for the watch feed. Per profile, like Go's.
+    outgoing_files: outgoing::OutgoingFiles,
     /// The exit-node suggestion recompute task ([`suggested_exit_node_loop`]): Go's
     /// `suggestExitNodeLocked` calls from the netmap path and from `sysPolicyChanged`. Like
     /// [`monitor_task`](Backend::monitor_task) it holds an [`Arc`](std::sync::Arc) clone of the
@@ -4373,6 +4376,7 @@ impl Backend {
             lifecycle_tx,
             prefs_tx,
             suggested_exit_node_tx,
+            outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
@@ -5076,6 +5080,7 @@ impl Backend {
         self.reset_always_on_override("new profile");
         self.reset_exit_node_policy_override("new profile");
         self.forget_suggested_exit_node();
+        self.outgoing_files.forget();
         self.reconcile_sys_policy("new profile");
         let _ = self.prefs_tx.send(());
         Ok(SwitchOutcome::Switched {
@@ -5273,6 +5278,8 @@ impl Backend {
         // A different profile is a different node, possibly on a different tailnet, so the last
         // suggestion is neither its baseline nor something to front-load to its watchers.
         self.forget_suggested_exit_node();
+        // Nor are the files the last profile's node sent.
+        self.outgoing_files.forget();
         // A profile load, exactly like the one in `load`: system policy applies to the newly-active
         // profile's prefs too, so a switch cannot be used to step out from under it. In memory only
         // (the swap above already persisted everything a switch owes to disk).
@@ -7573,8 +7580,10 @@ impl Backend {
         // the sessions that hold them) survive for the next `up`.
         self.netmap_name = None;
         self.end_profile_foreground_serves(&self.current_profile.clone());
-        // The registration is ending, so the last suggestion (a node on this tailnet) goes with it.
+        // The registration is ending, so the last suggestion (a node on this tailnet) goes with it,
+        // and so do the files sent from it.
         self.forget_suggested_exit_node();
+        self.outgoing_files.forget();
 
         // 4. Now that the key is gone, flip intent to logged-out and persist. `logged_out` suppresses
         // auto-start (see `wants_running`); `ever_configured` keeps a post-logout restart reporting
@@ -8423,6 +8432,11 @@ impl Backend {
         self.suggested_exit_node_tx.subscribe()
     }
 
+    /// The Taildrop files this node sends. A send adds itself, and every masked `Watch` subscribes.
+    pub fn outgoing_files(&self) -> outgoing::OutgoingFiles {
+        self.outgoing_files.clone()
+    }
+
     /// Forget the last exit-node suggestion WITHOUT telling any watcher. Called wherever the node's
     /// identity changes: [`logout`](Backend::logout), every profile activation (`switch` and
     /// `switch --create`) and the empty-profile reset. Go does this in `resetForProfileChangeLocked`
@@ -9197,12 +9211,13 @@ impl Backend {
     /// off-lock transfer + same-host-open + path-hardening rationale.
     pub async fn file_cp(
         dev: &tailscale::Device,
+        outgoing: &outgoing::OutgoingFiles,
         path: &str,
         peer: &str,
         stable_id: Option<&str>,
         name: Option<&str>,
     ) -> crate::localapi::Response {
-        diag::file_cp(dev, path, peer, stable_id, name).await
+        diag::file_cp(dev, outgoing, path, peer, stable_id, name).await
     }
 
     /// Check a `file cp` target without sending (a `FileCp` with `target_only`). A thin `pub`
@@ -9215,13 +9230,14 @@ impl Backend {
     /// `progress`. A thin `pub` shim over [`diag::file_cp_with_progress`].
     pub async fn file_cp_with_progress(
         dev: &tailscale::Device,
+        outgoing: &outgoing::OutgoingFiles,
         path: &str,
         peer: &str,
         stable_id: Option<&str>,
         name: Option<&str>,
         lines: tokio::sync::mpsc::Sender<crate::localapi::Response>,
     ) -> crate::localapi::Response {
-        diag::file_cp_with_progress(dev, path, peer, stable_id, name, lines).await
+        diag::file_cp_with_progress(dev, outgoing, path, peer, stable_id, name, lines).await
     }
 
     /// List the Taildrop files waiting in this node's receive directory (the `tnet file list` / Go
@@ -10346,6 +10362,7 @@ mod tests {
             prefs_tx: tokio::sync::watch::channel(()).0,
             // No suggestion computed yet, exactly as a freshly-loaded backend starts.
             suggested_exit_node_tx: tokio::sync::watch::channel(String::new()).0,
+            outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
@@ -10748,6 +10765,33 @@ mod tests {
             "",
             "switching back is a profile change too"
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Go drops the list when the profile's user goes (`feature/taildrop/ext.go:155-160`).
+    #[tokio::test]
+    async fn a_profile_change_forgets_the_files_the_node_sent() {
+        let dir = suggestion_state_dir("outgoing").await;
+        let mut be = backend_for(&dir);
+        be.ever_configured = true;
+        let send = |be: &Backend| {
+            let sending = be.outgoing_files().start("nPeer", "a.txt", 1).unwrap();
+            sending.end(1, true);
+            assert_eq!(be.outgoing_files().subscribe().borrow().len(), 1);
+        };
+        let forgotten = |be: &Backend| be.outgoing_files().subscribe().borrow().is_empty();
+        send(&be);
+        be.create_profile("work").await.expect("create + switch");
+        assert!(forgotten(&be), "a switch");
+        be.ever_configured = true;
+        send(&be);
+        be.switch_to_empty_profile().await.expect("empty profile");
+        assert!(forgotten(&be), "a new empty profile");
+        send(&be);
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .expect("logout");
+        assert!(forgotten(&be), "a logout");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

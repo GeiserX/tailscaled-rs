@@ -46,8 +46,8 @@ this crate's `src/bin/{tailnetd,tnet}.rs`, `src/localapi.rs`, `src/ipn/`, `Cargo
   tracker (already a §4.5 row), `NotifyPeerChanges`/`NotifyPeerPatches`/`NotifyNoNetMap` are the
   incremental peer-delta bus (ask **#28**), `NotifyWatchEngineUpdates` and `NotifyPeerWireGuardState`
   need engine internals, `NotifyInitialDriveShares` belongs to Taildrive (`tsd-eka`),
-  `NotifyInitialOutgoingFiles` needs the Taildrop file-arrival signal (§4.1),
-  `NotifyInitialClientVersion` needs a control-pushed version this fork has no source for,
+  `NotifyInitialOutgoingFiles` is built (the daemon runs the sends, so it has the list),
+  `NotifyInitialClientVersion` needs the engine to hand over the version control pushes (ask #49),
   `NotifyNoPrivateKeys` is a documented no-op upstream, `NotifyRateLimit` damps a spam source this
   build largely does not have (the engine's peer feed is a coalescing `watch` channel, so netmap churn
   collapses at the source instead of queueing), and `NotifyInProcessNoDisconnect` is the one bit a
@@ -845,14 +845,14 @@ not silently weaker than Go. They are surfaced to the user where relevant.
 - **`dns query`** decodes the answer records into Go's table (A, AAAA, NS, CNAME, PTR, MX, SRV, TXT
   as Go prints them); any other record type prints its RDATA as hex where Go prints a `GoString()` dump.
 - **`dns status`** omits the "Use Tailscale DNS" accept-dns line.
-- **Notify stream (`watch`)** carries eleven fields (`src/localapi.rs:2510-2664`): `version`,
+- **Notify stream (`watch`)** carried eleven fields when this was read (`src/localapi.rs:2510-2664`): `version`,
   `session_id`, `state`, `error`, `browse_to_url`, `net_map`, `self_change`, `prefs`, `policy`,
   `suggested_exit_node` and `initial_status`. `net_map` is always the **full** peer set (no incremental
   `PeerChangedPatch`, ask #28). Of Go's remaining `Notify` fields, `Health` waits on the health tracker
-  (§4.5). `Engine` (`NotifyWatchEngineUpdates`), `FilesWaiting`/`IncomingFiles`/`OutgoingFiles` (the
+  (§4.5). `Engine` (`NotifyWatchEngineUpdates`), `FilesWaiting`/`IncomingFiles` (the
   Taildrop file-arrival signal, §4.1) and `PeerState` (`NotifyPeerWireGuardState`) need engine
-  internals. `ClientVersion` needs a control-pushed version this fork has no source for. `DriveShares`
-  belongs to Taildrive (`tsd-eka`). `LocalTCPPort` exists only for Go's macOS network extension.
+  internals (ask #49). `ClientVersion` needs the engine to hand over the version control pushes (ask
+  #49). `OutgoingFiles` is built. `DriveShares` belongs to Taildrive (`tsd-eka`). `LocalTCPPort` exists only for Go's macOS network extension.
   `LoginFinished` and `UserProfiles` are missing too (see the 2026-10-14 IPN gaps).
 - **The watch mask is named booleans, not Go's integer `NotifyWatchOpt`.** `Request::Watch` carries
   six: `initial_state`, `initial_netmap`, `prefs`, `policy`, `suggested_exit_node` and

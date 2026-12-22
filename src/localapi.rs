@@ -1374,12 +1374,11 @@ pub fn watch_usage_refusal(req: &Request) -> Option<String> {
 }
 
 /// Go `ipn.NotifyWatchOpt` bits a [`Request::Watch`] can spell but this daemon has no producer
-/// for, with their Go names (`ipn/backend.go:86,103,104,121,212`). [`watch_usage_refusal`] refuses
+/// for, with their Go names (`ipn/backend.go:86,103,121,212`). [`watch_usage_refusal`] refuses
 /// them instead of accepting a subscription that would never carry the feed.
-pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 5] = [
+pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 4] = [
     (1 << 0, "NotifyWatchEngineUpdates"),
     (1 << 5, "NotifyInitialDriveShares"),
-    (1 << 6, "NotifyInitialOutgoingFiles"),
     (1 << 11, "NotifyInitialClientVersion"),
     (1 << 18, "NotifyPeerWireGuardState"),
 ];
@@ -2806,13 +2805,14 @@ pub struct ProfileEntry {
 /// `self_change`, `suspended`, `peers_changed`, `peers_removed` and `peer_changed_patch` — so this
 /// view maps all of them (with `state`'s terminal-failure reason split out into
 /// [`error`](NotifyView::error), mirroring how [`StatusReport`] already separates `state` from
-/// `error`). Four further fields are **daemon-built**, sourced from state the engine does not hold
+/// `error`). Five further fields are **daemon-built**, sourced from state the engine does not hold
 /// at all: [`prefs`](NotifyView::prefs) (this fork's prefs are daemon-owned),
 /// [`policy`](NotifyView::policy) (the system-policy registry lives in the daemon) and
 /// [`suggested_exit_node`](NotifyView::suggested_exit_node) (the daemon computes the suggestion, and
-/// filters it through the administrator's allow-list, on top of the engine's ranking), plus the
-/// one-shot [`initial_status`](NotifyView::initial_status) snapshot. All four are Go `Notify` fields
-/// — `Notify.Prefs`, `Notify.Policy`, `Notify.SuggestedExitNode` and `Notify.InitialStatus` — so
+/// filters it through the administrator's allow-list, on top of the engine's ranking) and
+/// [`outgoing_files`](NotifyView::outgoing_files) (the daemon runs the sends), plus the one-shot
+/// [`initial_status`](NotifyView::initial_status) snapshot. All five are Go `Notify` fields —
+/// `Prefs`, `Policy`, `SuggestedExitNode`, `OutgoingFiles` and `InitialStatus` — so
 /// carrying them here is a port, not an invention; only the plumbing that feeds them differs.
 ///
 /// [`health`](NotifyView::health) is projected by the daemon from the engine's structured health
@@ -3022,6 +3022,41 @@ pub struct NotifyView {
     /// (`ipn/ipnlocal/local.go:3974-3978,4217-4237`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<tailscale::HealthState>,
+    /// The Taildrop files this node is sending or has sent, oldest first (Go `Notify.OutgoingFiles`,
+    /// `ipn/backend.go:481-483`). Always the whole list. Front-loaded, also when empty, for
+    /// [`Request::Watch::initial_outgoing_files`]; after that every masked watch gets it when a
+    /// transfer starts, moves (at most once a second) or ends, as Go sends it to all clients
+    /// (`feature/taildrop/ext.go:425-449`).
+    ///
+    /// Go v1.106.0 documents the front-load (`ipn/backend.go:104`) but its
+    /// `buildInitialNotifyLocked` never fills it. The list is kept in memory: it keeps the newest
+    /// finished transfers, and starts empty after a profile switch.
+    ///
+    /// DAEMON-built (the engine's bus has no such field). `None` means "unchanged".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_files: Option<Vec<OutgoingFileView>>,
+}
+
+/// One Taildrop transfer from this node (Go `ipn.OutgoingFile`, `ipn/backend.go:673-682`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OutgoingFileView {
+    /// Unique per transfer.
+    pub id: String,
+    /// The receiving peer's stable node id.
+    pub peer_id: String,
+    /// The name the file is sent as.
+    pub name: String,
+    /// When the transfer started, RFC 3339 in UTC.
+    pub started: String,
+    /// The file's size in bytes.
+    pub declared_size: i64,
+    /// Bytes pulled toward the peer so far.
+    pub sent: i64,
+    /// The transfer is over.
+    pub finished: bool,
+    /// For a finished transfer: it arrived.
+    pub succeeded: bool,
 }
 
 /// Deserialize an `Option<Option<T>>` field so that an omitted JSON key yields `None` (via
@@ -4160,7 +4195,7 @@ mod tests {
                 Some(*expected_bit),
                 "{field} must map to bit {expected_bit:#x}"
             );
-            // The health bits have a producer; the other five are refused by name, so a caller
+            // The health and outgoing-file bits have a producer; the other four are refused by name, so a caller
             // never gets a successful watch that cannot carry the feed it asked for.
             let expected = WATCH_FEEDS_WITHOUT_PRODUCER
                 .iter()

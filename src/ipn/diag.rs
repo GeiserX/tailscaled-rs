@@ -16,6 +16,7 @@
 
 use std::os::unix::fs::OpenOptionsExt;
 
+use super::outgoing::{OutgoingFiles, OutgoingTransfer};
 use crate::localapi::{ConflictPolicy, FileGotReport, Response, WaitingFileReport, WhoisReport};
 
 /// Report this node's own tailnet addresses (the `tnet ip` / Go `tailscale ip` path).
@@ -1407,12 +1408,13 @@ pub(crate) fn check_host_setting_caller(
 /// address can never be targeted directly.
 pub(super) async fn file_cp(
     dev: &tailscale::Device,
+    outgoing: &OutgoingFiles,
     path: &str,
     peer: &str,
     stable_id: Option<&str>,
     name_override: Option<&str>,
 ) -> Response {
-    send_file(dev, path, peer, stable_id, name_override, None).await
+    send_file(dev, outgoing, path, peer, stable_id, name_override, None).await
 }
 
 /// [`file_cp`] for a caller that asked for progress ([`Request::FileCp`]`.progress`): the same
@@ -1434,18 +1436,29 @@ pub(super) async fn file_cp(
 /// [`Request::FileCp`]: crate::localapi::Request::FileCp
 pub(crate) async fn file_cp_with_progress(
     dev: &tailscale::Device,
+    outgoing: &OutgoingFiles,
     path: &str,
     peer: &str,
     stable_id: Option<&str>,
     name_override: Option<&str>,
     lines: tokio::sync::mpsc::Sender<Response>,
 ) -> Response {
-    send_file(dev, path, peer, stable_id, name_override, Some(&lines)).await
+    send_file(
+        dev,
+        outgoing,
+        path,
+        peer,
+        stable_id,
+        name_override,
+        Some(&lines),
+    )
+    .await
 }
 
 /// The send behind [`file_cp`] and [`file_cp_with_progress`]; `lines` is the latter's.
 async fn send_file(
     dev: &tailscale::Device,
+    outgoing: &OutgoingFiles,
     path: &str,
     peer: &str,
     stable_id: Option<&str>,
@@ -1476,7 +1489,15 @@ async fn send_file(
             })
             .await;
     }
-    let result = send_announced(file, size, lines, |reader| {
+    let transfer = match outgoing.start(&node.stable_id.0, &name, size) {
+        Ok(transfer) => transfer,
+        Err(e) => {
+            return Response::Error {
+                message: format!("cannot send {name}: {e}"),
+            };
+        }
+    };
+    let result = send_announced(file, size, lines, transfer, |reader| {
         dev.send_file(&node, &name, size, reader)
     })
     .await;
@@ -1484,16 +1505,18 @@ async fn send_file(
 }
 
 /// Run `send` over a reader of the first `size` bytes of `file`: the size announced to the peer,
-/// also when the file grows during the send. Reports the byte count on `lines` each second it moved.
-async fn send_announced<R, F>(
+/// also when the file grows during the send. Reports the byte count on `lines` and in `transfer` each
+/// second it moved, and ends `transfer` with the send's outcome.
+async fn send_announced<R, F, T, E>(
     file: R,
     size: u64,
     lines: Option<&tokio::sync::mpsc::Sender<Response>>,
+    transfer: OutgoingTransfer,
     send: impl FnOnce(CountingReader<R>) -> F,
-) -> F::Output
+) -> Result<T, E>
 where
     R: tokio::io::AsyncRead,
-    F: std::future::Future,
+    F: std::future::Future<Output = Result<T, E>>,
 {
     let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let send = send(CountingReader::new(file, size, sent.clone()));
@@ -1507,11 +1530,16 @@ where
     loop {
         tokio::select! {
             biased;
-            result = &mut send => return result,
+            result = &mut send => {
+                let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+                transfer.end(sent, result.is_ok());
+                return result;
+            }
             _ = tick.tick() => {
                 let now = sent.load(std::sync::atomic::Ordering::Relaxed);
                 if now != reported {
                     reported = now;
+                    transfer.progress(now);
                     if let Some(lines) = lines {
                         let _ = lines.send(Response::FileCpProgress { sent: now }).await;
                     }
@@ -4542,6 +4570,7 @@ mod tests {
 /// progress count.
 #[cfg(test)]
 mod file_cp_tests {
+    use super::OutgoingFiles;
     use super::{
         CountingReader, TaildropTarget, TaildropTargetFacts, caps_of_same_node, checked_stable_id,
         cp_target_refusal, grants_file_sharing_target, hostinfo_os, stable_id_peer_ip,
@@ -4872,29 +4901,70 @@ mod file_cp_tests {
         use tokio::io::AsyncReadExt as _;
         let (lines, _progress) = tokio::sync::mpsc::channel(4);
         for lines in [None, Some(&lines)] {
-            let sent =
-                super::send_announced(&b"hello, grown"[..], 5, lines, |mut reader| async move {
-                    let mut sent = Vec::new();
-                    reader.read_to_end(&mut sent).await.unwrap();
-                    sent
-                })
-                .await;
+            let transfer = OutgoingFiles::default().start("nPeer", "f", 5).unwrap();
+            let grown = &b"hello, grown"[..];
+            let sent = super::send_announced(grown, 5, lines, transfer, |mut reader| async move {
+                let mut sent = Vec::new();
+                reader.read_to_end(&mut sent).await.map(|_| sent)
+            })
+            .await
+            .unwrap();
             assert_eq!(sent, b"hello", "progress: {}", lines.is_some());
         }
     }
 
-    /// A file that shrinks during the send: the peer would wait for the rest, so the read fails.
+    /// A file that shrinks during the send: the peer would wait for the rest, so the read fails, and
+    /// the list shows a failed send.
     #[tokio::test]
     async fn a_send_of_a_file_that_shrank_fails() {
         use tokio::io::AsyncReadExt as _;
-        let sent = super::send_announced(&b"hell"[..], 5, None, |mut reader| async move {
-            let mut sent = Vec::new();
-            let result = reader.read_to_end(&mut sent).await;
-            (sent, result.map_err(|e| e.kind()))
-        })
-        .await;
-        let eof = Err(std::io::ErrorKind::UnexpectedEof);
-        assert_eq!(sent, (b"hell".to_vec(), eof));
+        let outgoing = OutgoingFiles::default();
+        let transfer = outgoing.start("nPeer", "f", 5).unwrap();
+        let sent =
+            super::send_announced(&b"hell"[..], 5, None, transfer, |mut reader| async move {
+                let read = reader.read_to_end(&mut Vec::new()).await;
+                read.map_err(|e| e.kind())
+            })
+            .await;
+        assert_eq!(sent, Err(std::io::ErrorKind::UnexpectedEof));
+        let file = outgoing.subscribe().borrow()[0].clone();
+        assert_eq!((file.sent, file.finished, file.succeeded), (4, true, false));
+    }
+
+    /// A send shows in the watch feed's list while it runs and after it: with its byte count, and
+    /// with its outcome.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_keeps_its_entry_in_the_outgoing_files_current() {
+        use tokio::io::AsyncReadExt as _;
+        for succeeds in [true, false] {
+            let outgoing = OutgoingFiles::default();
+            let mut list = outgoing.subscribe();
+            let transfer = outgoing.start("nPeer", "f", 5).unwrap();
+            list.mark_unchanged();
+            let (go_on, wait) = tokio::sync::oneshot::channel::<()>();
+            let send =
+                super::send_announced(&b"hello"[..], 5, None, transfer, |mut r| async move {
+                    r.read_exact(&mut [0u8; 2]).await.unwrap();
+                    wait.await.unwrap();
+                    r.read_exact(&mut [0u8; 3]).await.unwrap();
+                    if succeeds { Ok(()) } else { Err("refused") }
+                });
+            let watch = async {
+                list.changed().await.unwrap();
+                let file = list.borrow_and_update()[0].clone();
+                assert_eq!((file.sent, file.finished), (2, false));
+                go_on.send(()).unwrap();
+                list.changed().await.unwrap();
+                let file = list.borrow_and_update()[0].clone();
+                assert_eq!((file.sent, file.finished), (5, true));
+                assert_eq!(file.succeeded, succeeds);
+            };
+            let both = async { tokio::join!(send, watch) };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+                .await
+                .expect("the byte count must reach the list");
+            assert_eq!(result.is_ok(), succeeds);
+        }
     }
 
     #[tokio::test]
