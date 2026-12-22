@@ -326,8 +326,9 @@ impl NotifySource for tailscale::IpnBusWatcher {
 ///   ignored, as Go's `HasChanged(pkey.AllowedSuggestedExitNodes)` ignores it. A closed policy bus
 ///   (unreachable in a running daemon) only stops this trigger.
 ///
-/// Go's fourth caller, resolving an `auto:` exit node, has no counterpart: this build refuses
-/// `auto:` selectors.
+/// Go's fourth caller, resolving an `auto:` exit node, is served by the same recompute: its answer
+/// feeds [`reconcile_auto_exit_node`]. Go's netcheck-report trigger for auto mode is
+/// [`SuggestionHost::refresh_due`], beside this function in [`drive_suggestions`].
 async fn next_suggestion_trigger(
     bus: &mut impl NotifySource,
     policy_rx: &mut Option<tokio::sync::watch::Receiver<()>>,
@@ -1463,7 +1464,7 @@ async fn reconnect_now(
         be.current_profile_name().await
     };
     let after = armed.after_go();
-    match drive_up(backend, None, None, UpOptions::default()).await {
+    match drive_up_as(backend, None, None, UpOptions::default(), UpOrigin::Daemon).await {
         Ok(()) => tracing::info!(
             "always-on: automatically reconnected as {} after {after}",
             syspolicy::quoted(&profile)
@@ -2016,6 +2017,61 @@ fn apply_exit_node_override(prefs: &mut Prefs, en: Option<String>) {
     }
 }
 
+/// Go's refusal for prefs that both use and advertise an exit node (`checkExitNodePrefsLocked`,
+/// `ipn/ipnlocal/local.go:5430-5432`).
+const EXIT_NODE_ADVERTISE_CONFLICT: &str =
+    "Cannot advertise an exit node and use an exit node at the same time.";
+
+/// Refuse an edit whose resulting prefs both use an exit node (a concrete selector or an `auto:`
+/// one) and advertise this node as one.
+///
+/// Go asks this of the RESULTING prefs on every edit: `EditPrefs` and `Start` both call
+/// `checkPrefsLocked`, which calls `checkExitNodePrefsLocked` (`ipn/ipnlocal/local.go:3271,5326,
+/// 5339,5417-5434,5826`). "Advertises" is Go's `Prefs.AdvertisesExitNode`: the advertised route
+/// set holds both default routes (`ipn/prefs.go:848-854`). Here that set is composed from two prefs,
+/// so it is the `--advertise-exit-node` flag OR both defaults listed in `--advertise-routes`.
+///
+/// One deliberate difference: a fresh `auto:` selector counts as using an exit node. Go's check
+/// reads only `ExitNodeID`/`ExitNodeIP`, which a fresh `auto:` edit has not set yet, so Go lets it
+/// through; but `reconcilePrefsLocked` sets `ExitNodeID` right after (`local.go:5884`), which
+/// leaves exactly the pair the check forbids, and Go then refuses every later edit. Refusing at
+/// the edit that creates the pair is the honest point to say so.
+///
+/// `reset` picks the starting prefs as [`prospective_route_set`] does.
+fn check_exit_node_advertise_conflict(
+    named_exit_node: Option<&Option<String>>,
+    named_advertise_exit_node: Option<bool>,
+    named_routes: Option<&Vec<String>>,
+    current: &Prefs,
+    reset: bool,
+) -> Result<()> {
+    let defaults = Prefs::default();
+    let base = if reset { &defaults } else { current };
+    let mut prospective = base.clone();
+    if let Some(en) = named_exit_node {
+        apply_exit_node_override(&mut prospective, en.clone());
+    }
+    let using = prospective.exit_node.is_some() || prospective.auto_exit_node.is_some();
+    let (routes, advertise_flag) =
+        prospective_route_set(named_routes, named_advertise_exit_node, current, reset);
+    if using && (advertise_flag || contains_exit_routes(&routes)) {
+        return Err(anyhow!(EXIT_NODE_ADVERTISE_CONFLICT));
+    }
+    Ok(())
+}
+
+/// Go `tsaddr.ContainsExitRoutes`: the set holds both `0.0.0.0/0` and `::/0`. Entries that do not
+/// parse are ignored here; the route-set validation refuses them on its own.
+fn contains_exit_routes(routes: &[String]) -> bool {
+    let default = |v4: bool| {
+        routes.iter().any(|r| {
+            r.parse::<ipnet::IpNet>()
+                .is_ok_and(|n| n.prefix_len() == 0 && matches!(n, ipnet::IpNet::V4(_)) == v4)
+        })
+    };
+    default(true) && default(false)
+}
+
 /// The netmap facts an operator-supplied `--exit-node` VALUE is resolved against: this fork's
 /// stand-in for the `ipnstate.Status` Go's CLI fetches and hands to `Prefs.SetExitNodeIP`
 /// (`ipn/prefs.go`) before any pref is written. Projected out of one [`Backend::status`] snapshot by
@@ -2155,9 +2211,9 @@ fn exit_node_local_ip_error(host_or_ip: &str) -> anyhow::Error {
 ///
 /// The engine's `ExitNodeSelector: FromStr` is **infallible** (a bare IP → `Ip`, anything else →
 /// `Name`), so without this every value is accepted, stored, and then silently matches no peer:
-/// traffic is not routed through an exit node and nothing ever said why. That is the same trap the
-/// `auto:` guard in [`validate_exit_node_selector`] was written to close, left open for every other
-/// value.
+/// traffic is not routed through an exit node and nothing ever said why. An `auto:` selector does not
+/// come here: it is resolved by the suggestion loop, as Go's CLI leaves it to the backend
+/// (`cmd/tailscale/cli/set.go:187-190`, see [`Backend::check_exit_node_arg`]).
 ///
 /// Go's refusals, in order, all reproduced here:
 ///
@@ -2856,6 +2912,18 @@ pub async fn drive_up(
     wif: Option<WifCreds>,
     opts: UpOptions,
 ) -> Result<()> {
+    drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await
+}
+
+/// [`drive_up`] for a bring-up of the given [`UpOrigin`]: the always-on reconnect is the daemon's
+/// own, so an old saved exit-node pair does not keep the node down.
+async fn drive_up_as(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    authkey: Option<secrecy::SecretString>,
+    wif: Option<WifCreds>,
+    opts: UpOptions,
+    origin: UpOrigin,
+) -> Result<()> {
     // Phase 1: brief lock — prep + persist prefs, build Config (folding in any transient WIF creds),
     // bump generation. The administrator's `AuthKey` policy is resolved here too, under the same
     // lock and BEFORE `begin_up` mutates the prefs: `begin_up` sets `want_running = true` and tears
@@ -2868,7 +2936,7 @@ pub async fn drive_up(
         if authkey.is_none() {
             authkey = be.policy_auth_key();
         }
-        be.begin_up(opts, wif.as_ref()).await
+        be.begin_up_from(opts, wif.as_ref(), origin).await
     }?;
 
     // Phase 2: NO lock held — the slow, network-bound control-plane handshake. Concurrent
@@ -2959,7 +3027,8 @@ async fn rebuild_running_device(
     // creds: a rebuild resumes from the persisted node key, it never (re)authenticates.
     let pending = {
         let mut be = backend.lock().await;
-        be.begin_up(UpOptions::default(), None).await
+        be.begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
+            .await
     }?;
     // Phase 3: NO lock held — the slow, network-bound re-registration handshake.
     let built = build_device(&pending, None).await;
@@ -3341,6 +3410,20 @@ pub struct UpOptions {
     /// so an invoking operator running `up --reset` does not lock themselves out of subsequent
     /// writes. An explicit `--operator=` (`operator: Some(None)`) still clears it.
     pub preserve_operator_on_reset: bool,
+}
+
+/// Who asked for a bring-up.
+///
+/// An operator's `up` (the LocalAPI request) is judged on every pref it leaves behind. The daemon's
+/// own bring-ups (boot auto-start, the always-on reconnect, the rebuild after `set` or
+/// `reload-config`) resume the saved prefs, and a combination an older build saved must not keep
+/// the node down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpOrigin {
+    /// A LocalAPI `up`.
+    Operator,
+    /// A bring-up the daemon starts by itself.
+    Daemon,
 }
 
 /// The refusal for explicit TUN values that differ from the saved ones, from a caller that may not
@@ -5372,7 +5455,7 @@ impl Backend {
         // The single-owner `up` (daemon auto-start / resume at boot) carries no workload-identity
         // creds — it resumes from the persisted node key or a config auth key. WIF registration is
         // driven only through the LocalAPI `up` path (`drive_up`).
-        let pending = self.begin_up(opts, None).await?;
+        let pending = self.begin_up_from(opts, None, UpOrigin::Daemon).await?;
         let built = build_device(&pending, authkey).await;
         // Single-owner path: settle the (rare) orphan inline. No external lock is held here, so the
         // off-lock requirement is trivially satisfied — but in practice nothing supersedes a
@@ -5424,7 +5507,9 @@ impl Backend {
                 // next successful `up`/`set` — but the running node stays up now.)
                 self.preflight_config().await?;
                 // A `set`-driven rebuild never (re)authenticates → no WIF creds.
-                let pending = self.begin_up(UpOptions::default(), None).await?;
+                let pending = self
+                    .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
+                    .await?;
                 let built = build_device(&pending, None).await;
                 let orphan = self.finish_up(pending, built).await?;
                 // On a successful install `finish_up` flipped `has_logged_in` in memory; persist it
@@ -5571,8 +5656,8 @@ impl Backend {
         // back, and the command reported success.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
-        // And RESOLVE a named `--exit-node` before persisting: the unsupported `auto:` form, then
-        // the netmap-backed checks Go runs on the CLI argument (`exitNodeIPOfArg`). Same reason as
+        // And RESOLVE a named `--exit-node` before persisting: the netmap-backed checks Go runs on
+        // the CLI argument (`exitNodeIPOfArg`), skipped for an `auto:` selector. Same reason as
         // in `begin_up` — the engine's selector parse is infallible, so an unusable value persists
         // and then routes nothing, with no command saying why. On a RUNNING node this is the one
         // place the check can happen at all: `set` applies the exit node live and never reaches
@@ -5580,6 +5665,15 @@ impl Backend {
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
         }
+        // Then Go's `checkExitNodePrefsLocked` on the prefs the edit leaves behind: using and
+        // advertising an exit node at once is refused before anything is persisted.
+        check_exit_node_advertise_conflict(
+            opts.exit_node.as_ref(),
+            opts.advertise_exit_node,
+            opts.advertise_routes.as_ref(),
+            &self.prefs,
+            false,
+        )?;
         // And refuse the edit when the prefs it would LEAVE BEHIND run an SSH server the host or
         // the operator has ruled out. Go's `editPrefsLockedOnEntry` applies the edit to a COPY of
         // the current prefs and hands that copy to `checkPrefsLocked` → `checkSSHPrefsLocked`, so
@@ -6021,18 +6115,45 @@ impl Backend {
     /// this phase is not strictly instantaneous under the lock — only the fresh-up case is. The
     /// common, head-of-line-sensitive case (no prior device) returns immediately.
     pub async fn begin_up(&mut self, opts: UpOptions, wif: Option<&WifCreds>) -> Result<PendingUp> {
-        self.begin_up_gated(opts, wif, crate::featureknob::can_run_tailscale_ssh())
-            .await
+        self.begin_up_from(opts, wif, UpOrigin::Operator).await
+    }
+
+    /// [`begin_up`](Self::begin_up) for a bring-up of the given [`UpOrigin`].
+    async fn begin_up_from(
+        &mut self,
+        opts: UpOptions,
+        wif: Option<&WifCreds>,
+        origin: UpOrigin,
+    ) -> Result<PendingUp> {
+        self.begin_up_checked(
+            opts,
+            wif,
+            crate::featureknob::can_run_tailscale_ssh(),
+            origin,
+        )
+        .await
     }
 
     /// [`begin_up`](Self::begin_up) with this host's SSH verdict passed IN rather than read from the
     /// process environment — same injection, and same reason, as
     /// [`begin_set_gated`](Self::begin_set_gated).
+    #[cfg(test)]
     async fn begin_up_gated(
+        &mut self,
+        opts: UpOptions,
+        wif: Option<&WifCreds>,
+        ssh_gate: Result<()>,
+    ) -> Result<PendingUp> {
+        self.begin_up_checked(opts, wif, ssh_gate, UpOrigin::Operator)
+            .await
+    }
+
+    async fn begin_up_checked(
         &mut self,
         mut opts: UpOptions,
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
+        origin: UpOrigin,
     ) -> Result<PendingUp> {
         // A caller that may not change the TUN settings may still resubmit the saved values. The
         // server compares them before this lock is taken; compare again here, where they would be
@@ -6077,14 +6198,33 @@ impl Backend {
         // recorded.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
-        // And RESOLVE a named `--exit-node` before teardown/persist: reject the unsupported `auto:`
-        // form (no auto-selection in this build), then check the value against the netmap the way Go
-        // resolves the CLI argument before writing the pref (`exitNodeIPOfArg`). Both matter for the
-        // same reason — the engine's selector parse is infallible, so an unusable value would be
-        // stored and then silently route nothing. Refused here, the live device and `prefs.json` are
-        // both untouched.
+        // And RESOLVE a named `--exit-node` before teardown/persist: check the value against the
+        // netmap the way Go resolves the CLI argument before writing the pref (`exitNodeIPOfArg`);
+        // an `auto:` selector skips this, as in Go. It matters because the engine's selector parse
+        // is infallible, so an unusable value would be stored and then silently route nothing.
+        // Refused here, the live device and `prefs.json` are both untouched.
         if let Some(Some(sel)) = opts.exit_node.as_ref() {
             self.check_exit_node_arg(sel).await?;
+        }
+        // Go's `checkExitNodePrefsLocked`, before teardown and persist: the prefs this `up` leaves
+        // behind may not both use and advertise an exit node (`--reset` honoured). An operator's
+        // `up` is always judged, a bare one included: Go's bare `up` is an `EditPrefs` that checks
+        // the resulting prefs. The daemon's own bring-ups (boot auto-start, the always-on
+        // reconnect, the rebuild after `set` or `reload-config`) are judged only when they name one
+        // of the prefs involved, so a pair saved by an older build does not keep such a node down.
+        if origin == UpOrigin::Operator
+            || opts.reset
+            || opts.exit_node.is_some()
+            || opts.advertise_exit_node.is_some()
+            || opts.advertise_routes.is_some()
+        {
+            check_exit_node_advertise_conflict(
+                opts.exit_node.as_ref(),
+                opts.advertise_exit_node,
+                opts.advertise_routes.as_ref(),
+                &self.prefs,
+                opts.reset,
+            )?;
         }
         // Same discipline — and the same RESULTING-prefs rule — for the SSH server: Go's
         // `editPrefsLockedOnEntry` gates on the prefs the edit leaves behind
@@ -8145,9 +8285,10 @@ impl Backend {
         ExitNodeFacts::from_status(self.status().await)
     }
 
-    /// Full validation of an operator-supplied `--exit-node` VALUE, before any pref is mutated: the
-    /// `auto:` form this build cannot honour ([`validate_exit_node_selector`]), then Go's
-    /// `exitNodeIPOfArg` resolution against the live netmap ([`resolve_exit_node_arg`]).
+    /// Full validation of an operator-supplied `--exit-node` VALUE, before any pref is mutated: Go's
+    /// `exitNodeIPOfArg` resolution against the live netmap ([`resolve_exit_node_arg`]). An `auto:`
+    /// selector is accepted as it is: Go's CLI stores it without resolving it
+    /// (`cmd/tailscale/cli/set.go:187-190`), and the suggestion loop picks the node.
     ///
     /// Go runs the resolution in the CLI, because that is where the status round-trip is. It runs
     /// here instead so `up`, `set` and `check-prefs` share ONE implementation reading ONE netmap
@@ -8221,12 +8362,6 @@ impl Backend {
         let base = full_prefs.unwrap_or(&self.prefs);
         // Compose the prospective posture: the named override wins, else the base pref (either the
         // caller-supplied full `Prefs` or the daemon's current persisted prefs).
-        let mut prospective_prefs = base.clone();
-        if let Some(en) = exit_node.clone() {
-            apply_exit_node_override(&mut prospective_prefs, en);
-        }
-        let prospective_exit_node = prospective_prefs.exit_node;
-        let prospective_auto_exit_node = prospective_prefs.auto_exit_node;
         let prospective_advertise_exit = advertise_exit_node.unwrap_or(base.advertise_exit_node);
         let prospective_routes = advertise_routes
             .clone()
@@ -8259,14 +8394,16 @@ impl Backend {
         {
             errors.push(e.to_string());
         }
-        // (2) exit-node-vs-advertise conflict (Go: "Cannot advertise an exit node and use an exit
-        // node at the same time."). Either a concrete exit node or `auto_exit_node` means "use one".
-        if (prospective_exit_node.is_some() || prospective_auto_exit_node.is_some())
-            && prospective_advertise_exit
-        {
-            errors.push(
-                "Cannot advertise an exit node and use an exit node at the same time.".into(),
-            );
+        // (2) exit-node-vs-advertise conflict, the same rule `up` and `set` apply
+        // ([`check_exit_node_advertise_conflict`]): advertising is the flag or both default routes.
+        if let Err(e) = check_exit_node_advertise_conflict(
+            exit_node.as_ref(),
+            advertise_exit_node,
+            advertise_routes.as_ref(),
+            base,
+            false,
+        ) {
+            errors.push(e.to_string());
         }
         // (3) SSH-server enable requires the `ssh` build feature (local analogue of Go's
         // capability gate — a faithful build-time check; the netmap-capability check is engine-gated)
@@ -9122,7 +9259,21 @@ impl Backend {
         &mut self,
         config: &crate::conffile::Config,
     ) -> Result<Option<secrecy::SecretString>> {
-        let authkey = config.apply_to_prefs(&mut self.prefs)?;
+        // Merge into a candidate and judge it before it replaces the live prefs, so a config that
+        // would use and advertise an exit node at once is refused with nothing changed. Only a
+        // config that MOVES one of those prefs is judged: a pair an older build saved must not
+        // stop a config boot that does not touch it.
+        let mut merged = self.prefs.clone();
+        let authkey = config.apply_to_prefs(&mut merged)?;
+        let moved = merged.exit_node != self.prefs.exit_node
+            || merged.auto_exit_node != self.prefs.auto_exit_node
+            || merged.advertise_exit_node != self.prefs.advertise_exit_node
+            || merged.advertise_routes != self.prefs.advertise_routes;
+        if moved {
+            check_exit_node_advertise_conflict(None, None, None, &merged, false)
+                .context("config")?;
+        }
+        self.prefs = merged;
         self.ever_configured = true;
         // System policy is applied AFTER the config merge, so a declarative config cannot outrank an
         // administrator's policy either. This is also the answer to the config's `Locked` field,
@@ -15301,6 +15452,289 @@ mod tests {
         );
     }
 
+    /// `up` and `set` refuse prefs that both use and advertise an exit node, as Go's `EditPrefs` and
+    /// `Start` do through `checkExitNodePrefsLocked` (`ipn/ipnlocal/local.go:5417-5434`); before,
+    /// only `check-prefs` refused them. The refusal leaves the prefs and the prefs file untouched.
+    #[tokio::test]
+    async fn up_and_set_refuse_using_and_advertising_an_exit_node() {
+        let dir = writer_dir("exit-node-advertise-conflict").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let refused = |r: Result<SetOutcome>| {
+            let Err(err) = r else {
+                panic!("the conflict must be refused");
+            };
+            assert!(
+                format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+                "got {err:#}"
+            );
+        };
+        // Both named in one `set`: a concrete selector, then an `auto:` one.
+        for sel in ["100.64.0.7", "auto:any"] {
+            refused(
+                be.begin_set_gated(
+                    SetOptions {
+                        exit_node: Some(Some(sel.to_string())),
+                        advertise_exit_node: Some(true),
+                        ..SetOptions::default()
+                    },
+                    Ok(()),
+                    None,
+                )
+                .await,
+            );
+        }
+        assert!(be.prefs.exit_node.is_none() && be.prefs.auto_exit_node.is_none());
+        assert!(!be.prefs.advertise_exit_node);
+        assert!(
+            !tokio::fs::try_exists(&be.prefs_path).await.unwrap(),
+            "a refused set must not persist anything"
+        );
+        // One half saved, the other named: refused either way round.
+        be.prefs.exit_node = Some("100.64.0.7".to_string());
+        refused(
+            be.begin_set_gated(
+                SetOptions {
+                    advertise_exit_node: Some(true),
+                    ..SetOptions::default()
+                },
+                Ok(()),
+                None,
+            )
+            .await,
+        );
+        let Err(err) = be
+            .begin_up_gated(
+                UpOptions {
+                    advertise_exit_node: Some(true),
+                    ..UpOptions::default()
+                },
+                None,
+                Ok(()),
+            )
+            .await
+        else {
+            panic!("up must refuse the conflict too");
+        };
+        assert!(
+            format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+            "got {err:#}"
+        );
+        assert!(!be.prefs.advertise_exit_node);
+        assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
+        // Clearing the exit node in the same edit resolves it, and `--reset` starts from defaults.
+        check_exit_node_advertise_conflict(Some(&None), Some(true), None, &be.prefs, false)
+            .expect("advertising while clearing the exit node is allowed");
+        check_exit_node_advertise_conflict(None, Some(true), None, &be.prefs, true)
+            .expect("up --reset drops the saved exit node");
+        check_exit_node_advertise_conflict(None, None, None, &be.prefs, false)
+            .expect("using an exit node without advertising is allowed");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Go decides "advertises an exit node" from the route set (`Prefs.AdvertisesExitNode`,
+    /// `ipn/prefs.go:848-854`), so both default routes listed in `--advertise-routes` count, named
+    /// or saved, on `set`, `up` and `check-prefs` alike. One default alone is not an exit node.
+    #[tokio::test]
+    async fn advertised_default_routes_count_as_advertising_an_exit_node() {
+        let dir = writer_dir("exit-node-advertise-routes").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let defaults = || vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+        let is_conflict = |e: anyhow::Error| {
+            assert!(
+                format!("{e:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+                "got {e:#}"
+            );
+        };
+
+        // Named together in one `set`.
+        let Err(e) = be
+            .begin_set_gated(
+                SetOptions {
+                    exit_node: Some(Some("100.64.0.7".to_string())),
+                    advertise_routes: Some(defaults()),
+                    ..SetOptions::default()
+                },
+                Ok(()),
+                None,
+            )
+            .await
+        else {
+            panic!("exit node + both default routes must be refused");
+        };
+        is_conflict(e);
+        assert!(be.prefs.exit_node.is_none() && be.prefs.advertise_routes.is_empty());
+        assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
+
+        // Saved routes, named exit node: `set` and `up` refuse.
+        be.prefs.advertise_routes = defaults();
+        let Err(e) = be
+            .begin_set_gated(
+                SetOptions {
+                    exit_node: Some(Some("100.64.0.7".to_string())),
+                    ..SetOptions::default()
+                },
+                Ok(()),
+                None,
+            )
+            .await
+        else {
+            panic!("an exit node beside saved default routes must be refused");
+        };
+        is_conflict(e);
+        let Err(e) = be
+            .begin_up_gated(
+                UpOptions {
+                    exit_node: Some(Some("100.64.0.7".to_string())),
+                    ..UpOptions::default()
+                },
+                None,
+                Ok(()),
+            )
+            .await
+        else {
+            panic!("up must refuse it too");
+        };
+        is_conflict(e);
+        assert!(be.prefs.exit_node.is_none());
+        is_conflict(
+            be.check_prefs(Some(Some("100.64.0.7".into())), None, None, None, None)
+                .await
+                .expect_err("check-prefs agrees"),
+        );
+        // Dropping one default in the same edit stops advertising an exit node.
+        check_exit_node_advertise_conflict(
+            Some(&Some("100.64.0.7".to_string())),
+            None,
+            Some(&vec!["10.0.0.0/8".to_string()]),
+            &be.prefs,
+            false,
+        )
+        .expect("no default routes left: not an exit node");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A `--config` load or reload that would leave the node using and advertising an exit node is
+    /// refused with nothing changed or saved, so the rebuild that follows a reload never meets a
+    /// pair it must refuse. A pair an older build saved does not stop a config that leaves it alone.
+    #[tokio::test]
+    async fn config_that_both_uses_and_advertises_an_exit_node_changes_nothing() {
+        let dir = writer_dir("exit-node-advertise-config").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.exit_node = Some("100.64.0.7".to_string());
+        let load = |body: &str| {
+            let path = dir.join("c.json");
+            std::fs::write(&path, body).unwrap();
+            crate::conffile::load(&crate::conffile::ConfigSource::File(path)).expect("load config")
+        };
+        for body in [
+            r#"{"version":"alpha0","AdvertiseExitNode":true,"Hostname":"cfg"}"#,
+            r#"{"version":"alpha0","AdvertiseRoutes":["0.0.0.0/0","::/0"],"Hostname":"cfg"}"#,
+        ] {
+            let err = be
+                .apply_config(&load(body))
+                .await
+                .expect_err("the conflicting config must be refused");
+            assert!(
+                format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+                "got {err:#}"
+            );
+            assert_eq!(be.prefs.hostname, None, "nothing is merged: {body}");
+            assert!(!be.prefs.advertise_exit_node && be.prefs.advertise_routes.is_empty());
+            assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
+        }
+        // A pair saved by an older build: a config that does not touch it still applies.
+        be.prefs.advertise_exit_node = true;
+        be.apply_config(&load(r#"{"version":"alpha0","Hostname":"cfg"}"#))
+            .await
+            .expect("a config that leaves the saved pair alone applies");
+        assert_eq!(be.prefs.hostname.as_deref(), Some("cfg"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Saved prefs that both use and advertise an exit node (an older build could save them). An
+    /// operator's bare `up` is refused, as Go's bare `up` is: it is an `EditPrefs` that checks the
+    /// resulting prefs. The daemon's own bring-ups over the same prefs (boot auto-start, the
+    /// always-on reconnect, the rebuild after `set` or `reload-config`) go ahead.
+    #[tokio::test]
+    async fn a_bare_operator_up_is_judged_but_the_daemons_own_bring_ups_are_not() {
+        let dir = writer_dir("exit-node-advertise-bare-up").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        // A control server that accepts and never answers: the engine stays registering, so each
+        // bring-up that is let through installs a device.
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        be.prefs.control_url = Some(format!("http://{}", control.local_addr().unwrap()));
+        be.prefs.exit_node = Some("100.64.0.7".to_string());
+        be.prefs.advertise_exit_node = true;
+        let saved = be.prefs.clone();
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+
+        // The operator's bare `up`: refused, with the node left down and nothing saved.
+        let Err(err) = drive_up(&backend, None, None, UpOptions::default()).await else {
+            panic!("a bare operator `up` over a saved pair must be refused");
+        };
+        assert!(
+            format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT),
+            "got {err:#}"
+        );
+        {
+            let be = backend.lock().await;
+            assert!(be.device.is_none() && !be.prefs.want_running);
+            assert_eq!(
+                serde_json::to_value(&be.prefs).unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert!(!tokio::fs::try_exists(&be.prefs_path).await.unwrap());
+        }
+
+        // Boot auto-start (the single-owner `up`).
+        backend
+            .lock()
+            .await
+            .up(None, UpOptions::default())
+            .await
+            .expect("boot auto-start is not refused over a saved pair");
+        assert!(backend.lock().await.device.is_some());
+        // The rebuild after `set` or `reload-config`.
+        rebuild_running_device(&backend, "set")
+            .await
+            .expect("the daemon's rebuild is not refused over a saved pair");
+        assert!(backend.lock().await.device.is_some());
+        // The always-on reconnect.
+        backend.lock().await.stop_device().await;
+        drive_up_as(&backend, None, None, UpOptions::default(), UpOrigin::Daemon)
+            .await
+            .expect("the always-on reconnect is not refused over a saved pair");
+        let mut be = backend.lock().await;
+        assert!(be.device.is_some());
+        // An operator naming a pref (here an unrelated one) is still judged on the result.
+        let Err(err) = be
+            .begin_up(
+                UpOptions {
+                    hostname: Some("h".into()),
+                    ..UpOptions::default()
+                },
+                None,
+            )
+            .await
+        else {
+            panic!("an operator `up` that leaves the pair must be refused");
+        };
+        assert!(format!("{err:#}").contains(EXIT_NODE_ADVERTISE_CONFLICT));
+        assert!(be.device.is_some(), "the refusal leaves the live device up");
+        be.stop_device().await;
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn saved_prefs_combining_tun_and_an_exit_node_hand_the_exit_node_to_the_engine() {
         // Startup and profile restore: the saved exit node reaches the engine, with no warning.
@@ -15582,6 +16016,9 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
+        // Advertising starts on, so the override below visibly turns it off: using and advertising
+        // an exit node at once is refused (`up_and_set_refuse_using_and_advertising_an_exit_node`).
+        be.prefs.advertise_exit_node = true;
 
         // SET via overrides. The exit node is given as an IP: this backend has no device, so it is
         // not Running, and `begin_up` now refuses to resolve a *name* against a peer list that does
@@ -15592,7 +16029,7 @@ mod tests {
             .begin_up(
                 UpOptions {
                     exit_node: Some(Some("100.64.0.9".to_string())),
-                    advertise_exit_node: Some(true),
+                    advertise_exit_node: Some(false),
                     advertise_routes: Some(vec!["10.0.0.0/8".to_string()]),
                     ..UpOptions::default()
                 },
@@ -15601,7 +16038,7 @@ mod tests {
             .await
             .expect("begin_up set");
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert!(be.prefs.advertise_exit_node);
+        assert!(!be.prefs.advertise_exit_node);
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
 
         // A plain follow-up `up` (all None) must leave the prefs UNCHANGED.
@@ -15615,7 +16052,7 @@ mod tests {
             "an unchanged (None) override must preserve the stored exit_node"
         );
         assert!(
-            be.prefs.advertise_exit_node,
+            !be.prefs.advertise_exit_node,
             "unchanged override preserves it"
         );
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
@@ -15660,7 +16097,6 @@ mod tests {
                 UpOptions {
                     hostname: Some("node-a".to_string()),
                     exit_node: Some(Some("100.64.0.9".to_string())),
-                    advertise_exit_node: Some(true),
                     advertise_routes: Some(vec!["10.0.0.0/8".to_string()]),
                     accept_routes: Some(true),
                     ..UpOptions::default()
@@ -15670,6 +16106,9 @@ mod tests {
             .await
             .expect("begin_up seed");
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
+        // Saved beside the exit node (as an older build could persist it): `up` refuses to WRITE
+        // that pair, but `--reset` starts from the defaults and so clears it.
+        be.prefs.advertise_exit_node = true;
 
         // `up --reset --accept-routes`: reset everything unmentioned, set only accept_routes. (We
         // mention `accept_routes` rather than `ssh` so the assertion holds in BOTH feature configs —
@@ -16187,13 +16626,16 @@ mod tests {
         let mut be = backend_for(&dir);
         // A baseline unnamed pref that must survive every `set` below untouched.
         be.prefs.hostname = Some("baseline-host".to_string());
+        // Advertising starts on, so the `set` below visibly turns it off: using and advertising an
+        // exit node at once is refused (`up_and_set_refuse_using_and_advertising_an_exit_node`).
+        be.prefs.advertise_exit_node = true;
 
         // SET accept_routes + exit_node + advertise_* (but NOT hostname) → only those move.
         let outcome = be
             .begin_set(SetOptions {
                 accept_routes: Some(true),
                 exit_node: Some(Some("100.64.0.9".to_string())),
-                advertise_exit_node: Some(true),
+                advertise_exit_node: Some(false),
                 advertise_routes: Some(vec!["10.0.0.0/8".to_string()]),
                 ..SetOptions::default()
             })
@@ -16206,7 +16648,7 @@ mod tests {
         );
         assert!(be.prefs.accept_routes, "accept_routes was set");
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
-        assert!(be.prefs.advertise_exit_node);
+        assert!(!be.prefs.advertise_exit_node);
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
         assert_eq!(
             be.prefs.hostname.as_deref(),
@@ -16234,7 +16676,7 @@ mod tests {
             Some("100.64.0.9"),
             "a None exit_node override must preserve the stored selector"
         );
-        assert!(be.prefs.advertise_exit_node);
+        assert!(!be.prefs.advertise_exit_node);
         assert_eq!(be.prefs.advertise_routes, vec!["10.0.0.0/8".to_string()]);
         assert_eq!(be.prefs.hostname.as_deref(), Some("baseline-host"));
 
