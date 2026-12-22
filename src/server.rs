@@ -9333,6 +9333,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A watch of a node that has never registered gets the login URL, the second one too when the
+    /// first is gone, and then the state after the login.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_of_a_node_without_a_login_gets_each_login_url() {
+        use crate::ipn::late_start_tests::{Answer, control};
+        let (dir, backend) = fg_backend("watch-login-url").await;
+        let answer = tokio::sync::watch::Sender::new(Answer::LoginUrl(1));
+        let url = control(answer.subscribe()).await;
+        backend.lock().await.install_device_for_test(url).await;
+        let (mut write_half, mut reader, _peer) = probed_socket_pair();
+        let watch = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                stream_notify(
+                    &mut write_half,
+                    &backend,
+                    NotifySession::new(true).unwrap(),
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                )
+                .await
+            }
+        });
+        let mut next = async |wanted: &dyn Fn(&crate::localapi::NotifyView) -> bool| loop {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(40),
+                next_notify_frame(&mut reader),
+            )
+            .await
+            .expect("a frame");
+            if wanted(&frame) {
+                return;
+            }
+        };
+        for n in [1, 2] {
+            answer.send_replace(Answer::LoginUrl(n));
+            let url = format!("https://login.example/a/{n}");
+            next(&|frame| frame.browse_to_url.as_deref() == Some(&url)).await;
+        }
+        answer.send_replace(Answer::Accept);
+        next(&|frame| frame.state.as_deref() == Some("Running")).await;
+        watch.abort();
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A reader that stops reading while the health frame after a bus event is written: the write
     /// waits, and a `down` in that time must still get the device for itself.
     #[tokio::test]

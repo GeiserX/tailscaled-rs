@@ -1,0 +1,456 @@
+//! The TCP forwards of `serve` and the SSH server start on a real engine whose node comes up late,
+//! against a control server on 127.0.0.1. The web and Funnel lanes need a real certificate, so
+//! their test runs on a fake engine.
+
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Mutex,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt as _;
+use hyper::{
+    Request, Response,
+    body::{Body, Bytes, Frame, Incoming},
+};
+use noise_protocol::{CipherState, DH, HandshakeStateBuilder, U8Array as _, patterns::noise_ik};
+use noise_rust_crypto::{Blake2s, X25519};
+use serde_json::{Value, json};
+use tailscale::DeviceState;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, watch},
+};
+use ts_control_noise::ChaCha20Poly1305BigEndian;
+
+use super::{Backend, UpOptions, build_device, serve};
+
+/// What control answers a registration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Answer {
+    /// Control drops every connection.
+    Down,
+    /// A login URL with this number. The follow-up request then waits for another answer.
+    LoginUrl(u8),
+    Refusal,
+    /// Success, and the network map.
+    Accept,
+}
+
+/// The nodes that asked for a network map, in that order, each as its last map request.
+type Nodes = watch::Sender<Vec<Value>>;
+
+/// A response body that ends when its sender is gone.
+struct Reply(mpsc::UnboundedReceiver<Bytes>);
+
+impl Body for Reply {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|data| data.map(|data| Ok(Frame::data(data))))
+    }
+}
+
+/// Start a control server and return its URL.
+pub(crate) async fn control(answer: watch::Receiver<Answer>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let key = *X25519::genkey();
+    let nodes = Nodes::default();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            if *answer.borrow() == Answer::Down {
+                continue;
+            }
+            tokio::spawn(connection(conn, key, answer.clone(), nodes.clone()));
+        }
+    });
+    url
+}
+
+/// One connection: a request for control's key, or the upgrade to HTTP/2 over Noise.
+async fn connection(
+    mut conn: TcpStream,
+    key: [u8; 32],
+    answer: watch::Receiver<Answer>,
+    nodes: Nodes,
+) {
+    let key = <X25519 as DH>::Key::from_slice(&key);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let Ok(byte) = conn.read_u8().await else {
+            return;
+        };
+        head.push(byte);
+    }
+    let head = String::from_utf8(head).unwrap();
+    if head.starts_with("GET ") {
+        let hex: String = X25519::pubkey(&key)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let key = format!("mkey:{hex}");
+        let body = json!({"legacyPublicKey": key, "publicKey": key}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(response.as_bytes()).await.ok();
+        return;
+    }
+
+    // The capability version, a header of three bytes and the first Noise message.
+    let init = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-tailscale-handshake"))
+        .map(|(_, value)| STANDARD.decode(value).unwrap())
+        .expect("a handshake");
+    let version = u16::from_be_bytes([init[0], init[1]]);
+    let prologue = format!("Tailscale Control Protocol v{version}");
+    let mut noise = HandshakeStateBuilder::<X25519>::new();
+    noise.set_pattern(noise_ik());
+    noise.set_is_initiator(false);
+    noise.set_prologue(prologue.as_bytes());
+    noise.set_s(key);
+    let mut noise = noise.build_handshake_state::<ChaCha20Poly1305BigEndian, Blake2s>();
+    noise.read_message_vec(&init[5..]).unwrap();
+    let message = noise.write_message_vec(&[]).unwrap();
+    let mut response = b"HTTP/1.1 101 Switching Protocols\r\n\
+        Upgrade: tailscale-control-protocol\r\nConnection: Upgrade\r\n\r\n"
+        .to_vec();
+    response.extend([2, 0, message.len() as u8]);
+    response.extend(message);
+    conn.write_all(&response).await.unwrap();
+
+    let (from_client, to_client) = noise.get_ciphers();
+    let (plain, http) = tokio::io::duplex(1 << 16);
+    tokio::spawn(records(conn, plain, from_client, to_client));
+    let service =
+        hyper::service::service_fn(move |request| respond(request, answer.clone(), nodes.clone()));
+    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        .serve_connection(hyper_util::rt::TokioIo::new(http), service)
+        .await
+        .ok();
+}
+
+/// Carry `plain` over `conn` in Noise records until either side closes.
+async fn records(
+    conn: TcpStream,
+    plain: tokio::io::DuplexStream,
+    mut from_client: CipherState<ChaCha20Poly1305BigEndian>,
+    mut to_client: CipherState<ChaCha20Poly1305BigEndian>,
+) {
+    let (mut conn_rx, mut conn_tx) = conn.into_split();
+    let (mut plain_rx, mut plain_tx) = tokio::io::split(plain);
+    let receive = async {
+        loop {
+            let mut header = [0; 3];
+            conn_rx.read_exact(&mut header).await?;
+            let mut record = vec![0; u16::from_be_bytes([header[1], header[2]]).into()];
+            conn_rx.read_exact(&mut record).await?;
+            let data = from_client.decrypt_vec(&record).expect("a valid record");
+            plain_tx.write_all(&data).await?;
+        }
+    };
+    let send = async {
+        let mut data = [0; 4000];
+        loop {
+            let n = plain_rx.read(&mut data).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let record = to_client.encrypt_vec(&data[..n]);
+            conn_tx.write_u8(4).await?;
+            conn_tx.write_u16(record.len() as u16).await?;
+            conn_tx.write_all(&record).await?;
+        }
+    };
+    let _ended: std::io::Result<()> = tokio::select! {
+        end = receive => end,
+        end = send => end,
+    };
+}
+
+/// The network map for the node with `key`. The nodes have the addresses 100.64.0.1, 100.64.0.2 and
+/// so on, and may connect to each other.
+fn network_map(nodes: &[Value], key: &Value) -> Value {
+    let (me, peers): (Vec<Value>, Vec<Value>) = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let id = i + 1;
+            json!({
+                "ID": id, "StableID": format!("node{id}"), "Name": format!("node{id}.tail.ts.net."),
+                "Key": node["NodeKey"], "DiscoKey": node["DiscoKey"], "Endpoints": node["Endpoints"],
+                "Addresses": [format!("100.64.0.{id}/32")],
+                "AllowedIPs": [format!("100.64.0.{id}/32")],
+                "Cap": node["Version"], "MachineAuthorized": true, "Online": true,
+                "HomeDERP": 1,
+            })
+        })
+        .partition(|node| node["Key"] == *key);
+    json!({
+        "Node": me[0],
+        "Peers": peers,
+        // The engine gives a peer without a relay region no route. Nothing answers at this relay.
+        "DERPMap": {"Regions": {"1": {
+            "RegionID": 1, "RegionCode": "none", "RegionName": "none",
+            "Nodes": [{
+                "Name": "1a", "RegionID": 1, "HostName": "127.0.0.1", "IPv4": "127.0.0.1",
+                "STUNPort": -1, "DERPPort": 1,
+            }],
+        }}},
+        "DNSConfig": {"CertDomains": [me[0]["Name"].as_str().unwrap().trim_end_matches('.')]},
+        "PacketFilter": [{
+            "SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
+        }],
+    })
+}
+
+fn login_url(n: u8) -> String {
+    format!("https://login.example/a/{n}")
+}
+
+async fn respond(
+    request: Request<Incoming>,
+    mut answer: watch::Receiver<Answer>,
+    nodes: Nodes,
+) -> Result<Response<Reply>, hyper::Error> {
+    let path = request.uri().path().to_owned();
+    let body = request.into_body().collect().await?.to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let (reply, reply_body) = mpsc::unbounded_channel();
+    if path == "/machine/register" {
+        let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
+        let ready = |answer: &Answer| match answer {
+            Answer::Down => false,
+            Answer::LoginUrl(n) => offered != login_url(*n),
+            Answer::Refusal | Answer::Accept => true,
+        };
+        let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
+        let mut response = json!({
+            "User": {"ID": 1},
+            "Login": {"ID": 2, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": false,
+            "MachineAuthorized": matches!(answer, Some(Answer::Accept)),
+            "AuthURL": "",
+            "Error": "",
+        });
+        match answer {
+            Some(Answer::LoginUrl(n)) => response["AuthURL"] = login_url(n).into(),
+            Some(Answer::Refusal) => response["Error"] = "no such key".into(),
+            _ => {}
+        }
+        reply.send(response.to_string().into()).ok();
+    } else if path == "/machine/map" {
+        let key = body["NodeKey"].clone();
+        let stream = body["Stream"] == true;
+        nodes.send_modify(
+            |nodes| match nodes.iter_mut().find(|node| node["NodeKey"] == key) {
+                Some(node) => *node = body,
+                None => nodes.push(body),
+            },
+        );
+        if stream {
+            let sent = |answer: &Answer| *answer == Answer::Accept;
+            answer.wait_for(sent).await.map(drop).ok();
+            tokio::spawn(async move {
+                let mut nodes = nodes.subscribe();
+                loop {
+                    let map = network_map(&nodes.borrow_and_update(), &key).to_string();
+                    let mut frame = (map.len() as u32).to_le_bytes().to_vec();
+                    frame.extend(map.as_bytes());
+                    if reply.send(frame.into()).is_err() || nodes.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    Ok(Response::new(Reply(reply_body)))
+}
+
+/// The state a task asked in when the engine refused it, and the task.
+type Refusal = (DeviceState, Option<tokio::task::Id>);
+
+/// Who wants to hear of the refusals that [`super::once_up`] gets, by the state channel it watches.
+static REFUSALS: Mutex<Vec<(watch::Receiver<DeviceState>, mpsc::UnboundedSender<Refusal>)>> =
+    Mutex::new(Vec::new());
+
+/// Called by [`super::once_up`] for each refusal.
+pub(super) fn refused(state: &watch::Receiver<DeviceState>, asked_in: DeviceState) {
+    let refusal = (asked_in, tokio::task::try_id());
+    for (_, listener) in REFUSALS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(watched, _)| watched.same_channel(state))
+    {
+        listener.send(refusal.clone()).ok();
+    }
+}
+
+/// The refusals of the tasks that watch `state`, from now on.
+fn refusals(state: watch::Receiver<DeviceState>) -> mpsc::UnboundedReceiver<Refusal> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    REFUSALS.lock().unwrap().push((state, tx));
+    rx
+}
+
+/// The first bytes that `port` of the first node sends to a connection from the node `from`.
+async fn greeting(from: &tailscale::Device, port: u16) -> Result<[u8; 4], String> {
+    let addr = SocketAddr::from(([100, 64, 0, 1], port));
+    let read = async {
+        let mut stream = from
+            .tcp_connect(addr)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let mut greeting = [0; 4];
+        stream
+            .read_exact(&mut greeting)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        Ok(greeting)
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap_or_else(|_| Err("no answer".into()))
+}
+
+pub(super) async fn everything_starts_when_the_node_comes_up_late(mut be: Backend) {
+    let answer = watch::Sender::new(Answer::Down);
+    be.prefs.control_url = Some(control(answer.subscribe()).await);
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward = target.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = target.accept().await {
+            conn.write_all(b"data").await.ok();
+        }
+    });
+    let cfg: serve::ServeConfig = serde_json::from_value(json!({
+        "TCP": {"5432": {"TCPForward": forward}},
+    }))
+    .unwrap();
+    serve::save(&cfg, &be.state_dir, &be.current_profile)
+        .await
+        .unwrap();
+    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
+    // Only now, because `begin_up` refuses SSH without root. The listener itself needs no root.
+    be.prefs.ssh_enabled = cfg!(feature = "ssh");
+    let built = build_device(&pending, None).await.unwrap();
+    let mut state = built.watch_state();
+    let mut refusals = refusals(state.clone());
+    assert!(be.finish_up(pending, Ok(built)).await.unwrap().is_none());
+    let device = be.device.clone().unwrap();
+    let long = Duration::from_secs(40);
+    let mut served = vec![(5432, b"data")];
+    if cfg!(feature = "ssh") {
+        served.push((22, b"SSH-"));
+    }
+
+    // The network is not there yet, then control refuses the login, then it wants another one.
+    for (next, name) in [
+        (Answer::Down, "Failed(NetworkUnreachable"),
+        (Answer::Refusal, "Failed(AuthRejected"),
+        (Answer::LoginUrl(1), "NeedsLogin"),
+    ] {
+        answer.send_replace(next);
+        let mut asked = HashSet::new();
+        let all_refused = async {
+            while asked.len() < served.len() {
+                let (state, task) = refusals.recv().await.unwrap();
+                if format!("{state:?}").starts_with(name) {
+                    asked.insert(task);
+                }
+            }
+        };
+        let refused = tokio::time::timeout(long, all_refused).await;
+        refused.unwrap_or_else(|_| panic!("not every task asked in {name}: {asked:?}"));
+    }
+    answer.send_replace(Answer::Accept);
+    let running = state.wait_for(|s| *s == DeviceState::Running);
+    drop(
+        tokio::time::timeout(long, running)
+            .await
+            .expect("Running")
+            .unwrap(),
+    );
+    device.self_node().await.unwrap();
+
+    // A second node connects through the tunnel.
+    let config = tailscale::Config {
+        control_server_url: be.prefs.control_url.as_ref().unwrap().parse().unwrap(),
+        allow_http_key_fetch: true,
+        ..Default::default()
+    };
+    let client = tailscale::Device::new(&config, None).await.unwrap();
+    // The engine does not look for a direct path until data flows, and no relay carries the handshake
+    // before that. So each node finds the other first.
+    for (from, to) in [(&client, 1), (&*device, 2)] {
+        let direct = async {
+            let to = [100, 64, 0, to].into();
+            while !matches!(
+                from.ping_disco(to, Duration::from_secs(2)).await,
+                Ok(Some(_))
+            ) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let direct = tokio::time::timeout(long, direct).await;
+        assert!(direct.is_ok(), "no direct path to node {to}");
+    }
+    for (port, expected) in served {
+        let answered = async {
+            loop {
+                match greeting(&client, port).await {
+                    Ok(greeting) => return greeting,
+                    // The first map without the other node, or a port that its task binds in a moment.
+                    Err(e) => println!("port {port}: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let greeting = tokio::time::timeout(long, answered)
+            .await
+            .unwrap_or_else(|_| panic!("port {port} is not served"));
+        assert_eq!(&greeting, expected, "port {port}");
+    }
+    let unserved = greeting(&client, 9).await;
+    assert!(unserved.is_err(), "the check can fail: {unserved:?}");
+    client.shutdown(Some(Duration::from_secs(5))).await;
+    drop((state, device));
+    be.stop_device().await;
+}
+
+/// The tasks end when the device stops while they wait, also without an abort from the backend.
+pub(super) async fn a_stopped_device_ends_the_wait(mut be: Backend) {
+    let answer = watch::Sender::new(Answer::LoginUrl(1));
+    be.prefs.control_url = Some(control(answer.subscribe()).await);
+    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
+    let device = std::sync::Arc::new(build_device(&pending, None).await.unwrap());
+    let mut refusals = refusals(device.watch_state());
+    let waiting = super::once_up(device.watch_state(), || device.ipv4_addr());
+    let mut waiting = std::pin::pin!(waiting);
+    let refused =
+        async { while !matches!(refusals.recv().await.unwrap().0, DeviceState::NeedsLogin(_)) {} };
+    tokio::select! {
+        early = &mut waiting => panic!("the wait ended early: {early:?}"),
+        refused = tokio::time::timeout(Duration::from_secs(20), refused) => refused.expect("a refusal"),
+    }
+    device.stop();
+    let end = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    assert_eq!(end.expect("the wait ends"), None);
+}
