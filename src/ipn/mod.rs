@@ -8667,7 +8667,7 @@ impl Backend {
 
     /// Ping a tailnet peer over the overlay with default probe options (`disco`, size 0).
     pub async fn ping(
-        dev: &std::sync::Arc<tailscale::Device>,
+        dev: &tailscale::Device,
         ip: &str,
         timeout_ms: Option<u64>,
     ) -> crate::localapi::Response {
@@ -8677,7 +8677,7 @@ impl Backend {
     /// Ping a tailnet peer over the overlay with explicit probe `type` and `size` (Go `servePing`,
     /// `ipn/localapi/localapi.go:1276-1321`).
     pub async fn ping_with_opts(
-        dev: &std::sync::Arc<tailscale::Device>,
+        dev: &tailscale::Device,
         ip: &str,
         timeout_ms: Option<u64>,
         ping_type: Option<&str>,
