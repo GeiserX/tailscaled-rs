@@ -659,10 +659,11 @@ impl Config {
         if let Some(exit) = &c.exit_node {
             // The engine's `ExitNodeSelector::FromStr` is infallible (a non-IP string → a Name that
             // simply matches no peer), so a typo'd exit node would SILENTLY route nowhere. Reject the
-            // obvious-garbage forms here: empty/whitespace, and the `auto:` family (which the up/set
-            // path's `validate_exit_node_selector` also rejects — auto-exit-node selection is not
-            // wired). A bare IP or a plausible MagicDNS name is accepted (resolved against the netmap
-            // at bring-up, like Go).
+            // obvious-garbage forms here: empty/whitespace, and the `auto:` family. `up` and `set`
+            // accept `auto:` selectors, but Go's config file has no such form: `ToPrefs` stores a
+            // non-IP `exitNode` as a stable node ID (`ipn/conf.go:103-111`), so `auto:any` would be
+            // an ID that matches no peer. A bare IP or a plausible MagicDNS name is accepted
+            // (resolved against the netmap at bring-up, like Go).
             let e = exit.trim();
             if e.is_empty() {
                 bail!("config: exitNode must not be empty (omit the field to use no exit node)");
@@ -719,6 +720,17 @@ impl Config {
                  set it to false or omit the AppConnector key"
             );
         }
+
+        // Resolve the auth key (bare value or `file:<path>`) while nothing is mutated yet: reading a
+        // `file:` key can fail, and a failure after the merge below would leave `prefs` half-applied
+        // (for example a concrete `exitNode` already in place with the saved `auto:` selector
+        // cleared) even though the load or reload reports an error. Returned as a `SecretString`,
+        // never persisted. An empty key is treated as absent (matching the CLI's guard).
+        let authkey = match &c.auth_key {
+            None => None,
+            Some(k) if k.is_empty() => None,
+            Some(k) => Some(resolve_auth_key(k)?),
+        };
 
         // `Enabled` is special: Go ALWAYS masks `WantRunning` in from a config (`mp.WantRunning =
         // !c.Enabled.EqualBool(false)`; `mp.WantRunningSet = mp.WantRunning || c.Enabled != ""`), so an
@@ -809,13 +821,7 @@ impl Config {
 
         warn_unmapped(c);
 
-        // Resolve the auth key (bare value or `file:<path>`). Returned as a `SecretString`, never
-        // persisted. An empty key is treated as absent (matching the CLI's guard).
-        match &c.auth_key {
-            None => Ok(None),
-            Some(k) if k.is_empty() => Ok(None),
-            Some(k) => Ok(Some(resolve_auth_key(k)?)),
-        }
+        Ok(authkey)
     }
 }
 
@@ -1895,6 +1901,40 @@ mod tests {
             "file: key must be read + trimmed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `file:` auth key that cannot be read fails the load or reload with NOTHING applied. The
+    /// key used to be read after the merge, so a reload carrying a concrete `exitNode` reported an
+    /// error while the in-memory prefs already held that selector, with the saved `auto:` intent
+    /// gone.
+    #[test]
+    fn unreadable_auth_key_file_leaves_prefs_untouched() {
+        let missing = std::env::temp_dir().join(format!(
+            "tailnetd-conf-missing-key-{}/authkey",
+            std::process::id()
+        ));
+        let c = cfg(&format!(
+            r#"{{"version":"alpha0","exitNode":"100.64.0.9","Hostname":"h","acceptRoutes":true,
+                "AuthKey":"file:{}"}}"#,
+            missing.display()
+        ));
+        let before = Prefs {
+            auto_exit_node: Some("any".to_string()),
+            want_running: false,
+            ..Prefs::default()
+        };
+        let mut p = before.clone();
+        assert!(
+            c.apply_to_prefs(&mut p).is_err(),
+            "a missing key file must fail the apply"
+        );
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "a failed apply must not change any pref"
+        );
+        assert_eq!(p.auto_exit_node.as_deref(), Some("any"));
+        assert_eq!(p.exit_node, None);
     }
 
     #[test]
