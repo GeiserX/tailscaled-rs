@@ -2360,14 +2360,15 @@ enum LockCmd {
 /// the node's own MagicDNS path).
 #[derive(Subcommand)]
 enum DnsCmd {
-    /// Show the control-pushed MagicDNS configuration (read-only). The default human output is Go's
-    /// short form — MagicDNS on/off, resolvers in preference order, split-DNS routes and search
-    /// domains; `--all` adds the advanced sections. Mirrors Go `tailscale dns status [--all]
+    /// Show the control-pushed MagicDNS configuration and the system's own DNS configuration
+    /// (read-only). The default human output is Go's short form — MagicDNS on/off, resolvers in
+    /// preference order, split-DNS routes, search domains and the system DNS section; `--all` adds
+    /// the advanced sections. Mirrors Go `tailscale dns status [--all]
     /// [--json]`.
     Status {
         /// Output advanced debugging information (Go `--all`): the fallback resolvers, certificate
-        /// domains, additional DNS records and the exit-node filtered set. Without it those four
-        /// sections are omitted, exactly as in Go. Has no effect under `--json`, which always
+        /// domains, additional DNS records, the exit-node filtered set and the system's match
+        /// domains. Without it those are omitted, exactly as in Go. Has no effect under `--json`, which always
         /// carries every field — again as in Go, where `--all` is only read by the text renderer.
         #[arg(long)]
         all: bool,
@@ -4942,6 +4943,15 @@ async fn run_status(
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
     match response {
         Response::Status(s) => {
+            // Go prints the state's description and exits 1 when the node is neither Running nor
+            // Starting (`cmd/tailscale/cli/status.go:147-157`). `--json` returns before that check.
+            if !json && let Some(text) = not_running_status(&s) {
+                print!("{text}");
+                if let Some(reason) = s.error.as_deref() {
+                    eprint!("{}", registration_failure_text(reason));
+                }
+                std::process::exit(1);
+            }
             print_status(s, json, filter);
             Ok(())
         }
@@ -4954,6 +4964,42 @@ async fn run_status(
         }
         other => anyhow::bail!("unexpected response to status: {other:?}"),
     }
+}
+
+/// What Go's `status` prints instead of the node and peer table when the node is neither Running nor
+/// Starting (`cmd/tailscale/cli/status.go:140-157`), or `None` when it is. The health block comes
+/// first, but only in `NoState`, where it may explain the state. Go also names `Starting` in that
+/// condition, which its own check above has already let through.
+fn not_running_status(s: &tailscaled_rs::localapi::StatusReport) -> Option<String> {
+    let description = is_running_or_starting(&s.state, s.auth_url.as_deref())?;
+    let mut out = String::new();
+    if !s.health.is_empty() && s.state == tailscaled_rs::ipn::State::NoState.as_str() {
+        out.push_str(&health_block(&s.health));
+        out.push('\n');
+    }
+    out.push_str(&description);
+    out.push('\n');
+    Some(out)
+}
+
+/// Go's `printHealth` block (`cmd/tailscale/cli/status.go:140-145`). The texts go through the same
+/// single-line sanitizer as every other cell.
+fn health_block(health: &[String]) -> String {
+    let mut out = String::from("# Health check:\n");
+    for m in health {
+        out.push_str(&format!("#     - {}\n", sanitize_for_terminal(m)));
+    }
+    out
+}
+
+/// A terminal registration failure: the engine will not retry, and re-running with the same key
+/// loops forever, so spell out that the operator must re-authenticate with a fresh key.
+fn registration_failure_text(reason: &str) -> String {
+    format!(
+        "\nregistration failed: {}\n(this is a permanent failure — re-run `tnet up --authkey \
+         <NEW_KEY>` with a fresh key; the same key will keep failing)\n",
+        sanitize_multiline(reason)
+    )
 }
 
 /// `debug capture`: send DebugCapture (a long-lived write — the daemon taps the dataplane for
@@ -8784,8 +8830,31 @@ async fn run_dns_status(socket: &std::path::Path, all: bool, json: bool) -> Resu
             return Err(e).with_context(|| format!("querying dns status at {}", socket.display()));
         }
     };
-    print!("{}", format_dns_status(&report, all, json));
+    let system = fetch_system_dns(socket).await;
+    print!("{}", format_dns_status(&report, &system, all, json));
     Ok(())
+}
+
+/// The operating system's DNS configuration for `dns status`, or the error text Go keeps in
+/// `SystemDNSError` (`cmd/tailscale/cli/dns-status.go:174-187`). A failure here never fails the
+/// command: Go shows it inside the section.
+async fn fetch_system_dns(
+    socket: &std::path::Path,
+) -> Result<tailscaled_rs::localapi::DnsOsConfigReport, String> {
+    let message = match round_trip(socket, &Request::DnsOsConfig).await {
+        Ok(Response::DnsOsConfig(report)) => return Ok(report),
+        Ok(Response::Error { message }) => message,
+        Ok(other) => format!("unexpected response to dns-osconfig: {other:?}"),
+        Err(e) => format!("{e:#}"),
+    };
+    Err(if message.contains("not supported") {
+        "not supported on this platform".to_string()
+    } else if message.ends_with("access denied") {
+        // Go's client names an HTTP 403 this way (`client/local/local.go:216-221`).
+        format!("Access denied: {message}")
+    } else {
+        message
+    })
 }
 
 /// `tnet dns query <name> [type]` (Go `tailscale dns query`): resolve a name through the node's own
@@ -11985,14 +12054,13 @@ fn go_json_escape_html(json: &str) -> String {
 
 /// Render `tnet dns status` from a [`DnsStatusReport`](tailscaled_rs::localapi::DnsStatusReport)
 /// (Go `tailscale dns status`). Human form prints Go's MagicDNS-configuration sections in Go's order,
-/// each empty section printing a parenthetical none-line, then a one-line honest note that the Go
-/// "Use Tailscale DNS" line *here* + the "System DNS configuration" section are not surfaced by this
-/// build (no engine OS-DNS accessor). The accept-dns pref itself IS modelled — surfaced via `tnet get
-/// accept-dns` (it just isn't echoed in this `dns status` view).
+/// each empty section printing a parenthetical none-line, then Go's "System DNS configuration"
+/// section from `system` (see [`format_system_dns`]), then a one-line note that the Go "Use Tailscale
+/// DNS" line is not echoed here: the accept-dns pref is shown by `tnet get accept-dns`.
 ///
 /// `all` is Go's `--all`, and gates the same split Go's `formatDNSStatusText(data, all)` gates: the
 /// default short form is MagicDNS on/off, resolvers in preference order, split-DNS routes and search
-/// domains, and `all` additionally prints the fallback resolvers (between routes and search domains,
+/// domains (and the system DNS section without its match domains), and `all` additionally prints the fallback resolvers (between routes and search domains,
 /// where Go prints them), the certificate domains, the additional DNS records and the exit-node
 /// filtered set. Go also gates a "Nameservers IP Addresses" section on `--all`; this build has no
 /// counterpart because the wire [`DnsStatusReport`] carries no nameserver list (the engine's
@@ -12005,11 +12073,12 @@ fn go_json_escape_html(json: &str) -> String {
 /// `addr:port` STRINGS (Go nests `DNSResolverInfo{Addr, BootstrapResolution}` objects), MagicDNS-on
 /// is a top-level `MagicDNS` bool (Go nests it as `CurrentTailnet.MagicDNSEnabled`, with a separate
 /// top-level `TailscaleDNS`=accept-dns not surfaced in this `dns status` JSON), `ExtraRecords` is a name→addr map
-/// (Go: an array of `{Name,Type,Value}`), and there is no `SystemDNS`/`SystemDNSError`. Built via
-/// `serde_json` (escape-safe, 2-space pretty). Pure (returns the string incl. its trailing newline)
+/// (Go: an array of `{Name,Type,Value}`). `SystemDNS` and `SystemDNSError` have Go's shape
+/// (`cmd/tailscale/tsdnsjsonv0/status.go:25-33,98-99`). Built via `serde_json` (escape-safe, 2-space pretty). Pure (returns the string incl. its trailing newline)
 /// → unit-testable.
 fn format_dns_status(
     r: &tailscaled_rs::localapi::DnsStatusReport,
+    system: &Result<tailscaled_rs::localapi::DnsOsConfigReport, String>,
     all: bool,
     json: bool,
 ) -> String {
@@ -12039,6 +12108,25 @@ fn format_dns_status(
             "ExitNodeFilteredSet".into(),
             json!(r.exit_node_filtered_set),
         );
+        match system {
+            Ok(cfg) => {
+                let mut sys = Map::new();
+                // Go's `omitzero`: a list with nothing in it is left out.
+                for (key, list) in [
+                    ("Nameservers", &cfg.nameservers),
+                    ("SearchDomains", &cfg.search_domains),
+                    ("MatchDomains", &cfg.match_domains),
+                ] {
+                    if !list.is_empty() {
+                        sys.insert(key.into(), json!(list));
+                    }
+                }
+                root.insert("SystemDNS".into(), Value::Object(sys));
+            }
+            Err(message) => {
+                root.insert("SystemDNSError".into(), json!(message));
+            }
+        }
         return format!(
             "{}\n",
             serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
@@ -12142,10 +12230,68 @@ fn format_dns_status(
         }
     }
 
-    out.push_str(
-        "(note: the accept-dns pref is shown by `tnet get accept-dns`; the 'Use Tailscale DNS' line \
-         here and the 'System DNS configuration' section are not surfaced by this build)\n",
+    out.push('\n');
+    out.push_str(&format_system_dns(system, all));
+    out.push_str("\n(note: the accept-dns pref is shown by `tnet get accept-dns`)\n");
+    out
+}
+
+/// Go's "System DNS configuration" section, word for word
+/// (`cmd/tailscale/cli/dns-status.go:330-374`). The match domains are behind `--all`. The host's
+/// resolver file and a daemon error are both outside this process, so every value is sanitized.
+fn format_system_dns(
+    system: &Result<tailscaled_rs::localapi::DnsOsConfigReport, String>,
+    all: bool,
+) -> String {
+    let mut out = String::from(
+        "=== System DNS configuration ===\n\n\
+         This is the DNS configuration that Tailscale believes your operating system is using.\n\
+         Tailscale may use this configuration if 'Override Local DNS' is disabled in the admin \
+         console,\nor if no resolvers are provided by the coordination server.\n\n",
     );
+    let cfg = match system {
+        Ok(cfg) => cfg,
+        Err(message) if message.contains("not supported") => {
+            out.push_str(
+                "  (reading the system DNS configuration is not supported on this platform)\n",
+            );
+            return out;
+        }
+        Err(message) => {
+            out.push_str(&format!(
+                "  (failed to read system DNS configuration: {})\n",
+                sanitize_for_terminal(message)
+            ));
+            return out;
+        }
+    };
+    let mut section = |title: &str, items: &[String], none: &str| {
+        out.push_str(title);
+        if items.is_empty() {
+            out.push_str(none);
+        }
+        for item in items {
+            out.push_str(&format!("  - {}\n", sanitize_for_terminal(item)));
+        }
+    };
+    section(
+        "Nameservers:\n",
+        &cfg.nameservers,
+        "  (no nameservers found, DNS queries might fail\nunless the coordination server is \
+         providing a nameserver)\n",
+    );
+    section(
+        "\nSearch domains:\n",
+        &cfg.search_domains,
+        "  (no search domains found)\n",
+    );
+    if all {
+        section(
+            "\nMatch domains:\n",
+            &cfg.match_domains,
+            "  (no match domains found)\n",
+        );
+    }
     out
 }
 
@@ -13971,17 +14117,9 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
         let _ = writeln!(out, "To authenticate this node, visit:");
         let _ = writeln!(out, "    {url}");
     }
-    // Terminal registration failure: distinct from `auth_url`, this means registration hard-failed
-    // and the engine will not retry. Re-running with the same key loops forever, so spell out that
-    // the operator must re-authenticate with a fresh key.
+    // Terminal registration failure: distinct from `auth_url`, registration hard-failed.
     if let Some(reason) = s.error.as_deref() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "registration failed: {}", sanitize_multiline(reason));
-        let _ = writeln!(
-            out,
-            "(this is a permanent failure — re-run `tnet up --authkey <NEW_KEY>` with a fresh \
-             key; the same key will keep failing)"
-        );
+        out.push_str(&registration_failure_text(reason));
     }
     // The exit node currently engaged (Go `ExitNodeStatus`), distinct from the *configured* selector
     // above: this is what traffic actually egresses through right now (the engine's fail-closed answer).
@@ -14042,15 +14180,10 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
     //     #     - <text>
     //
     // Printed only when something is actually wrong, exactly like Go (which guards on
-    // `len(st.Health) > 0`), so a healthy node's status block is unchanged. The texts are
-    // daemon-generated constants, not control-supplied, but they go through the same single-line
-    // sanitizer as every other cell so the block cannot be broken by a future free-form message.
+    // `len(st.Health) > 0`), so a healthy node's status block is unchanged.
     if !s.health.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "# Health check:");
-        for m in &s.health {
-            let _ = writeln!(out, "#     - {}", sanitize_for_terminal(m));
-        }
+        out.push_str(&health_block(&s.health));
     }
     out
 }
@@ -22924,6 +23057,7 @@ mod tests {
     #[test]
     fn format_dns_status_populated_human_and_json() {
         use tailscaled_rs::localapi::DnsStatusReport;
+        let system = Ok(tailscaled_rs::localapi::DnsOsConfigReport::default());
         let report = DnsStatusReport {
             magic_dns: true,
             search_domains: vec!["user.ts.net".into()],
@@ -22938,8 +23072,8 @@ mod tests {
             exit_node_filtered_set: vec![".internal".into()],
         };
         // Human form: the populated resolver/route/search lines appear, MagicDNS reads enabled, and
-        // the honest omission note is present.
-        let h = format_dns_status(&report, true, false); // `--all`: the advanced half included
+        // the system section is present.
+        let h = format_dns_status(&report, &system, true, false); // `--all`: the advanced half included
         assert!(h.contains("MagicDNS: enabled tailnet-wide"), "{h}");
         assert!(h.contains("  - 100.100.100.100:53"), "{h}");
         assert!(h.contains("  - 8.8.8.8:53"), "{h}");
@@ -22950,12 +23084,8 @@ mod tests {
         assert!(h.contains("host.user.ts.net"), "{h}");
         assert!(h.contains("printer.user.ts.net -> 100.64.0.7"), "{h}");
         assert!(h.contains(".internal"), "{h}");
-        assert!(
-            h.contains("not surfaced by this build"),
-            "the honest omission note must be present: {h}"
-        );
         // JSON form: Go-shaped keys + a bare MagicDNS bool, escape-safe via serde.
-        let j = format_dns_status(&report, false, true);
+        let j = format_dns_status(&report, &system, false, true);
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v["MagicDNS"], serde_json::json!(true));
         assert_eq!(
@@ -22979,9 +23109,10 @@ mod tests {
     #[test]
     fn format_dns_status_empty_renders_none_lines() {
         use tailscaled_rs::localapi::DnsStatusReport;
+        let system = Ok(tailscaled_rs::localapi::DnsOsConfigReport::default());
         // The no-netmap / default report: MagicDNS disabled + every section a parenthetical none-line.
         let empty = DnsStatusReport::default();
-        let h = format_dns_status(&empty, true, false);
+        let h = format_dns_status(&empty, &system, true, false);
         assert!(h.contains("MagicDNS: disabled tailnet-wide"), "{h}");
         assert!(
             h.contains("Resolvers (in preference order):\n  (none configured)"),
@@ -22996,10 +23127,9 @@ mod tests {
             h.contains("Filtered suffixes (exit-node):\n  (none)"),
             "{h}"
         );
-        assert!(h.contains("not surfaced by this build"), "{h}");
         // JSON: a default report still carries a bare MagicDNS:false + empty collections.
         let v: serde_json::Value =
-            serde_json::from_str(&format_dns_status(&empty, false, true)).unwrap();
+            serde_json::from_str(&format_dns_status(&empty, &system, false, true)).unwrap();
         assert_eq!(v["MagicDNS"], serde_json::json!(false));
         assert_eq!(v["Resolvers"], serde_json::json!([]));
     }
@@ -23007,6 +23137,7 @@ mod tests {
     #[test]
     fn dns_status_all_gates_the_advanced_sections_and_is_ignored_by_json() {
         use tailscaled_rs::localapi::DnsStatusReport;
+        let system = Ok(tailscaled_rs::localapi::DnsOsConfigReport::default());
         // Documentation-range addresses (RFC 5737) + a CGNAT tailnet address, so the fixture names
         // nothing routable.
         let report = DnsStatusReport {
@@ -23025,7 +23156,7 @@ mod tests {
 
         // Default human form = Go's short form: the four ungated sections and nothing else. Each
         // advanced section is ABSENT, not printed as an empty none-line.
-        let short = format_dns_status(&report, false, false);
+        let short = format_dns_status(&report, &system, false, false);
         for present in [
             "=== MagicDNS configuration ===",
             "MagicDNS: enabled tailnet-wide",
@@ -23053,12 +23184,16 @@ mod tests {
         assert!(!short.contains("198.51.100.53:53"), "{short}");
         assert!(!short.contains("printer.user.ts.net"), "{short}");
         assert!(!short.contains(".internal"), "{short}");
-        // The honest-omission note is not part of the advanced half — it holds in both forms.
-        assert!(short.contains("not surfaced by this build"), "{short}");
+        // The system section is not part of the advanced half; only its match domains are.
+        assert!(
+            short.contains("=== System DNS configuration ==="),
+            "{short}"
+        );
+        assert!(!short.contains("Match domains:"), "{short}");
 
         // `--all` adds them back, in Go's order: the fallback resolvers sit between the split-DNS
         // routes and the search domains, the rest follow the search domains.
-        let all = format_dns_status(&report, true, false);
+        let all = format_dns_status(&report, &system, true, false);
         let idx = |needle: &str| {
             all.find(needle)
                 .unwrap_or_else(|| panic!("missing {needle:?}: {all}"))
@@ -23089,8 +23224,8 @@ mod tests {
 
         // Go's `--json` marshals the whole result and never reads `--all`, so both spellings emit
         // byte-identical JSON carrying every field.
-        let j_short = format_dns_status(&report, false, true);
-        let j_all = format_dns_status(&report, true, true);
+        let j_short = format_dns_status(&report, &system, false, true);
+        let j_all = format_dns_status(&report, &system, true, true);
         assert_eq!(j_short, j_all, "--all must not change the JSON output");
         let v: serde_json::Value = serde_json::from_str(&j_short).unwrap();
         assert_eq!(
