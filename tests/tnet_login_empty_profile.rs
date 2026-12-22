@@ -139,6 +139,49 @@ fn login_without_a_nickname_still_switches_first() {
     );
 }
 
+/// `tnet login` pins both its `Set` (for `--nickname`) and `Up` requests to the profile id
+/// returned by `SwitchToEmptyProfile`.
+#[test]
+fn login_pins_up_to_the_switched_empty_profile() {
+    let reply = Response::Ok {
+        message: tailscaled_rs::ipn::SwitchOutcome::Switched {
+            id: "p1".to_string(),
+            state: tailscaled_rs::ipn::State::NoState,
+        }
+        .report(),
+    };
+    let daemon = StubDaemon::start(reply);
+    let out = daemon.tnet(&[
+        "login",
+        "--authkey",
+        "tskey-auth-example",
+        "--nickname=work",
+        "--hostname=fresh",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let requests = daemon.requests();
+    assert!(
+        matches!(
+            &requests[..],
+            [
+                Request::SwitchToEmptyProfile,
+                Request::Set {
+                    nickname: Some(Some(name)),
+                    expected_profile: Some(set_profile),
+                    ..
+                },
+                Request::Up {
+                    expected_profile: Some(up_profile),
+                    force_reauth: true,
+                    ..
+                },
+            ] if name == "work" && set_profile == "p1" && up_profile == "p1"
+        ),
+        "{requests:?}"
+    );
+}
+
 /// A daemon that refuses the switch (an older one answers `bad request`) stops the login there:
 /// nothing is renamed and nothing is authenticated. Go returns the `SwitchToEmptyProfile` error too.
 #[test]

@@ -609,6 +609,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            expected_profile: None,
         }
     }
 
@@ -631,6 +632,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            expected_profile: None,
         }
     }
 
