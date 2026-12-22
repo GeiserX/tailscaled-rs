@@ -3670,19 +3670,28 @@ const NODE_CAP_ADMIN: &str = "https://tailscale.com/cap/is-admin";
 /// dependency it cannot see is `wantrunning-false`: the daemon owns `WantRunning`, not the engine.
 /// So while the node is stopped, the warnings that depend on it are dropped here, as Go's
 /// `isEffectivelyHealthyLocked` does (`health/health.go:1021`; the removal warning is one of them).
+///
+/// The two update warnings are dropped too. They compare the Tailscale version the engine declares
+/// with the newest Tailscale release, and this daemon is not installed or updated from those. An
+/// operator could do nothing about "An update from version 1.106.0 to 1.108.0 is available", and it
+/// would stay in `tnet status` for good. `tnet update` answers the question for this daemon.
 fn engine_health_texts(
     engine: &tailscale::HealthState,
     want_running: bool,
 ) -> impl Iterator<Item = String> + '_ {
+    use tailscale::health::codes;
     engine
         .warnings
-        .values()
+        .iter()
+        .filter(|(code, _)| {
+            !matches!(
+                code.as_str(),
+                codes::UPDATE_AVAILABLE | codes::SECURITY_UPDATE_AVAILABLE
+            )
+        })
+        .map(|(_, w)| w)
         .filter(move |w| {
-            want_running
-                || !w
-                    .depends_on
-                    .iter()
-                    .any(|c| c == tailscale::health::codes::WANT_RUNNING_FALSE)
+            want_running || !w.depends_on.iter().any(|c| c == codes::WANT_RUNNING_FALSE)
         })
         .map(|w| w.text.clone())
 }
@@ -18792,6 +18801,32 @@ mod tests {
         assert!(
             be.health_warnings(Some(&tailscale::HealthState::default()))
                 .is_empty()
+        );
+    }
+
+    /// The engine warns when Tailscale publishes a newer client. That is not a newer version of
+    /// this daemon, so `status` must not show it, whatever the operator set for `--update-check`.
+    #[test]
+    fn status_leaves_out_updates_of_the_tailscale_client() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-updates-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.prefs.want_running = true;
+        let engine: tailscale::HealthState = serde_json::from_str(
+            r#"{"Warnings":{
+                "update-available":{"WarnableCode":"update-available","Severity":"low",
+                          "Title":"Update available",
+                          "Text":"An update from version 1.106.0 to 1.108.0 is available."},
+                "security-update-available":{"WarnableCode":"security-update-available",
+                          "Severity":"medium","Title":"Security update available",
+                          "Text":"A security update from version 1.106.0 to 1.108.0 is available."},
+                "router":{"WarnableCode":"router","Severity":"medium","Title":"",
+                          "Text":"add route 0.0.0.0/0: operation not permitted"}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            be.health_warnings(Some(&engine)),
+            ["add route 0.0.0.0/0: operation not permitted"]
         );
     }
 
