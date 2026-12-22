@@ -198,6 +198,100 @@ jobs:
         if: always()
         run: docker compose -f "$HS_COMPOSE" down -v
 
+  # The host side of TUN mode on a real Linux kernel: tests/tun_host_e2e.rs brings a node up in TUN
+  # mode as root against a throwaway Headscale with MagicDNS on, then checks the interface address,
+  # the table 52 routes and the systemd-resolved settings the engine programs, resolves the node's
+  # own name through quad-100 (UDP, TCP and the host resolver), and checks that shutdown removes
+  # all of it. The hosted
+  # runner gives passwordless sudo, /dev/net/tun and systemd-resolved, so nothing here needs a
+  # self-hosted box. Same trigger as the headscale e2e job: main, dispatch, train tips and release
+  # PRs, never an ordinary car. The workflow's concurrency group covers it.
+  tun-host-e2e:
+    name: tun + host dns e2e (linux, root)
+    if: >-
+      github.event_name != 'pull_request'
+      || startsWith(github.head_ref, 'batch/')
+      || startsWith(github.head_ref, 'release-please--')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      HS_COMPOSE: test-support/headscale/docker-compose.yml
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Built as the runner user; only the test binary runs as root, so target/ stays writable
+      # for the cache.
+      - name: Build the TUN e2e test
+        run: |
+          cargo test --features tun --test tun_host_e2e --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "tun_host_e2e" and .executable != null) | .executable' \
+            > tun-test-bin
+          test -x "$(cat tun-test-bin)" || { echo "no tun_host_e2e test binary was built"; exit 1; }
+
+      # The shared config keeps MagicDNS off. This job needs it on, so it flips it in its own
+      # checkout only; the committed file does not change.
+      - name: Turn MagicDNS on for this run
+        run: |
+          sed -i 's/^  magic_dns: false$/  magic_dns: true/' test-support/headscale/config.yaml
+          grep -q '^  magic_dns: true$' test-support/headscale/config.yaml
+
+      - name: Start Headscale and wait for its healthcheck
+        run: docker compose -f "$HS_COMPOSE" up -d --wait --wait-timeout 120
+
+      - name: Mint a user and a reusable pre-auth key
+        run: |
+          hs() { docker compose -f "$HS_COMPOSE" exec -T headscale headscale "$@"; }
+          hs users create test
+          HS_UID=$(hs users list -o json | python3 -c "import sys,json; print(next(u['id'] for u in json.load(sys.stdin) if u['name']=='test'))")
+          KEY=$(hs preauthkeys create --user "$HS_UID" --reusable --expiration 24h)
+          case "$KEY" in
+            hskey-auth-*) ;;
+            *) echo "headscale minted no pre-auth key"; exit 1 ;;
+          esac
+          echo "::add-mask::$KEY"
+          echo "TAILNETD_HS_AUTHKEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Run the TUN e2e as root
+        env:
+          TAILNETD_HS_URL: http://localhost:8080
+        run: |
+          # Both live tests, by exact name. They are #[ignore] only because they need root and a
+          # control server; this job gives them both.
+          sudo --preserve-env=TS_RS_EXPERIMENT,TAILNETD_HS_URL,TAILNETD_HS_AUTHKEY \
+            "$(cat tun-test-bin)" --ignored --exact \
+            tun_host_routes_and_dns_are_programmed_and_removed \
+            tun_host_magicdns_answers_through_the_tun \
+            --nocapture --test-threads=1 2>&1 | tee tun-e2e.log
+          # A skip passes the test, so it would hide a job that lost root, resolved or its key.
+          if grep -q 'SKIP tun_host_' tun-e2e.log; then
+            echo "the TUN e2e skipped instead of running"
+            exit 1
+          fi
+          # With --nocapture a test's stderr can land inside its `test ... ok` line, so check the
+          # summary: --exact selected exactly these two tests, and both must pass.
+          grep -q 'test result: ok. 2 passed; 0 failed' tun-e2e.log
+
+      - name: Host and Headscale state
+        if: failure()
+        run: |
+          ip -4 addr || true
+          ip rule || true
+          ip -4 route show table all || true
+          resolvectl status || true
+          docker compose -f "$HS_COMPOSE" logs headscale
+
+      - name: Tear Headscale down
+        if: always()
+        run: docker compose -f "$HS_COMPOSE" down -v
+
   coverage:
     name: coverage (codecov)
     # Runs on push to main, on manual dispatch, and on pull requests from batch trains (`batch/*`) and
