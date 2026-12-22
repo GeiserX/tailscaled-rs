@@ -5584,8 +5584,8 @@ fn health_block(health: &[String]) -> String {
     out
 }
 
-/// A terminal registration failure: the engine will not retry, and re-running with the same key
-/// loops forever, so spell out that the operator must re-authenticate with a fresh key.
+/// A terminal registration failure: the engine's retries and a re-run with the same key both
+/// loop forever, so spell out that the operator must re-authenticate with a fresh key.
 fn registration_failure_text(reason: &str) -> String {
     format!(
         "\nregistration failed: {}\n(this is a permanent failure — re-run `tnet up --authkey \
@@ -15699,8 +15699,8 @@ impl WaitDeadline {
 
 /// Block until the node reaches `Running` with a tailnet IP, then return `Ok(())` (exit 0). Mirrors
 /// Go `tailscale wait`'s exit-code contract. Three exit conditions: **Running** → `Ok(())`; a
-/// **terminal registration error** → `Err` with the reason (fail fast — the engine will not retry,
-/// so it does not wait out the timeout; see [`wait_decision`]); **timeout** → `Err`. Shared by
+/// **terminal registration error** → `Err` with the reason (fail fast — the engine's
+/// retries cannot fix it, so it does not wait out the timeout; see [`wait_decision`]); **timeout** → `Err`. Shared by
 /// `tnet wait` and `tnet up --timeout`.
 ///
 /// We poll `Request::Status` rather than stream the IPN bus: it reuses the existing one-shot
@@ -15714,8 +15714,8 @@ async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> R
     loop {
         // A failed round-trip (daemon not up yet / socket missing) is NOT fatal — keep waiting, like
         // Go's backoff loop while tailscaled comes up. The per-poll meaning is decided by the pure
-        // `wait_decision`: a terminal registration error fails fast (the engine won't retry — the
-        // analogue of Go surfacing a backend error promptly rather than burning the whole timeout;
+        // `wait_decision`: a terminal registration error fails fast (the engine's retries cannot
+        // fix it — the analogue of Go surfacing a backend error promptly rather than burning the whole timeout;
         // bead tsd-lr6), `Running` succeeds, everything else keeps waiting until the deadline. The
         // failure reason is control-influenced, so sanitize it at the bail site (the decision fn
         // stays a pure classifier returning the raw reason — same split as `classify_auth`).
@@ -15760,8 +15760,8 @@ enum WaitStep {
     /// arm — they short-circuit to [`Done`](WaitStep::Done), exactly as Go returns early when `!st.TUN`.)
     AwaitInterfaceIp(String),
     /// A terminal registration failure, carrying control's **raw** reason (the caller sanitizes it
-    /// at the print/bail site, like [`classify_auth`]). Fail fast; the engine will not retry, so
-    /// waiting longer is futile.
+    /// at the print/bail site, like [`classify_auth`]). Fail fast; the engine's retries
+    /// cannot fix it, so waiting longer is futile.
     Failed(String),
     /// Nothing actionable yet — keep polling until the deadline. Covers both "not up yet" and a
     /// pending interactive login (`auth_url` set, which is transient, not a failure).

@@ -2826,26 +2826,14 @@ fn self_report_from_status_node(
 
 /// Whether a `watch` netmap tick should ask the engine for its self node at all.
 ///
-/// The engine's `Device::self_node` waits until the first netmap fills its sticky self-node
-/// cell. A query before then consumes the entire [`STATUS_QUERY_TIMEOUT`], delaying delivery
-/// of the first watch frame and any interactive login URL.
-///
-/// `Connecting`, `NeedsLogin`, `NeedsMachineAuth` and `NodeRemoved` can precede that map.
-/// A re-auth URL or removal can also arrive after it (Go v1.106.0
-/// `ipn/ipnlocal/local.go:7278-7284`). In these states, query only if this stream already
-/// saw a self node in the same engine epoch. A newly attached stream lacks that evidence
-/// even when the engine has retained a self node.
-///
-/// Every other state asks. `Reauthenticating` and `Expired` come from a self node control sent, so
-/// one exists. `Failed` is left to the timeout backstop: it can follow either a first registration
-/// (no self node) or a lost session (a self node), and the state alone does not say which.
+/// `Device::self_node` answers at once with the node of the last netmap. Without one it waits, except
+/// while the node needs a login or an approval or its registration failed, where it answers "not
+/// connected". A wait here would hold back the first watch frame for the whole
+/// [`STATUS_QUERY_TIMEOUT`]. So `Connecting`, which comes before the first netmap, and `NodeRemoved`,
+/// which can, are asked only if this stream already saw a self node in the same engine epoch.
 pub(crate) fn should_query_self_node(ds: &tailscale::DeviceState, had_self: bool) -> bool {
     use tailscale::DeviceState as D;
-    had_self
-        || !matches!(
-            ds,
-            D::Connecting | D::NeedsLogin(_) | D::NeedsMachineAuth | D::NodeRemoved
-        )
+    had_self || !matches!(ds, D::Connecting | D::NodeRemoved)
 }
 
 /// Fetch this node's [`SelfReport`] for one `watch` netmap frame, or `None` if the engine has no self
@@ -7835,11 +7823,8 @@ impl Backend {
     /// (a `watch` borrow) — it is the authoritative connection state and knows about interactive-login,
     /// expiry, and hard failure. We only issue the **blocking** netmap query
     /// ([`status`](tailscale::Device::status), an actor round-trip) when the device is `Running`.
-    /// That is deliberate: while the node is still registering — especially in `NeedsLogin` — the
-    /// engine's control runner is still inside its `Actor::on_start` auth-retry loop and processes no
-    /// mailbox messages until registration succeeds, so `dev.status().await` would block until then,
-    /// hanging every `status` LocalAPI call (and freezing the interactive-login `tnet up` poll). In
-    /// non-`Running` states there is no self-node or peer list to report anyway, so skipping the query
+    /// That is deliberate: while the node connects, the engine's self-node read waits for the first
+    /// netmap, and that would hang every `status` LocalAPI call. In non-`Running` states there is no self-node or peer list to report anyway, so skipping the query
     /// loses nothing and keeps status responsive in every state.
     ///
     /// Even in `Running`, the netmap query is bounded by [`STATUS_QUERY_TIMEOUT`]: in the brief
@@ -8532,11 +8517,9 @@ impl Backend {
     /// computed.
     ///
     /// `Device::suggest_exit_node` starts with an actor ask to the control runner for the last
-    /// netcheck report. While the node is still registering (`NeedsLogin` above all) that actor is
-    /// inside its `on_start` auth-retry loop and reads no mailbox, so the ask waits until someone
-    /// authorises the machine — the hazard [`status`](Backend::status) documents. `stream_notify`
-    /// awaits this before it attaches the engine watcher, so an unguarded call would keep a watcher
-    /// from seeing even the state frame and login URL that would let the operator end the wait. Go
+    /// netcheck report, and some of its answers wait for a netmap. `stream_notify` awaits this before
+    /// it attaches the engine watcher, so an unguarded call could keep a watcher from seeing even the
+    /// state frame and the login URL. Go
     /// never waits here: its error arm (`ErrNoPreferredDERP`, no report yet) returns at once, and
     /// the initial notify is sent without a suggestion.
     ///
@@ -10300,20 +10283,15 @@ mod tests {
         assert_eq!(self_report_from_status_node(node, None).ipv6, "");
     }
 
-    /// The engine's self-node query waits for the first netmap rather than answering "none", so a
-    /// netmap tick must not ask in a pre-netmap state — unless this epoch already produced a self
-    /// node, which the engine never clears (the mid-session re-auth `NeedsLogin`).
+    /// The engine's self-node query waits for the first netmap while the node connects, so a netmap
+    /// tick must not ask then — unless this epoch already produced a self node, which the engine
+    /// never clears. In every other state the engine answers at once.
     #[test]
     fn self_node_is_not_queried_before_one_can_exist() {
         use tailscale::DeviceState as D;
         let url: url::Url = "https://login.example.com/a/1".parse().unwrap();
 
-        for pre_netmap in [
-            D::Connecting,
-            D::NeedsLogin(url),
-            D::NeedsMachineAuth,
-            D::NodeRemoved,
-        ] {
+        for pre_netmap in [D::Connecting, D::NodeRemoved] {
             assert!(
                 !should_query_self_node(&pre_netmap, false),
                 "{pre_netmap:?} has no self node yet; asking only runs out the timeout"
@@ -10328,6 +10306,8 @@ mod tests {
             D::Running,
             D::Reauthenticating,
             D::Expired,
+            D::NeedsLogin(url),
+            D::NeedsMachineAuth,
             D::Failed(tailscale::RegistrationError::NetworkUnreachable),
         ] {
             assert!(
