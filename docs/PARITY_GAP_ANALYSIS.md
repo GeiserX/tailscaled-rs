@@ -787,7 +787,7 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Item | Bead | Note |
 | --- | --- | --- |
 | Document the reduced fork shapes (`status --json` / `whois` / `netcheck` / `dns-status`) as the Go-tooling-compat boundary; fix RFC3339 timestamps + `nodekey:` peer-key keying | `tsd-efv` | The deviations are listed in §6; this bead is about documenting the boundary cleanly. |
-| `tailnetd` startup stale-route/scutil reaper (exceeds Go macOS crash-safety) | `tsd-v0x` | **Shipped** (`src/hostreap.rs`, called from `tailnetd` startup before the engine comes up). An enhancement *beyond* Go, not a gap: Go's darwin `Close()` is a no-op, so a hard-killed Go node re-converges only on the next `Set`. The root-only delete leg still wants the Mac gate (root + a live FIB) to be exercised end to end. |
+| `tailnetd` startup stale-route/scutil reaper (exceeds Go macOS crash-safety) | `tsd-v0x` | **Shipped** (`src/hostreap.rs`, called from `tailnetd` startup before the engine comes up). Go cleans up its DNS settings at every start on macOS too (`cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager_darwin.go:51-56`), but not its routes, so the route half goes *beyond* Go. The DNS half, the files in `/etc/resolver` included, is the engine's `clean_up_dns`, which spares the settings of a node that still runs. The root-only delete leg still wants the Mac gate (root + a live FIB) to be exercised end to end. |
 | Extract a shared `rebuild_running_device` helper for `reload-config`/`drive_set` | `tsd-iqq.16` (residual) | Internal tidy. |
 
 ---
