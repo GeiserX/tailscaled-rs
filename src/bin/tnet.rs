@@ -18035,7 +18035,7 @@ fn normalize_tcp_serve_target(target: &str) -> String {
 /// `Web[host:port]` body, and any `AllowFunnel[host:port]` key. Used by `serve … off`.
 ///
 /// The `Web`/`AllowFunnel` keys are matched by `:port` suffix across any host, the same rule
-/// `port_is_web_serve`/`web_proxy_backend` use (one node has one MagicDNS name, and the stored key
+/// `port_is_web_serve` uses (one node has one MagicDNS name, and the stored key
 /// may predate a rename). Returns whether anything was actually removed, so the caller can tell the
 /// operator that the port was already clear rather than printing a misleading "removed".
 fn remove_serve_port(cfg: &mut tailscaled_rs::localapi::ServeConfig, port: u16) -> bool {
@@ -18394,13 +18394,6 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         let host = host.as_deref().expect("funnel resolved a host above");
         tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, true);
     }
-    // The funnel lane splices the public TLS-terminated stream to the port's PROXY backend, so it
-    // arms only for a web serve WITH one. Check the exact condition `arm_funnel_lane` uses, before
-    // the config leaves this process, so a funnel over `--tcp` / `--tls-terminated-tcp` / a
-    // `text:`-only serve says so here instead of only in the daemon log.
-    let funnel_has_backend =
-        funnel && tailscaled_rs::ipn::serve::web_proxy_backend(&cfg, port).is_some();
-
     let config = match (&session, parent) {
         (Some(session), Some(mut parent)) => {
             parent.foreground.insert(session.id.clone(), cfg);
@@ -18408,6 +18401,11 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         }
         _ => cfg,
     };
+    // Judged before the config leaves this process, with the function the daemon arms from.
+    let funnel = funnel.then(|| {
+        let host = host.as_deref().expect("funnel resolved a host above");
+        funnel_on_report(&config, host, port)
+    });
     send_ok_or_die(
         socket,
         Request::SetServeConfig {
@@ -18430,18 +18428,10 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         );
     }
     println!("serving {what}");
-    if funnel {
-        let host = host.as_deref().expect("funnel resolved a host above");
-        if funnel_has_backend {
-            println!("funnel enabled: https://{host}:{port} is reachable from the PUBLIC internet");
-        } else {
-            // Don't claim public reachability the daemon is about to decline to provide.
-            println!("funnel enabled for {host}:{port}");
-            eprintln!(
-                "warning: {host}:{port} has no web proxy backend, so this build will NOT arm the \
-                 public ingress — funnel splices to a `--https`/`--http` serve's proxy target, not \
-                 to a raw-TCP or `text:` serve"
-            );
+    if let Some((line, warning)) = funnel {
+        println!("{line}");
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
         }
     }
 
@@ -18972,7 +18962,7 @@ async fn run_serve(
             // and `Web[hostport]` mutually consistent (clearing the paired Web entry), and a lingering
             // orphan would leave a phantom proxy in the persisted config that a Go tool (or a future
             // Web-consulting path) could act on. Match by `:port` suffix across any host (the same
-            // rule `port_is_web_serve`/`web_proxy_backend` use; one node = one MagicDNS name).
+            // rule `port_is_web_serve` uses; one node = one MagicDNS name).
             let suffix = format!(":{port}");
             cfg.web.retain(|k, _| !k.ends_with(&suffix));
             send_ok_or_die(
@@ -19173,15 +19163,7 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
     let held = !on && foreground_holds_port(&cfg, port, true);
     tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, on);
 
-    // Warn when funnel is on for a port the daemon can't actually expose. The funnel lane proxies a
-    // raw TLS-terminated stream to the port's proxy backend, so it needs a web entry WITH a proxy
-    // backend — match that EXACT arming condition by reusing `web_proxy_backend` (the same resolver
-    // `arm_funnel_lane` uses). It consults both the legacy `tcp_forward` AND the Go `Web` map root
-    // proxy, so the warning no longer cries wolf on every CLI-created serve (which writes the `Web`
-    // map with an empty `tcp_forward`). A `text`/`redirect`/`mounts`-only serve has no backend to
-    // splice, so it correctly still warns. Stricter than Go's "any serve config" check because our
-    // funnel lane only splices a proxy backend.
-    let has_proxy_backend = tailscaled_rs::ipn::serve::web_proxy_backend(&cfg, port).is_some();
+    let (line, warning) = funnel_on_report(&cfg, host, port);
     send_ok_or_die(
         socket,
         Request::SetServeConfig {
@@ -19195,18 +19177,36 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
         return Err(foreground_off_error("funnel", port));
     }
     if on {
-        println!("funnel enabled for {host}:{port}");
-        if !has_proxy_backend {
-            eprintln!(
-                "warning: funnel=on for {host}:{port}, but no proxy backend on that port — run \
-                 `tnet funnel --https={port} <target>` (or `tnet serve https {port} <target>`) so \
-                 there is something to expose (funnel splices to the serve's proxy backend)"
-            );
+        println!("{line}");
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
         }
     } else {
         println!("funnel disabled for {host}:{port}");
     }
     Ok(())
+}
+
+/// What a command that switched Funnel on for `host:port` says: the line for stdout, and a warning
+/// when the daemon will not publish the port. `cfg` is the whole config as it is stored, foreground
+/// sessions included. The line never claims that the address is reachable: the certificate and the
+/// public listener come after the write.
+fn funnel_on_report(
+    cfg: &tailscaled_rs::localapi::ServeConfig,
+    host: &str,
+    port: u16,
+) -> (String, Option<String>) {
+    use tailscaled_rs::ipn::serve;
+    let target = serve::funnel_host_port(host, port);
+    match serve::funnel_unpublished_reason(&serve::effective(cfg), host, &target) {
+        None => (format!("funnel configured: https://{target}"), None),
+        Some(reason) => (
+            format!("funnel enabled for {target}"),
+            Some(sanitize_for_terminal(&format!(
+                "warning: {target} is NOT published: {reason}"
+            ))),
+        ),
+    }
 }
 
 /// Truncate a string for `serve status` display, faithful to Go `serve`'s `elipticallyTruncate`:
@@ -19442,21 +19442,29 @@ fn format_serve_status(cfg: &tailscaled_rs::localapi::ServeConfig, name: Option<
             out.insert_str(end, &format!(" (NOT served — {why})"));
         }
     }
-    // Funnel summary: ports exposed to the PUBLIC internet (Go's "# Funnel on:" section). Listed
-    // after the serve entries so the per-port lines stay clean; a funnel port should also appear
-    // above as an https serve (funnel exposes a serve). The `host:port` key carries the real MagicDNS
-    // name, so render that (not a `<node>` placeholder, unlike the per-port serve lines whose host the
-    // config doesn't carry).
-    let funnel = tailscaled_rs::ipn::serve::funnel_host_ports(cfg);
-    if !funnel.is_empty() {
-        out.push_str("Funnel (on the public internet):\n");
-        for (host, port) in &funnel {
-            // `host` is the control-assigned MagicDNS name — sanitize before terminal display.
-            out.push_str(&format!(
-                "  https://{}:{port}\n",
-                sanitize_for_terminal(host)
-            ));
-        }
+    // Funnel summary (Go's "# Funnel on:" section). An enabled target gets a URL only when the
+    // daemon plans to publish it, else the reason why not. With no name (the node is down), each
+    // target is judged with its own host, as the serve entries above are.
+    let (mut configured, mut unpublished) = (String::new(), String::new());
+    for (host, port) in tailscaled_rs::ipn::serve::funnel_host_ports(cfg) {
+        let target = format!("{host}:{port}");
+        let (section, line) = match tailscaled_rs::ipn::serve::funnel_unpublished_reason(
+            cfg,
+            name.unwrap_or(&host),
+            &target,
+        ) {
+            None => (&mut configured, format!("https://{target}")),
+            Some(reason) => (&mut unpublished, format!("{target}: {reason}")),
+        };
+        section.push_str(&format!("  {}\n", sanitize_for_terminal(&line)));
+    }
+    if !configured.is_empty() {
+        out.push_str("Funnel (configured for the public internet):\n");
+        out.push_str(&configured);
+    }
+    if !unpublished.is_empty() {
+        out.push_str("Funnel (enabled, but NOT published):\n");
+        out.push_str(&unpublished);
     }
     out
 }
@@ -25774,7 +25782,12 @@ mod tests {
         // Enable funnel on 443 → the funnel section appears.
         serve::set_funnel(&mut cfg, "host.example.ts.net", 443, true);
         let out = format_serve_status(&cfg, None);
-        assert!(out.contains("Funnel (on the public internet):"), "{out}");
+        assert!(
+            out.ends_with(
+                "Funnel (configured for the public internet):\n  https://host.example.ts.net:443\n"
+            ),
+            "{out}"
+        );
         assert!(out.contains("https://<node>:443"), "{out}");
     }
 

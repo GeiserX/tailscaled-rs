@@ -78,36 +78,6 @@ fn web_entries(
     })
 }
 
-/// Resolve the single proxy backend to splice for a **funnel** (or any raw-TCP-after-TLS) on `port`,
-/// judged against the WHOLE [`ServeConfig`]. Funnel terminates TLS and splices L4 to one backend, so
-/// it needs exactly one `host:port`.
-///
-/// Refuse multiple Web names on the same port, just as the engine does. Funnel cannot
-/// select a backend by SNI, so choosing the first map key could publish the wrong proxy.
-/// For a single name, retain the legacy per-port backend or use the Go root proxy.
-pub fn web_proxy_backend(cfg: &ServeConfig, port: u16) -> Option<String> {
-    let port_str = port.to_string();
-    let mut entries = web_entries(cfg).filter(|(p, _, _)| *p == port);
-    let first = entries.next();
-    if entries.next().is_some() {
-        return None;
-    }
-    // 1. Legacy: a non-empty `tcp_forward` on the per-port handler (with the web flag set).
-    if let Some(h) = cfg.tcp.get(&port_str)
-        && is_web_serve(h)
-        && !h.tcp_forward.is_empty()
-    {
-        return Some(h.tcp_forward.clone());
-    }
-    // 2. Go `Web` map: the root (`/`) handler's proxy of the matching `Web[*:port]` entry.
-    let (_, _, wsc) = first?;
-    let root = wsc.handlers.get("/")?;
-    if root.proxy.is_empty() {
-        return None; // a text:/redirect: root has no L4 backend to splice.
-    }
-    Some(root.proxy.clone())
-}
-
 /// The engine's Serve config for this daemon's persisted config, and the ports the engine refuses.
 ///
 /// Built by [`build_web_serve_state`]. [`state`](Self::state) holds only ports the engine will
@@ -724,11 +694,10 @@ pub fn funnel_host_port(host: &str, port: u16) -> String {
 /// `host:port` → `true` entry; on `off`, removes EVERY key ending in `:port` regardless of host (so an
 /// off port never lingers on the wire — our `skip_serializing_if` omits an empty map).
 ///
-/// `off` matches by `:port` suffix rather than the exact current `host:port` because the funnel
-/// arming path ([`funnel_ports`]) is itself host-insensitive (it parses the port out of every `true`
-/// key). If the node's MagicDNS name changed since the entry was written, an exact-key removal would
-/// leave the stale-host key behind and funnel would stay armed despite the operator's `off`. Removing
-/// by port closes that asymmetry. (A MagicDNS host never contains a `:`, so the suffix is unambiguous.)
+/// `off` matches by `:port` suffix rather than the exact current `host:port`. If the node's MagicDNS
+/// name changed since the entry was written, an exact-key removal would leave the stale-host key
+/// behind, and Funnel would come back if the node ever got its old name again. (A MagicDNS host
+/// never contains a `:`, so the suffix is unambiguous.)
 pub fn set_funnel(cfg: &mut ServeConfig, host: &str, port: u16, on: bool) {
     if on {
         cfg.allow_funnel.insert(funnel_host_port(host, port), true);
@@ -854,41 +823,144 @@ pub fn funnel_host_ports(cfg: &ServeConfig) -> Vec<(String, u16)> {
         .collect()
 }
 
-/// Go ipn/ipnlocal/serve.go:481-515 checks the exact target, then dispatches by port. Only
-/// targets with a successful engine listener may reach a backend. Each port shares its splice cap.
-pub(super) fn funnel_routes<T: Clone>(
+/// One public address that Funnel publishes, and the backend its connections go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunnelRoute {
+    /// The name the public client connects to, which is also the certificate name.
+    pub host: String,
+    /// The public port.
+    pub port: u16,
+    /// The `host:port` the daemon dials, as the engine resolved it for Serve.
+    pub backend: String,
+}
+
+/// The public routes of `cfg`, keyed by the exact `host:port` a public client connects to.
+///
+/// `served` is the config the engine accepted for Serve. Go looks a Funnel connection up in the
+/// same handlers as a tailnet connection (`ipn/ipnlocal/serve.go:481-515,1528-1547`), so a route
+/// exists only for a target that is switched on in `AllowFunnel` **and** that Serve handles, and it
+/// goes to the backend Serve uses. A stale name, a refused port or a port without a web handler
+/// therefore publishes nothing.
+///
+/// The daemon splices bytes and does not read the request path. So the port must have one handler, a
+/// proxy at `/`: with a second mount, it could not send each request where Serve sends it.
+pub fn funnel_routes(
     cfg: &ServeConfig,
-    armed: &std::collections::BTreeMap<u16, T>,
-) -> std::collections::BTreeMap<String, T> {
-    cfg.allow_funnel
-        .iter()
-        .filter(|(_, enabled)| **enabled)
-        .filter_map(|(target, _)| {
-            let port = target.rsplit_once(':')?.1.parse::<u16>().ok()?;
-            Some((target.clone(), armed.get(&port)?.clone()))
+    served: &tailscale::ServeState,
+) -> std::collections::BTreeMap<String, FunnelRoute> {
+    let Ok(plan) = served.serve_plan() else {
+        return Default::default();
+    };
+    plan.into_iter()
+        .filter_map(|(port, planned)| {
+            let host = planned.cert_name?;
+            let target = funnel_host_port(&host, port);
+            if cfg.allow_funnel.get(&target) != Some(&true) {
+                return None;
+            }
+            let tailscale::ServeTarget::Path { handlers } = planned.target else {
+                return None;
+            };
+            let mut handlers = handlers.into_iter();
+            match (handlers.next(), handlers.next()) {
+                (Some((mount, tailscale::ServeTarget::Proxy { to })), None) if mount == "/" => {
+                    Some((
+                        target,
+                        FunnelRoute {
+                            host,
+                            port,
+                            backend: to,
+                        },
+                    ))
+                }
+                _ => None,
+            }
         })
         .collect()
 }
 
-/// The funnel-enabled ports whose web-proxy backend resolves to a **non-loopback** target, paired
-/// with that backend `host:port`. Funnel publishes a port to the PUBLIC internet, so a non-loopback
-/// backend means inbound internet traffic is spliced to something other than this host's loopback
-/// (another LAN host, a metadata endpoint, a public IP) — worth a heads-up. A loopback backend
-/// (`127.0.0.1` / `::1` / `localhost`) is the normal, expected case and is omitted.
+/// The public routes `cfg` gets on a node named `name` once the engine serves it: what
+/// [`funnel_routes`] answers for the ports the engine accepts.
+pub fn planned_funnel_routes(
+    cfg: &ServeConfig,
+    name: &str,
+) -> std::collections::BTreeMap<String, FunnelRoute> {
+    funnel_routes(cfg, &build_web_serve_state(cfg, name).state)
+}
+
+/// Why a node named `name` does not publish `target`, an `AllowFunnel` key of `cfg` that is on, and
+/// what to do about it. `None` when [`planned_funnel_routes`] has a route for it. The daemon log,
+/// `serve status`, `funnel status` and the commands that switch Funnel on all show this text.
+///
+/// A route is a plan. It does not say that the certificate was issued or that the public relay
+/// answers.
+pub fn funnel_unpublished_reason(cfg: &ServeConfig, name: &str, target: &str) -> Option<String> {
+    let name = name.trim_end_matches('.');
+    let served = build_web_serve_state(cfg, name);
+    if funnel_routes(cfg, &served.state).contains_key(target) {
+        return None;
+    }
+    if name.is_empty() {
+        return Some("the node has no name yet".into());
+    }
+    let Some((host, port)) = target
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+    else {
+        return Some("the stored Funnel entry is not a name and a port".into());
+    };
+    let other_name = format!(
+        "this node is named {name}, and the port is stored under another name; run \
+         `tnet serve --https={port} off`, then set the port up again"
+    );
+    if host != name {
+        return Some(other_name);
+    }
+    let needs = "this build needs a single proxy at `/`";
+    let separate = "use a separate port for Funnel: `tnet funnel --https=<port> <target>`";
+    if let Some(web) = served.state.web.get(&tailscale::HostPort::new(name, port)) {
+        return Some(match web.handlers.len() {
+            1 => format!("{needs}; {separate}"),
+            n => format!("{needs}, and this port has {n} mounts; {separate}"),
+        });
+    }
+    if cfg
+        .tcp
+        .get(&port.to_string())
+        .is_some_and(|h| !is_web_serve(h) && !h.https && !h.http && !h.tcp_forward.is_empty())
+    {
+        return Some(format!(
+            "{needs}, and this port is a TCP forward; {separate}"
+        ));
+    }
+    if web_entries(cfg).any(|(p, hp, _)| p == port && hp.host().ok() != Some(name)) {
+        return Some(other_name);
+    }
+    if let Some(refused) = served.refused.iter().find(|r| r.port == port) {
+        return Some(format!(
+            "Serve refuses the port ({}); run `tnet serve --https={port} off`, then set the port \
+             up again with a single proxy at `/`",
+            refused.error
+        ));
+    }
+    Some(format!(
+        "nothing is served on this port; run `tnet funnel --https={port} <target>`"
+    ))
+}
+
+/// The public routes whose backend is **not** on this host's loopback. Funnel publishes a port to
+/// the PUBLIC internet, so such a backend means inbound internet traffic reaches something other
+/// than this host (another LAN host, a metadata endpoint, a public IP), which is worth a heads-up.
 ///
 /// "Non-loopback" is decided by parsing the backend host: a literal loopback IP, or the name
 /// `localhost`, is loopback; a parseable non-loopback IP is flagged; an unparseable name (a DNS name
 /// other than `localhost`) is conservatively treated as non-loopback (it could resolve anywhere).
-pub fn funnel_nonloopback_backends(cfg: &ServeConfig) -> Vec<(u16, String)> {
-    let mut out = Vec::new();
-    for port in funnel_ports(cfg) {
-        if let Some(backend) = web_proxy_backend(cfg, port)
-            && backend_is_nonloopback(&backend)
-        {
-            out.push((port, backend));
-        }
-    }
-    out
+pub fn funnel_nonloopback_backends(cfg: &ServeConfig, name: &str) -> Vec<(u16, String)> {
+    planned_funnel_routes(cfg, name)
+        .into_values()
+        .filter(|r| backend_is_nonloopback(&r.backend))
+        .map(|r| (r.port, r.backend))
+        .collect()
 }
 
 /// Whether a serve/funnel backend target (`host:port`, or a bare host) points at a NON-loopback host.
@@ -2276,10 +2348,11 @@ mod tests {
             Some(&engine_proxy("127.0.0.1:5000"))
         );
         assert!(built.state.serve_plan().unwrap().contains_key(&8443));
-        assert_eq!(web_proxy_backend(&cfg, 443), None);
+        set_funnel(&mut cfg, "host.ts.net", 443, true);
+        assert!(planned_funnel_routes(&cfg, "host.ts.net").is_empty());
         // A legacy field must not bypass the same restriction on a stored config.
         cfg.tcp.get_mut("443").unwrap().tcp_forward = "127.0.0.1:6000".into();
-        assert_eq!(web_proxy_backend(&cfg, 443), None);
+        assert!(planned_funnel_routes(&cfg, "host.ts.net").is_empty());
     }
 
     #[test]
@@ -2293,9 +2366,10 @@ mod tests {
         let built = build_web_serve_state(&cfg, "host.ts.net");
         assert!(built.refused.is_empty(), "{:?}", built.refused);
         assert_eq!(built.state.web.len(), 1);
+        set_funnel(&mut cfg, "host.ts.net", 443, true);
         assert_eq!(
-            web_proxy_backend(&cfg, 443).as_deref(),
-            Some("127.0.0.1:3000")
+            planned_funnel_routes(&cfg, "host.ts.net")["host.ts.net:443"].backend,
+            "127.0.0.1:3000"
         );
     }
 
@@ -2396,44 +2470,19 @@ mod tests {
     }
 
     #[test]
-    fn web_proxy_backend_finds_go_web_map_and_legacy_shapes() {
-        // REGRESSION GUARD: this is the funnel-never-arms bug. A serve created by the current CLI
-        // (`build_web_serve`) writes the Go `Web` map with an EMPTY `tcp_forward`; the old funnel
-        // resolver read only `tcp_forward` + `is_web_serve(h)` and so found NOTHING, leaving funnel
-        // silently un-armed. `web_proxy_backend` must resolve the root (`/`) handler's proxy here.
-        let go_shape: ServeConfig = serde_json::from_str(
-            r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"host.ts.net:443":{"Handlers":{"/":{"Proxy":"127.0.0.1:3000"}}}}}"#,
-        )
-        .unwrap();
+    fn a_public_backend_off_this_host_is_reported_as_serve_dials_it() {
+        let backends = |proxy: &str| {
+            let mut cfg = ServeConfig::default();
+            go_web(&mut cfg, "host.ts.net", 443, true, proxy);
+            set_funnel(&mut cfg, "host.ts.net", 443, true);
+            funnel_nonloopback_backends(&cfg, "host.ts.net")
+        };
+        assert_eq!(backends("http://127.0.0.1:3000/"), []);
+        assert_eq!(backends("3000"), []);
         assert_eq!(
-            web_proxy_backend(&go_shape, 443).as_deref(),
-            Some("127.0.0.1:3000"),
-            "funnel backend must come from the Web map root proxy (the shape build_web_serve writes)"
+            backends("http://192.0.2.7:3000"),
+            [(443, "192.0.2.7:3000".to_string())]
         );
-
-        // Legacy on-disk shape: the backend on the per-port handler's `tcp_forward`.
-        let legacy: ServeConfig =
-            serde_json::from_str(r#"{"TCP":{"443":{"HTTPS":true,"TCPForward":"127.0.0.1:9000"}}}"#)
-                .unwrap();
-        assert_eq!(
-            web_proxy_backend(&legacy, 443).as_deref(),
-            Some("127.0.0.1:9000"),
-            "legacy tcp_forward backend must still resolve (back-compat)"
-        );
-
-        // A `text:`-only Web entry has no L4 backend to splice → None (funnel over it is refused).
-        let text_only: ServeConfig = serde_json::from_str(
-            r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"host.ts.net:443":{"Handlers":{"/":{"Text":"hi"}}}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            web_proxy_backend(&text_only, 443),
-            None,
-            "a text-only serve has no proxy backend to funnel-splice"
-        );
-
-        // No serve on the port at all → None.
-        assert_eq!(web_proxy_backend(&ServeConfig::default(), 443), None);
     }
 
     #[test]
@@ -2824,7 +2873,6 @@ mod tests {
     #[test]
     fn foreground_funnel_routes_follow_the_target_across_session_teardown() {
         // Go ipn/ipnlocal/serve.go:481-515 checks the exact target, then dispatches by port.
-        // Model the successful per-port engine calls without a live relay or certificate.
         let host = "host.ts.net";
         let mut cfg = ServeConfig::default();
         for (id, port, target) in [("a", 443, "127.0.0.1:3000"), ("b", 8443, "127.0.0.1:4000")] {
@@ -2833,20 +2881,22 @@ mod tests {
             set_funnel(fg, host, port, true);
         }
         let live = effective(&cfg);
-        let mut armed = std::collections::BTreeMap::new();
-        for port in funnel_ports(&live) {
-            armed.insert(port, web_proxy_backend(&live, port).unwrap());
-        }
-        let routes = funnel_routes(&live, &armed);
-        assert_eq!(routes["host.ts.net:443"], "127.0.0.1:3000");
-        assert_eq!(routes["host.ts.net:8443"], "127.0.0.1:4000");
-        assert!(!routes.contains_key("other.ts.net:443"));
+        let routes = planned_funnel_routes(&live, host);
+        assert_eq!(routes["host.ts.net:443"].backend, "127.0.0.1:3000");
+        assert_eq!(routes["host.ts.net:8443"].backend, "127.0.0.1:4000");
+        assert_eq!(routes.len(), 2);
         cfg.foreground.remove("b");
-        let left = funnel_routes(&effective(&cfg), &armed);
+        let left = planned_funnel_routes(&effective(&cfg), host);
         assert_eq!(left.len(), 1);
-        assert_eq!(left["host.ts.net:443"], "127.0.0.1:3000");
-        armed.remove(&443);
-        assert!(funnel_routes(&effective(&cfg), &armed).is_empty());
+        assert_eq!(left["host.ts.net:443"].backend, "127.0.0.1:3000");
+        // The engine serves the port, but nobody switched Funnel on for it.
+        assert!(
+            funnel_routes(
+                &ServeConfig::default(),
+                &build_web_serve_state(&live, host).state
+            )
+            .is_empty()
+        );
     }
 
     #[test]
