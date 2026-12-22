@@ -9282,8 +9282,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A device whose control connection failed for good gives no bus to watch. The list still
-    /// arrives, front-load included.
+    /// A device that cannot register gives no bus to watch. The list still arrives, front-load
+    /// included.
     #[tokio::test]
     async fn outgoing_files_reach_a_watch_whose_device_has_no_bus() {
         let (dir, backend) = fg_backend("outgoing-no-bus").await;
@@ -10885,6 +10885,7 @@ mod tests {
             relay: Some("iad".into()),
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
 
         let mut delta = tailscale::Notify::default();
@@ -10946,6 +10947,7 @@ mod tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
         let mut add_frame = tailscale::Notify::default();
         add_frame.peers_changed = Some(vec![peer]);

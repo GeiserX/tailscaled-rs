@@ -2492,7 +2492,7 @@ const SPLICE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Running-but-pre-netmap window (or if a Running engine wedges). On elapse we report `Running`
 /// without addresses (the next poll fills them). Generous enough that a healthy converged node
 /// always answers well within it.
-const STATUS_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const STATUS_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Run a suggestion front-load's engine call only in `Running`, and for at most
 /// [`STATUS_QUERY_TIMEOUT`]; `None` when it was not run or did not answer in time. Split out of
@@ -9950,6 +9950,49 @@ pub(crate) fn tailnet_addr(ip: std::net::IpAddr) -> Option<String> {
     (!ip.is_unspecified()).then(|| ip.to_string())
 }
 
+/// An engine status node with every field empty, for tests to override with struct-update syntax.
+/// The engine type has no `Default`, and gains fields between releases.
+#[cfg(test)]
+pub(crate) fn test_status_node() -> tailscale::StatusNode {
+    tailscale::StatusNode {
+        stable_id: tailscale::StableNodeId(String::new()),
+        display_name: String::new(),
+        ipv4: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        ipv6: std::net::Ipv6Addr::UNSPECIFIED.into(),
+        tailscale_ips: Vec::new(),
+        online: None,
+        last_seen: None,
+        allowed_routes: Vec::new(),
+        is_exit_node: false,
+        cur_addr: None,
+        peer_relay: None,
+        relay: None,
+        ssh_host_keys: Vec::new(),
+        expired: false,
+        primary_routes: Vec::new(),
+        taildrop_target: Default::default(),
+        location: None,
+        active: false,
+        rx_bytes: 0,
+        tx_bytes: 0,
+        last_handshake: None,
+        in_engine: false,
+        node_id: 0,
+        node_key: Default::default(),
+        host_name: String::new(),
+        os: String::new(),
+        user_id: 0,
+        sharer: None,
+        tags: Vec::new(),
+        created: None,
+        key_expiry: None,
+        capabilities: Vec::new(),
+        peerapi_urls: Vec::new(),
+        sharee_node: false,
+        exit_node: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9979,6 +10022,7 @@ mod tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         }
     }
 
@@ -10019,6 +10063,7 @@ mod tests {
             magic_dns_suffix: Some("tail0123.ts.net".to_string()),
             current_tailnet: None,
             health: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -10163,6 +10208,7 @@ mod tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
         let expiry = chrono::Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap();
 
@@ -10201,6 +10247,7 @@ mod tests {
             relay: Some("nyc".to_string()),
             ssh_host_keys: Vec::new(),
             expired: false,
+            ..crate::ipn::test_status_node()
         };
 
         let report = peer_report_from_status_node(node);
