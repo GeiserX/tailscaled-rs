@@ -2376,3 +2376,27 @@ suppressing the selector in `src/ipn/config.rs:684-695`). The netstack is unaffe
 **Ask:** while `Env::exit_node` is `Some`, install the host `0.0.0.0/0` into the TUN even when the
 selector resolves to no peer or to a peer without a default route, and keep dropping that traffic
 in the overlay router. When it ships, drop the daemon refusal and its tests in the pin bump.
+
+## 49. Sources for the four watch feeds the daemon still refuses
+
+**Why:** Go's IPN bus lets a watcher subscribe to engine updates, the client version, the WireGuard
+state of peers and the Taildrive shares (`ipn/backend.go:86,103,121,212` at v1.106.0). The daemon
+refuses these four selections (`WATCH_FEEDS_WITHOUT_PRODUCER` in `src/localapi.rs`), because the
+engine at the pin (`d1428959`) gives it no data for them. Each part below can ship alone, and the
+daemon then drops that refusal.
+
+**Ask:**
+
+- **Client version** (`NotifyInitialClientVersion`). The engine already parses
+  `MapResponse.ClientVersion` (`ts_control_serde/src/netmap.rs`), then drops it. Keep the last one and
+  expose it, for example as `Device::client_version()` with a watch, or as a field on the bus's
+  `Notify`.
+- **Engine updates** (`NotifyWatchEngineUpdates`, Go `ipn.EngineStatus`). `Device::metrics()` has
+  counters for the whole node only. Go's value needs received and sent bytes and the last handshake
+  per peer, the number of live peers and the number of live DERP connections, for example as
+  `Device::engine_status()`.
+- **Peer WireGuard state** (`NotifyPeerWireGuardState`). The tunnel knows when a session is
+  established (`ts_tunnel/src/endpoint.rs`, `note_session_established`), but no `Device` call reports
+  it. A watch of the state per peer would do, for example `Device::watch_peer_wireguard_state()`.
+- **Taildrive shares** (`NotifyInitialDriveShares`). The engine has no Taildrive: no WebDAV server and
+  no list of shares. This feed waits for that feature, not for an accessor.

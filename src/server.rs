@@ -1485,6 +1485,7 @@ async fn handle_conn_with_auth_and_timeout(
                                         suspend_when_behind,
                                         initial_health,
                                         health_actions,
+                                        initial_outgoing_files,
                                         resume_notify,
                                     )
                                     .await
@@ -1878,7 +1879,10 @@ async fn serve_file_cp_with_progress(
         );
         return Ok(Some(Response::Error { message }));
     }
-    let dev = { backend.lock().await.device_handle() };
+    let (dev, outgoing) = {
+        let be = backend.lock().await;
+        (be.device_handle(), be.outgoing_files())
+    };
     let Some(dev) = dev else {
         return Ok(Some(Response::Error {
             message: "node is not up".into(),
@@ -1887,6 +1891,7 @@ async fn serve_file_cp_with_progress(
     let (lines, progress) = tokio::sync::mpsc::channel(4);
     let send = Backend::file_cp_with_progress(
         &dev,
+        &outgoing,
         &path,
         &peer,
         stable_id.as_deref(),
@@ -2259,6 +2264,7 @@ async fn stream_notify(
     suspend_when_behind: bool,
     initial_health: bool,
     health_actions: bool,
+    initial_outgoing_files: bool,
     resume_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     use tailscale::NotifyWatchOpt;
@@ -2282,12 +2288,14 @@ async fn stream_notify(
     // loop and are selected in BOTH the device-present and device-absent arms. Prefs ticks are only
     // served when the `prefs` bit is set; suggestion pushes are served to every masked watcher,
     // because Go sends a changed suggestion to `allClients` whatever their mask.
-    let (mut life, mut prefs_rx, mut suggested_rx) = {
+    // So is the list of outgoing files.
+    let (mut life, mut prefs_rx, mut suggested_rx, mut outgoing_rx) = {
         let be = backend.lock().await;
         (
             be.watch_lifecycle(),
             be.watch_prefs(),
             be.watch_suggested_exit_node(),
+            be.outgoing_files().subscribe(),
         )
     };
     // The policy registry is process-global (like Go's `rsop` store list), so its tick channel is
@@ -2309,6 +2317,8 @@ async fn stream_notify(
     // plus last-emitted health state for ongoing change detection.
     let mut health_pending = initial_health;
     let mut last_health: Option<tailscale::HealthState> = None;
+    // `initial_outgoing_files` front-load (Go `NotifyInitialOutgoingFiles`): owed to the first epoch.
+    let mut outgoing_pending = initial_outgoing_files;
 
     // `prefs` front-load: emit the current prefs (Go `NotifyInitialPrefs`) as the first frame. Done
     // once up front (daemon-built, not tied to a device epoch). A write error = client gone.
@@ -2342,6 +2352,8 @@ async fn stream_notify(
             suggestion_pending = suggested_exit_node;
             health_pending = initial_health;
             last_health = None;
+            outgoing_rx.borrow_and_update();
+            outgoing_pending = initial_outgoing_files;
             if prefs
                 && !status_pending
                 && emit_prefs_frame(write_half, &mut session, backend)
@@ -2401,6 +2413,13 @@ async fn stream_notify(
             } else if last_health.is_none() {
                 last_health = Some(cur_health);
             }
+            if std::mem::take(&mut outgoing_pending)
+                && emit_outgoing_files_frame(write_half, &mut session, &mut outgoing_rx)
+                    .await
+                    .is_err()
+            {
+                return Ok(()); // client hung up
+            }
             // No engine frame is coming, so a still-unsent session id goes out on its own now. A
             // no-op when the snapshot above already carried it.
             if flush_session_id(write_half, &mut session).await.is_err() {
@@ -2452,6 +2471,17 @@ async fn stream_notify(
                     let id = suggested_rx.borrow_and_update().clone();
                     if emit_suggested_exit_node_frame(write_half, &mut session, &id).await.is_err() {
                         return Ok(()); // client hung up
+                    }
+                    continue; // still no device — loop back to the device-derive/wait
+                }
+                // A send that outlived its device still reports how it ended.
+                res = outgoing_rx.changed() => {
+                    if res.is_err()
+                        || emit_outgoing_files_frame(write_half, &mut session, &mut outgoing_rx)
+                            .await
+                            .is_err()
+                    {
+                        return Ok(()); // daemon gone, or client hung up
                     }
                     continue; // still no device — loop back to the device-derive/wait
                 }
@@ -2567,6 +2597,13 @@ async fn stream_notify(
                         }
                     }
                 }
+                if std::mem::take(&mut outgoing_pending)
+                    && emit_outgoing_files_frame(write_half, &mut session, &mut outgoing_rx)
+                        .await
+                        .is_err()
+                {
+                    return Ok(()); // client hung up
+                }
                 // No engine frame is coming either. A no-op when the snapshot carried the id.
                 if flush_session_id(write_half, &mut session).await.is_err() {
                     return Ok(()); // client hung up
@@ -2575,6 +2612,15 @@ async fn stream_notify(
                     res = life.changed() => {
                         if res.is_err() {
                             return Ok(());
+                        }
+                    }
+                    res = outgoing_rx.changed() => {
+                        if res.is_err()
+                            || emit_outgoing_files_frame(write_half, &mut session, &mut outgoing_rx)
+                                .await
+                                .is_err()
+                        {
+                            return Ok(()); // daemon gone, or client hung up
                         }
                     }
                     () = async {
@@ -2704,6 +2750,14 @@ async fn stream_notify(
             }
         }
 
+        if std::mem::take(&mut outgoing_pending)
+            && emit_outgoing_files_frame(write_half, &mut session, &mut outgoing_rx)
+                .await
+                .is_err()
+        {
+            return Ok(()); // client hung up
+        }
+
         // Stream this epoch's notifications until the bus closes or a lifecycle change supersedes
         // it (re-derive at the top), the watcher suspends, or the watch is over.
         let end = stream_epoch(
@@ -2718,6 +2772,7 @@ async fn stream_notify(
                 prefs_rx: &mut prefs_rx,
                 policy_rx: &mut policy_rx,
                 suggested_rx: &mut suggested_rx,
+                outgoing_rx: &mut outgoing_rx,
                 prefs,
                 policy,
                 suspend_when_behind,
@@ -2779,6 +2834,7 @@ struct EpochFeeds<'a> {
     prefs_rx: &'a mut tokio::sync::watch::Receiver<()>,
     policy_rx: &'a mut tokio::sync::watch::Receiver<()>,
     suggested_rx: &'a mut tokio::sync::watch::Receiver<String>,
+    outgoing_rx: &'a mut tokio::sync::watch::Receiver<Vec<crate::localapi::OutgoingFileView>>,
     prefs: bool,
     policy: bool,
     suspend_when_behind: bool,
@@ -2846,6 +2902,7 @@ async fn stream_epoch<W: BusWatcher>(
         prefs_rx,
         policy_rx,
         suggested_rx,
+        outgoing_rx,
         prefs,
         policy,
         suspend_when_behind,
@@ -2871,6 +2928,11 @@ async fn stream_epoch<W: BusWatcher>(
                 policy,
             ) => event,
             () = resumed => NotifyLoopEvent::Resumed,
+            // Armed for every masked watcher: Go sends the list to all clients.
+            res = outgoing_rx.changed() => match res {
+                Ok(()) => NotifyLoopEvent::OutgoingFiles,
+                Err(_) => NotifyLoopEvent::Shutdown,
+            },
         };
         match event {
             // The device's bus closed normally, or a lifecycle tick superseded this epoch without
@@ -2957,6 +3019,14 @@ async fn stream_epoch<W: BusWatcher>(
             // place, without disturbing this device epoch's bus stream.
             NotifyLoopEvent::Policy => {
                 if emit_policy_frame(write_half, session).await.is_err() {
+                    return EpochEnd::Done; // client hung up
+                }
+            }
+            NotifyLoopEvent::OutgoingFiles => {
+                if emit_outgoing_files_frame(write_half, session, outgoing_rx)
+                    .await
+                    .is_err()
+                {
                     return EpochEnd::Done; // client hung up
                 }
             }
@@ -3091,6 +3161,8 @@ enum NotifyLoopEvent {
     Policy,
     /// The daemon's exit-node suggestion changed.
     Suggested(String),
+    /// A Taildrop send started, moved or ended.
+    OutgoingFiles,
     /// A daemon watch sender dropped (daemon shutting down).
     Shutdown,
     /// The client asked to resume this session while it was live (`resume_ipn_bus`).
@@ -3352,6 +3424,24 @@ async fn emit_suggested_exit_node_frame(
     .await
 }
 
+/// Emit one `Response::Notify { outgoing_files }` frame with the list as it is now.
+async fn emit_outgoing_files_frame(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    session: &mut NotifySession,
+    outgoing_rx: &mut tokio::sync::watch::Receiver<Vec<crate::localapi::OutgoingFileView>>,
+) -> Result<()> {
+    let files = outgoing_rx.borrow_and_update().clone();
+    write_notify(
+        write_half,
+        session,
+        crate::localapi::NotifyView {
+            outgoing_files: Some(files),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// Run `f` on the device, then give the handle back before returning: only a `Weak` survives, and `T`
 /// must not borrow from the device. A caller about to wait on the backend lock, or to park for the
 /// life of a connection, calls this first so it never pins the engine across the wait; a teardown
@@ -3604,10 +3694,9 @@ fn project_notify(
         browse_to_url,
         net_map,
         self_change,
-        // `prefs`, `policy`, `suggested_exit_node` and `initial_status` are the daemon-built fields,
-        // never sourced from an engine `Notify` — `project_notify` only maps engine fields, so all
-        // four are always `None` here (those feeds are emitted separately by `emit_prefs_frame`/
-        // `emit_policy_frame`/`emit_suggested_exit_node_frame` and `stream_notify`'s front-load).
+        // `prefs`, `policy`, `suggested_exit_node`, `initial_status` and `outgoing_files` are the
+        // daemon-built fields, never sourced from an engine `Notify` — `project_notify` only maps
+        // engine fields, so all five are always `None` here (each has its own `emit_*` function).
         prefs: None,
         policy: None,
         suggested_exit_node: None,
@@ -3616,6 +3705,7 @@ fn project_notify(
         peers_removed,
         peer_changed_patch,
         health: None,
+        outgoing_files: None,
     };
     // The engine never emits an all-`None` Notify, but guard the projection anyway: a frame with no
     // populated field carries nothing for a consumer to apply.
@@ -4912,13 +5002,23 @@ async fn dispatch_with_operator_match(
                 );
                 return Response::Error { message };
             }
-            let dev = { backend.lock().await.device_handle() };
+            let (dev, outgoing) = {
+                let be = backend.lock().await;
+                (be.device_handle(), be.outgoing_files())
+            };
             match dev {
                 // A target check stops after the target rules; `path` is not opened.
                 Some(dev) if target_only => Backend::file_cp_target(&dev, &peer).await,
                 Some(dev) => {
-                    Backend::file_cp(&dev, &path, &peer, stable_id.as_deref(), name.as_deref())
-                        .await
+                    Backend::file_cp(
+                        &dev,
+                        &outgoing,
+                        &path,
+                        &peer,
+                        stable_id.as_deref(),
+                        name.as_deref(),
+                    )
+                    .await
                 }
                 None => Response::Error {
                     message: "node is not up".into(),
@@ -6448,6 +6548,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 None,
             )
             .await
@@ -6534,6 +6635,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -8466,6 +8568,8 @@ mod tests {
         policy_rx: tokio::sync::watch::Receiver<()>,
         _sugg_tx: tokio::sync::watch::Sender<String>,
         suggested_rx: tokio::sync::watch::Receiver<String>,
+        outgoing: crate::ipn::outgoing::OutgoingFiles,
+        outgoing_rx: tokio::sync::watch::Receiver<Vec<crate::localapi::OutgoingFileView>>,
         last_health: Option<tailscale::HealthState>,
     }
 
@@ -8475,7 +8579,10 @@ mod tests {
             let (_prefs_tx, prefs_rx) = tokio::sync::watch::channel(());
             let (_policy_tx, policy_rx) = tokio::sync::watch::channel(());
             let (_sugg_tx, suggested_rx) = tokio::sync::watch::channel(String::new());
+            let outgoing = crate::ipn::outgoing::OutgoingFiles::default();
             Self {
+                outgoing_rx: outgoing.subscribe(),
+                outgoing,
                 _life_tx,
                 life,
                 _prefs_tx,
@@ -8494,6 +8601,7 @@ mod tests {
                 prefs_rx: &mut self.prefs_rx,
                 policy_rx: &mut self.policy_rx,
                 suggested_rx: &mut self.suggested_rx,
+                outgoing_rx: &mut self.outgoing_rx,
                 prefs: false,
                 policy: false,
                 suspend_when_behind: false,
@@ -8674,6 +8782,145 @@ mod tests {
         let rc = unsafe { libc::ioctl(client.as_raw_fd(), libc::FIONREAD, &mut n) };
         assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
         usize::try_from(n).unwrap()
+    }
+
+    /// The outgoing-file list goes to every masked watch when it changes, and first of all, also when
+    /// empty, to one that asked for it. A resumed watch gets it again.
+    #[tokio::test]
+    async fn outgoing_files_reach_masked_watches_and_are_front_loaded_on_request() {
+        for front_load in [true, false] {
+            let (dir, backend) = fg_backend(&format!("outgoing-{front_load}")).await;
+            let outgoing = backend.lock().await.outgoing_files();
+            let (mut write_half, mut reader, _peer) = probed_socket_pair();
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let watch = tokio::spawn({
+                let (backend, resume) = (backend.clone(), resume.clone());
+                async move {
+                    // Prefs, and the outgoing files when asked for.
+                    stream_notify(
+                        &mut write_half,
+                        &backend,
+                        NotifySession::new(false).unwrap(),
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        front_load,
+                        Some(resume),
+                    )
+                    .await
+                }
+            });
+            assert!(next_notify_frame(&mut reader).await.prefs.is_some());
+            if front_load {
+                let first = next_notify_frame(&mut reader).await;
+                assert_eq!(first.outgoing_files, Some(Vec::new()));
+            }
+
+            let sending = outgoing.start("nPeer", "a.txt", 3).unwrap();
+            let files = next_notify_frame(&mut reader).await.outgoing_files.unwrap();
+            assert_eq!((files.len(), files[0].finished), (1, false));
+            sending.end(3, true);
+            let files = next_notify_frame(&mut reader).await.outgoing_files.unwrap();
+            assert!(files[0].succeeded, "{files:?}");
+
+            resume.notify_one();
+            assert!(next_notify_frame(&mut reader).await.prefs.is_some());
+            if front_load {
+                let again = next_notify_frame(&mut reader).await;
+                assert_eq!(again.outgoing_files, Some(files));
+            }
+            watch.abort();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The epoch loop of a device forwards the list too.
+    #[tokio::test]
+    async fn outgoing_files_reach_a_watch_with_a_device() {
+        let (dir, backend) = fg_backend("outgoing-epoch").await;
+        let (mut write_half, mut reader, _peer) = probed_socket_pair();
+        let (_bus, watcher, _dropped) = ScriptedBusWatcher::pair();
+        let mut feeds = QuietFeeds::new();
+        let outgoing = feeds.outgoing.clone();
+        let watch = tokio::spawn(async move {
+            let mut session = NotifySession::new(false).unwrap();
+            let dev = std::sync::Weak::new();
+            let feeds = feeds.feeds();
+            stream_epoch(
+                watcher,
+                &dev,
+                false,
+                &mut write_half,
+                &mut session,
+                &backend,
+                feeds,
+            )
+            .await;
+        });
+        let _sending = outgoing.start("nPeer", "a.txt", 3).unwrap();
+        let files = next_notify_frame(&mut reader).await.outgoing_files.unwrap();
+        assert_eq!(files[0].name, "a.txt");
+        watch.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A device whose control connection failed for good gives no bus to watch. The list still
+    /// arrives, front-load included.
+    #[tokio::test]
+    async fn outgoing_files_reach_a_watch_whose_device_has_no_bus() {
+        let (dir, backend) = fg_backend("outgoing-no-bus").await;
+        let outgoing = {
+            let mut be = backend.lock().await;
+            be.install_unregistered_device_for_test().await;
+            be.outgoing_files()
+        };
+        let sending = outgoing.start("nPeer", "a.txt", 3).unwrap();
+        let (mut write_half, mut reader, _peer) = probed_socket_pair();
+        let watch = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                stream_notify(
+                    &mut write_half,
+                    &backend,
+                    NotifySession::new(false).unwrap(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    None,
+                )
+                .await
+            }
+        });
+        // Health frames of the device may come in between.
+        let mut next_files = async || loop {
+            if let Some(files) = next_notify_frame(&mut reader).await.outgoing_files {
+                return files;
+            }
+        };
+        assert!(!next_files().await[0].finished);
+        drop(sending);
+        let file = next_files().await.remove(0);
+        assert!(file.finished && !file.succeeded, "{file:?}");
+        watch.abort();
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A reader that stops reading while the health frame after a bus event is written: the write
@@ -9997,6 +10244,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 Some(resume_notify),
             )
             .await
@@ -10289,6 +10537,7 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
                 false,
                 Some(resume_notify),
             )
