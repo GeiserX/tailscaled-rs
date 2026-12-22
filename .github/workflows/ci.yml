@@ -279,6 +279,16 @@ jobs:
           # summary: --exact selected exactly these two tests, and both must pass.
           grep -q 'test result: ok. 2 passed; 0 failed' tun-e2e.log
 
+      # `tnet file cp -` run by root, against daemons of root and of another user.
+      - name: Run the root stdin send test as root
+        run: |
+          cargo test --features tun --test tnet_file_cp_root --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "tnet_file_cp_root" and .executable != null) | .executable' \
+            > root-cp-test-bin
+          test -x "$(cat root-cp-test-bin)" || { echo "no tnet_file_cp_root test binary was built"; exit 1; }
+          sudo "$(cat root-cp-test-bin)" --ignored --nocapture --test-threads=1 2>&1 | tee root-cp.log
+          grep -q 'test result: ok. 4 passed; 0 failed' root-cp.log
+
       - name: Host and Headscale state
         if: failure()
         run: |

@@ -263,7 +263,7 @@ async fn headscale_debug_capture_writes_pcap() {
                 .collect();
             for _ in 0..3 {
                 for t in &targets {
-                    let _ = backend.start_ping(t, Some(500), None, 0).await;
+                    let _ = backend.start_ping(t, Some(500), None, 0, true).await;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
@@ -454,7 +454,7 @@ async fn headscale_down_during_an_unanswered_ping_stops_the_engine() {
         .await
     };
 
-    let ping = tokio::spawn(backend.start_ping("100.127.255.254", Some(3_600_000), None, 0));
+    let ping = tokio::spawn(backend.start_ping("100.127.255.254", Some(3_600_000), None, 0, true));
     tokio::time::sleep(Duration::from_secs(1)).await;
     let waiting = !ping.is_finished();
     let engine = backend

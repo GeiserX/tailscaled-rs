@@ -2937,6 +2937,23 @@ pub async fn drive_up(
     drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await
 }
 
+/// [`drive_up`] for the auto-start retry after a SIGHUP. No operator asked for it: it resumes the
+/// saved prefs, so a combination that only an operator's `up` is refused for does not keep the node
+/// down.
+pub async fn drive_auto_start(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    authkey: Option<secrecy::SecretString>,
+) -> Result<()> {
+    drive_up_as(
+        backend,
+        authkey,
+        None,
+        UpOptions::default(),
+        UpOrigin::Daemon,
+    )
+    .await
+}
+
 /// [`drive_up`] for a bring-up of the given [`UpOrigin`]: the always-on reconnect is the daemon's
 /// own, so an old saved exit-node pair does not keep the node down.
 async fn drive_up_as(
@@ -8789,6 +8806,17 @@ impl Backend {
         (cfg, etag)
     }
 
+    /// Take every ping probe place that a caller without write access may use.
+    #[cfg(test)]
+    pub(crate) fn fill_ping_probes_for_test(&mut self) {
+        for _ in 0..diag::MAX_PING_LEGS - diag::RESERVED_PING_LEGS {
+            drop(diag::spawn_leg(
+                &mut self.ping_legs,
+                std::future::pending::<()>(),
+            ));
+        }
+    }
+
     /// Install a real engine device whose control server refuses every connection, so it never
     /// registers and never leaves the machine. Returns a second handle on it.
     #[cfg(test)]
@@ -9128,16 +9156,20 @@ impl Backend {
     /// The probes run as tasks owned by this backend, so that
     /// [`stop_device`](Backend::stop_device) can end them before reclaiming the device. The future
     /// holds neither the device nor the backend: await it after dropping the backend lock.
+    ///
+    /// Set `privileged` for a caller with write access: a part of the probes that may run at once is
+    /// kept for those.
     pub fn start_ping(
         &mut self,
         ip: &str,
         timeout_ms: Option<u64>,
         ping_type: Option<&str>,
         size: u32,
+        privileged: bool,
     ) -> impl std::future::Future<Output = crate::localapi::Response> + Send + use<> {
         let started = diag::validate_ping_params(ip, ping_type, size).and_then(|probe| {
             let dev = self.device.as_ref().ok_or("node is not up")?;
-            Ok(diag::ping(&mut self.ping_legs, dev, probe, ip, timeout_ms))
+            diag::ping(&mut self.ping_legs, dev, probe, ip, timeout_ms, privileged)
         });
         async move {
             match started {
@@ -10221,13 +10253,67 @@ mod tests {
     async fn start_ping_leaves_no_device_handle_behind_when_it_is_done() {
         let (mut be, dir) = backend_with_unregistered_device("ping-done").await;
         // A node with no netmap cannot answer, so both probes fail at once.
-        let reply = be.start_ping("100.64.0.2", Some(5_000), None, 0).await;
+        let reply = be
+            .start_ping("100.64.0.2", Some(5_000), None, 0, true)
+            .await;
         assert!(
             matches!(reply, crate::localapi::Response::Error { .. }),
             "{reply:?}"
         );
         while be.ping_legs.join_next().await.is_some() {}
         assert_eq!(std::sync::Arc::strong_count(be.device.as_ref().unwrap()), 1);
+        be.stop_device().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Losing probes outlive their request, so only a limit on the running ones bounds them.
+    #[tokio::test]
+    async fn start_ping_refuses_more_than_the_limit_of_running_probes() {
+        let refused = |r: &crate::localapi::Response| {
+            matches!(r, crate::localapi::Response::Error { message }
+                if message.contains("too many pings"))
+        };
+        let (mut be, dir) = backend_with_unregistered_device("ping-limit").await;
+        // One place is left: enough for an ICMP ping, not for the two probes of a disco ping.
+        let mut losers = Vec::new();
+        for _ in 1..diag::MAX_PING_LEGS {
+            let (end, ended) = tokio::sync::oneshot::channel::<()>();
+            drop(diag::spawn_leg(&mut be.ping_legs, ended));
+            losers.push(end);
+        }
+        let reply = be
+            .start_ping("100.64.0.2", Some(5_000), None, 0, true)
+            .await;
+        assert!(refused(&reply), "{reply:?}");
+        assert_eq!(be.ping_legs.len(), diag::MAX_PING_LEGS - 1);
+        let reply = be
+            .start_ping("100.64.0.2", Some(5_000), Some("ICMP"), 0, true)
+            .await;
+        assert!(!refused(&reply), "{reply:?}");
+
+        be.ping_legs.shutdown().await;
+        // Callers without write access cannot take the places kept for those who have it.
+        for _ in 0..diag::MAX_PING_LEGS - diag::RESERVED_PING_LEGS {
+            let (end, ended) = tokio::sync::oneshot::channel::<()>();
+            drop(diag::spawn_leg(&mut be.ping_legs, ended));
+            losers.push(end);
+        }
+        let reply = be
+            .start_ping("100.64.0.2", Some(5_000), Some("ICMP"), 0, false)
+            .await;
+        assert!(refused(&reply), "{reply:?}");
+        let reply = be
+            .start_ping("100.64.0.2", Some(5_000), None, 0, true)
+            .await;
+        assert!(!refused(&reply), "{reply:?}");
+
+        // Probes that ended give their places back.
+        losers.clear();
+        settle().await;
+        let reply = be
+            .start_ping("100.64.0.2", Some(5_000), None, 0, false)
+            .await;
+        assert!(!refused(&reply), "{reply:?}");
         be.stop_device().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

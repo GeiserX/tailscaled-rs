@@ -11502,12 +11502,19 @@ fn go_truncate(s: &str, n: usize) -> &str {
 struct SpooledStdin {
     /// The file's absolute path, as the daemon opens it.
     path: String,
+    /// Set when root made the file: by now its path may name something else.
+    in_dir: Option<tailscaled_rs::spooldir::SpoolFile>,
 }
 
 impl SpooledStdin {
     /// Remove the file now. Removing it again (on drop) is harmless.
     fn remove(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        match &self.in_dir {
+            Some(file) => file.remove(),
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
@@ -11528,8 +11535,7 @@ async fn spool_stdin(
     name: Option<&str>,
 ) -> Result<(SpooledStdin, String)> {
     use tokio::io::AsyncReadExt as _;
-    let (file, path) = create_spool_file(socket)?;
-    let spool = SpooledStdin { path };
+    let (file, spool) = create_spool_file(socket, daemon_user_for_root(socket).await?)?;
     let mut file = tokio::fs::File::from_std(file);
     let mut stdin = tokio::io::stdin();
     let picked = match name {
@@ -11552,6 +11558,19 @@ async fn spool_stdin(
     Ok((spool, picked))
 }
 
+/// The user the daemon behind `socket` runs as, when this process is root. `None` for every other
+/// caller: the daemon accepts paths only from root and its own user.
+async fn daemon_user_for_root(socket: &std::path::Path) -> Result<Option<u32>> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(None);
+    }
+    let cred = async { tokio::net::UnixStream::connect(socket).await?.peer_cred() }
+        .await
+        .with_context(|| format!("talking to daemon at {}", socket.display()))?;
+    Ok(Some(cred.uid()))
+}
+
 /// Create a new, empty, mode-0600 file in the directory of the daemon's `socket`. Its path must be
 /// UTF-8 to travel in the request.
 ///
@@ -11559,35 +11578,63 @@ async fn spool_stdin(
 /// directory is not one: the shipped systemd units set `PrivateTmp`, which gives the daemon its own.
 /// The socket's directory always is, and the callers whose paths the daemon accepts (root and its
 /// own user) can write there.
-fn create_spool_file(socket: &std::path::Path) -> Result<(std::fs::File, String)> {
+///
+/// When root runs this, `daemon_user` ([`daemon_user_for_root`]) gets the file, and the directory
+/// must be one that no third user controls ([`SpoolDir`](tailscaled_rs::spooldir::SpoolDir)).
+fn create_spool_file(
+    socket: &std::path::Path,
+    daemon_user: Option<u32>,
+) -> Result<(std::fs::File, SpooledStdin)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     // The real directory, absolute: `--socket` may be relative, or a symlink kept in a directory
     // that the daemon cannot see.
-    let mut dir = std::fs::canonicalize(socket)
-        .context("cannot buffer stdin: cannot resolve the daemon socket's directory")?;
-    dir.pop();
+    let (dir, checked) = match daemon_user {
+        None => {
+            let mut dir = std::fs::canonicalize(socket)
+                .context("cannot buffer stdin: cannot resolve the daemon socket's directory")?;
+            dir.pop();
+            (dir, None)
+        }
+        Some(uid) => {
+            let checked = std::path::absolute(socket)
+                .and_then(|socket| tailscaled_rs::spooldir::SpoolDir::open(&socket, uid))
+                .with_context(|| {
+                    let instead = match uid {
+                        0 => "give the daemon a socket where only root can write".to_string(),
+                        uid => format!("run tnet as the daemon's user (uid {uid}) instead"),
+                    };
+                    format!("root cannot safely buffer stdin beside this socket; {instead}")
+                })?;
+            (checked.path().to_path_buf(), Some(checked))
+        }
+    };
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     for attempt in 0..16u32 {
-        let path = dir.join(format!(
-            "tnet-file-cp-{}-{nanos}-{attempt}",
-            std::process::id()
-        ));
+        let name = format!("tnet-file-cp-{}-{nanos}-{attempt}", std::process::id());
+        let path = dir.join(&name);
         let Some(path_str) = path.to_str().map(str::to_string) else {
             anyhow::bail!(
                 "cannot buffer stdin: the daemon socket's directory {} is not valid UTF-8",
                 dir.display()
             );
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path_str)),
+        let made = match &checked {
+            Some(checked) => checked.create(&name).map(|(file, made)| (file, Some(made))),
+            None => std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map(|file| (file, None)),
+        };
+        match made {
+            Ok((file, in_dir)) => {
+                let path = path_str;
+                return Ok((file, SpooledStdin { path, in_dir }));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => anyhow::bail!("cannot buffer stdin in {}: {e}", dir.display()),
         }

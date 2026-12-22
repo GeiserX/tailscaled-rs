@@ -1091,6 +1091,9 @@ pub(crate) fn validate_ping_params(
 /// probe produced `rtt_ms`. A disco failure is not hidden behind a later ICMP failure: when both
 /// legs fail, the error names both.
 ///
+/// At most [`MAX_PING_LEGS`] probes run at once; a ping that would start more is refused. The last
+/// [`RESERVED_PING_LEGS`] are for a `privileged` caller.
+///
 /// Every probe runs as a task in `legs` ([`spawn_leg`]), and the returned future only waits for the
 /// answer. The caller therefore holds no device handle, and the losing leg of a race stays owned by
 /// the backend, which ends it when it stops the device. The probes take at most [`DISCO_PING_TIMEOUT`]
@@ -1101,7 +1104,18 @@ pub(super) fn ping(
     (dst, kind): (std::net::IpAddr, PingKind),
     ip: &str,
     timeout_ms: Option<u64>,
-) -> impl std::future::Future<Output = Response> + Send + use<> {
+    privileged: bool,
+) -> Result<impl std::future::Future<Output = Response> + Send + use<>, String> {
+    reap_finished_legs(legs);
+    let wanted = if kind == PingKind::Disco { 2 } else { 1 };
+    let limit = if privileged {
+        MAX_PING_LEGS
+    } else {
+        MAX_PING_LEGS - RESERVED_PING_LEGS
+    };
+    if legs.len() + wanted > limit {
+        return Err("too many pings are running; try again in a few seconds".to_string());
+    }
     let (disco_timeout, icmp_timeout) = probe_timeouts(timeout_ms);
     let icmp = {
         let dev = std::sync::Arc::clone(dev);
@@ -1127,12 +1141,26 @@ pub(super) fn ping(
     // Started here, not in the returned future, because only the caller can reach `legs`.
     let icmp = spawn_leg(legs, icmp);
     let disco = disco.map(|leg| spawn_leg(legs, leg));
-    async move {
+    Ok(async move {
         match disco {
             Some(disco) => first_pong(disco, icmp).await,
             None => icmp_answer(icmp.await),
         }
-    }
+    })
+}
+
+/// Most ping probes that may run at once. A probe that lost its race outlives its request, so the
+/// connection limit does not bound them, and each one holds a socket or a waiter in the engine. One
+/// `tnet ping` with an answer every second leaves about ten running.
+pub(super) const MAX_PING_LEGS: usize = 256;
+
+/// The part of [`MAX_PING_LEGS`] that only callers with write access may use. Every local user may
+/// ping, so without it one of them could keep every place taken.
+pub(super) const RESERVED_PING_LEGS: usize = 32;
+
+/// Drop the finished legs from the set, so it holds only the running ones.
+fn reap_finished_legs(legs: &mut tokio::task::JoinSet<()>) {
+    while legs.try_join_next().is_some() {}
 }
 
 /// Longest a disco probe waits for its pong. Go drops a sent disco ping after
@@ -1169,8 +1197,8 @@ pub(super) fn spawn_leg<T: Send + 'static>(
     legs: &mut tokio::task::JoinSet<()>,
     leg: impl std::future::Future<Output = T> + Send + 'static,
 ) -> tokio::sync::oneshot::Receiver<T> {
-    // Reap finished legs so the set does not grow with every request.
-    while legs.try_join_next().is_some() {}
+    // So the set does not grow with every request.
+    reap_finished_legs(legs);
     let (tx, rx) = tokio::sync::oneshot::channel();
     legs.spawn(async move {
         let _ = tx.send(leg.await);
@@ -1384,23 +1412,7 @@ pub(super) async fn file_cp(
     stable_id: Option<&str>,
     name_override: Option<&str>,
 ) -> Response {
-    let prepared = match prepare_file_cp(dev, path, peer, stable_id, name_override).await {
-        Ok(prepared) => prepared,
-        Err(message) => return Response::Error { message },
-    };
-    let PreparedCp {
-        node,
-        name,
-        file,
-        size,
-        ..
-    } = prepared;
-    send_result(
-        peer,
-        &name,
-        size,
-        dev.send_file(&node, &name, size, file).await,
-    )
+    send_file(dev, path, peer, stable_id, name_override, None).await
 }
 
 /// [`file_cp`] for a caller that asked for progress ([`Request::FileCp`]`.progress`): the same
@@ -1428,6 +1440,18 @@ pub(crate) async fn file_cp_with_progress(
     name_override: Option<&str>,
     lines: tokio::sync::mpsc::Sender<Response>,
 ) -> Response {
+    send_file(dev, path, peer, stable_id, name_override, Some(&lines)).await
+}
+
+/// The send behind [`file_cp`] and [`file_cp_with_progress`]; `lines` is the latter's.
+async fn send_file(
+    dev: &tailscale::Device,
+    path: &str,
+    peer: &str,
+    stable_id: Option<&str>,
+    name_override: Option<&str>,
+    lines: Option<&tokio::sync::mpsc::Sender<Response>>,
+) -> Response {
     let prepared = match prepare_file_cp(dev, path, peer, stable_id, name_override).await {
         Ok(prepared) => prepared,
         Err(message) => return Response::Error { message },
@@ -1440,19 +1464,39 @@ pub(crate) async fn file_cp_with_progress(
         ip,
         offline,
     } = prepared;
-    // A closed channel means the caller is gone and is dropping this future; nothing to report.
-    let _ = lines
-        .send(Response::FileCpStarted {
-            name: name.clone(),
-            ip,
-            stable_id: node.stable_id.0.clone(),
-            size,
-            offline,
-        })
-        .await;
+    if let Some(lines) = lines {
+        // A closed channel means the caller is gone and is dropping this future; nothing to report.
+        let _ = lines
+            .send(Response::FileCpStarted {
+                name: name.clone(),
+                ip,
+                stable_id: node.stable_id.0.clone(),
+                size,
+                offline,
+            })
+            .await;
+    }
+    let result = send_announced(file, size, lines, |reader| {
+        dev.send_file(&node, &name, size, reader)
+    })
+    .await;
+    send_result(peer, &name, size, result)
+}
+
+/// Run `send` over a reader of the first `size` bytes of `file`: the size announced to the peer,
+/// also when the file grows during the send. Reports the byte count on `lines` each second it moved.
+async fn send_announced<R, F>(
+    file: R,
+    size: u64,
+    lines: Option<&tokio::sync::mpsc::Sender<Response>>,
+    send: impl FnOnce(CountingReader<R>) -> F,
+) -> F::Output
+where
+    R: tokio::io::AsyncRead,
+    F: std::future::Future,
+{
     let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let reader = CountingReader::new(file, size, sent.clone());
-    let send = dev.send_file(&node, &name, size, reader);
+    let send = send(CountingReader::new(file, size, sent.clone()));
     tokio::pin!(send);
     let mut tick = tokio::time::interval_at(
         tokio::time::Instant::now() + FILE_CP_PROGRESS_INTERVAL,
@@ -1463,12 +1507,14 @@ pub(crate) async fn file_cp_with_progress(
     loop {
         tokio::select! {
             biased;
-            result = &mut send => return send_result(peer, &name, size, result),
+            result = &mut send => return result,
             _ = tick.tick() => {
                 let now = sent.load(std::sync::atomic::Ordering::Relaxed);
                 if now != reported {
                     reported = now;
-                    let _ = lines.send(Response::FileCpProgress { sent: now }).await;
+                    if let Some(lines) = lines {
+                        let _ = lines.send(Response::FileCpProgress { sent: now }).await;
+                    }
                 }
             }
         }
@@ -1481,7 +1527,8 @@ pub(crate) async fn file_cp_with_progress(
 const FILE_CP_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// An `AsyncRead` that adds every byte it hands out to a shared count, so the progress reporter
-/// can read how far the engine has pulled the file (Go `progresstracking.Reader`).
+/// can read how far the engine has pulled the file (Go `progresstracking.Reader`). It hands out the
+/// announced size exactly: a longer file is cut there, and a shorter one is an error.
 struct CountingReader<R> {
     inner: tokio::io::Take<R>,
     count: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1505,9 +1552,17 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingReader<R>
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let before = buf.filled().len();
+        let room = buf.remaining() > 0;
         let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = &polled {
             let read = (buf.filled().len() - before) as u64;
+            // The peer waits for the announced size, so a file that shrank must end the send here.
+            if read == 0 && room && self.inner.limit() > 0 {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the file got shorter while it was sent",
+                )));
+            }
             self.count
                 .fetch_add(read, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4808,6 +4863,38 @@ mod file_cp_tests {
         );
         assert_eq!(hostinfo_os(r#"{"Hostname":"x"}"#), None);
         assert_eq!(hostinfo_os("not json"), None);
+    }
+
+    /// A file that grows during the send: the peer gets the announced size, with progress asked for
+    /// or not.
+    #[tokio::test]
+    async fn a_send_stops_at_the_announced_size_with_and_without_progress() {
+        use tokio::io::AsyncReadExt as _;
+        let (lines, _progress) = tokio::sync::mpsc::channel(4);
+        for lines in [None, Some(&lines)] {
+            let sent =
+                super::send_announced(&b"hello, grown"[..], 5, lines, |mut reader| async move {
+                    let mut sent = Vec::new();
+                    reader.read_to_end(&mut sent).await.unwrap();
+                    sent
+                })
+                .await;
+            assert_eq!(sent, b"hello", "progress: {}", lines.is_some());
+        }
+    }
+
+    /// A file that shrinks during the send: the peer would wait for the rest, so the read fails.
+    #[tokio::test]
+    async fn a_send_of_a_file_that_shrank_fails() {
+        use tokio::io::AsyncReadExt as _;
+        let sent = super::send_announced(&b"hell"[..], 5, None, |mut reader| async move {
+            let mut sent = Vec::new();
+            let result = reader.read_to_end(&mut sent).await;
+            (sent, result.map_err(|e| e.kind()))
+        })
+        .await;
+        let eof = Err(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(sent, (b"hell".to_vec(), eof));
     }
 
     #[tokio::test]

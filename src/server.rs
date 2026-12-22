@@ -4635,11 +4635,13 @@ async fn dispatch_with_operator_match(
                 return Response::Error { message };
             }
             // The guard is dropped at the end of this statement, before the reply is awaited.
-            let reply =
-                backend
-                    .lock()
-                    .await
-                    .start_ping(&ip, timeout_ms, ping_type.as_deref(), size);
+            let reply = backend.lock().await.start_ping(
+                &ip,
+                timeout_ms,
+                ping_type.as_deref(),
+                size,
+                access.can_write(),
+            );
             reply.await
         }
         // `debug capture` taps the dataplane for `seconds` then writes a pcap. Off-lock (it runs for
@@ -9437,6 +9439,32 @@ mod tests {
         assert!(matches!(checked, Response::Ok { .. }), "{checked:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every local user may ping, so a part of the probes is kept for callers with write access.
+    #[tokio::test]
+    async fn pings_of_read_only_callers_leave_room_for_the_operator() {
+        let (dir, backend) = fg_backend("ping-room").await;
+        {
+            let mut be = backend.lock().await;
+            be.install_unregistered_device_for_test().await;
+            be.fill_ping_probes_for_test();
+        }
+        for (access, refused) in [(Access::ReadOnly, true), (Access::ReadWrite, false)] {
+            let ping = Request::Ping {
+                ip: "100.64.0.2".into(),
+                timeout_ms: Some(1_000),
+                ping_type: None,
+                size: 0,
+            };
+            // The uid is neither root's nor the daemon's: an operator has only the access.
+            let reply = dispatch(ping, access, Some(4_000_000), &backend).await;
+            let too_many = matches!(&reply, Response::Error { message }
+                if message.contains("too many pings"));
+            assert_eq!(too_many, refused, "{access:?}: {reply:?}");
+        }
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `lock local-disable` (Go `serveTKALocalDisable`, `ipn/localapi/tailnetlock.go:237-259`): a

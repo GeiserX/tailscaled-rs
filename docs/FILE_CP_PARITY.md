@@ -312,7 +312,9 @@ still completes, without those outputs.
 
 **D — stdin.** The CLI first asks the daemon to check the target (a `file_cp` request with
 `target_only`), as Go checks the target before it reads stdin. Only then is `-` read to the end into
-a new mode-0600 file beside the daemon's socket, and sent by path. The daemon opens that path, and
+a new mode-0600 file beside the daemon's socket, and sent by path. When root sends, the file belongs to the
+daemon's user, and the CLI refuses a socket path that a third user can change or that has an ACL on it. On
+macOS that includes every path under a home directory, because macOS puts an ACL there. The daemon opens that path, and
 the shipped systemd units give it a private `/tmp`, so the caller's temporary directory would not do. The CLI removes the file as soon as the daemon has opened it, and on Ctrl-C.
 The check returns the stable id of the node it resolved, and the send names that id, so a name or
 address that moves to another node in between cannot redirect the file (Go sends to the stable id,
