@@ -1645,6 +1645,106 @@ async fn arm_serve_lanes(
         // Every other shape (web ports, TLS-terminated forwards) is LANE 2's: the engine
         // serves it or refuses it, and LANE 2 reports each refusal.
     }
+    arm_web_lanes(&*device, &cfg, loops).await;
+}
+
+/// A public connection that Funnel handed over, with TLS already terminated.
+struct PublicConn {
+    /// The `host:port` the public client connected to.
+    target: String,
+    /// The public client's address, for the log.
+    src: String,
+    /// The decrypted stream.
+    stream: Box<dyn ByteStream>,
+}
+
+/// A two-way byte stream.
+trait ByteStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ByteStream for T {}
+
+/// What [`PublicListener::accept`] returns.
+type NextPublicConn<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<PublicConn>> + Send + 'a>>;
+
+/// The accept queue of a Funnel listener. Dropping it switches Funnel off in the engine.
+trait PublicListener: Send {
+    /// The next connection, or `None` once the listener has closed.
+    fn accept(&mut self) -> NextPublicConn<'_>;
+}
+
+/// The engine's queue. The facade does not name its item type, so `convert` takes it apart.
+struct EngineListener<T, F> {
+    queue: tokio::sync::mpsc::Receiver<T>,
+    convert: F,
+}
+
+impl<T: Send, F: Fn(T) -> PublicConn + Send> EngineListener<T, F> {
+    fn new(queue: tokio::sync::mpsc::Receiver<T>, convert: F) -> Self {
+        Self { queue, convert }
+    }
+}
+
+impl<T: Send, F: Fn(T) -> PublicConn + Send> PublicListener for EngineListener<T, F> {
+    fn accept(&mut self) -> NextPublicConn<'_> {
+        Box::pin(async move { self.queue.recv().await.map(&self.convert) })
+    }
+}
+
+/// What the web and Funnel lanes ask of the engine. A trait so that a test can run both lanes, up to
+/// the bytes that reach a backend, without a tailnet that has Funnel.
+trait WebEngine: Sync {
+    /// The node's MagicDNS name, without a trailing dot.
+    fn node_name(&self) -> impl Future<Output = Result<String>> + Send;
+    /// Replace the engine's Serve config. On an error nothing of `state` is served.
+    fn serve(&self, state: tailscale::ServeState) -> impl Future<Output = Result<()>> + Send;
+    /// Whether the engine still serves a port.
+    fn is_serving(&self) -> bool;
+    /// Open the public listener for one port.
+    fn listen_funnel(
+        &self,
+        cfg: tailscale::ServeConfig,
+        opts: ts_control::FunnelOptions,
+    ) -> impl Future<Output = Result<Box<dyn PublicListener>>> + Send;
+}
+
+impl WebEngine for tailscale::Device {
+    async fn node_name(&self) -> Result<String> {
+        Ok(self.self_node().await?.fqdn(false))
+    }
+
+    async fn serve(&self, state: tailscale::ServeState) -> Result<()> {
+        // The receiver only hands back connections of a target kind the daemon never sets.
+        self.set_serve_config(state).await?;
+        Ok(())
+    }
+
+    fn is_serving(&self) -> bool {
+        !self.get_serve_config().tcp.is_empty()
+    }
+
+    async fn listen_funnel(
+        &self,
+        cfg: tailscale::ServeConfig,
+        opts: ts_control::FunnelOptions,
+    ) -> Result<Box<dyn PublicListener>> {
+        let queue = tailscale::Device::listen_funnel(self, &cfg, opts).await?;
+        Ok(Box::new(EngineListener::new(queue, |accepted| {
+            PublicConn {
+                target: accepted.target,
+                src: accepted.src,
+                stream: Box::new(accepted.stream),
+            }
+        })))
+    }
+}
+
+/// The web and Funnel lanes of [`arm_serve_lanes`]. Funnel publishes only what the engine accepted
+/// and serves here.
+async fn arm_web_lanes<E: WebEngine>(
+    device: &E,
+    cfg: &serve::ServeConfig,
+    loops: &mut tokio::task::JoinSet<()>,
+) {
     // LANE 2 — HTTPS/HTTP web: delegate to the engine's native serve stack (full-replace
     // reconcile). The engine's `ServeManager` lives in the `Device` (its per-port accept loops
     // are owned there, torn down on the next `set_serve_config` or on device shutdown — NOT by
@@ -1664,15 +1764,14 @@ async fn arm_serve_lanes(
             || h.tcp_forward.starts_with("unix:")
     });
     // Arm the web serve (resolve the node MagicDNS name — the shared TLS cert name — and
-    // full-replace the engine serve config). `Ok(())` = armed; `Err` = could not arm (device
+    // full-replace the engine serve config). It cannot arm on an error (device
     // not yet reporting self_node, or a fail-closed cert/serve error: the `acme` feature is
     // off, or the control plane 501s on `set-dns`). Non-fatal either way — the TCP-forward
-    // loops keep running.
-    let armed = if has_web {
-        match device.self_node().await {
-            Ok(node) => {
-                let fqdn = node.fqdn(false);
-                let built = serve::build_web_serve_state(&cfg, &fqdn);
+    // loops keep running. `served` is what the engine now serves, `None` when that is nothing.
+    let served = if has_web {
+        match device.node_name().await {
+            Ok(fqdn) => {
+                let built = serve::build_web_serve_state(cfg, &fqdn);
                 // A port the engine refuses is left out and reported with the engine's
                 // reason; the other ports still serve. (A write is refused at
                 // `set_serve_config`, judged with the netmap name; this catches a config
@@ -1686,16 +1785,16 @@ async fn arm_serve_lanes(
                 }
                 let ports = built.state.tcp.len();
                 if ports == 0 {
-                    false
+                    None
                 } else {
-                    match device.set_serve_config(built.state).await {
-                        Ok(_rx) => {
+                    match device.serve(built.state.clone()).await {
+                        Ok(()) => {
                             tracing::info!(
                                 name = %fqdn,
                                 ports,
                                 "serve: armed HTTPS web serve via engine delegation"
                             );
-                            true
+                            Some(built.state)
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -1703,7 +1802,7 @@ async fn arm_serve_lanes(
                                 "serve: engine web serve failed (cert/serve error — needs the `acme` \
                                  feature + a SaaS tailnet that answers set-dns); TCP-forward serve continues"
                             );
-                            false
+                            None
                         }
                     }
                 }
@@ -1713,11 +1812,11 @@ async fn arm_serve_lanes(
                     error = %e,
                     "serve: could not resolve node MagicDNS name for web serve; skipping web lane"
                 );
-                false
+                None
             }
         }
     } else {
-        false
+        None
     };
     // Fail-closed reconcile: if we did NOT (re)arm this round but the engine still has a web
     // serve bound from a PRIOR config, clear it with an empty full-replace — otherwise a stale
@@ -1726,89 +1825,73 @@ async fn arm_serve_lanes(
     // built, so a failed re-arm leaves the previous serve live; this clear is what actually
     // tears it down. (No cert/fqdn needed for an empty state.) Covers both "web removed" and
     // "web present but arm failed".
-    if !armed
-        && !device.get_serve_config().tcp.is_empty()
-        && let Err(e) = device
-            .set_serve_config(tailscale::ServeState::default())
-            .await
+    if served.is_none()
+        && device.is_serving()
+        && let Err(e) = device.serve(tailscale::ServeState::default()).await
     {
         tracing::warn!(error = %e, "serve: fail-closed clear of stale engine web serve failed");
     }
-    // LANE 3 — FUNNEL: expose a port's web serve to the PUBLIC internet (Go `tailscale
-    // funnel`). Extracted to `arm_funnel_lane` (it was the deepest nest in this supervisor);
-    // it resolves the node's MagicDNS name, arms each funnel-enabled port via the engine's
-    // fail-closed `listen_funnel`, and spawns a public-ingress splice loop into `loops`.
-    arm_funnel_lane(&device, &cfg, loops).await;
+    // LANE 3 — FUNNEL: expose what LANE 2 serves to the PUBLIC internet (Go `tailscale funnel`).
+    arm_funnel_lane(device, cfg, &served.unwrap_or_default(), loops).await;
 }
 
+/// How the daemon opens a Funnel listener: for public connections only. The serve lanes answer the
+/// tailnet. The listener of this engine carries public connections only, whatever this says.
+const FUNNEL_LISTEN: ts_control::FunnelOptions = ts_control::FunnelOptions { funnel_only: true };
+
 /// LANE 3 of [`spawn_serve`](Backend::spawn_serve) — arm Funnel (Go `tailscale funnel`): expose each
-/// funnel-enabled port's web serve to the PUBLIC internet. Extracted as a free fn (it was the deepest
-/// nest in the supervisor) — it runs off the backend lock (holds only the device `Arc`) and pushes
-/// its accept loop into the supervisor-owned `loops` so abort tears it down.
+/// funnel-enabled port of `served`, the config the engine serves, to the PUBLIC internet. It runs
+/// off the backend lock and pushes its accept loop into the supervisor-owned `loops` so abort tears
+/// it down.
 ///
-/// For each funnel port with a web proxy backend it calls the engine's `listen_funnel` (fail-closed:
-/// gates on node-attr + funnel-port cap + cert) and — because funnel hands back RAW TLS-terminated
-/// streams — dispatches each public connection to its configured backend by target. The public
-/// relay requires a Funnel-enabled SaaS tailnet. If a port fails to arm, the other ports and
-/// lanes keep running.
-async fn arm_funnel_lane(
-    device: &std::sync::Arc<tailscale::Device>,
+/// [`serve::funnel_routes`] decides what is public. For each route this calls the engine's
+/// `listen_funnel` (fail-closed: gates on node-attr + funnel-port cap + cert) and, because funnel
+/// hands back RAW TLS-terminated streams, splices each public connection to the backend of the exact
+/// `host:port` it came for. The public relay requires a Funnel-enabled SaaS tailnet. If a port fails
+/// to arm, the other ports and lanes keep running.
+async fn arm_funnel_lane<E: WebEngine>(
+    device: &E,
     cfg: &serve::ServeConfig,
+    served: &tailscale::ServeState,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
-    let funnel_ports = serve::funnel_ports(cfg);
-    if funnel_ports.is_empty() {
-        return;
-    }
-    // Need the node MagicDNS name (the funnel hostname / cert name) + each port's backend.
-    let fqdn = match device.self_node().await {
-        Ok(node) => node.fqdn(false),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "funnel: could not resolve node MagicDNS name; skipping funnel lane"
-            );
-            return;
+    let routes = serve::funnel_routes(cfg, served);
+    let unpublished: Vec<_> = (cfg.allow_funnel.iter())
+        .filter(|(target, on)| **on && !routes.contains_key(*target))
+        .map(|(target, _)| target)
+        .collect();
+    if !unpublished.is_empty() {
+        let name = device.node_name().await.unwrap_or_default();
+        for target in unpublished {
+            // With a route in the plan, it is Serve that did not start; its error is logged above.
+            let reason = serve::funnel_unpublished_reason(cfg, &name, target)
+                .unwrap_or_else(|| "Serve did not start".into());
+            tracing::warn!(%target, %reason, "funnel: enabled, but not published");
         }
-    };
+    }
     // Device::listen_funnel replaces the device's single ingress manager on each success.
     // Keep checking every port with the engine, then use the surviving receiver for all of them.
-    let mut receiver = None;
+    let mut listener = None;
     let mut armed = std::collections::BTreeMap::new();
-    for port in funnel_ports {
-        // Funnel exposes a serve: the port must have a web proxy backend to splice to. (Mirrors Go's
-        // "funnel=on but no serve config" warning.) Resolve via `web_proxy_backend`, which consults
-        // BOTH the legacy `tcp_forward` AND the Go `Web` map root proxy — the handler-only
-        // `is_web_serve(h)` + `h.tcp_forward` path finds nothing for a serve created by the current
-        // CLI (which writes the `Web` map with an empty `tcp_forward`), so funnel would never arm.
-        let backend = serve::web_proxy_backend(cfg, port);
-        let Some(backend) = backend else {
-            tracing::warn!(
-                port,
-                "funnel: enabled for a port with no web proxy backend — skipping \
-                 (funnel exposes a serve; configure `serve https <port> <target>` first)"
-            );
-            continue;
-        };
+    for (target, route) in routes {
+        let serve::FunnelRoute {
+            host,
+            port,
+            backend,
+        } = route;
         let fcfg = tailscale::ServeConfig {
-            name: fqdn.clone(),
+            name: host,
             port,
             target: tailscale::ServeTarget::Proxy {
                 to: backend.clone(),
             },
         };
-        // `FunnelOptions::default()` = `funnel_only: false`. On this listener that flag is a documented
-        // no-op (the ingress data path carries only relay-delivered PUBLIC traffic regardless), so
-        // `default()` is intentional — not a security-relevant choice to tighten to `funnel_only: true`.
-        match device
-            .listen_funnel(&fcfg, ts_control::FunnelOptions::default())
-            .await
-        {
-            Ok(rx) => {
-                tracing::info!(name = %fqdn, port, "funnel: armed via engine listen_funnel");
-                receiver = Some(rx);
+        match device.listen_funnel(fcfg, FUNNEL_LISTEN).await {
+            Ok(l) => {
+                tracing::info!(%target, "funnel: armed via engine listen_funnel");
+                listener = Some(l);
                 let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
-                armed.insert(port, (backend, limit));
+                armed.insert(target, (backend, limit));
             }
             // Fail-closed in the engine: node lacks the https/funnel node-attrs, the port isn't in the
             // funnel-ports cap, or the cert couldn't be issued (acme off / non-SaaS control). Non-fatal
@@ -1820,14 +1903,14 @@ async fn arm_funnel_lane(
             ),
         }
     }
-    let Some(mut rx) = receiver else {
+    let Some(mut listener) = listener else {
         return;
     };
-    let routes = serve::funnel_routes(cfg, &armed);
     loops.spawn(async move {
-        while let Some(accepted) = rx.recv().await {
-            // A closed session's target must never fall through to a surviving session's backend.
-            let Some((backend, conn_limit)) = routes.get(&accepted.target) else {
+        while let Some(accepted) = listener.accept().await {
+            // Only an armed target reaches a backend. Anything else must never fall through to
+            // the backend of another name or port.
+            let Some((backend, conn_limit)) = armed.get(&accepted.target) else {
                 continue;
             };
             // Acquire a splice permit before spawning; drop the connection if the cap is
@@ -9105,7 +9188,7 @@ impl Backend {
         // IP). This is allowed (the operator asked for it; the security boundary is SetServeConfig's
         // write authorization), so it is a WARN, not a refusal — exposing an internal service to the
         // internet should not be silent. (tsd-6nk)
-        for (port, backend) in serve::funnel_nonloopback_backends(&live) {
+        for (port, backend) in serve::funnel_nonloopback_backends(&live, &fqdn) {
             tracing::warn!(
                 port,
                 backend = %backend,
@@ -12979,6 +13062,267 @@ mod tests {
             std::collections::BTreeSet::from([443])
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An engine for [`arm_web_lanes`]. It accepts and refuses what the real one does, and its Funnel
+    /// queue is fed by the test instead of the public relay.
+    struct FakeEngine {
+        serve_fails: bool,
+        serving: std::sync::Mutex<tailscale::ServeState>,
+        listened: std::sync::Mutex<Vec<(String, u16)>>,
+        public: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<PublicConn>>>,
+    }
+
+    impl FakeEngine {
+        fn new() -> Self {
+            Self {
+                serve_fails: false,
+                serving: Default::default(),
+                listened: Default::default(),
+                public: Default::default(),
+            }
+        }
+
+        /// Connect to `target` as a public client and return all that the answering backend says.
+        /// `None` when nothing listens or the connection is dropped without an answer.
+        async fn public_client(&self, target: &str) -> Option<String> {
+            use tokio::io::AsyncReadExt as _;
+            let queue = self.public.lock().unwrap().clone()?;
+            let (mut client, server) = tokio::io::duplex(1024);
+            queue
+                .send(PublicConn {
+                    target: target.into(),
+                    src: "203.0.113.9:40000".into(),
+                    stream: Box::new(server),
+                })
+                .await
+                .ok()?;
+            let mut said = String::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_string(&mut said))
+                .await
+                .expect("the connection is answered or dropped")
+                .unwrap();
+            (!said.is_empty()).then_some(said)
+        }
+    }
+
+    impl WebEngine for FakeEngine {
+        async fn node_name(&self) -> Result<String> {
+            Ok("host.ts.net".into())
+        }
+
+        async fn serve(&self, state: tailscale::ServeState) -> Result<()> {
+            state.serve_plan()?;
+            if self.serve_fails && !state.tcp.is_empty() {
+                anyhow::bail!("no certificate");
+            }
+            *self.serving.lock().unwrap() = state;
+            Ok(())
+        }
+
+        fn is_serving(&self) -> bool {
+            !self.serving.lock().unwrap().tcp.is_empty()
+        }
+
+        async fn listen_funnel(
+            &self,
+            cfg: tailscale::ServeConfig,
+            opts: ts_control::FunnelOptions,
+        ) -> Result<Box<dyn PublicListener>> {
+            cfg.validate()?;
+            // Serve holds the port on the tailnet, so a listener that wants it there too fails.
+            if !opts.funnel_only && self.serving.lock().unwrap().tcp.contains_key(&cfg.port) {
+                anyhow::bail!("port {} is taken", cfg.port);
+            }
+            self.listened.lock().unwrap().push((cfg.name, cfg.port));
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            *self.public.lock().unwrap() = Some(tx);
+            Ok(Box::new(EngineListener::new(rx, |conn| conn)))
+        }
+    }
+
+    /// A local backend that greets every connection with `name` and closes it.
+    async fn greeting_backend(name: &'static str) -> String {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                conn.write_all(name.as_bytes()).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    /// Arm the web and Funnel lanes for a config in Go's JSON form.
+    async fn arm(engine: &FakeEngine, cfg: serde_json::Value) -> tokio::task::JoinSet<()> {
+        let cfg: serve::ServeConfig = serde_json::from_value(cfg).unwrap();
+        let mut loops = tokio::task::JoinSet::new();
+        arm_web_lanes(engine, &cfg, &mut loops).await;
+        loops
+    }
+
+    #[tokio::test]
+    async fn a_public_connection_reaches_the_backend_that_serve_uses() {
+        let (old, current) = (
+            greeting_backend("old").await,
+            greeting_backend("current").await,
+        );
+        let web = |target: String| serde_json::json!({"Handlers": {"/": {"Proxy": target}}});
+        for (what, tcp, web, want) in [
+            (
+                "the Web entry wins over a leftover per-port backend",
+                serde_json::json!({"HTTPS": true, "TCPForward": old}),
+                serde_json::json!({"host.ts.net:443": web(current.clone())}),
+                Some("current"),
+            ),
+            (
+                "a proxy URL is dialed at its host and port",
+                serde_json::json!({"HTTPS": true}),
+                serde_json::json!({"host.ts.net:443": web(format!("http://{current}/"))}),
+                Some("current"),
+            ),
+            (
+                "the per-port backend still counts without a Web entry",
+                serde_json::json!({"HTTPS": true, "TCPForward": current}),
+                serde_json::json!({}),
+                Some("current"),
+            ),
+            (
+                "a plain TCP forward has no web handler, only a leftover entry",
+                serde_json::json!({"TCPForward": current}),
+                serde_json::json!({"host.ts.net:443": web(old.clone())}),
+                None,
+            ),
+            (
+                "an entry under the name before a rename is not served",
+                serde_json::json!({"HTTPS": true}),
+                serde_json::json!({"before.ts.net:443": web(old.clone())}),
+                None,
+            ),
+            (
+                "the engine refuses two names on one port",
+                serde_json::json!({"HTTPS": true}),
+                serde_json::json!({
+                    "host.ts.net:443": web(current.clone()),
+                    "alias.ts.net:443": web(old.clone()),
+                }),
+                None,
+            ),
+            (
+                "the engine refuses plain HTTP",
+                serde_json::json!({"HTTP": true}),
+                serde_json::json!({"host.ts.net:443": web(current.clone())}),
+                None,
+            ),
+            (
+                "with a second mount, a byte splice cannot follow Serve",
+                serde_json::json!({"HTTPS": true}),
+                serde_json::json!({"host.ts.net:443": {"Handlers": {
+                    "/": {"Proxy": current},
+                    "/old": {"Redirect": "https://host.ts.net/new"},
+                }}}),
+                None,
+            ),
+        ] {
+            let engine = FakeEngine::new();
+            let _loops = arm(
+                &engine,
+                serde_json::json!({
+                    "TCP": {"443": tcp},
+                    "Web": web,
+                    "AllowFunnel": {"host.ts.net:443": true},
+                }),
+            )
+            .await;
+            assert_eq!(
+                engine.public_client("host.ts.net:443").await.as_deref(),
+                want,
+                "{what}"
+            );
+            assert_eq!(
+                engine.listened.lock().unwrap().len(),
+                usize::from(want.is_some()),
+                "{what}: a port without a route opens no public listener"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_names_each_unpublished_funnel_target_and_the_reason() {
+        let cfg = serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}, "2222": {"TCPForward": "127.0.0.1:22"}},
+            "Web": {"host.ts.net:443": {"Handlers": {
+                "/": {"Proxy": "127.0.0.1:3000"},
+                "/old": {"Redirect": "https://host.ts.net/new"},
+            }}},
+            "AllowFunnel": {
+                "host.ts.net:443": true,
+                "host.ts.net:2222": true,
+                "before.ts.net:8443": true,
+                "host.ts.net:10000": false,
+            },
+        });
+        let logs = LogLines::default();
+        {
+            let _guard = logs.capture();
+            arm(&FakeEngine::new(), cfg.clone()).await;
+        }
+        let (text, cfg) = (logs.text(), serde_json::from_value(cfg).unwrap());
+        for target in ["host.ts.net:443", "host.ts.net:2222", "before.ts.net:8443"] {
+            let reason = serve::funnel_unpublished_reason(&cfg, "host.ts.net", target).unwrap();
+            assert!(
+                text.contains(&format!("target={target} reason={reason}")),
+                "{target}: {text}"
+            );
+        }
+        assert_eq!(text.matches("not published").count(), 3, "{text}");
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_funnel_target_is_public() {
+        let (a, b) = (greeting_backend("a").await, greeting_backend("b").await);
+        let cfg = serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}, "8443": {"HTTPS": true}, "10000": {"HTTPS": true}},
+            "Web": {
+                "host.ts.net:443": {"Handlers": {"/": {"Proxy": a}}},
+                "host.ts.net:8443": {"Handlers": {"/": {"Proxy": b}}},
+                "host.ts.net:10000": {"Handlers": {"/": {"Proxy": b}}},
+            },
+            "AllowFunnel": {
+                "host.ts.net:443": true,
+                "host.ts.net:8443": false,
+                "before.ts.net:10000": true,
+            },
+        });
+        let engine = FakeEngine::new();
+        let mut loops = arm(&engine, cfg.clone()).await;
+        assert_eq!(
+            *engine.listened.lock().unwrap(),
+            [("host.ts.net".to_string(), 443)]
+        );
+        assert_eq!(engine.serving.lock().unwrap().tcp.len(), 3);
+        for private in [
+            "host.ts.net:8443",
+            "host.ts.net:10000",
+            "before.ts.net:10000",
+            "before.ts.net:443",
+        ] {
+            assert_eq!(engine.public_client(private).await, None, "{private}");
+        }
+        let public = engine.public_client("host.ts.net:443").await;
+        assert_eq!(public.as_deref(), Some("a"));
+        // The loop owns the listener: ending it is what switches Funnel off.
+        loops.shutdown().await;
+        assert!(engine.public.lock().unwrap().as_ref().unwrap().is_closed());
+
+        // Serve could not start (no certificate, for example), so there is nothing to publish.
+        let engine = FakeEngine {
+            serve_fails: true,
+            ..FakeEngine::new()
+        };
+        let loops = arm(&engine, cfg).await;
+        assert!(engine.listened.lock().unwrap().is_empty() && loops.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
