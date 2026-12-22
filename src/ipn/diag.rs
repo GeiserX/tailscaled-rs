@@ -1499,7 +1499,9 @@ async fn send_file(
         }
     };
     let result = send_announced(file, size, lines, transfer, |reader| {
-        dev.send_file(&node, &name, size, reader)
+        // Boxed: every LocalAPI connection holds this future, and in a debug build it is so large
+        // that a request overflows the 2 MiB stack of a worker thread.
+        Box::pin(dev.send_file(&node, &name, size, reader))
     })
     .await;
     send_result(peer, &name, size, result)
