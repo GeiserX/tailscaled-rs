@@ -100,6 +100,14 @@ message already says what to run.
 `tnet set` (Go `tailscale set`) adjusts policy prefs on an already-running node. Changing
 `--exit-node`, `--hostname`, `--accept-routes`, `--advertise-routes`, `--advertise-exit-node` or
 `--exit-node-allow-lan-access` applies **live** — in place, with no reconnect (matching Go's `set`).
+In preparation for a future Windows build (there is no Windows build of the daemon yet),
+`--exit-node` and `--accept-routes` are refused in Windows kernel-TUN mode before anything is
+stored, with guidance to clear them (`tnet set --exit-node=`, `tnet set --accept-routes=false`, or
+`tailnetd --tun=userspace-networking` under system policy). For the same reason, `--accept-routes`
+defaults to `false` on Windows as well (unlike Go's Windows default) so an untouched Windows TUN
+node starts cleanly; netstack mode is unaffected. There is one exception: `tailnetd --tun` stores TUN
+mode even if one of these settings is already saved. The start is then refused, but the daemon keeps
+serving, so `tnet set` can clear the setting.
 `--shields-up`, `--ssh`, `--advertise-tags`, `--advertise-connector` and `--auto-update` briefly
 rebuild the connection (they have no in-place engine setter, and the last two are re-advertised to
 control on every map request).

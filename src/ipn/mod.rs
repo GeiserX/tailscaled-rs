@@ -3842,6 +3842,110 @@ pub(super) fn check_app_connector(prospective: bool) -> Result<()> {
     Ok(())
 }
 
+/// Where the exit node and/or `accept_routes` values in a prospective [`Prefs`] come from, when
+/// `tnet set` cannot clear them: active system policy, or the `--config` file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowsTunPolicySource {
+    pub(crate) exit_node_from_policy: bool,
+    pub(crate) accept_routes_from_policy: bool,
+    /// The refused settings are named in the config file, which would set them again.
+    pub(crate) from_config_file: bool,
+}
+
+/// Refuse effective prefs that combine Windows TUN mode with an exit node (`--exit-node`, saved,
+/// automatic, or policy-enforced) or accepted subnet routes (`--accept-routes`). Prepares for a
+/// future Windows build: the engine refuses both settings in Windows TUN mode.
+///
+/// Pure and parameterized by `target_os` (pass `std::env::consts::OS` in production) so every
+/// platform can test the Windows TUN rules. Netstack mode (`!prefs.tun_enabled`) and non-Windows
+/// platforms are never refused.
+pub(crate) fn check_windows_tun_prefs(prefs: &Prefs, target_os: &str) -> Result<()> {
+    check_windows_tun_prefs_detailed(
+        prefs,
+        target_os,
+        false,
+        false,
+        WindowsTunPolicySource::default(),
+    )
+}
+
+/// Like [`check_windows_tun_prefs`], with exemptions when a `set` on a stopped node is actively
+/// clearing one of the two unsupported settings while the other is still saved (or when `--config`
+/// did not name a stored setting), and policy attribution so the refusal never advises a `tnet set`
+/// command that system policy refuses.
+fn check_windows_tun_prefs_detailed(
+    prefs: &Prefs,
+    target_os: &str,
+    allow_saved_exit_node: bool,
+    allow_saved_accept_routes: bool,
+    policy: WindowsTunPolicySource,
+) -> Result<()> {
+    if target_os != "windows" || !prefs.tun_enabled {
+        return Ok(());
+    }
+    let has_exit_node = prefs.effective_exit_node_arg().is_some();
+    let bad_exit = has_exit_node && !allow_saved_exit_node;
+    let bad_routes = prefs.accept_routes && !allow_saved_accept_routes;
+    let advice = |command: &str, keys: &str| {
+        if policy.from_config_file {
+            format!("remove {keys} from the config file")
+        } else {
+            format!("use `{command}`")
+        }
+    };
+    match (bad_exit, bad_routes) {
+        (false, false) => Ok(()),
+        (true, false) => {
+            if policy.exit_node_from_policy {
+                Err(anyhow!(
+                    "exit node (--exit-node) enforced by system policy is not supported in TUN \
+                     mode on Windows; run in netstack mode (`tailnetd --tun=userspace-networking`) \
+                     or change the system policy"
+                ))
+            } else {
+                Err(anyhow!(
+                    "exit node (--exit-node) is not supported in TUN mode on Windows; {}",
+                    advice("tnet set --exit-node=", "`exitNode`")
+                ))
+            }
+        }
+        (false, true) => {
+            if policy.accept_routes_from_policy {
+                Err(anyhow!(
+                    "accepting subnet routes (--accept-routes) enforced by system policy is not \
+                     supported in TUN mode on Windows; run in netstack mode \
+                     (`tailnetd --tun=userspace-networking`) or change the system policy"
+                ))
+            } else {
+                Err(anyhow!(
+                    "accepting subnet routes (--accept-routes) is not supported in TUN mode on \
+                     Windows; {}",
+                    advice("tnet set --accept-routes=false", "`acceptRoutes`")
+                ))
+            }
+        }
+        (true, true) => {
+            if policy.exit_node_from_policy || policy.accept_routes_from_policy {
+                Err(anyhow!(
+                    "exit node (--exit-node) and accepting subnet routes (--accept-routes) are \
+                     not supported in TUN mode on Windows (enforced by system policy); run in \
+                     netstack mode (`tailnetd --tun=userspace-networking`) or change the system \
+                     policy"
+                ))
+            } else {
+                Err(anyhow!(
+                    "exit node (--exit-node) and accepting subnet routes (--accept-routes) are \
+                     not supported in TUN mode on Windows; {}",
+                    advice(
+                        "tnet set --exit-node= --accept-routes=false",
+                        "`exitNode` and `acceptRoutes`"
+                    )
+                ))
+            }
+        }
+    }
+}
+
 impl UpOptions {
     /// Whether this `up` mentions any **pref** flag (anything that would change persisted prefs).
     /// `authkey` is deliberately NOT a pref (it authenticates; it does not alter prefs), so a plain
@@ -4370,6 +4474,10 @@ pub struct Backend {
     /// without mutating the process-global policy store.
     #[cfg(test)]
     test_sys_policy: Option<Vec<crate::localapi::PolicySetting>>,
+    /// Test-only OS name (`"windows"`, `"linux"`, `"macos"`) used instead of `std::env::consts::OS`
+    /// so platform-specific prefs rules can be tested on every host.
+    #[cfg(test)]
+    test_target_os: Option<&'static str>,
     /// Path of the daemon's own LocalAPI Unix socket, set by `server::serve` when it binds. Used
     /// by [`set_serve_config_if_match`](Backend::set_serve_config_if_match) to refuse serve
     /// targets pointing at the LocalAPI socket (Go `ipn/ipnlocal/serve.go:389-391,933-947`).
@@ -4661,6 +4769,8 @@ impl Backend {
             test_device_states: Default::default(),
             #[cfg(test)]
             test_sys_policy: None,
+            #[cfg(test)]
+            test_target_os: None,
             localapi_socket_path: None,
         };
         backend.has_node_key = backend.has_persisted_node_key().await;
@@ -4668,6 +4778,41 @@ impl Backend {
         // boot). IN MEMORY ONLY — see `reconcile_sys_policy` for why loading must not write.
         backend.reconcile_sys_policy("profile load");
         Ok(backend)
+    }
+
+    /// The target OS name used for platform-gated prefs checks (`std::env::consts::OS`, overridden
+    /// in tests via `test_target_os`).
+    fn target_os(&self) -> &str {
+        #[cfg(test)]
+        if let Some(os) = self.test_target_os {
+            return os;
+        }
+        std::env::consts::OS
+    }
+
+    /// Apply the active system policy to a candidate [`Prefs`] without mutating `self.prefs`.
+    fn apply_sys_policy_to(&self, prefs: &mut Prefs, overrides: syspolicy::PolicyOverrides) {
+        #[cfg(test)]
+        if let Some(settings) = &self.test_sys_policy {
+            let _ = syspolicy::apply_settings_to_prefs_for_test(settings, prefs, overrides);
+            return;
+        }
+        let _ = syspolicy::apply_to_prefs(prefs, overrides);
+    }
+
+    /// Report which of the Windows TUN-refused settings are currently enforced by active system
+    /// policy under `overrides`.
+    fn windows_tun_policy_source(
+        &self,
+        overrides: syspolicy::PolicyOverrides,
+    ) -> WindowsTunPolicySource {
+        let mut probe = Prefs::default();
+        self.apply_sys_policy_to(&mut probe, overrides);
+        WindowsTunPolicySource {
+            exit_node_from_policy: probe.effective_exit_node_arg().is_some(),
+            accept_routes_from_policy: probe.accept_routes,
+            from_config_file: false,
+        }
     }
 
     /// Overwrite this backend's in-memory prefs with whatever the effective system policy (MDM)
@@ -6077,6 +6222,41 @@ impl Backend {
             opts.advertise_connector
                 .unwrap_or(self.prefs.advertise_app_connector),
         )?;
+        // On Windows in TUN mode, the engine refuses exit nodes and accepted subnet routes. Check
+        // the effective prefs after this edit and active system policy before mutating or storing
+        // anything, while still allowing a user to clear either saved setting on a stopped node.
+        {
+            let mut prospective = self.prefs.clone();
+            if let Some(ar) = opts.accept_routes {
+                prospective.accept_routes = ar;
+            }
+            if let Some(ref en) = opts.exit_node {
+                apply_exit_node_override(&mut prospective, en.clone());
+            }
+            let overrides = syspolicy::PolicyOverrides {
+                always_on: self.override_always_on,
+                exit_node: match exit_node_edit {
+                    exitnodepolicy::ExitNodeEdit::Untouched => self.override_exit_node_policy,
+                    exitnodepolicy::ExitNodeEdit::NoOverride => false,
+                    exitnodepolicy::ExitNodeEdit::Override => true,
+                },
+            };
+            self.apply_sys_policy_to(&mut prospective, overrides);
+            let policy = self.windows_tun_policy_source(overrides);
+            let clearing_exit_only = matches!(opts.exit_node, Some(None))
+                && prospective.effective_exit_node_arg().is_none()
+                && opts.accept_routes.is_none();
+            let clearing_routes_only = opts.accept_routes == Some(false)
+                && !prospective.accept_routes
+                && opts.exit_node.is_none();
+            check_windows_tun_prefs_detailed(
+                &prospective,
+                self.target_os(),
+                clearing_routes_only,
+                clearing_exit_only,
+                policy,
+            )?;
+        }
 
         // The login-profile rename `--nickname` owes beyond the pref (see the `opts.nickname` arm
         // below): captured here as `Some(name)` / `Some(cleared)` and applied after the prefs persist.
@@ -6676,6 +6856,46 @@ impl Backend {
             opts.advertise_connector
                 .unwrap_or(!opts.reset && self.prefs.advertise_app_connector),
         )?;
+        // On Windows in TUN mode, the engine refuses exit nodes (saved, automatic, or policy) and
+        // accepted subnet routes. Judge the effective prefs after defaults, `--reset`, overrides,
+        // and active system policy before teardown or persisting anything.
+        {
+            let mut prospective = self.prefs.clone();
+            if opts.reset {
+                let kept_tun = prospective.tun_enabled;
+                prospective.reset_up_managed_to_default();
+                if opts.preserve_tun_on_reset {
+                    prospective.tun_enabled = kept_tun;
+                }
+            }
+            if !opts.preserve_tun_on_reset
+                && let Some(tun) = opts.tun
+            {
+                prospective.tun_enabled = tun;
+            }
+            if let Some(ar) = opts.accept_routes {
+                prospective.accept_routes = ar;
+            }
+            if let Some(ref en) = opts.exit_node {
+                apply_exit_node_override(&mut prospective, en.clone());
+            }
+            let overrides = syspolicy::PolicyOverrides {
+                always_on: self.override_always_on,
+                // A non-resume `up` ends any standing exit-node override before applying policy
+                // (as `reset_exit_node_policy_override` and `record_exit_node_edit` do after teardown),
+                // so `Untouched` keeps the standing override only on a resume rebuild.
+                exit_node: match exit_node_edit {
+                    exitnodepolicy::ExitNodeEdit::Untouched => {
+                        resume && self.override_exit_node_policy
+                    }
+                    exitnodepolicy::ExitNodeEdit::NoOverride => false,
+                    exitnodepolicy::ExitNodeEdit::Override => true,
+                },
+            };
+            self.apply_sys_policy_to(&mut prospective, overrides);
+            let policy = self.windows_tun_policy_source(overrides);
+            check_windows_tun_prefs_detailed(&prospective, self.target_os(), false, false, policy)?;
+        }
 
         // Tear down any existing device first so `up` is idempotent / reconfiguring.
         // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
@@ -9030,6 +9250,32 @@ impl Backend {
         if let Err(e) = check_app_connector(base.advertise_app_connector) {
             errors.push(e.to_string());
         }
+        // (7) Windows TUN preferences that the engine refuses (`--exit-node`, `--accept-routes`).
+        {
+            let mut prospective = base.clone();
+            if let Some(en) = exit_node {
+                apply_exit_node_override(&mut prospective, en);
+            }
+            let policy = if full_prefs.is_none() {
+                let overrides = syspolicy::PolicyOverrides {
+                    always_on: self.override_always_on,
+                    exit_node: self.override_exit_node_policy,
+                };
+                self.apply_sys_policy_to(&mut prospective, overrides);
+                self.windows_tun_policy_source(overrides)
+            } else {
+                WindowsTunPolicySource::default()
+            };
+            if let Err(e) = check_windows_tun_prefs_detailed(
+                &prospective,
+                self.target_os(),
+                false,
+                false,
+                policy,
+            ) {
+                errors.push(e.to_string());
+            }
+        }
 
         if errors.is_empty() {
             Ok(())
@@ -9928,6 +10174,19 @@ impl Backend {
         &mut self,
         config: &crate::conffile::Config,
     ) -> Result<Option<secrecy::SecretString>> {
+        self.apply_config_with_tun(config, None).await
+    }
+
+    /// [`apply_config`](Self::apply_config) with the daemon CLI's `--tun` override (if any) passed
+    /// in at boot so Windows TUN validation sees the effective transport before `--tun` is
+    /// persisted. Refuses only a setting the config file itself names; a refusal that comes solely
+    /// from stored preferences or system policy is left to `begin_up` so the daemon keeps serving
+    /// and can be repaired with `tnet set`.
+    pub async fn apply_config_with_tun(
+        &mut self,
+        config: &crate::conffile::Config,
+        tun_override: Option<bool>,
+    ) -> Result<Option<secrecy::SecretString>> {
         // Merge into a candidate and judge it before it replaces the live prefs, so a config that
         // would use and advertise an exit node at once is refused with nothing changed. Only a
         // config that MOVES one of those prefs is judged: a pair an older build saved must not
@@ -9941,6 +10200,39 @@ impl Backend {
         if moved {
             check_exit_node_advertise_conflict(None, None, None, &merged, false)
                 .context("config")?;
+        }
+        // Check Windows TUN prefs only for settings the config file itself names, using the
+        // effective TUN transport (honouring `--tun` passed on the command line at boot). A
+        // refusal coming only from stored prefs or system policy must not end the daemon at boot;
+        // `begin_up` logs it and keeps serving so `tnet set` can clear it.
+        {
+            let config_names_exit = config
+                .parsed
+                .exit_node
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let config_names_routes = config.parsed.accept_routes == Some(true);
+            let mut effective = merged.clone();
+            if let Some(tun) = tun_override {
+                effective.tun_enabled = tun;
+            }
+            let overrides = syspolicy::PolicyOverrides {
+                always_on: self.override_always_on,
+                exit_node: self.override_exit_node_policy,
+            };
+            self.apply_sys_policy_to(&mut effective, overrides);
+            let policy = WindowsTunPolicySource {
+                from_config_file: true,
+                ..self.windows_tun_policy_source(overrides)
+            };
+            check_windows_tun_prefs_detailed(
+                &effective,
+                self.target_os(),
+                !config_names_exit,
+                !config_names_routes,
+                policy,
+            )
+            .context("config")?;
         }
         self.prefs = merged;
         self.ever_configured = true;
@@ -10893,6 +11185,8 @@ mod tests {
             test_device_states: Default::default(),
             #[cfg(test)]
             test_sys_policy: None,
+            #[cfg(test)]
+            test_target_os: None,
             localapi_socket_path: None,
         }
     }
@@ -24513,6 +24807,296 @@ mod tests {
         assert!(set_msg.contains("other-profile"), "{set_msg}");
         assert!(set_msg.contains("tnet login"), "{set_msg}");
         assert_eq!(be.prefs.node_nickname.as_deref(), Some("kept-nick"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn check_windows_tun_prefs_pure_decision_across_platforms_and_modes() {
+        // Default prefs (accept_routes=false) on Windows TUN pass so a fresh node starts cleanly.
+        let mut prefs = Prefs {
+            tun_enabled: true,
+            ..Prefs::default()
+        };
+        assert!(!prefs.accept_routes, "default accept_routes must be off");
+        check_windows_tun_prefs(&prefs, "windows").expect("default Windows TUN prefs must pass");
+
+        // Concrete exit node in Windows TUN mode is refused with the setting name and a working
+        // `tnet set` command (not bare `tnet up --no-tun`, which trips the revert guard on a
+        // logged-in node).
+        prefs.exit_node = Some("100.64.0.5".into());
+        let err = check_windows_tun_prefs(&prefs, "windows").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--exit-node"), "{msg}");
+        assert!(msg.contains("tnet set --exit-node="), "{msg}");
+        assert!(!msg.contains("tnet up --no-tun"), "{msg}");
+
+        // Automatic exit node in Windows TUN mode is refused too.
+        prefs.exit_node = None;
+        prefs.auto_exit_node = Some("any".into());
+        let err = check_windows_tun_prefs(&prefs, "windows").unwrap_err();
+        assert!(err.to_string().contains("--exit-node"), "{err:#}");
+
+        // Accepted subnet routes in Windows TUN mode is refused with the setting name and way out.
+        prefs.auto_exit_node = None;
+        prefs.accept_routes = true;
+        let err = check_windows_tun_prefs(&prefs, "windows").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--accept-routes"), "{msg}");
+        assert!(msg.contains("tnet set --accept-routes=false"), "{msg}");
+        assert!(!msg.contains("tnet up --no-tun"), "{msg}");
+
+        // Under system policy, the refusal names system policy and never advises `tnet set`.
+        let err = check_windows_tun_prefs_detailed(
+            &prefs,
+            "windows",
+            false,
+            false,
+            WindowsTunPolicySource {
+                exit_node_from_policy: false,
+                accept_routes_from_policy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("system policy"), "{msg}");
+        assert!(!msg.contains("tnet set"), "{msg}");
+        assert!(msg.contains("userspace-networking"), "{msg}");
+
+        // Both together name both settings.
+        prefs.exit_node = Some("100.64.0.5".into());
+        let err = check_windows_tun_prefs(&prefs, "windows").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--exit-node") && msg.contains("--accept-routes"),
+            "{msg}"
+        );
+
+        // Non-Windows platforms in TUN mode are unaffected.
+        check_windows_tun_prefs(&prefs, "linux").expect("Linux TUN must allow exit+routes");
+        check_windows_tun_prefs(&prefs, "macos").expect("macOS TUN must allow exit+routes");
+
+        // Windows netstack mode (TUN off) is unaffected.
+        prefs.tun_enabled = false;
+        check_windows_tun_prefs(&prefs, "windows")
+            .expect("Windows netstack must allow exit+routes");
+    }
+
+    #[tokio::test]
+    async fn windows_tun_set_and_up_refuse_exit_node_and_accept_routes() {
+        let dir = writer_dir("win-tun-refuse").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.test_target_os = Some("windows");
+        be.prefs.tun_enabled = true;
+
+        // `set --accept-routes` on a Windows TUN node must be refused before anything is stored.
+        let err = be
+            .begin_set(SetOptions {
+                accept_routes: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect_err("accept_routes must be refused in Windows TUN mode");
+        assert!(err.to_string().contains("--accept-routes"), "{err:#}");
+        assert!(!be.prefs.accept_routes, "nothing must be stored on refusal");
+
+        // `set --exit-node=auto:any` on a Windows TUN node must be refused before anything is stored.
+        let err = be
+            .begin_set(SetOptions {
+                exit_node: Some(Some("auto:any".into())),
+                ..Default::default()
+            })
+            .await
+            .expect_err("auto exit node must be refused in Windows TUN mode");
+        assert!(err.to_string().contains("--exit-node"), "{err:#}");
+        assert!(be.prefs.effective_exit_node_arg().is_none());
+
+        // Starting with a saved exit node in Windows TUN mode must fail with a way out.
+        be.prefs.exit_node = Some("100.64.0.5".into());
+        let err = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .err()
+            .expect("saved exit node must fail start in Windows TUN mode");
+        assert!(err.to_string().contains("--exit-node"), "{err:#}");
+        assert!(err.to_string().contains("tnet set --exit-node="), "{err:#}");
+
+        // With BOTH saved while the node is down, the user can still clear them one at a time.
+        be.prefs.accept_routes = true;
+        be.begin_set(SetOptions {
+            exit_node: Some(None),
+            ..Default::default()
+        })
+        .await
+        .expect(
+            "clearing exit_node while node is down must succeed even if accept_routes is saved",
+        );
+        assert!(be.prefs.exit_node.is_none());
+        assert!(be.prefs.accept_routes);
+
+        be.begin_set(SetOptions {
+            accept_routes: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("clearing accept_routes while node is down must succeed");
+        assert!(!be.prefs.accept_routes);
+
+        // Policy-enforced UseTailscaleSubnets on a Windows TUN node is refused on `up` and `set`
+        // before anything is stored, and never advises `tnet set --accept-routes=false`.
+        be.test_sys_policy = Some(vec![crate::localapi::PolicySetting {
+            key: "UseTailscaleSubnets".into(),
+            value: Some("always".into()),
+            origin: "test".into(),
+            error: None,
+        }]);
+        let err = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .err()
+            .expect("policy AcceptRoutes=always must be refused in Windows TUN mode");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--accept-routes") && msg.contains("system policy"),
+            "{msg}"
+        );
+        assert!(!msg.contains("tnet set"), "{msg}");
+        assert!(
+            !be.prefs.accept_routes,
+            "nothing stored when policy trips refusal"
+        );
+
+        let err = be
+            .begin_set(SetOptions {
+                accept_routes: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect_err("set under policy AcceptRoutes=always must be refused in Windows TUN mode");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("system policy") && !msg.contains("tnet set"),
+            "{msg}"
+        );
+
+        // Dry-run check_prefs reports the same refusal.
+        let err = be
+            .check_prefs(None, None, None, None, None)
+            .await
+            .expect_err("check_prefs must report Windows TUN policy refusal");
+        assert!(err.to_string().contains("--accept-routes"), "{err:#}");
+
+        // Standing exit-node policy override on netstack does NOT let `up --reset --tun` store the
+        // refused pair (a real `up` ends the standing override before policy is applied).
+        be.test_sys_policy = Some(vec![crate::localapi::PolicySetting {
+            key: "ExitNodeIP".into(),
+            value: Some("100.64.0.9".into()),
+            origin: "test".into(),
+            error: None,
+        }]);
+        be.prefs.tun_enabled = false;
+        be.prefs.exit_node = None;
+        be.override_exit_node_policy = true;
+        let err = be
+            .begin_up(
+                UpOptions {
+                    reset: true,
+                    tun: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("up --reset --tun must be refused when policy pins an exit node");
+        assert!(err.to_string().contains("system policy"), "{err:#}");
+        assert!(
+            !be.prefs.tun_enabled,
+            "up --reset --tun must not store tun_enabled before refusal"
+        );
+        be.override_exit_node_policy = false;
+        be.test_sys_policy = None;
+
+        // Switching from netstack (with accept_routes=true) into TUN mode via `up --tun` is refused
+        // before anything is stored.
+        be.prefs.tun_enabled = false;
+        be.prefs.accept_routes = true;
+        let err = be
+            .begin_up(
+                UpOptions {
+                    tun: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("up --tun with saved accept_routes must be refused on Windows");
+        assert!(err.to_string().contains("--accept-routes"), "{err:#}");
+        assert!(
+            !be.prefs.tun_enabled,
+            "tun_enabled must not be stored on refusal"
+        );
+
+        // `--config` with only a hostname does NOT fail at boot when stored prefs already have
+        // Windows TUN + accept_routes (so the daemon keeps serving and `tnet set` can repair it).
+        be.prefs.tun_enabled = true;
+        be.prefs.accept_routes = true;
+        let host_cfg_path = dir.join("config-host.json");
+        tokio::fs::write(
+            &host_cfg_path,
+            r#"{"version":"alpha0","Hostname":"winbox"}"#,
+        )
+        .await
+        .unwrap();
+        let host_cfg = crate::conffile::load(&crate::conffile::ConfigSource::parse(
+            &host_cfg_path.to_string_lossy(),
+        ))
+        .expect("load host conffile");
+        be.apply_config_with_tun(&host_cfg, None)
+            .await
+            .expect("stored Windows TUN refusal must not abort config boot");
+        assert_eq!(be.prefs.hostname.as_deref(), Some("winbox"));
+
+        // `--config` that itself sets `acceptRoutes: true` fails hard when effective TUN is on,
+        // including when `--tun=tailscale0` (`Some(true)`) turns TUN on at boot.
+        be.prefs.tun_enabled = false;
+        be.prefs.accept_routes = false;
+        let routes_cfg_path = dir.join("config-routes.json");
+        tokio::fs::write(
+            &routes_cfg_path,
+            r#"{"version":"alpha0","acceptRoutes":true}"#,
+        )
+        .await
+        .unwrap();
+        let routes_cfg = crate::conffile::load(&crate::conffile::ConfigSource::parse(
+            &routes_cfg_path.to_string_lossy(),
+        ))
+        .expect("load routes conffile");
+        let err = be
+            .apply_config_with_tun(&routes_cfg, Some(true))
+            .await
+            .expect_err("config naming acceptRoutes=true with --tun must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--accept-routes"), "{msg}");
+        assert!(
+            msg.contains("remove `acceptRoutes` from the config file") && !msg.contains("tnet set"),
+            "{msg}"
+        );
+        assert!(
+            !be.prefs.accept_routes,
+            "apply_config must not mutate prefs on refusal"
+        );
+
+        // And with `--tun=userspace-networking` (`Some(false)`), the same config succeeds even if
+        // saved `tun_enabled` was true.
+        be.prefs.tun_enabled = true;
+        be.apply_config_with_tun(&routes_cfg, Some(false))
+            .await
+            .expect("config naming acceptRoutes=true with --tun=userspace-networking must pass");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

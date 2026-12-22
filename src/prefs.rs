@@ -154,7 +154,11 @@ pub struct Prefs {
     /// without a fresh auth key (control will have GC'd it). Set at registration via `up`; like Go it is
     /// a registration-time property, not a live-`set` pref.
     pub ephemeral: bool,
-    /// Accept (and route traffic to) subnet routes advertised by peers.
+    /// Accept (and route traffic to) subnet routes advertised by peers. **Default `false`** on all
+    /// platforms — including Windows (unlike Go's `DefaultRouteAll("windows") == true`,
+    /// `ipn/prefs.go:819-829`). There is no Windows build of the daemon yet; keeping the default
+    /// off prepares for one where the engine refuses accepted subnet routes in Windows TUN mode,
+    /// so an untouched Windows TUN node starts cleanly.
     pub accept_routes: bool,
     /// Accept the tailnet's MagicDNS configuration pushed by control (Go `--accept-dns` /
     /// `ipn.Prefs.CorpDNS`). Maps to the engine `Config.accept_dns`. **Default `true`** (Go's
