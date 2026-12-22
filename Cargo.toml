@@ -274,6 +274,10 @@ identity-federation = ["tailscale/identity-federation"]
 # `start_paused` lets the key-writer tests cross SHUTDOWN_TIMEOUT in virtual time instead of waiting 5 s.
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+hyper = { version = "1", default-features = false, features = ["http2", "server"] }
+noise-protocol = "0.2"
+noise-rust-crypto = "0.6"
+ts_control_noise = { package = "geiserx_ts_control_noise", git = "https://github.com/GeiserX/tailscale-rs", rev = "b9f843c41f80a5d893362471fdab0211fda4f96b" }
 
 [profile.release]
 strip = true

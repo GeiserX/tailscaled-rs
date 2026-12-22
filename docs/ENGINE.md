@@ -23,15 +23,15 @@ This document covers three related maintainer responsibilities:
 
 ### Where the pin lives
 
-The pin is the same `rev` on four lines in [`Cargo.toml`](../Cargo.toml): the facade and the three
-engine crates the daemon names directly. The facade line is:
+The pin is the same `rev` on five lines in [`Cargo.toml`](../Cargo.toml): the facade, the three
+engine crates the daemon names directly, and one that only the tests use. The facade line is:
 
 ```toml
 tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "b9f843c41f80a5d893362471fdab0211fda4f96b" }
 ```
 
-and `ts_control`, `ts_capabilityversion` and `ts_tka` follow it with the same `rev`. Three things to
-note:
+and `ts_control`, `ts_capabilityversion` and `ts_tka` follow it with the same `rev`, as does
+`ts_control_noise` under `[dev-dependencies]`. Three things to note:
 
 - The crate is imported as `tailscale` but its published package name is `geiserx_tailscale` (each
   engine crate is published as `geiserx_<name>`). That package name is what `cargo update -p …` and
@@ -61,9 +61,10 @@ Do these in order. Do not commit until the gate suite passes.
    anything touching `ts_control`, `ts_capabilityversion`, the Noise/control handshake, or
    `ts_runtime`'s config boundary.
 
-2. **Update `rev=` in `Cargo.toml`.** Replace the SHA on all four engine lines (`tailscale`,
-   `ts_control`, `ts_capabilityversion`, `ts_tka`) with the new one. They must always match. Change
-   nothing else on those lines.
+2. **Update `rev=` in `Cargo.toml`.** Replace the SHA on all five engine lines (`tailscale`,
+   `ts_control`, `ts_capabilityversion`, `ts_tka`, and `ts_control_noise` under
+   `[dev-dependencies]`) with the new one. They must always match. Change nothing else on those
+   lines.
 
 3. **Update the lockfile:**
 
@@ -136,7 +137,7 @@ Do these in order. Do not commit until the gate suite passes.
 A maintainer can follow this on every bump:
 
 - [ ] New upstream `rev` chosen (a specific commit SHA), and its changelog/diff since the current pin reviewed.
-- [ ] `rev=` updated on all four engine lines in `Cargo.toml`.
+- [ ] `rev=` updated on all five engine lines in `Cargo.toml`.
 - [ ] `cargo update -p geiserx_tailscale` run; new SHA confirmed in `Cargo.lock`, old SHA gone.
 - [ ] `export TS_RS_EXPERIMENT=this_is_unstable_software`.
 - [ ] `cargo fmt --all --check` clean.

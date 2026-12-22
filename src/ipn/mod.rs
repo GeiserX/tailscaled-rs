@@ -1493,11 +1493,15 @@ where
     F: Future<Output = std::result::Result<T, E>>,
 {
     loop {
+        #[cfg(test)]
+        let asked_in = state.borrow().clone();
         state.mark_unchanged();
         match ask().await {
             Ok(answer) => return Some(answer),
             Err(e) => tracing::debug!(error = %e, "the node is not up yet; waiting"),
         }
+        #[cfg(test)]
+        late_start_tests::refused(&state, asked_in);
         state.changed().await.ok()?;
     }
 }
@@ -9005,7 +9009,7 @@ impl Backend {
     }
 
     #[cfg(test)]
-    async fn install_device_for_test(
+    pub(crate) async fn install_device_for_test(
         &mut self,
         control_url: String,
     ) -> std::sync::Arc<tailscale::Device> {
@@ -23416,6 +23420,25 @@ mod tests {
     /// A `set` of accept-routes, accept-DNS or exit-node LAN access that lands while `up` builds the
     /// device off-lock only persists; `finish_up` must hand the new values to the device it
     /// installs, or the node runs with the values it was built with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_start_on_a_real_engine() {
+        let dir = writer_dir("late-start").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        super::late_start_tests::everything_starts_when_the_node_comes_up_late(backend_for(&dir))
+            .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_start_wait_ends_with_the_device() {
+        let dir = writer_dir("late-start-stop").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        super::late_start_tests::a_stopped_device_ends_the_wait(backend_for(&dir)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn finish_up_applies_peer_state_edits_made_during_bring_up() {
         let dir = writer_dir("finish-up-peer-state-edits").await;
@@ -24068,3 +24091,6 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
+
+#[cfg(test)]
+pub(crate) mod late_start_tests;
