@@ -1478,6 +1478,30 @@ async fn reconnect_now(
     }
 }
 
+/// The answer of `ask` once the node has a network map, or `None` when the device stops first.
+///
+/// The engine may refuse the question while the node waits for a login or an approval, and while its
+/// registration fails. Each of these can end later on the same device, a refused login too. So a
+/// refusal only means "not yet", and this asks again on every change of `state`. It asks before it
+/// looks at the state, because a node keeps its network map while it logs in again.
+async fn once_up<T, E, F>(
+    mut state: tokio::sync::watch::Receiver<tailscale::DeviceState>,
+    ask: impl Fn() -> F,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    F: Future<Output = std::result::Result<T, E>>,
+{
+    loop {
+        state.mark_unchanged();
+        match ask().await {
+            Ok(answer) => return Some(answer),
+            Err(e) => tracing::debug!(error = %e, "the node is not up yet; waiting"),
+        }
+        state.changed().await.ok()?;
+    }
+}
+
 /// One `serve --tcp` accept loop: bind the node's tailnet IPv4 on `port` and splice every inbound
 /// connection to `target` (a localhost `host:port`). Runs forever until the listener errors (engine
 /// torn down) or the task is aborted. Spawns one sub-task per accepted connection so a slow peer
@@ -1496,14 +1520,10 @@ async fn serve_accept_loop(
     target: String,
     conn_limit: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
-    // Bind the node's tailnet IPv4 on the served port. `ipv4_addr` resolves once the netmap assigns
-    // an address; an error means we never got one (engine gone) — log + exit the loop.
-    let ipv4 = match device.ipv4_addr().await {
-        Ok(ip) => ip,
-        Err(e) => {
-            tracing::error!(error = %e, port, "serve: no tailnet IPv4; listener not started");
-            return;
-        }
+    // Bind the node's tailnet IPv4 on the served port, once the node has one.
+    let Some(ipv4) = once_up(device.watch_state(), || device.ipv4_addr()).await else {
+        tracing::debug!(port, "serve: the device stopped before the node was up");
+        return;
     };
     let listen_addr = std::net::SocketAddr::from((ipv4, port));
     let listener = match device.tcp_listen(listen_addr).await {
@@ -1693,6 +1713,8 @@ impl<T: Send, F: Fn(T) -> PublicConn + Send> PublicListener for EngineListener<T
 /// What the web and Funnel lanes ask of the engine. A trait so that a test can run both lanes, up to
 /// the bytes that reach a backend, without a tailnet that has Funnel.
 trait WebEngine: Sync {
+    /// The state of the node, for [`once_up`].
+    fn watch_state(&self) -> tokio::sync::watch::Receiver<tailscale::DeviceState>;
     /// The node's MagicDNS name, without a trailing dot.
     fn node_name(&self) -> impl Future<Output = Result<String>> + Send;
     /// Replace the engine's Serve config. On an error nothing of `state` is served.
@@ -1708,6 +1730,10 @@ trait WebEngine: Sync {
 }
 
 impl WebEngine for tailscale::Device {
+    fn watch_state(&self) -> tokio::sync::watch::Receiver<tailscale::DeviceState> {
+        tailscale::Device::watch_state(self)
+    }
+
     async fn node_name(&self) -> Result<String> {
         Ok(self.self_node().await?.fqdn(false))
     }
@@ -1764,13 +1790,13 @@ async fn arm_web_lanes<E: WebEngine>(
             || h.tcp_forward.starts_with("unix:")
     });
     // Arm the web serve (resolve the node MagicDNS name — the shared TLS cert name — and
-    // full-replace the engine serve config). It cannot arm on an error (device
-    // not yet reporting self_node, or a fail-closed cert/serve error: the `acme` feature is
-    // off, or the control plane 501s on `set-dns`). Non-fatal either way — the TCP-forward
+    // full-replace the engine serve config). The name comes with the first network map, so this
+    // waits until the node is up. It cannot arm on a fail-closed cert/serve error (the `acme`
+    // feature is off, or the control plane 501s on `set-dns`). That is non-fatal: the TCP-forward
     // loops keep running. `served` is what the engine now serves, `None` when that is nothing.
     let served = if has_web {
-        match device.node_name().await {
-            Ok(fqdn) => {
+        match once_up(device.watch_state(), || device.node_name()).await {
+            Some(fqdn) => {
                 let built = serve::build_web_serve_state(cfg, &fqdn);
                 // A port the engine refuses is left out and reported with the engine's
                 // reason; the other ports still serve. (A write is refused at
@@ -1807,13 +1833,7 @@ async fn arm_web_lanes<E: WebEngine>(
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "serve: could not resolve node MagicDNS name for web serve; skipping web lane"
-                );
-                None
-            }
+            None => return, // the device stopped
         }
     } else {
         None
@@ -1861,7 +1881,9 @@ async fn arm_funnel_lane<E: WebEngine>(
         .map(|(target, _)| target)
         .collect();
     if !unpublished.is_empty() {
-        let name = device.node_name().await.unwrap_or_default();
+        let Some(name) = once_up(device.watch_state(), || device.node_name()).await else {
+            return; // the device stopped
+        };
         for target in unpublished {
             // With a route in the plan, it is Serve that did not start; its error is logged above.
             let reason = serve::funnel_unpublished_reason(cfg, &name, target)
@@ -7201,15 +7223,10 @@ impl Backend {
                 ..Default::default()
             };
             let handle = tokio::spawn(async move {
-                // Bind on the node's own tailnet IPv4:22. `ipv4_addr` only resolves once the netmap
-                // has assigned an address, so it may briefly wait; an error here means we never got
-                // one (engine torn down) — log and exit the task.
-                let ipv4 = match device.ipv4_addr().await {
-                    Ok(ip) => ip,
-                    Err(e) => {
-                        tracing::error!(error = %e, "ssh: could not resolve tailnet IPv4; SSH server not started");
-                        return;
-                    }
+                // Bind on the node's own tailnet IPv4:22, once the node has one.
+                let Some(ipv4) = once_up(device.watch_state(), || device.ipv4_addr()).await else {
+                    tracing::debug!("ssh: the device stopped before the node was up");
+                    return;
                 };
                 let listen_addr = std::net::SocketAddr::from((ipv4, 22));
                 tracing::info!(%listen_addr, "starting Tailscale SSH server");
@@ -13099,6 +13116,8 @@ mod tests {
     /// An engine for [`arm_web_lanes`]. It accepts and refuses what the real one does, and its Funnel
     /// queue is fed by the test instead of the public relay.
     struct FakeEngine {
+        /// `None` once the device has stopped.
+        state: std::sync::Mutex<Option<tokio::sync::watch::Sender<tailscale::DeviceState>>>,
         serve_fails: bool,
         serving: std::sync::Mutex<tailscale::ServeState>,
         listened: std::sync::Mutex<Vec<(String, u16)>>,
@@ -13107,7 +13126,9 @@ mod tests {
 
     impl FakeEngine {
         fn new() -> Self {
+            let running = tokio::sync::watch::Sender::new(tailscale::DeviceState::Running);
             Self {
+                state: std::sync::Mutex::new(Some(running)),
                 serve_fails: false,
                 serving: Default::default(),
                 listened: Default::default(),
@@ -13139,7 +13160,22 @@ mod tests {
     }
 
     impl WebEngine for FakeEngine {
+        fn watch_state(&self) -> tokio::sync::watch::Receiver<tailscale::DeviceState> {
+            self.state.lock().unwrap().as_ref().unwrap().subscribe()
+        }
+
         async fn node_name(&self) -> Result<String> {
+            // The real one also refuses at once while the node waits for a login or fails to
+            // register.
+            let up = matches!(
+                self.state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| s.borrow().clone()),
+                Some(tailscale::DeviceState::Running)
+            );
+            anyhow::ensure!(up, "not connected");
             Ok("host.ts.net".into())
         }
 
@@ -13278,6 +13314,61 @@ mod tests {
                 "{what}: a port without a route opens no public listener"
             );
         }
+    }
+
+    /// Serve and Funnel for one port, stored before the node comes up.
+    fn stored_funnel(backend: &str) -> serde_json::Value {
+        serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"host.ts.net:443": {"Handlers": {"/": {"Proxy": backend}}}},
+            "AllowFunnel": {"host.ts.net:443": true},
+        })
+    }
+
+    #[tokio::test]
+    async fn serve_and_funnel_start_when_the_node_comes_up_late() {
+        use tailscale::{DeviceState, RegistrationError};
+        let login = || DeviceState::NeedsLogin("https://login.example/a/1".parse().unwrap());
+        for before in [
+            vec![login()],
+            vec![DeviceState::Failed(RegistrationError::NetworkUnreachable)],
+            // A new login can follow a refused one on the same device.
+            vec![
+                DeviceState::Failed(RegistrationError::AuthRejected("no such key".into())),
+                login(),
+            ],
+        ] {
+            let what = format!("{before:?}");
+            let engine = FakeEngine::new();
+            let state = engine.state.lock().unwrap().clone().unwrap();
+            state.send_replace(before[0].clone());
+            let cfg = stored_funnel(&greeting_backend("web").await);
+            let mut arming = std::pin::pin!(arm(&engine, cfg));
+            for state_before in before {
+                state.send_replace(state_before);
+                // One poll runs the lanes as far as they get.
+                let early = poll_once(&mut arming);
+                assert!(early.is_pending(), "{what}: the lanes gave up");
+                assert!(!engine.is_serving(), "{what}");
+            }
+            state.send_replace(DeviceState::Running);
+            let _loops = arming.await;
+            let public = engine.public_client("host.ts.net:443").await;
+            assert_eq!(public.as_deref(), Some("web"), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_stops_waiting_when_the_device_stops() {
+        let engine = FakeEngine::new();
+        let state = engine.state.lock().unwrap().clone().unwrap();
+        state.send_replace(tailscale::DeviceState::NeedsMachineAuth);
+        let mut arming = std::pin::pin!(arm(&engine, stored_funnel("127.0.0.1:1")));
+        assert!(poll_once(&mut arming).is_pending());
+        drop(state);
+        engine.state.lock().unwrap().take();
+        assert!(arming.await.is_empty());
+        assert!(!engine.is_serving());
     }
 
     #[tokio::test]
