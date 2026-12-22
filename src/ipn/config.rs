@@ -135,8 +135,15 @@ pub(super) async fn build_config(
 /// (the real loader mints a fresh key) or parses in either the current (`PersistState`) or legacy
 /// (`NodeState`) on-disk key-file format, AND that the engine's mandatory `mk_state_dir`
 /// preparation (`paths.MkStateDir` / `ensureStateDirPermsUnix`, Go v1.106.0
-/// `paths/paths.go:147-152`, `paths/paths_unix.go:74-91`) will succeed. Never creates, migrates,
-/// renames, or chmods anything, so it is safe to run before the node-key writer barrier.
+/// `paths/paths.go:147-152`, `paths/paths_unix.go:74-91`) will succeed. Never creates, migrates or
+/// renames anything, and never touches the state directory, so it is safe to run before the
+/// node-key writer barrier.
+///
+/// It makes one change, the one the loader makes first (`restrict_existing_key_file`): a key file
+/// that this process cannot read today but could read after the owner-only `chmod(0600)` repair is
+/// repaired, then read and parsed, because only a parse proves the key loads. The repair only
+/// removes access, the next load would make it anyway, and it stays in place whatever this check
+/// decides.
 ///
 /// Mirrors `tailscale::config::load_key_file` (`BadFormatBehavior::Error`) and Go v1.106.0
 /// `initMachineKeyLocked` (`ipn/ipnlocal/local.go:4826-4850`) / `loadSavedPrefs`
@@ -153,6 +160,8 @@ pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
         euid,
         #[cfg(unix)]
         egid,
+        #[cfg(unix)]
+        None,
         #[cfg(unix)]
         None,
     )
@@ -177,6 +186,7 @@ async fn check_key_file_readable_inner(
     #[cfg(unix)] euid: u32,
     #[cfg(unix)] egid: u32,
     #[cfg(unix)] caps: Option<FsCaps>,
+    #[cfg(unix)] read_only_mount: Option<bool>,
 ) -> Result<KeyPreflightOutcome> {
     // Exact mirror of the pinned engine's `KeyFile` / `KeyFileOld` / `KeyFileNew`
     // (`tailscale-rs/src/config.rs:661-707`): newtype enum variants wrapping structs so Serde
@@ -260,6 +270,15 @@ async fn check_key_file_readable_inner(
                 resolved_caps,
                 meta.mode(),
             );
+            // On a read-only mount the loader's `chmod(0600)` fails with EROFS, which it logs and
+            // ignores exactly as it does EPERM, and it then reads the key with the mode it has.
+            let chmod = if chmod != KeyFileChmod::Unchanged
+                && read_only_mount.unwrap_or_else(|| on_read_only_mount(key_path))
+            {
+                KeyFileChmod::DeniedIgnored
+            } else {
+                chmod
+            };
             if chmod == KeyFileChmod::LosesReadAccess {
                 tracing::error!(
                     path = %key_path.display(),
@@ -412,6 +431,25 @@ async fn check_key_file_readable_inner(
     })
 }
 
+/// Whether `path` sits on a read-only mount (`statvfs` `ST_RDONLY`), where any `chmod` fails with
+/// EROFS. An unanswerable `statvfs` counts as writable, which keeps the stricter forecast.
+#[cfg(unix)]
+fn on_read_only_mount(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `statvfs` is plain old data, so the all-zero value is valid; `c_path` is a
+    // NUL-terminated string and `st` a valid out-pointer for the duration of the call.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let read_only = (st.f_flag as u64) & (libc::ST_RDONLY as u64) != 0;
+    read_only
+}
+
 /// Mode `ensure_state_dir_perms` (Go v1.106.0 `paths/paths_unix.go:74-91`, pinned engine
 /// `src/state_file.rs:34-51`) sets on an existing `tailscale` directory.
 #[cfg(unix)]
@@ -429,9 +467,9 @@ const KEY_FILE_REPAIR_MODE: u32 = 0o600;
 enum KeyFileChmod {
     /// Mode already has no group/other bits (`mode & 0o077 == 0`); left unchanged.
     Unchanged,
-    /// Mode has group/other bits, but `chmod(0600)` would fail with EPERM (`euid != st_uid`
-    /// and no `CAP_FOWNER`). `restrict_existing_key_file` logs a warning and continues with
-    /// the existing permissions.
+    /// Mode has group/other bits, but `chmod(0600)` would fail: EPERM (`euid != st_uid` and no
+    /// `CAP_FOWNER`) or EROFS (the key sits on a read-only mount). `restrict_existing_key_file`
+    /// logs a warning and continues with the existing permissions.
     DeniedIgnored,
     /// Mode has group/other bits, `chmod(0600)` will succeed, and this process retains read
     /// access afterwards (owner, `CAP_DAC_OVERRIDE`, or `CAP_DAC_READ_SEARCH`).
@@ -1913,7 +1951,7 @@ mod tests {
         } else {
             owner_uid.wrapping_add(1).max(1)
         };
-        let err = check_key_file_readable_inner(&key_path, other_euid, owner_gid, None)
+        let err = check_key_file_readable_inner(&key_path, other_euid, owner_gid, None, None)
             .await
             .expect_err("non-owned 0770 tailscale dir must fail preflight even with readable key");
         assert!(
@@ -1927,10 +1965,15 @@ mod tests {
             fowner: true,
             ..FsCaps::default()
         };
-        let err =
-            check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(fowner_only))
-                .await
-                .expect_err("CAP_FOWNER without DAC caps must fail preflight on foreign 0770 dir");
+        let err = check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            owner_gid,
+            Some(fowner_only),
+            None,
+        )
+        .await
+        .expect_err("CAP_FOWNER without DAC caps must fail preflight on foreign 0770 dir");
         assert!(
             format!("{err:#}").contains("KeyFileWrite"),
             "expected KeyFileWrite, got: {err:#}"
@@ -1943,9 +1986,15 @@ mod tests {
             dac_override: true,
             dac_read_search: false,
         };
-        check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(fowner_dac_override))
-            .await
-            .expect("CAP_FOWNER + CAP_DAC_OVERRIDE must pass preflight for existing key");
+        check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            owner_gid,
+            Some(fowner_dac_override),
+            None,
+        )
+        .await
+        .expect("CAP_FOWNER + CAP_DAC_OVERRIDE must pass preflight for existing key");
 
         // Foreign-owned `0770` `tailscale` dir with `CAP_FOWNER` + `CAP_DAC_READ_SEARCH`: passes
         // for an existing key (search + read), but refuses a missing key (no write to create).
@@ -1959,6 +2008,7 @@ mod tests {
             other_euid,
             owner_gid,
             Some(fowner_dac_read_search),
+            None,
         )
         .await
         .expect("CAP_FOWNER + CAP_DAC_READ_SEARCH must pass preflight for existing key");
@@ -1968,6 +2018,7 @@ mod tests {
             other_euid,
             owner_gid,
             Some(fowner_dac_read_search),
+            None,
         )
         .await
         .expect_err("CAP_FOWNER + CAP_DAC_READ_SEARCH must refuse missing key on foreign 0770 dir");
@@ -1980,12 +2031,13 @@ mod tests {
             other_euid,
             owner_gid,
             Some(fowner_dac_override),
+            None,
         )
         .await
         .expect("CAP_FOWNER + CAP_DAC_OVERRIDE must pass preflight for missing key");
 
         // Owner euid on the same `0770` `tailscale` dir passes WITHOUT chmodding during preflight.
-        check_key_file_readable_inner(&key_path, owner_uid, owner_gid, None)
+        check_key_file_readable_inner(&key_path, owner_uid, owner_gid, None, None)
             .await
             .expect("owned 0770 tailscale dir with readable key must pass");
         assert_eq!(
@@ -2191,6 +2243,75 @@ mod tests {
         );
     }
 
+    /// A foreign key file that an owner-only repair would make unreadable, on a read-only mount:
+    /// the loader's `chmod(0600)` fails with EROFS, which it ignores, and it reads the key with the
+    /// mode it has. The preflight must pass it too, without touching the file. On a writable mount
+    /// the refusal stands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_passes_a_readable_key_on_a_read_only_mount() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-erofs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("node.key");
+        let _ = tailscale::config::load_key_file(
+            &key_path,
+            tailscale::config::BadFormatBehavior::Error,
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let meta = std::fs::metadata(&key_path).unwrap();
+        let other_euid = if meta.uid() == 1 {
+            2
+        } else {
+            meta.uid().wrapping_add(1).max(1)
+        };
+        let fowner_only = FsCaps {
+            fowner: true,
+            ..FsCaps::default()
+        };
+
+        check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            meta.gid(),
+            Some(fowner_only),
+            Some(true),
+        )
+        .await
+        .expect("a readable key on a read-only mount loads, so preflight must pass");
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "preflight must not try the repair the mount refuses"
+        );
+
+        let err = check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            meta.gid(),
+            Some(fowner_only),
+            Some(false),
+        )
+        .await
+        .expect_err("on a writable mount the repair strips read access");
+        assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
+        assert!(!on_read_only_mount(&key_path), "the temp dir is writable");
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn check_key_file_readable_models_key_file_chmod_repair_and_readonly_dir_warning() {
@@ -2264,16 +2385,27 @@ mod tests {
             fowner: true,
             ..FsCaps::default()
         };
-        let err =
-            check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(fowner_only))
-                .await
-                .expect_err("CAP_FOWNER without DAC caps must refuse foreign 0640 key file");
+        let err = check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            owner_gid,
+            Some(fowner_only),
+            None,
+        )
+        .await
+        .expect_err("CAP_FOWNER without DAC caps must refuse foreign 0640 key file");
         assert!(format!("{err:#}").contains("KeyFileRead"), "{err:#}");
 
         // Without CAP_FOWNER, chmod EPERM is ignored and the group-readable key stays readable.
-        check_key_file_readable_inner(&key_path, other_euid, owner_gid, Some(FsCaps::default()))
-            .await
-            .expect("non-owner without CAP_FOWNER keeps group read on 0640 key file");
+        check_key_file_readable_inner(
+            &key_path,
+            other_euid,
+            owner_gid,
+            Some(FsCaps::default()),
+            None,
+        )
+        .await
+        .expect("non-owner without CAP_FOWNER keeps group read on 0640 key file");
 
         // 4. Read-only access after a `tailscale` directory repair (CAP_FOWNER +
         // CAP_DAC_READ_SEARCH): existing key loads, but preflight surfaces a warning that later
@@ -2296,6 +2428,7 @@ mod tests {
             other_euid,
             owner_gid,
             Some(fowner_dac_read_search),
+            None,
         )
         .await
         .expect("CAP_FOWNER + CAP_DAC_READ_SEARCH must allow existing key");
