@@ -1583,6 +1583,7 @@ async fn arm_serve_lanes(
         foreground,
         ..serve::load(&state_dir, &profile).await
     });
+    serve::arm_services(&cfg, &device, loops);
     // LANE 1 — plain TCP-forward: the daemon's own raw accept→dial→splice loops (no TLS).
     for (port_str, handler) in &cfg.tcp {
         let Ok(port) = port_str.parse::<u16>() else {
@@ -8532,6 +8533,14 @@ impl Backend {
         if let Err(conflict) = serve::validate_serve_config_update(&existing, cfg) {
             anyhow::bail!(conflict);
         }
+        serve::validate_services(
+            &existing,
+            cfg,
+            &fqdn,
+            self.prefs.tun_enabled,
+            self.device.as_deref(),
+        )
+        .await?;
         // Go refuses any `unix:` serve target (Web, TCP or Foreground) that resolves to the
         // daemon's own LocalAPI socket (`ipn/ipnlocal/serve.go:389-391,1941-1971`).
         if let Some(socket_path) = self.localapi_socket_path.as_deref()
