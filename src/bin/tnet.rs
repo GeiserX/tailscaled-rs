@@ -337,7 +337,8 @@ struct QrFlags {
         default_missing_value = "true",
         value_name = "BOOL",
         action = clap::ArgAction::Set,
-        value_parser = parse_go_bool
+        value_parser = parse_go_bool,
+        overrides_with = "qr"
     )]
     qr: bool,
     /// QR code formatting: auto, ascii, large or small (Go `--qr-format`).
@@ -738,8 +739,17 @@ struct PingArgs {
     /// A new node usually starts out DERP-relayed and upgrades to a direct path within a few
     /// pings; with this on, `ping` returns as soon as that happens. Mutually exclusive with
     /// `--no-until-direct`.
-    #[arg(long, conflicts_with = "no_until_direct")]
-    until_direct: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "until_direct",
+        conflicts_with = "no_until_direct"
+    )]
+    until_direct: Option<bool>,
     /// Keep pinging for the full count even after a direct path is established (disables the
     /// default `--until-direct` early stop). Mutually exclusive with `--until-direct`.
     #[arg(long)]
@@ -1052,7 +1062,10 @@ enum Command {
             long,
             value_name = "BOOL",
             num_args = 0..=1,
+            require_equals = true,
             default_missing_value = "true",
+            value_parser = parse_go_bool,
+            overrides_with = "browser",
             conflicts_with = "no_browser"
         )]
         browser: Option<bool>,
@@ -1625,7 +1638,12 @@ enum DebugCmd {
     /// Given a PATH, the daemon writes that file itself and the capture stops after `--seconds`.
     Capture {
         /// Path to stream the pcap to (or - for stdout); leave it out to start Wireshark.
-        #[arg(short = 'o', value_name = "FILE", conflicts_with = "path")]
+        #[arg(
+            short = 'o',
+            value_name = "FILE",
+            allow_hyphen_values = true,
+            conflicts_with = "path"
+        )]
         out_file: Option<PathBuf>,
         /// Path the daemon writes the pcap to (a fresh path, or an existing regular file to
         /// overwrite).
@@ -1721,17 +1739,41 @@ enum DebugCmd {
         #[arg(long, value_name = "NODE")]
         exit_node: Option<String>,
         /// Prospective advertise-exit-node intent.
-        #[arg(long)]
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "advertise_exit_node"
+        )]
         advertise_exit_node: Option<bool>,
         /// Prospective advertised subnet routes (CIDRs), comma-separated. Omit to keep the current.
         #[arg(long, value_name = "CIDR,CIDR", value_delimiter = ',')]
         advertise_routes: Option<Vec<String>>,
         /// Prospective SSH-server enable intent.
-        #[arg(long)]
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "ssh"
+        )]
         ssh: Option<bool>,
         /// Prospective auto-update opt-in (Go's `AutoUpdate.Apply` tri-state): `true` opts in,
         /// `false` declines, omitted keeps the current preference.
-        #[arg(long)]
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            overrides_with = "auto_update"
+        )]
         auto_update: Option<bool>,
     },
     /// Stream IPN notifications as one JSON object per line (Go `tailscale debug watch-ipn`,
@@ -2134,7 +2176,15 @@ struct ServeFlags {
     /// the foreground explicitly; `require_equals` reproduces that, and leaves a following bare
     /// `false` in the target position exactly as Go's flag package does. `None` means "not given",
     /// which [`serve_background`] resolves Go's way.
-    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "bg"
+    )]
     bg: Option<bool>,
     /// Terminate TLS on this tailnet port and reverse-proxy to `<TARGET>` (Go `--https=PORT`). This
     /// is the default listener: with none of the four port flags given, `serve`/`funnel` act as
@@ -2377,7 +2427,7 @@ enum LockCmd {
     /// tailnet — turns the lock off everywhere, not just this node.
     Disable {
         /// The disablement secret, hex-encoded (the value recorded when the lock was initialized).
-        #[arg(value_name = "SECRET")]
+        #[arg(value_name = "SECRET", allow_hyphen_values = true)]
         secret: String,
     },
     /// Disable Tailnet Lock for this node only (Go `tailscale lock local-disable`). This node stops
@@ -2395,7 +2445,7 @@ enum LockCmd {
     #[command(name = "disablement-kdf")]
     DisablementKdf {
         /// The disablement secret, hex-encoded.
-        #[arg(value_name = "HEX-SECRET")]
+        #[arg(value_name = "HEX-SECRET", allow_hyphen_values = true)]
         secret: String,
     },
 }
@@ -2706,15 +2756,8 @@ fn resolve_ephemeral(ephemeral: bool, no_ephemeral: bool) -> Option<bool> {
 /// invocation needs a concrete stop policy, and the Go default is "stop once direct". `--until-direct`
 /// → `true`; `--no-until-direct` → `false`; neither → `true` (the default). clap's `conflicts_with`
 /// guarantees the two are never both set. Pure → unit-testable.
-fn resolve_until_direct(until_direct: bool, no_until_direct: bool) -> bool {
-    match (until_direct, no_until_direct) {
-        // `--no-until-direct` explicitly turns the early-stop off (ping the full count).
-        (_, true) => false,
-        // `--until-direct` explicitly turns it on (redundant with the default, but a user may pass it).
-        (true, _) => true,
-        // Neither flag → Go's default: stop once a direct path is established.
-        (false, false) => true,
-    }
+fn resolve_until_direct(until_direct: Option<bool>, no_until_direct: bool) -> bool {
+    resolve_go_bool_tristate(until_direct, no_until_direct).unwrap_or(true)
 }
 
 /// Parse and validate a `file cp` destination argument into the bare peer selector (IP or MagicDNS
@@ -3182,25 +3225,369 @@ fn shell_quote_arg(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// Reports whether `args` may carry a credential or secret (e.g. `lock disable <secret>`,
-/// `--disablement-secret`, `--authkey`, `--client-secret`, `--id-token`). When true, the
-/// access-denied hint omits the argv-bearing retry command so secrets are not copied to stderr.
-fn args_contain_secret(args: &[String]) -> bool {
-    // Check flag-carried secrets anywhere in argv.
-    for arg in args {
-        if matches!(
-            arg.as_str(),
-            "--disablement-secret" | "--authkey" | "--auth-key" | "--client-secret" | "--id-token"
-        ) || arg.starts_with("--disablement-secret=")
-            || arg.starts_with("--authkey=")
-            || arg.starts_with("--auth-key=")
-            || arg.starts_with("--client-secret=")
-            || arg.starts_with("--id-token=")
+/// Mask every `tskey-[A-Za-z0-9_-]+` token in `s` as `tskey-XXXX...` (same length), matching Go's
+/// `sanitizeWriter` (`cmd/tailscale/cli/cli.go:606-633`).
+fn mask_tskey_in_output(s: &str) -> String {
+    const PREFIX: &str = "tskey-";
+    let mut bytes = s.as_bytes().to_vec();
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..]
+        .windows(PREFIX.len())
+        .position(|w| w == PREFIX.as_bytes())
+    {
+        let start = pos + rel + PREFIX.len();
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                bytes[i] = b'X';
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        pos = i;
+    }
+    // Replacing ASCII bytes with ASCII `b'X'` always preserves UTF-8 validity.
+    String::from_utf8(bytes).expect("ASCII replacement preserves UTF-8")
+}
+
+/// Replace embedded userinfo credentials in any `scheme://userinfo@host` URL inside `text` using
+/// [`tailscaled_rs::prefs::redact_url_credentials`].
+fn redact_url_credentials_in_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find("://") {
+        let sep = pos + rel;
+        let mut scheme_start = sep;
+        while scheme_start > pos {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
+        if !valid_scheme {
+            out.push_str(&text[pos..sep + 3]);
+            pos = sep + 3;
+            continue;
+        }
+        let mut url_end = sep + 3;
+        while url_end < bytes.len() {
+            let b = bytes[url_end];
+            if b.is_ascii_whitespace()
+                || matches!(b, b'\'' | b'"' | b'`' | b')' | b']' | b'>' | b',' | b';')
+            {
+                break;
+            }
+            url_end += 1;
+        }
+        // Trim trailing sentence punctuation (e.g. `Use 'sudo ... https://u:p@h'.`).
+        while url_end > sep + 3 && bytes[url_end - 1] == b'.' {
+            url_end -= 1;
+        }
+        let url_slice = &text[scheme_start..url_end];
+        let redacted = tailscaled_rs::prefs::redact_url_credentials(url_slice);
+        out.push_str(&text[pos..scheme_start]);
+        out.push_str(&redacted);
+        pos = url_end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Reports whether a byte is part of an identifier/flag word for whole-token secret replacement.
+fn is_token_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Replace occurrences of `needle` in `text` only when bounded by non-word characters so a short
+/// secret like `k` never damages ordinary words or flags such as `--auth-key`.
+fn replace_whole_token(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let nlen = needle.len();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(needle) {
+        let start = pos + rel;
+        let end = start + nlen;
+        let before_ok = start == 0 || !is_token_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_token_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            out.push_str(&text[pos..start]);
+            out.push_str(replacement);
+            pos = end;
+        } else {
+            let next_char_len = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[pos..start + next_char_len]);
+            pos = start + next_char_len;
+        }
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Reports whether a normalized or raw flag name carries a secret value.
+fn is_secret_flag_name(name: &str) -> bool {
+    matches!(
+        name,
+        "disablement-secret" | "authkey" | "auth-key" | "client-secret" | "id-token"
+    )
+}
+
+/// Inspect a single token (and recursively any `flag=value` RHS nested inside it, such as
+/// `--hostname=--auth-key=S`) for secret flag values. Returns `true` when the token ends with a
+/// bare secret flag name expecting the next argv token as its value.
+fn extract_secrets_from_flag_token(token: &str, secrets: &mut Vec<String>) -> bool {
+    let Some(rest) = token.strip_prefix("--").or_else(|| token.strip_prefix('-')) else {
+        return false;
+    };
+    if let Some((name, val)) = rest.split_once('=') {
+        if is_secret_flag_name(name) {
+            if !val.is_empty() {
+                secrets.push(val.to_owned());
+            }
+            return false;
+        }
+        // `--x=y=--auth-key=S`: skip to the flag inside the value.
+        let inner = match val.find("=-") {
+            Some(i) if !val.starts_with('-') => &val[i + 1..],
+            _ => val,
+        };
+        return extract_secrets_from_flag_token(inner, secrets);
+    }
+    is_secret_flag_name(rest)
+}
+
+/// Collect raw secret values from `raw` argv once at startup (across all spellings, nested inside
+/// another flag's value such as `--x=--auth-key=S`, and all positional arguments to
+/// `lock disable` / `lock disablement-kdf` including after `--`).
+fn collect_secret_values(raw: &[std::ffi::OsString]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut it = raw.iter().skip(1).peekable();
+    let mut non_flags: Vec<String> = Vec::new();
+    let mut skip_socket_val = false;
+    let mut after_double_dash = false;
+    while let Some(arg) = it.next() {
+        let Some(s) = arg.to_str() else {
+            continue;
+        };
+        if !after_double_dash && s == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash {
+            if skip_socket_val {
+                skip_socket_val = false;
+                continue;
+            }
+            if s == "--socket" || s == "-socket" {
+                skip_socket_val = true;
+                continue;
+            }
+            if s.starts_with("--socket=") || s.starts_with("-socket=") {
+                continue;
+            }
+            if s.starts_with('-') {
+                if extract_secrets_from_flag_token(s, &mut secrets)
+                    && let Some(next_val) = it.peek().and_then(|v| v.to_str())
+                    && !next_val.is_empty()
+                {
+                    secrets.push(next_val.to_owned());
+                }
+                continue;
+            }
+        }
+        non_flags.push(s.to_owned());
+        if non_flags.len() >= 3
+            && non_flags[0] == "lock"
+            && matches!(non_flags[1].as_str(), "disable" | "disablement-kdf")
+            && !s.is_empty()
         {
+            secrets.push(s.to_owned());
+        }
+    }
+    // A message can quote a value with its special characters escaped, and Go's duration errors
+    // escape each byte that is not printable ASCII.
+    for i in 0..secrets.len() {
+        let quoted = format!("{:?}", secrets[i]);
+        let bytes: String = secrets[i]
+            .bytes()
+            .map(|b| match b {
+                b'"' | b'\\' => format!("\\{}", b as char),
+                b' '..=b'~' => char::from(b).to_string(),
+                _ => format!("\\x{b:02x}"),
+            })
+            .collect();
+        for escaped in [quoted[1..quoted.len() - 1].to_owned(), bytes] {
+            if escaped != secrets[i] {
+                secrets.push(escaped);
+            }
+        }
+    }
+    // Sort longest first so a shorter substring cannot partially mask a longer secret.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+/// Secret values captured from this process's command line once at startup, used by
+/// [`mask_cli_output`] so every error, hint, guard message, and daemon error goes through one
+/// masking function.
+static CLI_SECRETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Mask secrets in any client-printed output in one place:
+/// 1. Redact embedded URL credentials (`https://u:p@h` -> `https://<credentials>@h`).
+/// 2. Replace known secret values from `secret_values` as whole tokens first (so e.g.
+///    `tskey-client-a_S` is replaced completely before `tskey-` prefix masking runs).
+/// 3. Mask any remaining `tskey-*` tokens (Go `cli.go:606-633`).
+fn mask_output_with_secrets(msg: &str, secret_values: &[String]) -> String {
+    let mut out = redact_url_credentials_in_text(msg);
+    for secret in secret_values {
+        if !secret.is_empty() {
+            out = replace_whole_token(&out, secret, "<redacted>");
+        }
+    }
+    mask_tskey_in_output(&out)
+}
+
+/// Mask any error, hint, guard message, or daemon error printed by `tnet` using the secret values
+/// collected from the command line at startup.
+fn mask_cli_output(msg: &str) -> String {
+    let secrets = CLI_SECRETS.get().map(Vec::as_slice).unwrap_or(&[]);
+    mask_output_with_secrets(msg, secrets)
+}
+
+/// Sanitized CLI parse/help error returned by [`parse_cli_from`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliParseError {
+    message: String,
+    exit_code: i32,
+}
+
+impl std::fmt::Display for CliParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Port of Go's `dnsname.ValidLabel` (`util/dnsname/dnsname.go:129-156`).
+fn valid_dns_label(label: &str) -> std::result::Result<(), String> {
+    if label.is_empty() {
+        return Err("empty DNS label".to_string());
+    }
+    if label.len() > 63 {
+        return Err(format!("{label:?} is too long, max length is 63 bytes"));
+    }
+    let bytes = label.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!(
+            "{label:?} is not a valid DNS label: must start with a letter or number"
+        ));
+    }
+    if !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return Err(format!(
+            "{label:?} is not a valid DNS label: must end with a letter or number"
+        ));
+    }
+    if bytes.len() <= 2 {
+        return Ok(());
+    }
+    for &b in &bytes[1..bytes.len() - 1] {
+        if !(b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(format!(
+                "{label:?} is not a valid DNS label: contains invalid character {:?}",
+                b as char
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Port of Go's `dnsname.ValidHostname` (`util/dnsname/dnsname.go:30-80,257-269`), including
+/// `ToFQDN`'s stripping of one optional leading dot (so `.foo` is accepted, matching Go).
+fn valid_hostname(hostname: &str) -> std::result::Result<(), String> {
+    if hostname.is_empty() || hostname == "." {
+        return Err("empty DNS name".to_string());
+    }
+    let s = hostname.strip_prefix('.').unwrap_or(hostname);
+    if s.is_empty() {
+        return Err("empty DNS name".to_string());
+    }
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    if trimmed.is_empty() {
+        return Err("empty DNS name".to_string());
+    }
+    if trimmed.len() > 253 {
+        return Err(format!("{hostname:?} is too long to be a DNS name"));
+    }
+    for b in trimmed.bytes() {
+        if b <= b' ' || b == 0x7f {
+            return Err(format!(
+                "{hostname:?} contains invalid character {:?}",
+                b as char
+            ));
+        }
+    }
+    for label in trimmed.split('.') {
+        valid_dns_label(label)?;
+    }
+    Ok(())
+}
+
+/// Validate `--hostname` the way Go's `prefsFromUpArgs` does (`cmd/tailscale/cli/up.go:330`):
+/// empty is allowed (use the OS hostname), non-empty must pass [`valid_hostname`].
+fn check_hostname_flag(hostname: Option<&str>) -> std::result::Result<(), String> {
+    if let Some(h) = hostname
+        && !h.is_empty()
+    {
+        valid_hostname(h).map_err(|e| {
+            // The error can quote one label only, and a part of a secret would not be masked.
+            let masked = mask_cli_output(h);
+            if masked == h {
+                e
+            } else {
+                format!("{masked:?} is not a valid hostname")
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Reports whether a token is a secret flag or carries one nested inside a `flag=value` RHS
+/// (e.g. `--exit-node=--auth-key=S`).
+fn token_has_secret_flag(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("--").or_else(|| token.strip_prefix('-')) else {
+        return false;
+    };
+    if let Some((name, val)) = rest.split_once('=') {
+        if is_secret_flag_name(name) {
+            return true;
+        }
+        return token_has_secret_flag(val);
+    }
+    is_secret_flag_name(rest)
+}
+
+/// Reports whether `args` may carry a credential or secret (e.g. `lock disable <secret>`,
+/// `--disablement-secret`, `--authkey`, `--auth-key`, `--client-secret`, `--id-token`, in either
+/// single-dash or double-dash spelling, or nested inside another flag's value such as
+/// `--exit-node=--auth-key=S`). When true, the access-denied hint omits the argv-bearing retry
+/// command so secrets are not copied to stderr.
+fn args_contain_secret(args: &[String]) -> bool {
+    // Check flag-carried secrets anywhere in argv (both `-flag` and `--flag`, including nested).
+    for arg in args {
+        if token_has_secret_flag(arg) {
             return true;
         }
     }
-    // Check positional-secret subcommands (`tnet [--socket ...] lock disable <secret>`).
+    // Check positional-secret subcommands (`tnet [--socket|-socket ...] lock disable <secret>`).
     let mut positional = Vec::new();
     let mut skip_next = false;
     for arg in args {
@@ -3208,7 +3595,7 @@ fn args_contain_secret(args: &[String]) -> bool {
             skip_next = false;
             continue;
         }
-        if arg == "--socket" {
+        if arg == "--socket" || arg == "-socket" {
             skip_next = true;
             continue;
         }
@@ -3220,15 +3607,18 @@ fn args_contain_secret(args: &[String]) -> bool {
             break;
         }
     }
-    matches!(positional.as_slice(), ["lock", "disable"])
+    matches!(
+        positional.as_slice(),
+        ["lock", "disable"] | ["lock", "disablement-kdf"]
+    )
 }
 
 /// Format Go's non-root access-denied hint (`cmd/tailscale/cli/cli.go:167-170`).
 ///
 /// Returns `Some(hint)` when `err_msg` is a LocalAPI access-denied refusal, the caller is not
-/// root (`uid != 0`), and the OS is not Windows. Shell-quotes arguments that need quoting, and
-/// omits the argv-bearing retry line for secret-bearing commands and when `args` is `None` (an
-/// argument that is not UTF-8).
+/// root (`uid != 0`), and the OS is not Windows. Shell-quotes arguments that need quoting, redacts
+/// URL credentials and masks secrets via [`mask_cli_output`], and omits the argv-bearing retry
+/// line for secret-bearing commands and when `args` is `None` (an argument that is not UTF-8).
 ///
 /// `socket` is the socket both commands must name so they reach the daemon that refused (see
 /// [`hint_socket`]); `None` keeps Go's text. The retry command already carries a `--socket` given
@@ -3249,22 +3639,27 @@ fn format_sudo_hint(
     let operator =
         format!("To not require root, use 'sudo tnet{socket_flag} set --operator=$USER' once.");
     let Some(args) = args.filter(|args| !args_contain_secret(args)) else {
-        return Some(format!("Re-run this command with 'sudo'.\n{operator}"));
+        return Some(mask_cli_output(&format!(
+            "Re-run this command with 'sudo'.\n{operator}"
+        )));
     };
     let retry_socket = if explicit_socket_arg(args).is_some() {
         ""
     } else {
         socket_flag.as_str()
     };
-    let quoted: Vec<String> = args.iter().map(|a| shell_quote_arg(a)).collect();
-    Some(format!(
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|a| shell_quote_arg(&redact_url_credentials_in_text(a)))
+        .collect();
+    Some(mask_cli_output(&format!(
         "Use 'sudo tnet{retry_socket} {}'.\n{operator}",
         quoted.join(" ")
-    ))
+    )))
 }
 
-/// The `--socket` value given on the command line (`--socket X` or `--socket=X`, last one wins,
-/// as clap resolves the global flag), or `None` when the default socket is in use.
+/// The `--socket` / `-socket` value given on the command line (`--socket X`, `--socket=X`,
+/// `-socket X`, `-socket=X`, last one wins), or `None` when the default socket is in use.
 fn explicit_socket_arg(args: &[String]) -> Option<&str> {
     let mut found = None;
     let mut it = args.iter();
@@ -3272,9 +3667,12 @@ fn explicit_socket_arg(args: &[String]) -> Option<&str> {
         if arg == "--" {
             break;
         }
-        if arg == "--socket" {
+        if arg == "--socket" || arg == "-socket" {
             found = it.next().map(String::as_str);
-        } else if let Some(v) = arg.strip_prefix("--socket=") {
+        } else if let Some(v) = arg
+            .strip_prefix("--socket=")
+            .or_else(|| arg.strip_prefix("-socket="))
+        {
             found = Some(v);
         }
     }
@@ -3305,17 +3703,25 @@ fn hint_socket<'a>(
 /// The socket this run talks to, recorded by `main` for the sudo hint.
 static HINT_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, current argv).
+/// Normalized UTF-8 argv (excluding argv[0]), recorded by `main` so sudo hints see canonical
+/// double-dash spellings (`--socket`, `--auth-key`, etc.).
+static HINT_ARGS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+
+/// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, normalized argv).
 fn current_sudo_hint(err_msg: &str) -> Option<String> {
     #[cfg(unix)]
     let uid = unsafe { libc::getuid() };
     #[cfg(not(unix))]
     let uid = 0u32;
-    // `args_os`, not `args`: `std::env::args` panics on an argument that is not UTF-8.
-    let args: Option<Vec<String>> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.into_string().ok())
-        .collect();
+    let args: Option<Vec<String>> = HINT_ARGS.get().cloned().unwrap_or_else(|| {
+        let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let normalized = normalize_go_argv(raw.clone()).unwrap_or(raw);
+        normalized
+            .into_iter()
+            .skip(1)
+            .map(|a| a.into_string().ok())
+            .collect()
+    });
     let used = HINT_SOCKET
         .get()
         .cloned()
@@ -3328,12 +3734,322 @@ fn current_sudo_hint(err_msg: &str) -> Option<String> {
     }
 }
 
+/// Parse CLI arguments using Go's `flag` / `CleanUpArgs` argv grammar before handing them to clap
+/// (Go `cmd/tailscale/cli/cli.go:64-87`, Go stdlib `flag/flag.go`). Every non-help parse error is
+/// sanitized so `tskey-*` tokens, URL credentials, and secret flag values are never echoed.
+fn parse_cli_from<I, T>(args: I) -> std::result::Result<Cli, CliParseError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let secrets = collect_secret_values(&raw);
+    let map_err = |err: clap::Error| {
+        let exit_code = err.exit_code();
+        let raw_msg = err.to_string();
+        let message = if exit_code == 0 {
+            raw_msg
+        } else {
+            mask_output_with_secrets(&raw_msg, &secrets)
+        };
+        CliParseError { message, exit_code }
+    };
+    let normalized = normalize_go_argv(raw).map_err(map_err)?;
+    Cli::try_parse_from(normalized).map_err(map_err)
+}
+
+/// Rewrite legacy flag spellings the way Go's `CleanUpArgs` does (`cmd/tailscale/cli/cli.go:64-87`).
+fn rewrite_go_cleanup_flag(name: &str) -> &str {
+    match name {
+        "authkey" => "auth-key",
+        "posture-checking" => "report-posture",
+        other => other,
+    }
+}
+
+/// Look up a long flag (or alias) in the active command stack (current subcommand + ancestor
+/// globals).
+fn find_long_arg<'a>(stack: &'a [clap::Command], name: &str) -> Option<&'a clap::Arg> {
+    for (i, cmd) in stack.iter().enumerate().rev() {
+        let is_cur = i + 1 == stack.len();
+        for arg in cmd.get_arguments() {
+            if !is_cur && !arg.is_global_set() {
+                continue;
+            }
+            if arg.get_long() == Some(name)
+                || arg
+                    .get_all_aliases()
+                    .is_some_and(|aliases| aliases.contains(&name))
+            {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+/// Look up a short flag (or short alias) in the active command stack.
+fn find_short_arg(stack: &[clap::Command], ch: char) -> Option<&clap::Arg> {
+    for (i, cmd) in stack.iter().enumerate().rev() {
+        let is_cur = i + 1 == stack.len();
+        for arg in cmd.get_arguments() {
+            if !is_cur && !arg.is_global_set() {
+                continue;
+            }
+            if arg.get_short() == Some(ch)
+                || arg
+                    .get_all_short_aliases()
+                    .is_some_and(|aliases| aliases.contains(&ch))
+            {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+/// Normalize Go-style argv into clap-friendly tokens using `Cli::command()` metadata:
+/// - `CleanUpArgs` rewrites (`--authkey`/`-authkey` → `--auth-key`,
+///   `--posture-checking`/`-posture-checking` → `--report-posture`).
+/// - Single-dash long flags (`-accept-dns`, `-hostname=foo`) → `--flag` / `--flag=val`.
+/// - Go boolean spellings (`=true`/`=false`/`=1`/`=0`/`=t`/`=T`/`=f`/`=F`/`=TRUE`/`=FALSE`/`=True`/`=False`)
+///   on every plain `SetTrue` bool flag (long and short, e.g. `--yes=false`, `-4=0`, `-n=1`), with
+///   later values overriding earlier ones (so `--yes --yes=false` yields `false`).
+/// - Subcommand-aware: non-bool `require_equals` flags such as `lock status --json=0` and
+///   `up --host-routes=false` pass through untouched to their own parsers.
+/// - Value-taking flags bind the immediately following token unconditionally as `--flag=val`
+///   (matching Go's `flag` package), so dash-prefixed values (including secrets like
+///   `--auth-key -tskey-...`) are parsed as values and never rejected or echoed as unknown flags.
+/// - Everything after `--` or a command's `trailing_var_arg` (such as `ssh <target> ...`) passes
+///   through verbatim.
+fn normalize_go_argv(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> std::result::Result<Vec<std::ffi::OsString>, clap::Error> {
+    use std::ffi::OsString;
+
+    let mut iter = args.into_iter();
+    let Some(bin) = iter.next() else {
+        return Ok(Vec::new());
+    };
+
+    let mut stack: Vec<clap::Command> = vec![<Cli as clap::CommandFactory>::command()];
+    let mut positional_count: usize = 0;
+    // Each emitted token optionally carries the `clap::Id` of the plain `SetTrue` bool flag it
+    // represents, so a later `--flag=false` (or repeat `--flag=true`) can supersede it.
+    let mut out: Vec<(Option<clap::Id>, OsString)> = vec![(None, bin)];
+
+    while let Some(raw) = iter.next() {
+        let cur = stack.last().expect("command stack is non-empty");
+        let trailing_idx = cur
+            .get_positionals()
+            .enumerate()
+            .find(|(_, a)| a.is_trailing_var_arg_set())
+            .map(|(i, _)| i);
+        if trailing_idx.is_some_and(|idx| positional_count >= idx) {
+            out.push((None, raw));
+            out.extend(iter.map(|a| (None, a)));
+            break;
+        }
+
+        let Some(s) = raw.to_str() else {
+            positional_count += 1;
+            out.push((None, raw));
+            continue;
+        };
+
+        if s == "--" {
+            out.push((None, raw));
+            out.extend(iter.map(|a| (None, a)));
+            break;
+        }
+
+        // Non-flag token (or bare `-`): either a subcommand or a positional argument.
+        if !s.starts_with('-') || s == "-" {
+            let matched_sub = if positional_count == 0 {
+                cur.get_subcommands()
+                    .find(|sc| sc.get_name() == s || sc.get_all_aliases().any(|a| a == s))
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some(sub) = matched_sub {
+                stack.push(sub);
+                positional_count = 0;
+            } else {
+                positional_count += 1;
+            }
+            out.push((None, raw));
+            continue;
+        }
+
+        // Flag token starting with `-` or `--`.
+        let (flag_part, opt_val) = match s.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (s, None),
+        };
+        let (is_double, raw_name) = if let Some(rest) = flag_part.strip_prefix("--") {
+            (true, rest)
+        } else if let Some(rest) = flag_part.strip_prefix('-') {
+            (false, rest)
+        } else {
+            out.push((None, raw));
+            continue;
+        };
+
+        let rewritten = rewrite_go_cleanup_flag(raw_name);
+        let was_rewritten = rewritten != raw_name;
+
+        enum MatchedFlag<'a> {
+            Long(&'a clap::Arg, String),
+            Short(&'a clap::Arg, char),
+        }
+
+        let matched = if let Some(arg) = find_long_arg(&stack, rewritten) {
+            Some(MatchedFlag::Long(arg, rewritten.to_owned()))
+        } else if !is_double && !was_rewritten && rewritten.chars().count() == 1 {
+            let ch = rewritten.chars().next().unwrap();
+            find_short_arg(&stack, ch).map(|arg| MatchedFlag::Short(arg, ch))
+        } else {
+            None
+        };
+
+        let Some(matched) = matched else {
+            out.push((None, raw));
+            continue;
+        };
+
+        let arg = match &matched {
+            MatchedFlag::Long(a, _) | MatchedFlag::Short(a, _) => *a,
+        };
+
+        // Case 1: Plain `SetTrue` bool flag (long or short).
+        if matches!(arg.get_action(), clap::ArgAction::SetTrue) {
+            let id = arg.get_id().clone();
+            let canonical = match &matched {
+                MatchedFlag::Long(_, name) => format!("--{name}"),
+                MatchedFlag::Short(_, ch) => format!("-{ch}"),
+            };
+            let enable = match opt_val {
+                None => true,
+                Some(v) => match parse_go_bool(v) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        return Err(clap::Error::raw(
+                            clap::error::ErrorKind::ValueValidation,
+                            format!("invalid boolean value {v:?} for -{raw_name}: {msg}\n"),
+                        ));
+                    }
+                },
+            };
+            out.retain(|(existing, _)| existing.as_ref() != Some(&id));
+            if enable {
+                out.push((Some(id), OsString::from(canonical)));
+            }
+            continue;
+        }
+
+        // Case 2: Optional-value flag with `require_equals` (e.g. `Option<bool>` with
+        // `parse_go_bool`, `lock status --json` SchemaVersion, `up --host-routes`). Never consumes
+        // the next token; only normalizes `-flag` to `--flag` (and CleanUpArgs rewrites).
+        let is_optional_equals =
+            arg.is_require_equals_set() && arg.get_num_args().is_some_and(|r| r.min_values() == 0);
+        if is_optional_equals {
+            let prefix = match &matched {
+                MatchedFlag::Long(_, name) => format!("--{name}"),
+                MatchedFlag::Short(_, ch) => format!("-{ch}"),
+            };
+            let token = match opt_val {
+                Some(v) => format!("{prefix}={v}"),
+                None => prefix,
+            };
+            out.push((None, OsString::from(token)));
+            continue;
+        }
+
+        // Case 3: Value-taking flag. In Go's `flag` package, when no `=` is present, the next
+        // argv token is ALWAYS consumed as the value even if it starts with `-`. Attaching it with
+        // `--flag=val` ensures clap treats dash-prefixed values (including secrets) as values
+        // rather than unknown flags.
+        let takes_value = arg.get_action().takes_values();
+        if takes_value {
+            match opt_val {
+                Some(v) => match &matched {
+                    MatchedFlag::Long(_, name) => {
+                        out.push((None, OsString::from(format!("--{name}={v}"))));
+                    }
+                    MatchedFlag::Short(a, ch) => {
+                        if let Some(long) = a.get_long() {
+                            out.push((None, OsString::from(format!("--{long}={v}"))));
+                        } else {
+                            out.push((None, OsString::from(format!("-{ch}"))));
+                            out.push((None, OsString::from(v)));
+                        }
+                    }
+                },
+                None => {
+                    if let Some(next_val) = iter.next() {
+                        match &matched {
+                            MatchedFlag::Long(_, name) => {
+                                let mut combined = OsString::from(format!("--{name}="));
+                                combined.push(&next_val);
+                                out.push((None, combined));
+                            }
+                            MatchedFlag::Short(a, ch) => {
+                                if let Some(long) = a.get_long() {
+                                    let mut combined = OsString::from(format!("--{long}="));
+                                    combined.push(&next_val);
+                                    out.push((None, combined));
+                                } else {
+                                    out.push((None, OsString::from(format!("-{ch}"))));
+                                    out.push((None, next_val));
+                                }
+                            }
+                        }
+                    } else {
+                        let flag_only = match &matched {
+                            MatchedFlag::Long(_, name) => format!("--{name}"),
+                            MatchedFlag::Short(_, ch) => format!("-{ch}"),
+                        };
+                        out.push((None, OsString::from(flag_only)));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Help / version / other non-value actions: pass through verbatim.
+        out.push((None, raw));
+    }
+
+    Ok(out.into_iter().map(|(_, s)| s).collect())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // FIRST: restore default SIGPIPE so a broken output pipe (`tnet status | head`) terminates
     // cleanly instead of panicking the print. Must run before any stdout write.
     reset_sigpipe();
-    let cli = Cli::parse();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let _ = CLI_SECRETS.set(collect_secret_values(&raw_args));
+    let hint_args: Option<Vec<String>> =
+        normalize_go_argv(raw_args.clone()).ok().and_then(|norm| {
+            norm.into_iter()
+                .skip(1)
+                .map(|a| a.into_string().ok())
+                .collect()
+        });
+    let _ = HINT_ARGS.set(hint_args);
+    let cli = match parse_cli_from(raw_args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.exit_code == 0 {
+                print!("{}", err.message);
+            } else {
+                eprint!("{}", err.message);
+            }
+            std::process::exit(err.exit_code);
+        }
+    };
     // Capture the EXPLICIT `--socket` override (if any) before resolving the default — `ssh`'s
     // ProxyCommand must re-pass it to the `tnet nc` subprocess so the tunnel hits the same daemon
     // (Go threads the same `socketArg` only when a non-default socket is set). `None` ⇒ default socket
@@ -4029,8 +4745,13 @@ async fn main() -> Result<()> {
         } => run_configure_mac_vpn(cmd),
     };
     if let Err(err) = result {
-        if let Some(hint) = current_sudo_hint(&err.to_string()) {
-            return Err(anyhow::anyhow!("{err}\n\n{hint}"));
+        let debug_str = format!("{err:?}");
+        let masked = mask_cli_output(&debug_str);
+        if let Some(hint) = current_sudo_hint(&masked) {
+            return Err(anyhow::anyhow!("{masked}\n\n{hint}"));
+        }
+        if masked != debug_str {
+            return Err(anyhow::anyhow!("{masked}"));
         }
         return Err(err);
     }
@@ -4413,6 +5134,10 @@ async fn run_up(
     // this function's (see `exit_like_gos_flag_parser`).
     if let Err(err) = check_ported_up_flags(&ported) {
         exit_like_gos_flag_parser(&err);
+    }
+    if let Err(err) = check_hostname_flag(hostname.as_deref()) {
+        eprintln!("{}", mask_cli_output(&err));
+        std::process::exit(1);
     }
     // Go's own flag refusal first (stderr + exit 1), before any risk gate or daemon round-trip —
     // see `up_usage_refusal` for the ported check and why it is `up`-only.
@@ -4918,6 +5643,10 @@ async fn run_set(
     // before `EditPrefs`, so the ordering — and the fact that a refusal here changes nothing on the
     // node — matches upstream.
     check_unmodelled_set_flags(&unmodelled)?;
+    if let Err(err) = check_hostname_flag(hostname.as_deref()) {
+        eprintln!("{}", mask_cli_output(&err));
+        std::process::exit(1);
+    }
     let request = Request::Set {
         hostname,
         accept_routes,
@@ -15211,7 +15940,7 @@ struct PortedUpFlags {
 /// flag list after the sentence — for the reason every other refusal here leaves it off: the
 /// message already says what to run.
 fn exit_like_gos_flag_parser(err: &anyhow::Error) -> ! {
-    eprintln!("{err}");
+    eprintln!("{}", mask_cli_output(&err.to_string()));
     std::process::exit(2)
 }
 
@@ -15597,6 +16326,12 @@ async fn round_trip(socket: &std::path::Path, request: &Request) -> Result<Respo
     }
     let response = serde_json::from_str(response_line.trim())
         .with_context(|| format!("parsing daemon response: {response_line:?}"))?;
+    let response = match response {
+        Response::Error { message } => Response::Error {
+            message: mask_cli_output(&message),
+        },
+        other => other,
+    };
     Ok(response)
 }
 
@@ -26236,14 +26971,12 @@ mod tests {
     #[test]
     fn resolve_until_direct_defaults_true_like_go() {
         // Go's `--until-direct` is a bool flag defaulting to true: neither flag → on.
-        assert!(
-            resolve_until_direct(false, false),
-            "default must be on (Go)"
-        );
+        assert!(resolve_until_direct(None, false), "default must be on (Go)");
         // The bare flag → on (redundant with the default, but a user may pass it).
-        assert!(resolve_until_direct(true, false));
-        // `--no-until-direct` is the only way to turn it off.
-        assert!(!resolve_until_direct(false, true));
+        assert!(resolve_until_direct(Some(true), false));
+        // `--until-direct=false` and `--no-until-direct` both turn it off.
+        assert!(!resolve_until_direct(Some(false), false));
+        assert!(!resolve_until_direct(None, true));
     }
 
     #[test]
@@ -33921,5 +34654,538 @@ mod file_cp_tests {
         let session = CpProgress::start(&later, 1, false);
         assert!(session.warn.is_none(), "Go warns for the first file only");
         session.finish(false).await;
+    }
+
+    #[test]
+    fn go_argv_bool_spellings_and_short_bools() {
+        // Every Go strconv.ParseBool true spelling sets a plain bool flag.
+        for truthy in ["1", "t", "T", "TRUE", "true", "True"] {
+            let Command::Status { json, .. } =
+                parse_cli_from(["tnet", "status", &format!("--json={truthy}")])
+                    .unwrap()
+                    .command
+            else {
+                panic!("expected Command::Status");
+            };
+            assert!(json, "--json={truthy} must set json=true");
+
+            let Command::Ip { v4, .. } = parse_cli_from(["tnet", "ip", &format!("-4={truthy}")])
+                .unwrap()
+                .command
+            else {
+                panic!("expected Command::Ip");
+            };
+            assert!(v4, "-4={truthy} must set v4=true");
+        }
+        // Every Go strconv.ParseBool false spelling clears a plain bool flag.
+        for falsy in ["0", "f", "F", "FALSE", "false", "False"] {
+            let Command::Status { json, .. } =
+                parse_cli_from(["tnet", "status", &format!("--json={falsy}")])
+                    .unwrap()
+                    .command
+            else {
+                panic!("expected Command::Status");
+            };
+            assert!(!json, "--json={falsy} must set json=false");
+
+            let Command::AppcRoutes { n, .. } =
+                parse_cli_from(["tnet", "appc-routes", &format!("-n={falsy}")])
+                    .unwrap()
+                    .command
+            else {
+                panic!("expected Command::AppcRoutes");
+            };
+            assert!(!n, "-n={falsy} must set n=false");
+        }
+        // Invalid bool value fails with Go's invalid boolean syntax error.
+        let err = parse_cli_from(["tnet", "status", "--json=maybe"])
+            .err()
+            .expect("invalid bool must fail")
+            .to_string();
+        assert!(
+            err.contains("invalid boolean value") && err.contains("strconv.ParseBool"),
+            "unexpected error: {err}"
+        );
+        // Short bool with invalid value also fails.
+        assert!(parse_cli_from(["tnet", "ip", "-4=nope"]).is_err());
+    }
+
+    #[test]
+    fn go_argv_yes_false_overrides_earlier_yes() {
+        // Requirement (b): `--yes=false` overrides an earlier `--yes`.
+        let Command::Update { yes, .. } =
+            parse_cli_from(["tnet", "update", "--yes", "--yes=false"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected Command::Update");
+        };
+        assert!(!yes, "--yes=false must override earlier --yes");
+
+        // And a later `--yes` overrides an earlier `--yes=false`.
+        let Command::Update { yes, .. } =
+            parse_cli_from(["tnet", "update", "--yes=false", "--yes"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected Command::Update");
+        };
+        assert!(yes, "later --yes must override earlier --yes=false");
+
+        // Same for short bools (`-4 -4=0` → false).
+        let Command::Ip { v4, .. } = parse_cli_from(["tnet", "ip", "-4", "-4=0"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Ip");
+        };
+        assert!(!v4, "-4=0 must override earlier -4");
+    }
+
+    #[test]
+    fn go_argv_lock_status_json_zero_is_schema_version_not_bool() {
+        // Requirement (e): `lock status --json=0` must reach `parse_json_schema_version("0")`
+        // (schema version 0 → unrecognised version: 0), NOT be dropped as bool false.
+        for flag in ["--json=0", "-json=0"] {
+            let Command::Lock {
+                cmd: LockCmd::Status { json },
+            } = parse_cli_from(["tnet", "lock", "status", flag])
+                .unwrap()
+                .command
+            else {
+                panic!("expected Command::Lock(Status)");
+            };
+            assert_eq!(json.as_deref(), Some("0"), "{flag} must preserve \"0\"");
+            let parsed = parse_json_schema_version(json.as_deref().unwrap()).unwrap();
+            assert!(parsed.is_set);
+            assert_eq!(parsed.version, 0);
+            let report = tailscaled_rs::localapi::LockReport {
+                enabled: false,
+                head: String::new(),
+                disabled: false,
+            };
+            let err = format_lock_status(&report, parsed).unwrap_err().to_string();
+            assert!(
+                err.contains("unrecognised version: 0"),
+                "expected unrecognised version: 0, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_argv_dash_prefixed_secret_never_echoed_in_parse_error() {
+        // Requirement (a): dash-prefixed secret values are bound to their flag (Go flag grammar)
+        // and never echoed in a parse error.
+        let secret = "-tskey-auth-super-secret-value";
+        let Command::Up(up) = parse_cli_from(["tnet", "up", "--auth-key", secret])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Up");
+        };
+        assert_eq!(up.authkey.as_deref(), Some(secret));
+
+        // Even when another flag fails parsing, the secret value must not appear in the error.
+        for flag in ["--auth-key", "-authkey", "--client-secret", "--id-token"] {
+            let err = parse_cli_from(["tnet", "up", flag, secret, "--no-such-flag"])
+                .err()
+                .expect("unknown flag must fail")
+                .to_string();
+            assert!(
+                !err.contains(secret) && !err.contains("super-secret"),
+                "parse error for {flag} must not echo secret: {err}"
+            );
+        }
+
+        // Positional secret in `lock disable -secret` is accepted as value, not echoed as a flag.
+        let Command::Lock {
+            cmd: LockCmd::Disable { secret: parsed },
+        } = parse_cli_from(["tnet", "lock", "disable", secret])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Lock(Disable)");
+        };
+        assert_eq!(parsed, secret);
+    }
+
+    #[test]
+    fn go_argv_single_dash_long_flags_cleanup_and_passthrough() {
+        // Single-dash long flags + CleanUpArgs (`-authkey`, `-posture-checking`).
+        let Command::Set(set) = parse_cli_from([
+            "tnet",
+            "set",
+            "-accept-dns=false",
+            "-posture-checking=1",
+            "-hostname",
+            "mybox",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Set");
+        };
+        assert_eq!(set.accept_dns, Some(false));
+        assert_eq!(set.report_posture, Some(true));
+        assert_eq!(set.hostname.as_deref(), Some("mybox"));
+
+        // Default-true `ping --until-direct=false` works via Go bool syntax.
+        let Command::Ping(ping) = parse_cli_from(["tnet", "ping", "-until-direct=0", "100.64.0.1"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Ping");
+        };
+        assert!(!resolve_until_direct(
+            ping.until_direct,
+            ping.no_until_direct
+        ));
+
+        // `ssh` trailing args pass through untouched (never rewritten).
+        let Command::Ssh { target, args } = parse_cli_from([
+            "tnet",
+            "ssh",
+            "alice@box",
+            "-v",
+            "-o",
+            "StrictHostKeyChecking=no",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Command::Ssh");
+        };
+        assert_eq!(target, "alice@box");
+        assert_eq!(args, vec!["-v", "-o", "StrictHostKeyChecking=no"]);
+    }
+
+    #[test]
+    fn sudo_hint_masks_single_dash_secret_flags_and_avoids_duplicate_socket() {
+        let tskey = "tskey-auth-k123456-SECRET99";
+        let secret = "plain-secret-token-99";
+        // Every secret flag in single-dash and double-dash, `=` and space-separated spellings,
+        // across `up`, `login`, and `lock init`, must omit the retry command from the sudo hint.
+        for (sub, flag) in [
+            ("up", "-auth-key"),
+            ("up", "--auth-key"),
+            ("up", "-authkey"),
+            ("up", "--authkey"),
+            ("up", "-client-secret"),
+            ("up", "--client-secret"),
+            ("up", "-id-token"),
+            ("up", "--id-token"),
+            ("login", "-auth-key"),
+            ("login", "--auth-key"),
+            ("login", "-authkey"),
+            ("login", "--authkey"),
+        ] {
+            for argv in [
+                vec![sub.to_string(), flag.to_string(), tskey.to_string()],
+                vec![sub.to_string(), format!("{flag}={tskey}")],
+                vec![sub.to_string(), flag.to_string(), secret.to_string()],
+                vec![sub.to_string(), format!("{flag}={secret}")],
+            ] {
+                let hint = format_sudo_hint("access denied", Some(&argv), None, 1000, false)
+                    .expect("hint must be produced");
+                assert!(
+                    !hint.contains(tskey) && !hint.contains(secret) && !hint.contains("SECRET99"),
+                    "sudo hint leaked secret for {argv:?}:\n{hint}"
+                );
+            }
+        }
+
+        // `lock init` with `-disablement-secret` / `--disablement-secret` and `-socket X lock disable SECRET`.
+        for argv in [
+            vec![
+                "lock".to_string(),
+                "init".to_string(),
+                "-disablement-secret".to_string(),
+                secret.to_string(),
+            ],
+            vec![
+                "lock".to_string(),
+                "init".to_string(),
+                format!("-disablement-secret={secret}"),
+            ],
+            vec![
+                "-socket".to_string(),
+                "/tmp/s.sock".to_string(),
+                "lock".to_string(),
+                "disable".to_string(),
+                secret.to_string(),
+            ],
+            vec![
+                "-socket=/tmp/s.sock".to_string(),
+                "lock".to_string(),
+                "disable".to_string(),
+                secret.to_string(),
+            ],
+        ] {
+            let hint = format_sudo_hint(
+                "access denied",
+                Some(&argv),
+                Some("/tmp/s.sock"),
+                1000,
+                false,
+            )
+            .expect("hint must be produced");
+            assert!(
+                !hint.contains(secret),
+                "sudo hint leaked lock secret for {argv:?}:\n{hint}"
+            );
+        }
+
+        // Single-dash `-socket X` must not cause `--socket X` to be added a second time.
+        let sock_args = vec![
+            "-socket".to_string(),
+            "/tmp/custom.sock".to_string(),
+            "up".to_string(),
+        ];
+        let hint = format_sudo_hint(
+            "access denied",
+            Some(&sock_args),
+            Some("/tmp/custom.sock"),
+            1000,
+            false,
+        )
+        .expect("hint must be produced");
+        let first_line = hint.lines().next().unwrap();
+        assert_eq!(
+            first_line.matches("/tmp/custom.sock").count(),
+            1,
+            "socket must appear once on retry line: {first_line}"
+        );
+    }
+
+    #[test]
+    fn parse_errors_mask_tskey_and_secret_flag_values_in_all_spellings() {
+        let tskey = "tskey-auth-k999-MYSECRET";
+        let non_tskey = "my-oauth-secret-value-42";
+
+        // `--hostname --auth-key tskey-SECRET`: `--hostname` eats `--auth-key`, leaving the key
+        // as an unexpected positional argument; the error must mask `tskey-*`.
+        let err = parse_cli_from(["tnet", "up", "--hostname", "--auth-key", tskey])
+            .err()
+            .expect("must fail parsing")
+            .to_string();
+        assert!(
+            !err.contains(tskey) && !err.contains("MYSECRET"),
+            "parse error must mask tskey value:\n{err}"
+        );
+        assert!(
+            err.contains("<redacted>"),
+            "known secret value should be redacted before tskey masking:\n{err}"
+        );
+        // A bare positional `tskey-*` (not preceded by a secret flag) is still masked as `tskey-XXXX`.
+        let bare_err = parse_cli_from(["tnet", "up", tskey])
+            .err()
+            .expect("must fail parsing")
+            .to_string();
+        assert!(
+            !bare_err.contains(tskey) && !bare_err.contains("MYSECRET"),
+            "bare tskey must be masked:\n{bare_err}"
+        );
+        assert!(
+            bare_err.contains("tskey-XXXX"),
+            "masked tskey prefix should appear for bare positional tskey:\n{bare_err}"
+        );
+
+        // Non-`tskey-` secrets after secret flags in every spelling (single dash, double dash,
+        // `=` and separate value, including when a preceding flag swallowed the secret flag name).
+        for flag in [
+            "--auth-key",
+            "-auth-key",
+            "--authkey",
+            "-authkey",
+            "--client-secret",
+            "-client-secret",
+            "--id-token",
+            "-id-token",
+        ] {
+            for argv in [
+                vec!["tnet", "up", "--hostname", flag, non_tskey],
+                vec!["tnet", "up", flag, non_tskey, "--unknown-flag"],
+                vec!["tnet", "up", "--unknown-flag", flag, non_tskey],
+            ] {
+                let err = parse_cli_from(argv.clone())
+                    .err()
+                    .expect("must fail parsing")
+                    .to_string();
+                assert!(
+                    !err.contains(non_tskey),
+                    "parse error must not leak secret for {argv:?}:\n{err}"
+                );
+            }
+            let eq = format!("{flag}={non_tskey}");
+            let err = parse_cli_from(["tnet", "up", eq.as_str(), "--unknown-flag"])
+                .err()
+                .expect("must fail parsing")
+                .to_string();
+            assert!(
+                !err.contains(non_tskey),
+                "parse error must not leak `=` secret for {flag}:\n{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostname_validation_matches_go_dnsname_valid_hostname() {
+        // `--hostname --shields-up` binds `--shields-up` as the hostname value in Go's flag
+        // grammar and must then be refused as an invalid DNS label.
+        let Command::Up(up) = parse_cli_from(["tnet", "up", "--hostname", "--shields-up"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Command::Up");
+        };
+        assert_eq!(up.hostname.as_deref(), Some("--shields-up"));
+        let err = check_hostname_flag(up.hostname.as_deref()).unwrap_err();
+        assert!(
+            err.contains("must start with a letter or number"),
+            "unexpected hostname error: {err}"
+        );
+
+        // Valid hostnames (including empty / None and one optional leading dot like Go `ToFQDN`).
+        for ok in [
+            None,
+            Some(""),
+            Some("a"),
+            Some("web-01"),
+            Some("web.example.com"),
+            Some("web.example.com."),
+            Some(".foo"),
+            Some(".foo."),
+        ] {
+            assert!(check_hostname_flag(ok).is_ok(), "{ok:?} must be valid");
+        }
+
+        // Invalid hostnames.
+        let long_label = "a".repeat(64);
+        let long_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        for bad in [
+            ".",
+            "..",
+            "..leading",
+            "-bad",
+            "bad-",
+            "my laptop",
+            "bad_name",
+            "a..b",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert!(
+                check_hostname_flag(Some(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_masking_covers_nested_flags_lock_positionals_urls_and_preserves_words_and_help() {
+        // Known secret replaced BEFORE `tskey-` prefix masking so underscores don't leak trailing bytes.
+        let raw: Vec<std::ffi::OsString> = [
+            "tnet",
+            "up",
+            "--auth-key",
+            "tskey-client-a_S",
+            "--unknown-flag",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let secrets = collect_secret_values(&raw);
+        let masked = mask_output_with_secrets("bad tskey-client-a_S", &secrets);
+        assert!(
+            !masked.contains("_S") && !masked.contains("tskey-client-a_S"),
+            "underscore secret must be fully masked: {masked}"
+        );
+
+        // Short secret `k` must not corrupt `--auth-key` in parse errors, and `--help` stays untouched.
+        let err = parse_cli_from(["tnet", "up", "--auth-key", "k", "--bogus"])
+            .err()
+            .expect("must fail")
+            .to_string();
+        assert!(
+            !err.contains("--auth<redacted>ey"),
+            "short secret must not corrupt flag names:\n{err}"
+        );
+        let help = parse_cli_from(["tnet", "up", "--auth-key", "k", "--help"])
+            .err()
+            .expect("--help exits via Err with code 0");
+        assert_eq!(help.exit_code, 0);
+        assert!(
+            !help.message.contains("<redacted>"),
+            "--help output must not be modified:\n{}",
+            help.message
+        );
+
+        // Nested secret flags inside another flag's value (`--exit-node=--auth-key=S`) must be
+        // detected by both `collect_secret_values` and `args_contain_secret`.
+        let nested_raw: Vec<std::ffi::OsString> =
+            ["tnet", "up", "--exit-node=--auth-key=nestedSECRET99"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        let nested_secrets = collect_secret_values(&nested_raw);
+        assert!(
+            nested_secrets.iter().any(|s| s == "nestedSECRET99"),
+            "nested secret must be collected: {nested_secrets:?}"
+        );
+        assert!(args_contain_secret(&[
+            "up".to_string(),
+            "--exit-node=--auth-key=nestedSECRET99".to_string()
+        ]));
+
+        // `lock disable` masks every positional argument, including after `--`.
+        for argv in [
+            vec![
+                "tnet",
+                "lock",
+                "disable",
+                "disablement-secret:",
+                "POSSECRET",
+            ],
+            vec!["tnet", "lock", "disable", "--", "x", "POSSECRET"],
+        ] {
+            let raw: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            let secs = collect_secret_values(&raw);
+            assert!(
+                secs.iter().any(|s| s == "POSSECRET"),
+                "must collect positional secret for {argv:?}: {secs:?}"
+            );
+        }
+
+        // `--login-server https://u:S@h` hides password in both sudo hint and parse error.
+        let hint_args = vec![
+            "up".to_string(),
+            "--login-server".to_string(),
+            "https://u:URLSECRET@h".to_string(),
+        ];
+        let hint = format_sudo_hint("access denied", Some(&hint_args), None, 1000, false)
+            .expect("hint expected");
+        assert!(
+            !hint.contains("URLSECRET") && hint.contains("https://<credentials>@h"),
+            "sudo hint must redact URL credentials:\n{hint}"
+        );
+        let parse_err = parse_cli_from([
+            "tnet",
+            "up",
+            "--login-server=https://u:URLSECRET@h",
+            "--unknown-flag",
+        ])
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(
+            !parse_err.contains("URLSECRET"),
+            "parse error must redact URL credentials:\n{parse_err}"
+        );
     }
 }

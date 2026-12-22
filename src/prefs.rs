@@ -34,6 +34,42 @@ pub fn parse_auto_exit_node_string(s: &str) -> Option<&str> {
         .filter(|expr| !expr.is_empty())
 }
 
+/// Placeholder replacing embedded URL userinfo credentials in CLI diagnostics and suggestions.
+/// `tnet` refuses any `--login-server` containing this placeholder before sending a request so
+/// pasting a suggested command unchanged cannot overwrite saved credentials.
+pub const REDACTED_URL_CREDENTIALS: &str = "<credentials>";
+
+/// Replace embedded userinfo credentials (`user:pass@` or `token@`) in a URL with
+/// [`REDACTED_URL_CREDENTIALS`] before echoing it in user-facing diagnostics. URLs without
+/// credentials are returned verbatim.
+pub fn redact_url_credentials(raw: &str) -> String {
+    let has_creds = match url::Url::parse(raw) {
+        Ok(parsed) => !parsed.username().is_empty() || parsed.password().is_some(),
+        Err(_) => false,
+    };
+    if let Some(scheme_end) = raw.find("://") {
+        let after_scheme = &raw[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}{}@{}",
+                &raw[..scheme_end + 3],
+                REDACTED_URL_CREDENTIALS,
+                &after_scheme[at_pos + 1..]
+            );
+        }
+    }
+    if has_creds && let Ok(mut parsed) = url::Url::parse(raw) {
+        let _ = parsed.set_username(REDACTED_URL_CREDENTIALS);
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    raw.to_owned()
+}
+
 /// Format a stored [`Prefs::auto_exit_node`] expression back into its CLI / `get` wire string
 /// (Go `ipn.AutoExitNodePrefix + string(prefs.AutoExitNode)`, `cmd/tailscale/cli/get.go:139`).
 pub fn format_auto_exit_node_string(expr: &str) -> String {
