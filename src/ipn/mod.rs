@@ -1422,6 +1422,75 @@ async fn derp_regions_to_probe(dev: &tailscale::Device) -> (Vec<captive::DerpReg
     )
 }
 
+/// Records in the prefs that the node has logged in, once the control server confirms it. A
+/// daemon-lifetime task, spawned by `tailnetd` beside [`captive_portal_loop`]. Never returns.
+///
+/// An installed device proves nothing: it is up while the node still registers, and also when the
+/// auth key was refused or the control server never answered. Go saves the login name and the node
+/// id only from the control server's answer (`ipn/ipnlocal/profiles.go:350-355`).
+///
+/// A confirmation counts for the backend [`generation`](Backend::generation) it was seen in, so one
+/// device can never enrol the profile of the next. A flag that is set stays set when the connection
+/// is lost, and over a restart. Only a logout clears it.
+pub async fn enrolment_loop(backend: std::sync::Arc<tokio::sync::Mutex<Backend>>) {
+    run_enrolment_loop(backend, Backend::watch_state_receiver).await
+}
+
+/// [`enrolment_loop`] over any source of the current device's state.
+async fn run_enrolment_loop(
+    backend: std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    states: impl Fn(&Backend) -> Option<tokio::sync::watch::Receiver<tailscale::DeviceState>>,
+) {
+    let mut lifecycle = backend.lock().await.watch_lifecycle();
+    loop {
+        let (generation, state) = {
+            let be = backend.lock().await;
+            lifecycle.borrow_and_update();
+            let state = (!be.prefs.has_logged_in).then(|| states(&be)).flatten();
+            (be.generation, state)
+        };
+        let confirmed = async {
+            if let Some(mut state) = state
+                && state.wait_for(confirms_enrolment).await.is_ok()
+            {
+                return;
+            }
+            // Already recorded, no device, or a device that has gone: only a new one can confirm.
+            std::future::pending().await
+        };
+        tokio::select! {
+            changed = lifecycle.changed() => {
+                if changed.is_err() {
+                    // The backend is gone: the daemon stops.
+                    return;
+                }
+            }
+            () = confirmed => {
+                let mut be = backend.lock().await;
+                if be.generation == generation {
+                    be.record_enrolment().await;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a device in this state has been registered by the control server. A node that waits for
+/// an admin's approval is registered: the server took its key and its login. So is a node whose key
+/// expired, or that renews it by itself: the engine reports neither before the registration of this
+/// run has succeeded, also when the netmap it cached had expired. A removed node is left out,
+/// because the server no longer knows it, and `NeedsLogin`, because a first login shows it too.
+fn confirms_enrolment(state: &tailscale::DeviceState) -> bool {
+    use tailscale::DeviceState;
+    matches!(
+        state,
+        DeviceState::Running
+            | DeviceState::NeedsMachineAuth
+            | DeviceState::Expired
+            | DeviceState::Reauthenticating
+    )
+}
+
 /// The always-on reconnect timer's runtime half — Go's `b.clock.AfterFunc` callback from
 /// `startReconnectTimerLocked`, plus the always-on slice of `sysPolicyChanged`
 /// (`ipn/ipnlocal/local.go`). A daemon-lifetime task, spawned by `tailnetd` beside
@@ -3114,7 +3183,7 @@ pub async fn drive_auto_start(
             .await?;
         (pending, authkey)
     };
-    build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon, "up").await
+    build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon).await
 }
 
 /// [`drive_up`] for a bring-up of the given [`UpOrigin`]: the always-on reconnect is the daemon's
@@ -3141,7 +3210,7 @@ async fn drive_up_as(
         be.begin_up_from(opts, wif.as_ref(), origin).await
     }?;
 
-    build_until_settled(backend, pending, authkey, wif, origin, "up").await
+    build_until_settled(backend, pending, authkey, wif, origin).await
 }
 
 /// Build and install a bring-up [`begin_up`](Backend::begin_up) started, the one loop shared by
@@ -3164,7 +3233,6 @@ async fn build_until_settled(
     authkey: Option<secrecy::SecretString>,
     wif: Option<WifCreds>,
     origin: UpOrigin,
-    cause: &'static str,
 ) -> Result<()> {
     loop {
         let built = build_device(&pending, authkey.as_ref().map(copy_secret)).await;
@@ -3172,21 +3240,6 @@ async fn build_until_settled(
         let (orphan, redo) = {
             let mut be = backend.lock().await;
             let orphan = be.finish_up(pending, built).await?;
-            // On a successful install (no orphan → this attempt was current, not superseded),
-            // `finish_up` flipped `has_logged_in` in memory; persist it so the accidental-revert
-            // guard's fresh-node exemption survives a daemon restart. A superseded attempt (orphan
-            // present) did NOT install or flip, so there is nothing to persist. Persist failure is
-            // non-fatal: the node is up: a lost flag just means the next `up` is unguarded once (the
-            // benign migration-default outcome).
-            if orphan.is_none()
-                && let Err(e) = be.persist_prefs().await
-            {
-                tracing::warn!(
-                    error = %e,
-                    cause,
-                    "failed to persist has_logged_in after bring-up (node is up; next up may be unguarded once)"
-                );
-            }
             let redo = if be.take_redo_build(built_generation) {
                 let next = be.begin_rebuild(wif.as_ref(), origin).await;
                 if next.is_err() {
@@ -3261,12 +3314,7 @@ fn copy_secret(key: &secrecy::SecretString) -> secrecy::SecretString {
 /// 3. **NO lock held** — the slow, network-bound re-registration handshake ([`build_device`]). This is
 ///    the whole point of the split: concurrent `status`/`down`/`up` proceed freely here.
 /// 4. **Brief lock** — [`finish_up`](Backend::finish_up) installs iff still current (the
-///    generation-supersede guard), handing back any superseded device as an orphan. On a successful
-///    install (no orphan) `finish_up` flips `has_logged_in` in memory, so we persist it here too (the
-///    same contract as `drive_up`/[`Backend::up`]) — otherwise a rebuild after a prior transient
-///    persist failure would leave the flag true-in-memory but false-on-disk and lose the
-///    accidental-revert guard's fresh-node exemption across a restart. Persist failure is non-fatal:
-///    the node is up; a lost flag just means the next `up` is unguarded once.
+///    generation-supersede guard), handing back any superseded device as an orphan.
 /// 5. **Lock released** — settle the (rare) superseded orphan off-lock, so a supersede never blocks
 ///    the lock for up to `SHUTDOWN_TIMEOUT`.
 ///
@@ -3280,8 +3328,7 @@ fn copy_secret(key: &secrecy::SecretString) -> secrecy::SecretString {
 /// the overlay drops and re-registers (a short interruption + a new netmap convergence). Both callers
 /// document that on their rebuild arms.
 ///
-/// `cause` names the driving verb (`"set"` / `"reload-config"`) for the non-fatal persist-failure
-/// warning, so the log still says which verb's rebuild could not persist the flag.
+/// `cause` names the driving verb (`"set"` / `"reload-config"`) for the log line of a skipped rebuild.
 async fn rebuild_running_device(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     cause: &'static str,
@@ -3306,7 +3353,7 @@ async fn rebuild_running_device(
     }?;
     // Phases 3 to 5: the off-lock handshake, the install and the orphan settle, shared with
     // `drive_up` so a `set` that supersedes this rebuild while it builds is built again here.
-    build_until_settled(backend, pending, None, None, UpOrigin::Daemon, cause).await
+    build_until_settled(backend, pending, None, None, UpOrigin::Daemon).await
 }
 
 /// Drive a live pref mutation (`tnet set`) against a shared [`Backend`], reconciling the engine
@@ -4308,6 +4355,10 @@ pub struct Backend {
     /// Foreground serves (Go `ServeConfig.Foreground`): session id → (profile it was set on, its
     /// config). Never persisted; see [`crate::localapi::ServeConfig::foreground`].
     serve_foreground: std::collections::BTreeMap<String, (String, serve::ServeConfig)>,
+    /// Test-only device states for [`is_enrolled`](Backend::is_enrolled), one for each time it looks.
+    /// The last one stays.
+    #[cfg(test)]
+    test_device_states: std::sync::Mutex<std::collections::VecDeque<tailscale::DeviceState>>,
     /// Test-only system policy settings applied by [`reconcile_sys_policy`](Backend::reconcile_sys_policy)
     /// without mutating the process-global policy store.
     #[cfg(test)]
@@ -4599,6 +4650,8 @@ impl Backend {
             watch_sessions: Default::default(),
             watch_session_resumes: Default::default(),
             serve_foreground: Default::default(),
+            #[cfg(test)]
+            test_device_states: Default::default(),
             #[cfg(test)]
             test_sys_policy: None,
             localapi_socket_path: None,
@@ -5173,7 +5226,7 @@ impl Backend {
         // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
-        let outcome = if !self.prefs.has_logged_in {
+        let outcome = if !self.is_enrolled() {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
@@ -5219,7 +5272,11 @@ impl Backend {
                 id: self.current_profile.clone(),
             });
         }
-        self.stop_device().await;
+        // The caller found no login on this profile. One that the control server confirms from here on
+        // ends with the reset, so the teardown must not list the profile for it.
+        if let Err(e) = self.tear_down_device(false).await {
+            tracing::warn!(error = %e, "node-key writer not finished at teardown");
+        }
         self.bump_generation();
         // A profile reset drops the netmap (Go `resetForProfileChangeLocked`). The foreground serves
         // end once the reset's disk writes succeeded, below, as in `activate_profile`.
@@ -5685,8 +5742,8 @@ impl Backend {
     ///   0`; this daemon has one profile and two candidate signals. `ever_configured` (a prefs.json
     ///   exists) is true after a bare `tnet set` on a node that never registered, and would lock a
     ///   never-enrolled node out of the very key meant to enrol it. `has_logged_in` is this fork's
-    ///   port of Go's `Persist.UserProfile.LoginName != ""` — it is set when the node actually
-    ///   registers and cleared by `logout` — so it answers "is this node already enrolled", which is
+    ///   port of Go's `Persist.UserProfile.LoginName != ""` — it is set when the control server
+    ///   confirms the registration ([`is_enrolled`](Backend::is_enrolled)) and cleared by `logout` — so it answers "is this node already enrolled", which is
     ///   the intent the guard carries.
     fn auth_key_gate(&self) -> syspolicy::AuthKeyGate {
         // The engine's authoritative view, when an engine exists. A cheap, non-blocking `watch`
@@ -5698,7 +5755,7 @@ impl Backend {
         syspolicy::AuthKeyGate {
             running: engine_state == Some(State::Running),
             needs_login: engine_state == Some(State::NeedsLogin),
-            enrolled: self.prefs.has_logged_in,
+            enrolled: self.is_enrolled(),
             config_in_use: self.config_source.is_some(),
         }
     }
@@ -5774,14 +5831,6 @@ impl Backend {
         // off-lock requirement is trivially satisfied — but in practice nothing supersedes a
         // synchronous `up`, so this is virtually always a no-op.
         let orphan = self.finish_up(pending, built).await?;
-        // On a successful install, `finish_up` flipped `has_logged_in` in memory; persist it (same as
-        // the `drive_up` path). Non-fatal on failure — the node is up. (Auto-start resuming an
-        // already-logged-in node just re-writes the same flag.)
-        if orphan.is_none()
-            && let Err(e) = self.persist_prefs().await
-        {
-            tracing::warn!(error = %e, "failed to persist has_logged_in after bring-up");
-        }
         shutdown_orphan(orphan).await;
         Ok(())
     }
@@ -5823,14 +5872,6 @@ impl Backend {
                 let pending = self.begin_rebuild(None, UpOrigin::Daemon).await?;
                 let built = build_device(&pending, None).await;
                 let orphan = self.finish_up(pending, built).await?;
-                // On a successful install `finish_up` flipped `has_logged_in` in memory; persist it
-                // (same contract as `drive_up`/`Backend::up`/`drive_set`) so a rebuild-`set` after a
-                // prior transient persist failure doesn't leave the flag true-in-memory/false-on-disk.
-                if orphan.is_none()
-                    && let Err(e) = self.persist_prefs().await
-                {
-                    tracing::warn!(error = %e, "failed to persist has_logged_in after set-rebuild");
-                }
                 shutdown_orphan(orphan).await;
             }
         }
@@ -6407,7 +6448,7 @@ impl Backend {
         // operator to re-mention a setting they are not permitted to change. See
         // `revert_guard::drop_policy_pinned`.
         revert_guard::drop_policy_pinned(
-            revert_guard::check_accidental_reverts(&self.prefs, opts, self.prefs.has_logged_in),
+            revert_guard::check_accidental_reverts(&self.prefs, opts, self.is_enrolled()),
             &syspolicy::pinned_prefs(),
         )
     }
@@ -7126,15 +7167,8 @@ impl Backend {
         // Known lifecycle transition (the IPN state is derived fresh per `status()`, never stored, so
         // transitions are otherwise unlogged): the engine is up and the device is installed. The node
         // converges to Running once the netmap arrives.
-        // Mark the node as having logged in: `build_device`'s `Device::new` completed the control
-        // registration handshake, so this node has now actually registered (the analogue of Go setting
-        // `Persist.UserProfile.LoginName`). The accidental-revert guard's fresh-node exemption keys on
-        // this (NOT on prefs-file existence), so a `tnet set` before the first `up` no longer arms the
-        // guard. Flip the in-memory flag here, on the non-superseded success path only; the async
-        // caller (`drive_up` / `Backend::up`) persists it right after this returns `Ok`. A crash in the
-        // gap simply leaves `has_logged_in=false`, so the next `up` is unguarded once — the same benign
-        // outcome as the on-upgrade migration default.
-        self.prefs.has_logged_in = true;
+        // Nothing here says that the node has logged in: `Device::new` returns while the node still
+        // registers. [`enrolment_loop`] records that once the control server confirms it.
         tracing::info!(
             generation = self.generation,
             "engine started, device installed"
@@ -7759,8 +7793,9 @@ impl Backend {
                  (key wipe + intent flip) anyway"
             );
         }
-        // 2. Tear down the datapath.
-        let writer_done = self.stop_device_checked().await;
+        // 2. Tear down the datapath. The registration ends here, so a login that is confirmed but not
+        // recorded yet is not recorded now: that would list the profile for a login that is over.
+        let writer_done = self.tear_down_device(false).await;
         self.bump_generation();
 
         // 3. Discard the persisted node key BEFORE flipping intent to logged-out — ordering is
@@ -7804,8 +7839,8 @@ impl Backend {
         // registration (the node key is gone), so the node is no longer "logged in" — matching Go,
         // which clears `Persist.UserProfile.LoginName` on logout. This keeps the revert-guard's
         // fresh-node exemption faithful: a `set`-then-`up` after a logout is unguarded (the node must
-        // re-register first), exactly as it is on a never-logged-in node — the next successful `up`
-        // re-sets `has_logged_in` in `finish_up`. (`down`, by contrast, preserves it — `down` keeps
+        // re-register first), exactly as it is on a never-logged-in node — the next confirmed
+        // registration sets `has_logged_in` again ([`enrolment_loop`]). (`down`, by contrast, preserves it — `down` keeps
         // the registration, like Go keeping LoginName across a non-logout disconnect.)
         self.prefs.want_running = false;
         self.prefs.logged_out = true;
@@ -7832,6 +7867,42 @@ impl Backend {
         &self,
     ) -> Option<tokio::sync::watch::Receiver<tailscale::DeviceState>> {
         self.device.as_ref().map(|dev| dev.watch_state())
+    }
+
+    /// Whether the current profile has logged in: recorded in the prefs, or confirmed by the device
+    /// that is up and not recorded yet (see [`enrolment_loop`]).
+    fn is_enrolled(&self) -> bool {
+        self.prefs.has_logged_in
+            || self
+                .current_device_state()
+                .is_some_and(|state| confirms_enrolment(&state))
+    }
+
+    /// The state of the device that is up, `None` without one.
+    fn current_device_state(&self) -> Option<tailscale::DeviceState> {
+        #[cfg(test)]
+        {
+            let mut states = self.test_device_states.lock().unwrap();
+            if states.len() > 1 {
+                return states.pop_front();
+            }
+            if let Some(last) = states.front() {
+                return Some(last.clone());
+            }
+        }
+        self.device.as_ref().map(|dev| dev.device_state())
+    }
+
+    /// Record that the current profile has logged in. A failed write is not fatal: the node is up,
+    /// and the next prefs write stores the flag.
+    async fn record_enrolment(&mut self) {
+        if self.prefs.has_logged_in {
+            return;
+        }
+        self.prefs.has_logged_in = true;
+        if let Err(e) = self.persist_prefs().await {
+            tracing::warn!(error = %e, "failed to persist has_logged_in");
+        }
     }
 
     /// Clone out the live engine handle (the [`Arc<Device>`](std::sync::Arc)) if the node is up, or
@@ -9589,12 +9660,27 @@ impl Backend {
     /// file until this is `Ok`, because a late rename would bring it back; callers that
     /// do not delete it go through [`stop_device`](Backend::stop_device), which only logs, or log the
     /// result themselves (`begin_up`).
+    ///
+    /// ## The login
+    ///
+    /// A login that the device confirms and [`enrolment_loop`] has not recorded yet is recorded
+    /// first. A caller that ends the login uses [`tear_down_device`](Backend::tear_down_device).
     async fn stop_device_checked(&mut self) -> Result<KeyWriterStop> {
+        self.tear_down_device(true).await
+    }
+
+    /// [`stop_device_checked`](Backend::stop_device_checked). `keep_login` is false for a teardown
+    /// that ends the login of the profile (a logout, a reset to an empty profile).
+    async fn tear_down_device(&mut self, keep_login: bool) -> Result<KeyWriterStop> {
         // Step 0: keep the node's name from its netmap before the device goes. Go keeps its netmap
         // across a stop, so a serve write made while the node is down is still accepted and checked
         // against it (see `netmap_name`). The query is bounded like `status`'s.
         if self.device.is_some() {
             self.current_netmap_name().await;
+        }
+        // The same for its login. Checked after the query above, during which it can be confirmed.
+        if keep_login && self.is_enrolled() {
+            self.record_enrolment().await;
         }
         // Bounded teardown: the engine shutdown below is capped at SHUTDOWN_TIMEOUT (5s), so a caller
         // holding the backend lock across this (e.g. the Down/Logout dispatch arms) blocks at most that.
@@ -10796,6 +10882,8 @@ mod tests {
             watch_sessions: Default::default(),
             watch_session_resumes: Default::default(),
             serve_foreground: Default::default(),
+            #[cfg(test)]
+            test_device_states: Default::default(),
             #[cfg(test)]
             test_sys_policy: None,
             localapi_socket_path: None,
@@ -14633,7 +14721,7 @@ mod tests {
         );
         assert_eq!(be.list_profiles().await.len(), 1);
 
-        // Now the node registers (what `finish_up` records), and the profile is named.
+        // Now the node registers (what `enrolment_loop` records), and the profile is named.
         be.prefs.has_logged_in = true;
         be.rename_current_profile("home").await.unwrap();
 
@@ -14748,6 +14836,202 @@ mod tests {
             }
         );
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A bring-up that the control server never answered leaves no trace of a login: not in memory,
+    /// not on disk, and not for the auth key that a system policy holds for new nodes.
+    #[tokio::test]
+    async fn a_bring_up_that_never_registered_is_not_a_login() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-not-login-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(backend_for(&dir)));
+        let recording = tokio::spawn(enrolment_loop(backend.clone()));
+        let opts = UpOptions {
+            control_url: Some(format!("http://{}", control.local_addr().unwrap())),
+            ..UpOptions::default()
+        };
+        drive_up(&backend, None, None, opts).await.unwrap();
+        {
+            let mut be = backend.lock().await;
+            assert!(be.device.is_some(), "the device is installed");
+            assert!(!be.auth_key_gate().enrolled);
+            be.down(alwayson::Actor::Daemon).await.unwrap();
+        }
+        recording.abort();
+        let be = Backend::load(&dir).await.unwrap();
+        assert!(be.ever_configured, "the bring-up wrote its prefs");
+        assert!(!be.prefs.has_logged_in, "a restart must not see a login");
+        assert!(!be.auth_key_gate().enrolled);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The engine reports these states only after the control server has registered the node. The
+    /// recorder can see an expired key as the first of them: a watch shows only the newest state.
+    #[tokio::test]
+    async fn every_state_that_follows_a_registration_records_the_login() {
+        use tailscale::DeviceState;
+        for (n, state) in [
+            DeviceState::Running,
+            DeviceState::NeedsMachineAuth,
+            DeviceState::Expired,
+            DeviceState::Reauthenticating,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir =
+                std::env::temp_dir().join(format!("tailnetd-enrols-{n}-{}", std::process::id()));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let be = backend_for(&dir);
+            let mut saved = be.watch_prefs();
+            let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let feed = tokio::sync::watch::channel(state.clone()).0;
+            let recording = tokio::spawn(run_enrolment_loop(backend.clone(), move |_| {
+                Some(feed.subscribe())
+            }));
+            tokio::time::timeout(std::time::Duration::from_secs(10), saved.changed())
+                .await
+                .unwrap_or_else(|_| panic!("{state:?} records no login"))
+                .unwrap();
+            assert!(backend.lock().await.prefs.has_logged_in, "{state:?}");
+            recording.abort();
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+        assert!(!confirms_enrolment(&DeviceState::NodeRemoved));
+    }
+
+    /// The control server can confirm a login while its device is torn down. A teardown that keeps
+    /// the profile records it. One that ends the login does not, or an empty profile would be
+    /// listed for good.
+    #[tokio::test]
+    async fn a_login_confirmed_during_a_teardown_is_kept_only_with_its_profile() {
+        use tailscale::DeviceState;
+        let dir = std::env::temp_dir().join(format!("tailnetd-late-login-{}", std::process::id()));
+        // A new login profile, not listed yet, whose device goes through `states`.
+        let new_login = |states: &[DeviceState]| {
+            let states = states.to_vec();
+            let dir = dir.clone();
+            async move {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                tokio::fs::create_dir_all(&dir).await.unwrap();
+                let mut be = Backend::load(&dir).await.unwrap();
+                be.prefs.has_logged_in = true;
+                be.persist_prefs().await.unwrap();
+                let draw = || Ok::<_, std::convert::Infallible>([0x0a, 0x0b]);
+                be.switch_to_empty_profile_drawing(false, draw)
+                    .await
+                    .unwrap();
+                be.prefs.want_running = true;
+                be.ever_configured = true;
+                be.persist_prefs().await.unwrap();
+                assert_eq!(be.current_profile, "0a0b");
+                *be.test_device_states.lock().unwrap() = states.into();
+                be
+            }
+        };
+        let listed = async || {
+            let meta = profile::load_profiles_file(&dir).await;
+            meta.profiles.contains_key("0a0b")
+        };
+        let confirmed = [DeviceState::Running];
+
+        // `down` keeps the profile, so it keeps its login.
+        let mut be = new_login(&confirmed).await;
+        be.down(alwayson::Actor::Daemon).await.unwrap();
+        assert!(be.prefs.has_logged_in);
+        assert!(listed().await, "a finished login is listed");
+
+        // A second `login` finds the first one unfinished, and resets the profile. The first one is
+        // confirmed after that decision.
+        let mut be = new_login(&[DeviceState::Connecting, DeviceState::Running]).await;
+        be.switch_to_empty_profile().await.unwrap();
+        assert_eq!(
+            be.test_device_states.lock().unwrap().front(),
+            Some(&DeviceState::Running),
+            "the reset was decided on the state before"
+        );
+        assert_eq!(be.current_profile, "0a0b", "the profile was reset");
+        assert!(!be.prefs.has_logged_in);
+        assert!(!listed().await, "a reset profile is not listed");
+
+        // A logout ends the login that it would record.
+        let mut be = new_login(&confirmed).await;
+        be.logout(alwayson::Actor::Daemon).await.unwrap();
+        assert!(!be.prefs.has_logged_in);
+        assert!(!listed().await, "a login that is over is not listed");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The login is recorded when the control server confirms it, for the device and the profile it
+    /// was confirmed for, and it outlives an outage.
+    #[tokio::test]
+    async fn a_login_is_recorded_once_the_control_server_confirms_it() {
+        use tailscale::DeviceState;
+        let dir = std::env::temp_dir().join(format!("tailnetd-enrolment-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(backend_for(&dir)));
+        // The state feed of the current device.
+        let feed = std::sync::Arc::new(std::sync::Mutex::new(
+            tokio::sync::watch::channel(DeviceState::Connecting).0,
+        ));
+        let recording = {
+            let feed = feed.clone();
+            tokio::spawn(run_enrolment_loop(backend.clone(), move |_| {
+                Some(feed.lock().unwrap().subscribe())
+            }))
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        settle().await;
+        for state in [
+            DeviceState::Failed(tailscale::RegistrationError::AuthRejected(
+                "no such key".into(),
+            )),
+            DeviceState::NeedsLogin("https://login.example.com/a/1".parse().unwrap()),
+            DeviceState::Connecting,
+        ] {
+            feed.lock().unwrap().send_replace(state.clone());
+            settle().await;
+            assert!(!backend.lock().await.prefs.has_logged_in, "{state:?}");
+        }
+
+        // The device is replaced in the moment its registration is confirmed. The confirmation is
+        // about the profile before.
+        {
+            let mut be = backend.lock().await;
+            feed.lock().unwrap().send_replace(DeviceState::Running);
+            // The recorder has seen it, and waits for the lock.
+            settle().await;
+            *feed.lock().unwrap() = tokio::sync::watch::channel(DeviceState::Connecting).0;
+            be.bump_generation();
+        }
+        settle().await;
+        assert!(!backend.lock().await.prefs.has_logged_in);
+
+        // The retry succeeds, and the next daemon knows it.
+        feed.lock().unwrap().send_replace(DeviceState::Running);
+        let recorded = async {
+            while !backend.lock().await.prefs.has_logged_in {
+                settle().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), recorded)
+            .await
+            .expect("a confirmed login is recorded");
+        assert!(Backend::load(&dir).await.unwrap().prefs.has_logged_in);
+
+        // An outage does not undo it.
+        feed.lock().unwrap().send_replace(DeviceState::Failed(
+            tailscale::RegistrationError::NetworkUnreachable,
+        ));
+        backend.lock().await.bump_generation();
+        settle().await;
+        assert!(backend.lock().await.prefs.has_logged_in);
+        recording.abort();
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -23604,6 +23888,10 @@ mod tests {
                 .await
                 .expect("finish_up")
                 .is_none()
+        );
+        assert!(
+            !be.prefs.has_logged_in && !be.is_enrolled(),
+            "an installed device that still registers is not a login"
         );
         let dev = be.device.clone().expect("the device is installed");
         assert!(dev.accept_routes(), "accept-routes edit reaches the device");

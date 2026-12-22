@@ -733,6 +733,10 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // so the loop cannot outlive the backend it reports on.
     let captive_portal_task = tokio::spawn(ipn::captive_portal_loop(Arc::clone(&backend)));
 
+    // Records in the prefs that the node has logged in, once the control server confirms it.
+    // Detached for the same reasons.
+    let enrolment_task = tokio::spawn(ipn::enrolment_loop(Arc::clone(&backend)));
+
     // The always-on reconnect timer (Go `ipn/ipnlocal/local.go`, `startReconnectTimerLocked`): a
     // daemon-lifetime task that closes the window a permitted always-on disconnect opened, after the
     // `ReconnectAfter` the administrator configured, and that revokes an outstanding exemption when
@@ -789,11 +793,12 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     };
     // The daemon is exiting: stop reporting on a backend that is about to be torn down, and stop any
     // armed reconnect from bringing it back up mid-shutdown. Aborting before `shutdown` also
-    // guarantees neither loop is holding the backend lock we need next. An outstanding reconnect is
+    // guarantees that no loop is holding the backend lock we need next. An outstanding reconnect is
     // in-memory and dies here with the process: on the next start, an `AlwaysOn.Enabled` node is
     // reconciled back up at profile load (earlier than the deadline, never later), and a node whose
     // administrator set only `ReconnectAfter` stays down until someone brings it up.
     captive_portal_task.abort();
+    enrolment_task.abort();
     reconnect_task.abort();
 
     // Tear the backend down BEFORE the error (if any) propagates, and unconditionally. Go's
