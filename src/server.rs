@@ -2090,15 +2090,10 @@ async fn stream_notify(
 
     // Translate the request's ENGINE mask bools into the engine's `NotifyWatchOpt` once (the same mask
     // is re-applied to every epoch's fresh subscription so a replacement device front-loads its
-    // snapshot too). `empty()` carries no initial snapshot; each requested bit adds its front-load.
-    // (`prefs` and `policy` are daemon-built, NOT engine bits, so they are handled separately below.)
-    let mut mask = NotifyWatchOpt::empty();
-    if initial_state {
-        mask = mask | NotifyWatchOpt::INITIAL_STATE;
-    }
-    if initial_netmap {
-        mask = mask | NotifyWatchOpt::INITIAL_NETMAP;
-    }
+    // snapshot too). `empty()` carries no initial snapshot; each requested bit adds its front-load
+    // or peer-delta mode. (`prefs` and `policy` are daemon-built, NOT engine bits, so they are
+    // handled separately below.)
+    let mask = engine_watch_mask(initial_state, initial_netmap, peer_changes, peer_patches);
 
     // Subscribe to lifecycle, prefs-change ticks and exit-node-suggestion pushes BEFORE deriving the
     // first device so a change landing between the device clone and the subscribe is never lost
@@ -2428,12 +2423,12 @@ async fn stream_notify(
             let engine_initial = match first {
                 Some(notify) => {
                     let notify = retain_requested_initial(*notify, initial_state, initial_netmap);
-                    let self_change = if notify.net_map.is_some() {
+                    let self_change = if notify.self_change.is_none() && notify.net_map.is_some() {
                         ipn::fetch_self_report(&dev, had_self).await
                     } else {
                         None
                     };
-                    had_self |= self_change.is_some();
+                    had_self |= notify.self_change.is_some() || self_change.is_some();
                     project_notify(notify, self_change)
                 }
                 None => None,
@@ -2675,19 +2670,18 @@ async fn stream_epoch<W: BusWatcher>(
                 return EpochEnd::Done;
             }
             NotifyLoopEvent::Notify(notify) => {
-                // Go re-sends the self node with every netmap update (`SelfChange`) and the
-                // engine's bus carries only peers, so a netmap tick fetches it here. The upgraded
-                // `Arc` lives only for the bounded query; a `down` racing it sees the benign extra
-                // clone `device_handle` documents. A netmap that changes only this node ticks too
-                // (engine #630, ask #46), so this arm covers it with no timer.
-                let self_change = if notify.net_map.is_none() {
+                // Go re-sends the self node on netmap / self updates (`SelfChange`). The engine
+                // now delivers `notify.self_change` directly on self-node changes (including for
+                // delta watchers that receive no `net_map` tick). Only fall back to fetching
+                // `dev.self_node()` when a legacy `net_map` frame arrives without `self_change`.
+                let self_change = if notify.self_change.is_some() || notify.net_map.is_none() {
                     None
                 } else if let Some(dev) = epoch_dev.upgrade() {
                     ipn::fetch_self_report(&dev, had_self).await
                 } else {
                     None
                 };
-                had_self |= self_change.is_some();
+                had_self |= notify.self_change.is_some() || self_change.is_some();
                 let Some(view) = project_notify(*notify, self_change) else {
                     // An all-empty Notify never occurs (the engine's bus skips empties), but if
                     // one ever arrived there is nothing to send — skip it rather than emit a
@@ -3203,21 +3197,67 @@ fn retain_requested_initial(
     notify
 }
 
+/// Translate the engine-backed `Request::Watch` mask bits into [`tailscale::NotifyWatchOpt`]
+/// (Go `ipn/backend.go:82-228`). `suspend_when_behind` is handled at the daemon layer so lag
+/// drops the engine watcher and replays both daemon and engine front-loads on `resume_ipn_bus`.
+fn engine_watch_mask(
+    initial_state: bool,
+    initial_netmap: bool,
+    peer_changes: bool,
+    peer_patches: bool,
+) -> tailscale::NotifyWatchOpt {
+    use tailscale::NotifyWatchOpt;
+    let mut mask = NotifyWatchOpt::empty();
+    if initial_state {
+        mask = mask | NotifyWatchOpt::INITIAL_STATE;
+    }
+    if initial_netmap {
+        mask = mask | NotifyWatchOpt::INITIAL_NETMAP;
+    }
+    if peer_changes {
+        // Go ipn/backend.go:123-142 (`NotifyPeerChanges`, 1 << 12).
+        mask = mask | NotifyWatchOpt::PEER_CHANGES;
+    }
+    if peer_patches {
+        // Go ipn/backend.go:165-178 (`NotifyPeerPatches`, 1 << 15).
+        mask = mask | NotifyWatchOpt::PEER_PATCHES;
+    }
+    mask
+}
+
+/// Project one engine [`PeerPatch`](tailscale::PeerPatch) into the LocalAPI [`PeerPatchView`]
+/// wire shape (Go `tailcfg.PeerChange`, `ipn/backend.go:402-420`).
+fn peer_patch_view_from_engine(patch: tailscale::PeerPatch) -> crate::localapi::PeerPatchView {
+    peer_patch_view_from_fields(patch.stable_id.0, patch.online, patch.last_seen)
+}
+
+/// Pure helper for [`peer_patch_view_from_engine`], split out so unit tests can cover all three
+/// tri-state cases without constructing the `#[non_exhaustive]` engine struct.
+fn peer_patch_view_from_fields(
+    stable_id: String,
+    online: Option<Option<bool>>,
+    last_seen: Option<Option<chrono::DateTime<chrono::Utc>>>,
+) -> crate::localapi::PeerPatchView {
+    crate::localapi::PeerPatchView {
+        stable_id,
+        online,
+        last_seen: last_seen.map(|opt| opt.map(|t| t.to_rfc3339())),
+    }
+}
+
 /// Project one engine [`Notify`](tailscale::Notify) into the LocalAPI [`NotifyView`] wire shape,
 /// returning `None` for the (engine-impossible) all-empty notification so the caller can skip it.
 ///
-/// The three engine fields map straight across: `state` is run through
-/// [`ipn::notify_state_from_device`] to reuse `status()`'s exact state-name + terminal-`error`
-/// mapping; `net_map` reuses [`ipn::peer_report_from_status_node`] (the identical `StatusNode` →
-/// [`PeerReport`](crate::localapi::PeerReport) projection `status()` uses) so the watch feed and a
-/// one-shot `status` describe peers identically; `browse_to_url` is rendered with `to_string()`. The
-/// engine carries the interactive-login URL in its own `browse_to_url` field (derived from
-/// `NeedsLogin`), so the auth-URL component of the state mapping is intentionally dropped here — the
-/// URL is sourced from `browse_to_url`, never duplicated out of `state`.
+/// Engine fields map straight across: `state` is run through [`ipn::notify_state_from_device`] to
+/// reuse `status()`'s exact state-name + terminal-`error` mapping; `net_map` and `peers_changed`
+/// reuse [`ipn::peer_report_from_status_node`] so the watch feed and a one-shot `status` describe
+/// peers identically; `peers_removed` maps each `StableNodeId` to its string ID;
+/// `peer_changed_patch` maps each narrow [`tailscale::PeerPatch`] via
+/// [`peer_patch_view_from_engine`]; `browse_to_url` is rendered with `to_string()`.
 ///
-/// `self_change` is the self node the caller fetched for this tick (Go `Notify.SelfChange`). It is
-/// attached only to a frame that carries `net_map` — Go builds `SelfChange` on the netmap-update path
-/// and nowhere else — so a state or URL frame never carries a self view, whatever it was handed.
+/// `self_change` prefers `notify.self_change` directly from the engine (Go `Notify.SelfChange`,
+/// `ipn/backend.go:378`, delivered even for peer-delta watchers that get no `net_map` tick) and
+/// falls back to the caller-fetched `self_change` on legacy `net_map` ticks.
 fn project_notify(
     notify: tailscale::Notify,
     self_change: Option<crate::localapi::SelfReport>,
@@ -3236,7 +3276,26 @@ fn project_notify(
             .collect()
     });
     let browse_to_url = notify.browse_to_url.map(|u| u.to_string());
-    let self_change = net_map.as_ref().and(self_change);
+    let self_change = notify
+        .self_change
+        .as_ref()
+        .map(ipn::self_report_from_node)
+        .or_else(|| net_map.as_ref().and(self_change));
+    let peers_changed = notify.peers_changed.map(|nodes| {
+        nodes
+            .into_iter()
+            .map(ipn::peer_report_from_status_node)
+            .collect()
+    });
+    let peers_removed = notify
+        .peers_removed
+        .map(|ids| ids.into_iter().map(|id| id.0).collect());
+    let peer_changed_patch = notify.peer_changed_patch.map(|patches| {
+        patches
+            .into_iter()
+            .map(peer_patch_view_from_engine)
+            .collect()
+    });
 
     let view = crate::localapi::NotifyView {
         // The identity fields are not engine fields either: `NotifySession::stamp` sets them on the
@@ -3244,7 +3303,7 @@ fn project_notify(
         version: None,
         session_id: None,
         state,
-        suspended: false,
+        suspended: notify.suspended,
         error,
         browse_to_url,
         net_map,
@@ -3257,13 +3316,21 @@ fn project_notify(
         policy: None,
         suggested_exit_node: None,
         initial_status: None,
+        peers_changed,
+        peers_removed,
+        peer_changed_patch,
     };
     // The engine never emits an all-`None` Notify, but guard the projection anyway: a frame with no
     // populated field carries nothing for a consumer to apply.
-    if view.state.is_none()
+    if !view.suspended
+        && view.state.is_none()
         && view.error.is_none()
         && view.browse_to_url.is_none()
         && view.net_map.is_none()
+        && view.self_change.is_none()
+        && view.peers_changed.is_none()
+        && view.peers_removed.is_none()
+        && view.peer_changed_patch.is_none()
     {
         return None;
     }
@@ -9305,6 +9372,161 @@ mod tests {
         }
 
         watch_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `stream_notify` must forward `peer_changes` and `peer_patches` to the engine's
+    /// `NotifyWatchOpt` mask so the engine emits peer deltas instead of full netmap snapshots
+    /// (Go `ipn/backend.go:123-178`).
+    #[test]
+    fn engine_watch_mask_sets_peer_delta_bits() {
+        use tailscale::NotifyWatchOpt;
+        assert_eq!(
+            engine_watch_mask(false, false, false, false),
+            NotifyWatchOpt::empty()
+        );
+        assert_eq!(
+            engine_watch_mask(false, false, true, false),
+            NotifyWatchOpt::PEER_CHANGES
+        );
+        assert_eq!(
+            engine_watch_mask(false, false, false, true),
+            NotifyWatchOpt::PEER_PATCHES
+        );
+        assert_eq!(
+            engine_watch_mask(true, false, true, true),
+            NotifyWatchOpt::INITIAL_STATE
+                | NotifyWatchOpt::PEER_CHANGES
+                | NotifyWatchOpt::PEER_PATCHES
+        );
+    }
+
+    /// `project_notify` must pass peer additions/replacements (`peers_changed`), removals
+    /// (`peers_removed`) and narrow patches (`peer_changed_patch`) through to `NotifyView`,
+    /// without requiring `net_map` to be set (Go `ipn/backend.go:402-439`).
+    #[test]
+    fn project_notify_forwards_peer_deltas_and_patches() {
+        let peer = tailscale::StatusNode {
+            stable_id: ts_control::StableNodeId("nPEER_DELTA".into()),
+            display_name: "delta.tail0123.ts.net".into(),
+            ipv4: "100.64.0.9".parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            tailscale_ips: vec!["100.64.0.9".parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: None,
+            relay: Some("iad".into()),
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+
+        let mut delta = tailscale::Notify::default();
+        delta.peers_changed = Some(vec![peer]);
+        delta.peers_removed = Some(vec![ts_control::StableNodeId("nPEER_GONE".into())]);
+        let view = project_notify(delta, None).expect("peer delta frame");
+        assert!(view.net_map.is_none());
+        let changed = view.peers_changed.expect("peers_changed");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].stable_id, "nPEER_DELTA");
+        assert_eq!(changed[0].ipv4, "100.64.0.9");
+        assert_eq!(view.peers_removed, Some(vec!["nPEER_GONE".to_string()]));
+
+        // Narrow patch projection preserves all three tri-state cases (set, clear, unchanged).
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-21T20:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let patch_set =
+            peer_patch_view_from_fields("nPEER_DELTA".into(), Some(Some(false)), Some(Some(ts)));
+        assert_eq!(patch_set.stable_id, "nPEER_DELTA");
+        assert_eq!(patch_set.online, Some(Some(false)));
+        assert_eq!(
+            patch_set.last_seen,
+            Some(Some("2026-12-21T20:00:00+00:00".into()))
+        );
+
+        let patch_clear = peer_patch_view_from_fields("nPEER_DELTA".into(), None, Some(None));
+        assert_eq!(patch_clear.online, None);
+        assert_eq!(patch_clear.last_seen, Some(None));
+    }
+
+    /// `stream_epoch` delivers `peers_changed` and `peers_removed` frames over the Unix socket
+    /// with no `net_map` field (Go `ipn/backend.go:123-142,422-439`).
+    #[tokio::test]
+    async fn stream_epoch_delivers_peer_change_and_removal_frames() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsd-peer-delta-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (mut write_half, mut reader, _peer) = probed_socket_pair();
+        let (tx, watcher, _dropped) = ScriptedBusWatcher::pair();
+
+        let peer = tailscale::StatusNode {
+            stable_id: ts_control::StableNodeId("nPEER1".into()),
+            display_name: "peer1.tail0123.ts.net".into(),
+            ipv4: "100.64.0.10".parse().unwrap(),
+            ipv6: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            tailscale_ips: vec!["100.64.0.10".parse().unwrap()],
+            online: Some(true),
+            last_seen: None,
+            allowed_routes: Vec::new(),
+            is_exit_node: false,
+            cur_addr: None,
+            peer_relay: None,
+            relay: None,
+            ssh_host_keys: Vec::new(),
+            expired: false,
+        };
+        let mut add_frame = tailscale::Notify::default();
+        add_frame.peers_changed = Some(vec![peer]);
+        tx.send(Ok(Some(add_frame))).unwrap();
+
+        let mut remove_frame = tailscale::Notify::default();
+        remove_frame.peers_removed = Some(vec![ts_control::StableNodeId("nPEER1".into())]);
+        tx.send(Ok(Some(remove_frame))).unwrap();
+        tx.send(Ok(None)).unwrap();
+
+        let mut feeds = QuietFeeds::new();
+        let mut session = NotifySession::new(false).expect("session");
+        let end = stream_epoch(
+            watcher,
+            &std::sync::Weak::new(),
+            false,
+            &mut write_half,
+            &mut session,
+            &backend,
+            feeds.feeds(),
+        )
+        .await;
+        assert!(matches!(end, EpochEnd::Reattach));
+        drop(write_half);
+
+        let line1 = read_notify_line_or_eof(&mut reader).await.expect("frame 1");
+        let v1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(v1["kind"], "notify");
+        assert!(
+            v1.get("net_map").is_none(),
+            "delta frame omits net_map: {v1}"
+        );
+        assert_eq!(v1["peers_changed"][0]["stable_id"], "nPEER1");
+        assert_eq!(v1["peers_changed"][0]["ipv4"], "100.64.0.10");
+
+        let line2 = read_notify_line_or_eof(&mut reader).await.expect("frame 2");
+        let v2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(v2["kind"], "notify");
+        assert!(
+            v2.get("net_map").is_none(),
+            "delta frame omits net_map: {v2}"
+        );
+        assert_eq!(v2["peers_removed"], serde_json::json!(["nPEER1"]));
+
+        assert!(read_notify_line_or_eof(&mut reader).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
