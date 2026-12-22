@@ -196,6 +196,10 @@ sha2 = "0.10"
 # pin it directly (with the rust backend) so the updater can name it and it can't be dropped.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
+# `up --qr` and the `QR` field of `up --json` (Go `util/qrcodes`): the QR encoder, without its image
+# and SVG renderers, so it adds one crate with no dependencies. `base64` is already in the tree.
+qrcode = { version = "0.14", default-features = false }
+base64 = "0.22"
 # `tnet cert --serve-demo`: terminate TLS with the certificate the daemon just issued, so the
 # operator can see it work in a browser instead of reading PEM off disk (Go serves the same demo page
 # on :443). All three crates are already in this build's graph — rustls via ureq (the update client)

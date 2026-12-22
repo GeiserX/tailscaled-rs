@@ -288,13 +288,13 @@ struct UpArgs {
     /// --json`). WARNING: the format is subject to change — Go labels it the same way, so do not
     /// treat the shape as a stable interface. With `--json`, every human line (the `ok:` line, the
     /// "To authenticate…" auth-URL block, the timeout/revert-guide text) is suppressed and the only
-    /// thing written is one JSON object: `{AuthURL, BackendState, Error}`, with empty fields
-    /// omitted (matching Go's `,omitempty`). NOTE: this fork emits NO `QR` field — Go gates QR
-    /// behind a build tag (`HasQRCodes`) and a QR encoder, which this fork does not carry; the
-    /// omission is the same honest reduced scope as a Go build without `HasQRCodes` (the field is
-    /// simply absent), not a stub.
+    /// thing written is one JSON object: `{AuthURL, QR, BackendState, Error}`, with empty fields
+    /// omitted (matching Go's `,omitempty`). A login URL comes with `QR`, the same URL as a QR code
+    /// in a PNG `data:` URL.
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    qr: QrFlags,
     /// Install host routes to other Tailscale nodes (Go `up --host-routes`, hidden there too).
     /// Accepted and inert: Go has required this to be `true` since Tailscale 1.67, and this
     /// build's userspace netstack installs no host routes at all, so the only value Go allows is
@@ -323,6 +323,40 @@ struct UpArgs {
     /// the sentence differs. See [`check_ported_up_flags`].
     #[arg(long, hide = true, value_name = "NAME")]
     nickname: Option<String>,
+}
+
+/// The QR code flags Go registers for `up` and `login` alike (`cmd/tailscale/cli/up.go:98-101`).
+#[derive(Args, Debug, Clone)]
+struct QrFlags {
+    /// Show a QR code for login URLs (Go `--qr`). It goes to stderr, after the URL.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "false",
+        default_missing_value = "true",
+        value_name = "BOOL",
+        action = clap::ArgAction::Set,
+        value_parser = parse_go_bool
+    )]
+    qr: bool,
+    /// QR code formatting: auto, ascii, large or small (Go `--qr-format`).
+    #[arg(long, value_name = "FORMAT", default_value = "auto")]
+    qr_format: String,
+}
+
+impl QrFlags {
+    /// Print the QR code of `url` to stderr if `--qr` asked for one. As in Go, a failure is reported
+    /// and the login goes on (`cmd/tailscale/cli/up.go:809-814`).
+    fn print(&self, url: &str) {
+        if !self.qr {
+            return;
+        }
+        match tailscaled_rs::qrcodes::stderr_text(&self.qr_format, url) {
+            Ok(text) => eprint!("{text}"),
+            Err(e) => eprintln!("{}", sanitize_for_terminal(&e)),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -897,6 +931,8 @@ enum Command {
             value_name = "true"
         )]
         host_routes: Option<String>,
+        #[command(flatten)]
+        qr: QrFlags,
     },
     /// Switch between profiles (separate accounts/tailnets), or list/remove them. Mirrors Go
     /// `tailscale switch`. Each profile keeps its own prefs + node key; switching tears down the
@@ -3342,6 +3378,7 @@ async fn main() -> Result<()> {
                 id_token,
                 audience,
                 json,
+                qr,
                 host_routes,
                 nickname,
             } = *up;
@@ -3398,6 +3435,7 @@ async fn main() -> Result<()> {
                 accept_risk,
                 resolve_wif(client_id, client_secret, id_token, audience).await?,
                 json,
+                qr,
                 ported,
             )
             .await
@@ -3676,6 +3714,7 @@ async fn main() -> Result<()> {
             login_server,
             nickname,
             host_routes,
+            qr,
         } => {
             run_login(
                 &socket,
@@ -3686,6 +3725,7 @@ async fn main() -> Result<()> {
                 // the same helper `set` uses.
                 resolve_clearable_string(nickname),
                 host_routes,
+                qr,
             )
             .await
         }
@@ -4350,6 +4390,7 @@ async fn run_up(
     accept_risk: Option<String>,
     wif: WifFlags,
     json: bool,
+    qr: QrFlags,
     ported: PortedUpFlags,
 ) -> Result<()> {
     // The two Go `up` spellings this build carries with no pref behind them (see `PortedUpFlags`):
@@ -4505,6 +4546,7 @@ async fn run_up(
                             println!("To authenticate this node, visit:");
                             println!("    {url}");
                             println!();
+                            qr.print(&url);
                             println!(
                                 "(the node will finish connecting automatically once authorized; \
                                   run `tnet status` to check)"
@@ -4644,10 +4686,9 @@ async fn fetch_backend_state(socket: &std::path::Path, deadline: WaitDeadline) -
 }
 
 /// Build the `tnet up --json` output object as a pretty-printed JSON string, mirroring Go
-/// `up --json`'s `upOutputJSON` (`{AuthURL, BackendState, Error}`). Each field is omitted when absent
-/// **or empty**, matching Go's `,omitempty` on every field; an all-empty call yields `{}`. The `QR`
-/// field Go gates behind `HasQRCodes` is intentionally absent in this fork (no QR encoder) — the same
-/// reduced shape as a Go build without that build tag.
+/// `up --json`'s `upOutputJSON` (`{AuthURL, QR, BackendState, Error}`). Each field is omitted when
+/// absent **or empty**, matching Go's `,omitempty` on every field; an all-empty call yields `{}`. `QR`
+/// always comes with `AuthURL`, whether or not `--qr` was given (Go `cmd/tailscale/cli/up.go:794-799`).
 ///
 /// Pure (no I/O) so the shape is unit-testable without a socket. Uses `serde_json` for escape-safe
 /// encoding; 2-space pretty (Go uses a tab on the auth-URL path and 2-space on the done path — the
@@ -4668,6 +4709,10 @@ fn up_json_string(
         }
     };
     insert_nonempty("AuthURL", auth_url);
+    let qr = auth_url
+        .filter(|url| !url.is_empty())
+        .and_then(tailscaled_rs::qrcodes::png_data_url);
+    insert_nonempty("QR", qr.as_deref());
     insert_nonempty("BackendState", backend_state);
     insert_nonempty("Error", error);
     serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string())
@@ -4694,6 +4739,7 @@ async fn run_login(
     login_server: Option<String>,
     nickname: Option<Option<String>>,
     host_routes: Option<String>,
+    qr: QrFlags,
 ) -> Result<()> {
     // `--host-routes` is on `login` because Go's flag set is shared (`newUpFlagSet` registers it for
     // both commands). Go decides it in the flag parser, before `Exec` runs, so — as on `up` — it is
@@ -4785,6 +4831,7 @@ async fn run_login(
                         println!("To authenticate this node, visit:");
                         println!("    {url}");
                         println!();
+                        qr.print(&url);
                         println!(
                             "(the node will finish connecting automatically once authorized; \
                              run `tnet status` to check)"
@@ -27417,7 +27464,7 @@ mod tests {
 
     #[test]
     fn up_json_string_matches_go_up_output_shape() {
-        // Pin the `up --json` object shape (Go `upOutputJSON`: `{AuthURL, BackendState, Error}`),
+        // Pin the `up --json` object shape (Go `upOutputJSON`: `{AuthURL, QR, BackendState, Error}`),
         // including the `,omitempty` behavior on every field. The helper is pure, so assert on the
         // returned string (parsed back) rather than capturing stdout.
         let parse = |s: &str| -> serde_json::Value {
@@ -27436,13 +27483,19 @@ mod tests {
             v.get("Error").is_none(),
             "empty Error must be omitted (Go `,omitempty`)"
         );
-        // No `QR` field in this fork (Go gates it behind HasQRCodes; we carry no QR encoder).
-        assert!(v.get("QR").is_none(), "this fork emits no QR field");
+        // The QR code comes with the URL, as a PNG data URL (Go `up.go:794-799`).
+        assert!(
+            v["QR"]
+                .as_str()
+                .is_some_and(|qr| qr.starts_with("data:image/png;base64,iVBORw0KGgo")),
+            "{v}"
+        );
 
         // Done path: `{BackendState}` only.
         let v = parse(&up_json_string(None, Some("Running"), None));
         assert_eq!(v["BackendState"], "Running");
         assert!(v.get("AuthURL").is_none() && v.get("Error").is_none());
+        assert!(v.get("QR").is_none(), "no URL, no QR code: {v}");
 
         // Failure path: `{BackendState, Error}`.
         let v = parse(&up_json_string(
