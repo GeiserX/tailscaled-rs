@@ -250,7 +250,10 @@ async fn headscale_debug_capture_writes_pcap() {
             let dev_cap = std::sync::Arc::clone(&dev);
             let pcap_path = pcap.to_str().unwrap().to_string();
             let cap_handle = tokio::spawn(async move {
-                tailscaled_rs::ipn::Backend::debug_capture(&dev_cap, &pcap_path, 4).await
+                let hung_up = std::future::pending();
+                tailscaled_rs::ipn::Backend::debug_capture(dev_cap, &pcap_path, 4, hung_up)
+                    .await
+                    .expect("a reply, as nobody hangs up")
             });
             // Let the capture install its hook, then drive ICMP across the dataplane. Pinging the
             // node's own tailnet IP (and a likely pool address) emits real packets regardless of any

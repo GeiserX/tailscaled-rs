@@ -8845,7 +8845,27 @@ impl Backend {
     pub(crate) async fn install_unregistered_device_for_test(
         &mut self,
     ) -> std::sync::Arc<tailscale::Device> {
-        self.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        self.install_device_for_test("http://127.0.0.1:1".to_string())
+            .await
+    }
+
+    /// Install a real engine device that waits for its control server's first answer. An engine whose
+    /// control server refuses the connection stops its dataplane at once; this one keeps it until the
+    /// returned listener is dropped.
+    #[cfg(test)]
+    pub(crate) async fn install_registering_device_for_test(&mut self) -> std::net::TcpListener {
+        let control = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", control.local_addr().expect("address"));
+        self.install_device_for_test(url).await;
+        control
+    }
+
+    #[cfg(test)]
+    async fn install_device_for_test(
+        &mut self,
+        control_url: String,
+    ) -> std::sync::Arc<tailscale::Device> {
+        self.prefs.control_url = Some(control_url);
         let config = self.build_config().await.expect("build_config");
         let dev = tailscale::Device::new(&config, None).await.expect("device");
         let dev = std::sync::Arc::new(dev);
@@ -9201,16 +9221,18 @@ impl Backend {
         }
     }
 
-    /// Capture the dataplane to a pcap file for `seconds` (the `tnet debug capture` / Go `tailscale
-    /// debug capture` path). A thin `pub` shim over [`diag::debug_capture`], kept on `Backend` so the
-    /// `server.rs` dispatch call site (`Backend::debug_capture(&dev, ..)`) matches the other
-    /// off-lock diagnostics. See [`diag::debug_capture`] for the path-hardening + flush-on-stop logic.
+    /// Capture the dataplane to a pcap file for `seconds`, or until `hung_up` (the `tnet debug capture
+    /// PATH` path). `None` means that `hung_up` ended it, so nobody waits for a reply. A thin `pub`
+    /// shim over [`diag::debug_capture`], kept on `Backend` so the `server.rs` call site matches the
+    /// other off-lock diagnostics. It takes the device handle, because it gives it back while the
+    /// capture runs.
     pub async fn debug_capture(
-        dev: &tailscale::Device,
+        dev: std::sync::Arc<tailscale::Device>,
         path: &str,
         seconds: u64,
-    ) -> crate::localapi::Response {
-        diag::debug_capture(dev, path, seconds).await
+        hung_up: impl Future<Output = ()>,
+    ) -> Option<crate::localapi::Response> {
+        diag::debug_capture(dev, path, seconds, hung_up).await
     }
 
     /// Send a local file to a tailnet peer via Taildrop (the `tnet file cp` / Go `tailscale file cp`
@@ -10180,13 +10202,17 @@ mod tests {
         }
     }
 
-    /// A backend with a real engine device whose control server refuses every connection, so the
-    /// device never registers and never leaves the machine.
-    async fn backend_with_unregistered_device(name: &str) -> (Backend, std::path::PathBuf) {
+    fn backend_in_fresh_dir(name: &str) -> (Backend, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tsd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut be = backend_for(&dir);
+        (backend_for(&dir), dir)
+    }
+
+    /// A backend with a real engine device whose control server refuses every connection, so the
+    /// device never registers and never leaves the machine.
+    async fn backend_with_unregistered_device(name: &str) -> (Backend, std::path::PathBuf) {
+        let (mut be, dir) = backend_in_fresh_dir(name);
         be.install_unregistered_device_for_test().await;
         (be, dir)
     }
@@ -10270,6 +10296,143 @@ mod tests {
                 if message.contains("stopped before an answer arrived")),
             "{reply:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Start an hour's `debug capture PATH` over an earlier file, and wait until it runs.
+    async fn running_path_capture(
+        be: &Backend,
+        dir: &std::path::Path,
+    ) -> (
+        tokio::task::JoinHandle<Option<crate::localapi::Response>>,
+        std::path::PathBuf,
+    ) {
+        let pcap = dir.join("out.pcap");
+        std::fs::write(&pcap, [b'x'; 100]).unwrap();
+        let capture = tokio::spawn({
+            let (dev, path) = (be.device_handle().unwrap(), pcap.clone());
+            async move {
+                let path = path.to_str().unwrap();
+                Backend::debug_capture(dev, path, 3600, std::future::pending()).await
+            }
+        });
+        // The pcap header replaces the earlier content only once the tap is in place.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while std::fs::metadata(&pcap).unwrap().len() != 24 {
+                assert!(!capture.is_finished(), "the capture ended at once");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the capture must start");
+        (capture, pcap)
+    }
+
+    /// The capture's reply says that the node stopped, and its file is a whole pcap.
+    async fn assert_capture_ended_with_the_node(
+        capture: tokio::task::JoinHandle<Option<crate::localapi::Response>>,
+        pcap: &std::path::Path,
+    ) {
+        let reply = tokio::time::timeout(Duration::from_secs(5), capture)
+            .await
+            .expect("the capture must end with the device")
+            .unwrap();
+        assert!(
+            matches!(&reply, Some(crate::localapi::Response::Ok { message })
+                if message.starts_with("captured 24 bytes")
+                    && message.ends_with("or the node stopped)")),
+            "{reply:?}"
+        );
+        assert_eq!(
+            std::fs::read(pcap).unwrap()[..4],
+            0xA1B2_C3D4u32.to_le_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn down_ends_a_path_capture_and_shuts_the_engine_down() {
+        let (mut be, dir) = backend_in_fresh_dir("capture-down");
+        let _control = be.install_registering_device_for_test().await;
+        let (capture, pcap) = running_path_capture(&be, &dir).await;
+        assert_down_shuts_the_engine_down(&mut be).await;
+        assert_capture_ended_with_the_node(capture, &pcap).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO that takes the path's place after the first check is refused at once, with or without a
+    /// reader, and the capture that runs goes on.
+    #[tokio::test]
+    async fn a_fifo_swapped_in_for_the_capture_file_is_refused() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let (mut be, dir) = backend_in_fresh_dir("capture-fifo");
+        let _control = be.install_registering_device_for_test().await;
+        let running = crate::capture::Tap::start(be.device_handle().unwrap())
+            .await
+            .unwrap();
+        let fifo = dir.join("out.pcap");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let open_reader = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .unwrap()
+        };
+        let capture = async || {
+            let start = async || crate::capture::Tap::start(be.device_handle().unwrap()).await;
+            diag::open_and_start(fifo.to_str().unwrap(), start)
+                .await
+                .map(|_| ())
+        };
+
+        let refused = tokio::time::timeout(Duration::from_secs(5), capture()).await;
+        // Lets an open that waits for a reader end, or the test could not.
+        let _reader = open_reader();
+        refused.expect("the open must not wait").unwrap_err();
+        assert!(running.runs());
+
+        let refused = capture().await.unwrap_err();
+        assert!(refused.ends_with("not a regular file"), "{refused}");
+        assert!(running.runs(), "the running capture was ended for nothing");
+        be.stop_device().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A logout refuses while the key writer runs, and that ends only when the engine does. An engine
+    /// that a capture kept alive past the `down` would fail the logout.
+    #[tokio::test]
+    async fn logout_succeeds_after_a_down_during_a_path_capture() {
+        let (mut be, dir) = backend_in_fresh_dir("capture-down-logout");
+        let _control = be.install_registering_device_for_test().await;
+        let keys = be.device.as_ref().unwrap().watch_key_state();
+        be.start_key_writer(keys, tailscale::config::save_key_file);
+        let (capture, pcap) = running_path_capture(&be, &dir).await;
+        let operator = alwayson::Actor::Operator { reason: None };
+        be.down(operator).await.unwrap();
+        assert!(be.key_path.exists(), "a down keeps the node key");
+        assert_ok(be.logout(operator).await);
+        assert!(!be.key_path.exists(), "the node key must be gone");
+        assert_capture_ended_with_the_node(capture, &pcap).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same with one `logout`, which finds the capture running. It asks control to end the
+    /// registration, so here control goes away once the logout has begun.
+    #[tokio::test]
+    async fn logout_ends_a_path_capture_and_succeeds() {
+        let (mut be, dir) = backend_in_fresh_dir("capture-logout");
+        let control = be.install_registering_device_for_test().await;
+        let keys = be.device.as_ref().unwrap().watch_key_state();
+        be.start_key_writer(keys, tailscale::config::save_key_file);
+        let (capture, pcap) = running_path_capture(&be, &dir).await;
+        let mut logout = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
+        assert!(poll_once(&mut logout).is_pending());
+        assert!(!capture.is_finished(), "the logout must find it running");
+        drop(control);
+        assert_ok(logout.await);
+        assert_capture_ended_with_the_node(capture, &pcap).await;
+        assert!(!be.key_path.exists(), "the node key must be gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

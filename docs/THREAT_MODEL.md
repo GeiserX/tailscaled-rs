@@ -119,7 +119,7 @@ matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go
      by username only, as Go's `OperatorUserID` does, so `--operator=1000` names a user called
      `1000`, not uid 1000; re-read per request so setting/clearing `--operator` or switching
      profiles takes effect immediately even on an open connection. A stream that is already
-     running, `nc` or `debug capture -o`, keeps the permission it started with, as in Go; a
+     running, `nc` or `debug capture`, keeps the permission it started with, as in Go; a
      `down` or a profile switch ends it), or
   4. on macOS (`darwin`), members of the local `admin` group.
 - **Cert-only access (`Access::ReadAndCert`):** the user named or numbered by
@@ -131,7 +131,7 @@ matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go
 - **Path-taking verbs stay restricted to root and the daemon owner:** `FileCp`, `FileGet`,
   `FileGetDir` (for host paths; `/dev/null` only wipes the Taildrop inbox), and `DebugCapture`
   open caller-supplied host paths inside the daemon process. `ipn::check_path_caller`
-  (`src/ipn/diag.rs`, enforced in `dispatch`) refuses these verbs unless `peer_uid` is root (`0`)
+  (`src/ipn/diag.rs`, enforced in `src/server.rs`) refuses these verbs unless `peer_uid` is root (`0`)
   or the daemon's own effective UID, so a non-root `--operator` or macOS `admin` user cannot use
   them to make a root daemon read or write arbitrary host files. The refusal is not worded as
   "access denied", so `tnet` does not suggest `--operator`, which would not help.
@@ -321,7 +321,9 @@ something *else* on the host has planted a link or a special file in the way.
 - **The open itself is `O_NOFOLLOW`.** That closes the stat→create TOCTOU window on the leaf: a
   symlink swapped in after the check fails the open with `ELOOP` instead of being followed. The
   drain additionally creates `O_EXCL` (and, under `overwrite`, unlinks first rather than
-  open-truncating), so it never writes *through* a name it did not create.
+  open-truncating), so it never writes *through* a name it did not create. The capture file is opened
+  `O_NONBLOCK` and checked again once open, so a FIFO swapped in is refused as well. A new capture
+  file has mode `0600`, because it holds plaintext traffic; an existing one keeps its mode.
 
 What this does **not** claim: it is not a sandbox, and it does not restrict *which* directory a
 write-authed caller may target. See §5.7.

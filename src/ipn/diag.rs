@@ -2887,82 +2887,130 @@ async fn taildrop_dir_resolved(dir: &str) -> Result<std::path::PathBuf, String> 
 }
 
 /// Capture the dataplane's plaintext packets to a pcap file at `path` for `seconds`, then stop (the
-/// `tnet debug capture` / Go `tailscale debug capture` path).
+/// `tnet debug capture PATH` path; Go has only the streamed form).
 ///
-/// Opens `path` as a [`BufWriter`](std::io::BufWriter) over a fresh `std::fs::File`, hands it to the
-/// engine's [`capture_pcap`](tailscale::Device::capture_pcap) (which writes the 24-byte pcap global
-/// header on success + installs the dataplane tap), waits `seconds`, then calls
-/// [`stop_capture`](tailscale::Device::stop_capture) — which drops the writer, flushing the buffered
-/// tail. The daemon does NOT hold the writer (it is moved into the engine and driven inline on the
-/// dataplane thread), so the byte count is read back by stat-ing the file after the capture stops.
+/// Runs the same [`Tap`](crate::capture::Tap) as `debug capture -o`, with the file in the client's
+/// place. The capture ends early when `hung_up` does (the caller left; there is no reply, and the
+/// file keeps what was captured), when the device stops, and when another capture takes over. It
+/// takes the device handle and gives it back once the tap is in place, so it never keeps a `down`
+/// or a `logout` from shutting the engine down.
 ///
 /// **Path hardening:** the daemon writes `path` as its own (root) uid, so — like
 /// [`file_get`](file_get) — we `symlink_metadata` it first and refuse anything that EXISTS but is not
 /// a regular file (a symlink — never followed — device, FIFO, socket, or directory), so a planted
 /// symlink can't redirect the write. A missing path is fine (the common case: a fresh capture file).
 ///
-/// Off the backend lock (the capture runs for `seconds`); the device-absent branch lives at the
-/// dispatch arm. Takes `&tailscale::Device` like the other diagnostics.
-pub(super) async fn debug_capture(dev: &tailscale::Device, path: &str, seconds: u64) -> Response {
-    // Path hardening: refuse an existing non-regular target (symlink/device/FIFO/socket/dir). A
-    // missing path is the normal case and is allowed — we create it below.
-    if let Err(message) = capture_dest_ok(path).await {
-        return Response::Error { message };
+/// Off the backend lock (the capture runs for `seconds`); the device-absent branch lives in the
+/// server.
+pub(super) async fn debug_capture(
+    dev: std::sync::Arc<tailscale::Device>,
+    path: &str,
+    seconds: u64,
+    hung_up: impl Future<Output = ()>,
+) -> Option<Response> {
+    let start = async || crate::capture::Tap::start(dev).await;
+    let (tap, mut file) = match start_capture_file(path, start).await {
+        Ok(started) => started,
+        Err(message) => return Some(Response::Error { message }),
+    };
+    // How long one write to the file may take before the capture is given up.
+    let stall = std::time::Duration::from_secs(15);
+    // Only now that the capture runs does an earlier file lose its content.
+    if let Err(e) = file.set_len(0).await {
+        let at_once = std::future::ready(());
+        tap.run(&mut tokio::io::sink(), stall, at_once).await;
+        return Some(Response::Error {
+            message: format!("cannot empty {path}: {e}"),
+        });
     }
-
-    // Create/truncate the file and wrap it buffered. capture_pcap takes a blocking std::io::Write +
-    // Send + 'static and MOVES it into the engine, so use a std::fs::File (not tokio's), opened here.
-    // `O_NOFOLLOW` closes the stat→open TOCTOU window: capture_dest_ok already refused an existing
-    // symlink, but a symlink swapped in AFTER the stat (we run as root) would otherwise be followed by
-    // a plain create — with O_NOFOLLOW the open fails (ELOOP) instead, so we never write through a
-    // planted link to an arbitrary file. (write+create+truncate, same as File::create otherwise.)
-    let file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return Response::Error {
-                message: format!("cannot create {path}: {e}"),
-            };
+    let until = async {
+        tokio::select! {
+            biased;
+            () = hung_up => true,
+            () = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => false,
         }
     };
-    let (writer, installed) = crate::capture::Watched::new(std::io::BufWriter::new(file));
-
-    // Install the tap (writes the global header + starts streaming records into `writer`).
-    if let Err(e) = crate::capture::install(dev.capture_pcap(writer)).await {
-        // Best-effort cleanup of the (header-less / empty) file so a failed start leaves no stub.
-        let _ = tokio::fs::remove_file(path).await;
-        return Response::Error {
-            message: format!("failed to start capture: {e:?}"),
-        };
+    let ended = tap.run(&mut file, stall, until).await;
+    let bytes = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    if let Err(e) = &ended.sent {
+        tracing::warn!(error = %e, bytes, "debug capture: writing the file failed");
     }
-
-    // Run for the bounded window, then stop (dropping the engine-held writer flushes the tail).
-    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
-    // A newer capture may have taken the hook over, which already flushed this file: leave it alone.
-    let whole = crate::capture::stop_own(installed, async {
-        if let Err(e) = dev.stop_capture().await {
-            tracing::warn!(error = ?e, "debug capture: stop_capture failed; the file may be incomplete");
-        }
+    if ended.until == Some(true) {
+        return None;
+    }
+    if let Err(e) = ended.sent {
+        return Some(Response::Error {
+            message: format!("writing {path} failed after {bytes} bytes: {e}"),
+        });
+    }
+    let window = if !ended.let_go {
+        format!("{seconds}s")
+    } else {
+        "ended early: another capture started, or the node stopped".to_string()
+    };
+    let dropped = match ended.dropped {
+        0 => String::new(),
+        n => format!("; {n} packets are missing, the disk was too slow"),
+    };
+    Some(Response::Ok {
+        message: format!("captured {bytes} bytes to {path} ({window}){dropped}"),
     })
-    .await;
+}
 
-    // The writer was moved into the engine, so read the size back by stat-ing the file.
-    let bytes = tokio::fs::metadata(path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    Response::Ok {
-        message: if whole {
-            format!("captured {bytes} bytes to {path} ({seconds}s)")
-        } else {
-            format!("captured {bytes} bytes to {path} (ended early: another capture took over)")
-        },
+/// Open the capture file at `path`, then run `start`. If `start` fails, a file that this call created
+/// is removed. One that was there before keeps its content: emptying it is the caller's next step.
+async fn start_capture_file<T, E: std::fmt::Debug>(
+    path: &str,
+    start: impl AsyncFnOnce() -> Result<T, E>,
+) -> Result<(T, tokio::fs::File), String> {
+    // Path hardening: refuse an existing non-regular target (symlink/device/FIFO/socket/dir). A
+    // missing path is the normal case and is allowed — we create it below.
+    capture_dest_ok(path).await?;
+    open_and_start(path, start).await
+}
+
+/// [`start_capture_file`] after its first check. The path may have changed since then, so the open
+/// and the check on the open file must hold without it.
+pub(super) async fn open_and_start<T, E: std::fmt::Debug>(
+    path: &str,
+    start: impl AsyncFnOnce() -> Result<T, E>,
+) -> Result<(T, tokio::fs::File), String> {
+    // `O_EXCL` tells a file that this call creates from one that was there. `O_NOFOLLOW` closes the
+    // stat→open TOCTOU window for the latter: capture_dest_ok already refused an existing symlink, but
+    // a symlink swapped in AFTER the stat (we run as root) would otherwise be followed — with
+    // O_NOFOLLOW the open fails (ELOOP) instead, so we never write through a planted link to an
+    // arbitrary file. (`O_EXCL` never follows one either.) `O_NONBLOCK` does the same for a FIFO: the
+    // open does not wait for its reader. It has no effect on a regular file. The pcap is plaintext
+    // traffic, so a new file is for its owner only.
+    let mut open = tokio::fs::OpenOptions::new();
+    open.write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (file, created) = match open.clone().create_new(true).open(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (open.open(path).await, false),
+        created => (created, true),
+    };
+    let file = file.map_err(|e| format!("cannot create {path}: {e}"))?;
+    // Before the start, which ends the capture that runs.
+    let meta = file.metadata().await;
+    if !meta
+        .map_err(|e| format!("cannot stat {path}: {e}"))?
+        .is_file()
+    {
+        return Err(format!("refusing to capture to {path}: not a regular file"));
     }
+
+    let started = match start().await {
+        Ok(started) => started,
+        Err(e) => {
+            if created {
+                // Best-effort cleanup of the empty file so a failed start leaves no stub.
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            return Err(format!("failed to start capture: {e:?}"));
+        }
+    };
+    Ok((started, file))
 }
 
 /// The capability-key prefix under which control delivers the Services a node can reach (Go
@@ -3482,6 +3530,45 @@ mod tests {
             "100.64.0.1".parse::<std::net::IpAddr>().is_ok(),
             "a well-formed tailnet IP must parse → reaches the engine call"
         );
+    }
+
+    /// A capture that cannot start leaves a file that was there as it was, and leaves no new one.
+    #[tokio::test]
+    async fn a_capture_that_cannot_start_touches_only_its_own_file() {
+        let base = std::env::temp_dir().join(format!("tsd-capture-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (old, new) = (base.join("old.pcap"), base.join("new.pcap"));
+        std::fs::write(&old, b"an earlier capture").unwrap();
+
+        for path in [&old, &new] {
+            let started = super::start_capture_file(path.to_str().unwrap(), async || {
+                assert!(
+                    path.exists(),
+                    "the file is opened before the capture starts"
+                );
+                Err::<(), _>("no engine")
+            })
+            .await;
+            assert_eq!(
+                started.unwrap_err(),
+                "failed to start capture: \"no engine\""
+            );
+        }
+        assert_eq!(std::fs::read(&old).unwrap(), b"an earlier capture");
+        assert!(!new.exists(), "a failed start must leave no stub");
+
+        // Captured traffic is for the owner of a new file. An earlier file keeps its mode.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [&old, &new] {
+            super::start_capture_file(path.to_str().unwrap(), async || Ok::<_, ()>(()))
+                .await
+                .unwrap();
+        }
+        assert_eq!((mode(&old), mode(&new)), (0o644, 0o600));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

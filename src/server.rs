@@ -1573,9 +1573,10 @@ async fn handle_conn_with_auth_and_timeout(
                         }
                     }
                     // `debug capture -o` takes over the connection like `nc`: one ack line, then raw
-                    // pcap bytes. It is a WRITE (it taps all plaintext traffic), so it is authorized
-                    // here, and a refusal keeps the request loop alive.
-                    Ok(req @ Request::DebugCaptureStream) => {
+                    // pcap bytes. `debug capture PATH` answers with one line when it ends, and ends
+                    // when the client leaves. Both are WRITEs (they tap all plaintext traffic), so
+                    // they are authorized here, and a refusal keeps the request loop alive.
+                    Ok(req @ (Request::DebugCaptureStream | Request::DebugCapture { .. })) => {
                         // The grant and the device are read under one profile hold, as for `nc`.
                         let granted = grant_stream(
                             conn_auth,
@@ -1586,34 +1587,49 @@ async fn handle_conn_with_auth_and_timeout(
                             async |b| b.lock().await.device_handle(),
                         )
                         .await;
-                        let refusal = match granted {
-                            Ok((_stream_permit, Some(dev))) => {
-                                // Audit the GRANT of a sensitive op (a dataplane packet tap).
-                                tracing::info!(peer_uid = ?peer_uid, "debug capture stream started");
-                                if stream_debug_capture(&mut reader, &mut write_half, dev).await? {
-                                    break;
+                        let refused = |message: &str| Response::Error {
+                            message: message.into(),
+                        };
+                        let response = match granted {
+                            Ok((_stream_permit, dev)) => match (&req, dev) {
+                                (Request::DebugCapture { path, seconds }, dev) => {
+                                    match capture_to_path(
+                                        path,
+                                        *seconds,
+                                        peer_uid,
+                                        dev,
+                                        &mut reader,
+                                    )
+                                    .await
+                                    {
+                                        Some(response) => response,
+                                        None => break, // the client hung up
+                                    }
                                 }
-                                continue;
-                            }
-                            Ok((_, None)) => "node is not up",
+                                (_, Some(dev)) => {
+                                    // Audit the GRANT of a sensitive op (a dataplane packet tap).
+                                    tracing::info!(peer_uid = ?peer_uid, "debug capture stream started");
+                                    if stream_debug_capture(&mut reader, &mut write_half, dev)
+                                        .await?
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                (_, None) => refused("node is not up"),
+                            },
                             Err(StreamRefusal::Denied) => {
                                 tracing::warn!(peer_uid = ?peer_uid, "denied LocalAPI debug capture: caller lacks write permission");
-                                auth::denied_message(&req)
+                                refused(auth::denied_message(&req))
                             }
                             Err(StreamRefusal::AtCap) => {
                                 tracing::warn!(
                                     "LocalAPI: stream cap reached; refusing debug capture"
                                 );
-                                "too many concurrent watch/nc streams; try again"
+                                refused("too many concurrent watch/nc streams; try again")
                             }
                         };
-                        write_response(
-                            &mut write_half,
-                            &Response::Error {
-                                message: refusal.into(),
-                            },
-                        )
-                        .await?;
+                        write_response(&mut write_half, &response).await?;
                     }
                     // `debug portmap` is terminal for this connection like `Watch`: it takes over
                     // the socket and streams one log line per frame until the run ends. It is a
@@ -3731,6 +3747,36 @@ fn project_notify(
     Some(view)
 }
 
+/// `debug capture PATH`: the caller-uid rule for a path the daemon opens, then a running engine, then
+/// [`Backend::debug_capture`]. `None` means that the client hung up, which ended the capture.
+async fn capture_to_path(
+    path: &str,
+    seconds: Option<u64>,
+    peer_uid: Option<u32>,
+    dev: Option<Arc<tailscale::Device>>,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+) -> Option<Response> {
+    if let Err(message) =
+        crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "debug capture")
+    {
+        tracing::warn!(
+            peer_uid = ?peer_uid,
+            "denied LocalAPI debug capture: cross-uid daemon path access"
+        );
+        return Some(Response::Error { message });
+    }
+    let Some(dev) = dev else {
+        return Some(Response::Error {
+            message: "node is not up".into(),
+        });
+    };
+    // Default the window to 10s when the client omits it (matches the CLI default).
+    let seconds = seconds.unwrap_or(10);
+    // Audit the GRANT of a sensitive op (installing a dataplane packet tap).
+    tracing::info!(peer_uid = ?peer_uid, path = %path, seconds, "debug capture started");
+    Backend::debug_capture(dev, path, seconds, client_hung_up(reader)).await
+}
+
 /// Tap the dataplane and stream the pcap to the client (Go `serveLocalAPIDebugCapture`,
 /// `feature/capture/capture.go:29-58`). `Ok(true)` means the connection was taken over; `Ok(false)`
 /// that only an error line was written, so the request loop goes on.
@@ -3742,50 +3788,60 @@ async fn stream_debug_capture(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     dev: Arc<tailscale::Device>,
 ) -> Result<bool> {
-    let (writer, mut records) = crate::capture::channel();
-    // The stream can run for hours: do not keep a teardown from reclaiming the device.
-    let (dev, started) = released_after(dev, async |d| {
-        crate::capture::install(d.capture_pcap(writer)).await
-    })
-    .await;
-    if let Err(e) = started {
-        write_response(
-            write_half,
-            &Response::Error {
-                message: format!("failed to start capture: {e:?}"),
-            },
-        )
-        .await?;
-        return Ok(false);
-    }
-    let streamed = async {
-        write_response(
-            write_half,
-            &Response::Ok {
-                message: "capturing".into(),
-            },
-        )
-        .await?;
-        records.pump(reader, write_half, WRITE_TIMEOUT).await?;
-        anyhow::Ok(())
-    }
-    .await;
-    // Remove this client's tap, but never the one that replaced it.
-    crate::capture::stop_own(|| records.installed(), async {
-        if let Some(dev) = dev.upgrade()
-            && let Err(e) = dev.stop_capture().await
-        {
-            tracing::warn!(error = ?e, "debug capture: stop_capture failed");
+    // The stream can run for hours: the tap does not keep a teardown from reclaiming the device.
+    let tap = match crate::capture::Tap::start(dev).await {
+        Ok(tap) => tap,
+        Err(e) => {
+            write_response(
+                write_half,
+                &Response::Error {
+                    message: format!("failed to start capture: {e:?}"),
+                },
+            )
+            .await?;
+            return Ok(false);
         }
-    })
+    };
+    let acked = write_response(
+        write_half,
+        &Response::Ok {
+            message: "capturing".into(),
+        },
+    )
     .await;
-    if records.dropped() > 0 {
+    stream_tap(tap, acked, reader, write_half).await?;
+    Ok(true)
+}
+
+/// Send a running capture to the client that was `acked`. If that failed, only stop the capture: the
+/// client cannot read a stream that follows half an answer.
+async fn stream_tap(
+    tap: crate::capture::Tap,
+    acked: Result<()>,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<()> {
+    let mut nowhere = tokio::io::sink();
+    if let Err(e) = acked {
+        let at_once = std::future::ready(());
+        tap.run(&mut nowhere, WRITE_TIMEOUT, at_once).await;
+        return Err(e);
+    }
+    // From here the client sends nothing but its end of file.
+    let hung_up = async {
+        let _ = tokio::io::copy(reader, &mut nowhere).await;
+    };
+    let ended = tap.run(write_half, WRITE_TIMEOUT, hung_up).await;
+    if ended.dropped > 0 {
         tracing::warn!(
-            dropped = records.dropped(),
+            dropped = ended.dropped,
             "debug capture: the client was too slow; some packets are missing from its stream"
         );
     }
-    streamed.map(|()| true)
+    if ended.until.is_none() {
+        ended.sent?;
+    }
+    Ok(())
 }
 
 /// Connect to `host:port` over the tailnet and, on success, splice the LocalAPI connection to the
@@ -4129,10 +4185,10 @@ async fn dispatch_with_operator_match(
         Request::Nc { .. } => Response::Error {
             message: "internal error: nc must be handled by the connection splicer".into(),
         },
-        // `debug capture -o` is intercepted in `handle_conn` (it takes over the connection) and never
+        // `debug capture` is intercepted in `handle_conn` (it ends when the client leaves) and never
         // reaches `dispatch`; this arm exists only for match exhaustiveness.
-        Request::DebugCaptureStream => Response::Error {
-            message: "internal error: debug capture must be handled by the pcap streamer".into(),
+        Request::DebugCapture { .. } | Request::DebugCaptureStream => Response::Error {
+            message: "internal error: debug capture must be handled by the connection loop".into(),
         },
         // `debug portmap` is intercepted in `handle_conn` (it takes over the connection to stream its
         // log) and never reaches `dispatch`; this arm exists only for match exhaustiveness.
@@ -4740,32 +4796,6 @@ async fn dispatch_with_operator_match(
                 access.can_write(),
             );
             reply.await
-        }
-        // `debug capture` taps the dataplane for `seconds` then writes a pcap. Off-lock (it runs for
-        // multiple seconds — never hold the backend Mutex across it), like `ping`/`whois`/`file_cp`.
-        Request::DebugCapture { path, seconds } => {
-            if let Err(message) =
-                crate::ipn::check_path_caller(peer_uid, auth::current_euid(), "debug capture")
-            {
-                tracing::warn!(
-                    peer_uid = ?peer_uid,
-                    "denied LocalAPI debug capture: cross-uid daemon path access"
-                );
-                return Response::Error { message };
-            }
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                // Default the window to 10s when the client omits it (matches the CLI default).
-                Some(dev) => {
-                    // Audit the GRANT of a sensitive op (installing a dataplane packet tap).
-                    let secs = seconds.unwrap_or(10);
-                    tracing::info!(peer_uid = ?peer_uid, path = %path, seconds = secs, "debug capture started");
-                    Backend::debug_capture(&dev, &path, secs).await
-                }
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
         }
         // `up` performs a multi-second control-plane handshake (`Device::new`). Doing that under the
         // backend lock would head-of-line block every concurrent `status`. `ipn::drive_up` runs the
@@ -5500,11 +5530,15 @@ mod tests {
     }
 
     fn fg_connect(backend: &Arc<Mutex<Backend>>) -> FgConn {
+        fg_connect_as(backend, None)
+    }
+
+    fn fg_connect_as(backend: &Arc<Mutex<Backend>>, peer_uid: Option<u32>) -> FgConn {
         let (client, server) = UnixStream::pair().unwrap();
         let task = tokio::spawn(handle_conn(
             server,
             Access::ReadWrite,
-            None,
+            peer_uid,
             backend.clone(),
             Arc::new(ConnPool::new(8, 0)),
             Arc::new(Notify::new()),
@@ -9870,6 +9904,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The connection loop, not `dispatch`, serves `debug capture PATH`: the same rule holds there.
+    #[tokio::test]
+    async fn cross_uid_writer_cannot_name_a_capture_path() {
+        let (dir, backend) = fg_backend("capture-path-guard").await;
+        let owner = auth::current_euid();
+        let other_uid = if owner == 424_242 { 424_243 } else { 424_242 };
+        let pcap = dir.join("cap.pcap");
+        for (uid, want) in [
+            (Some(other_uid), "refused"),
+            (None, "refused"),
+            (Some(0), "node is not up"),
+            (Some(owner), "node is not up"),
+        ] {
+            let mut conn = fg_connect_as(&backend, uid);
+            let reply = conn
+                .send(&Request::DebugCapture {
+                    path: pcap.to_str().unwrap().into(),
+                    seconds: Some(1),
+                })
+                .await;
+            assert!(
+                matches!(&reply, Response::Error { message } if message.contains(want)),
+                "{uid:?}: {reply:?}"
+            );
+            conn.hang_up().await;
+        }
+        assert!(!pcap.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client whose answer could not be written gets no pcap bytes after it, and no wait for them.
+    #[tokio::test]
+    async fn a_failed_answer_ends_the_capture_stream() {
+        use tokio::io::AsyncReadExt as _;
+        let (dir, backend) = fg_backend("capture-no-ack").await;
+        let (_control, dev) = {
+            let mut be = backend.lock().await;
+            let control = be.install_registering_device_for_test().await;
+            (control, be.device_handle().unwrap())
+        };
+        // The pcap header is queued from here on.
+        let tap = crate::capture::Tap::start(dev).await.unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (read, mut write_half) = server.into_split();
+        let acked = Err(anyhow::anyhow!("the client stopped reading"));
+        let ended = stream_tap(tap, acked, &mut BufReader::new(read), &mut write_half).await;
+        assert_eq!(ended.unwrap_err().to_string(), "the client stopped reading");
+        drop(write_half);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty(), "{} bytes after a failed answer", got.len());
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ctrl-C on either form of `debug capture` ends the capture, long before its time is up, and
+    /// keeps what was captured.
+    #[tokio::test]
+    async fn a_client_that_hangs_up_ends_its_capture() {
+        let (dir, backend) = fg_backend("capture-hang-up").await;
+        let _control = {
+            let mut be = backend.lock().await;
+            be.install_registering_device_for_test().await
+        };
+        let pcap = dir.join("out.pcap");
+
+        let mut conn = fg_connect_as(&backend, Some(auth::current_euid()));
+        let request = serde_json::json!({"cmd": "debug_capture", "path": pcap, "seconds": 3600});
+        conn.writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        // The file gets the pcap header only once the tap is in place.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::fs::metadata(&pcap).map_or(0, |m| m.len()) < 24 {
+                assert!(!conn.task.is_finished(), "the capture ended at once");
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the capture must start");
+        conn.hang_up().await;
+        assert_eq!(std::fs::metadata(&pcap).unwrap().len(), 24);
+
+        let mut conn = fg_connect(&backend);
+        let ack = conn.send(&Request::DebugCaptureStream).await;
+        assert!(matches!(ack, Response::Ok { .. }), "{ack:?}");
+        conn.hang_up().await;
+
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn cross_uid_writer_cannot_invoke_path_taking_verbs() {
         let dir = std::env::temp_dir().join(format!(
@@ -9905,10 +10032,6 @@ mod tests {
             Request::FileGetDir {
                 dir: "/tmp".into(),
                 conflict: crate::localapi::ConflictPolicy::Skip,
-            },
-            Request::DebugCapture {
-                path: "/tmp/cap.pcap".into(),
-                seconds: Some(1),
             },
         ];
 
