@@ -2702,34 +2702,18 @@ pub(crate) fn status_health(
     health
 }
 
-/// Go `NetworkMap.AnyPeersAdvertiseRoutes` for one peer (`types/netmap/netmap.go:187-197`): does it
-/// route anything beyond single Tailscale IPs?
-///
-/// Go reads `PrimaryRoutes`, the subnet routes control made this peer primary for
-/// (`tailcfg/tailcfg.go:453-457`). The engine exposes only `allowed_routes` (AllowedIPs), which also
-/// holds the peer's own addresses, its exit routes, and subnets for which it is an HA standby. The
-/// first two are dropped here: own addresses by Go's own single-Tailscale-IP test plus the peer's
-/// `tailscale_ips` (matching `PrimaryRoutes` excluding `Addresses` even on custom IP pools), and
-/// exit routes because they are never primary routes (netmap.go:186 "non-exit node routes"). A
-/// standby router's subnets still count, so with HA routers this can warn where Go would not.
+/// Go `NetworkMap.AnyPeersAdvertiseRoutes` for one peer (`types/netmap/netmap.go:187-197`): is it the
+/// primary router for anything beyond single Tailscale IPs? A standby router has no primary routes.
 fn peer_advertises_routes(p: &tailscale::StatusNode) -> bool {
-    p.allowed_routes.iter().any(|r| {
-        let exit_route = r.prefix_len() == 0;
+    p.primary_routes.iter().any(|r| {
         // Go `tsaddr.IsTailscaleIP` (`net/tsaddr/tsaddr.go:72-85`): 100.64.0.0/10 minus the ChromeOS
         // VM range 100.115.92.0/23, or fd7a:115c:a1e0::/48, after unmapping a v4-mapped address.
-        let unmapped = match r.addr() {
-            std::net::IpAddr::V6(a) => a
-                .to_ipv4_mapped()
-                .map_or(std::net::IpAddr::V6(a), std::net::IpAddr::V4),
-            v4 => v4,
-        };
-        let tailscale_ip = match unmapped {
+        let tailscale_ip = match r.addr().to_canonical() {
             std::net::IpAddr::V4(a) => is_tailscale_ipv4(a),
             std::net::IpAddr::V6(a) => a.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
         };
-        let own_ip = p.tailscale_ips.contains(&unmapped) || p.tailscale_ips.contains(&r.addr());
         let single_ip = r.prefix_len() == r.max_prefix_len();
-        !exit_route && !(single_ip && (tailscale_ip || own_ip))
+        !(single_ip && tailscale_ip)
     })
 }
 
@@ -10050,6 +10034,14 @@ mod tests {
         assert_eq!(self_addresses_from_status_node(&dual), (None, None));
     }
 
+    /// A router that control made the primary one for `routes`.
+    fn route_test_router(id: &str, routes: &[&str]) -> tailscale::StatusNode {
+        tailscale::StatusNode {
+            primary_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+            ..route_test_node(id, routes)
+        }
+    }
+
     /// An engine status with a self node (a netmap is present) and `peers`.
     fn route_test_status(peers: Vec<tailscale::StatusNode>) -> tailscale::Status {
         tailscale::Status {
@@ -10069,10 +10061,7 @@ mod tests {
     #[test]
     fn status_health_warns_when_a_peer_advertises_a_subnet_and_accept_routes_is_off() {
         let local = vec![captive::WARNABLE_TEXT.to_string()];
-        let s = route_test_status(vec![route_test_node(
-            "nROUTER",
-            &["100.64.0.2/32", "fd7a:115c:a1e0::2/128", "10.0.0.0/24"],
-        )]);
+        let s = route_test_status(vec![route_test_router("nROUTER", &["10.0.0.0/24"])]);
         assert_eq!(
             status_health(local, Some(&s), false),
             vec![
@@ -10090,25 +10079,17 @@ mod tests {
             "::ffff:100.115.92.5/128",
             "100.64.1.0/24",
         ] {
-            let s1 = route_test_status(vec![route_test_node("nHOST", &[route])]);
+            let s1 = route_test_status(vec![route_test_router("nHOST", &[route])]);
             assert_eq!(
                 status_health(Vec::new(), Some(&s1), false),
                 vec![WARN_ACCEPT_ROUTES_OFF.to_string()],
                 "{route}"
             );
         }
-        // An IPv6 subnet counts too, as does an exit node that ALSO advertises a subnet route.
-        let s6 = route_test_status(vec![route_test_node("nROUTER6", &["2001:db8::/64"])]);
+        // An IPv6 subnet counts too.
+        let s6 = route_test_status(vec![route_test_router("nROUTER6", &["2001:db8::/64"])]);
         assert_eq!(
             status_health(Vec::new(), Some(&s6), false),
-            vec![WARN_ACCEPT_ROUTES_OFF.to_string()]
-        );
-        let exit_and_subnet = route_test_status(vec![route_test_node(
-            "nBOTH",
-            &["100.64.0.2/32", "0.0.0.0/0", "::/0", "10.0.0.0/24"],
-        )]);
-        assert_eq!(
-            status_health(Vec::new(), Some(&exit_and_subnet), false),
             vec![WARN_ACCEPT_ROUTES_OFF.to_string()]
         );
     }
@@ -10117,14 +10098,13 @@ mod tests {
     #[test]
     fn status_health_adds_no_accept_routes_line_without_cause() {
         let local = vec![captive::WARNABLE_TEXT.to_string()];
-        let routed = route_test_status(vec![route_test_node("nROUTER", &["10.0.0.0/24"])]);
+        let routed = route_test_status(vec![route_test_router("nROUTER", &["10.0.0.0/24"])]);
 
         // `--accept-routes` on: `prefs.RouteAll()` is true (local.go:1589).
         assert_eq!(status_health(local.clone(), Some(&routed), true), local);
 
-        // A peer whose only routes are its own /32, /128, or v4-mapped Tailscale IP: single
-        // Tailscale IPs do not count (netmap.go:190-192).
-        let own = route_test_status(vec![route_test_node(
+        // Single Tailscale IPs do not count (netmap.go:190-192).
+        let own = route_test_status(vec![route_test_router(
             "nPLAIN",
             &[
                 "100.64.0.2/32",
@@ -10134,28 +10114,21 @@ mod tests {
         )]);
         assert_eq!(status_health(local.clone(), Some(&own), false), local);
 
-        // A peer on a custom non-CGNAT pool whose only route is its own assigned address: Go's
-        // `PrimaryRoutes` excludes `Addresses` (tailcfg.go:455-456).
-        let mut custom = route_test_node("nCUSTOM", &["10.99.0.2/32"]);
-        custom.tailscale_ips = vec!["10.99.0.2".parse().unwrap()];
-        let custom_status = route_test_status(vec![custom]);
-        assert_eq!(
-            status_health(local.clone(), Some(&custom_status), false),
-            local
-        );
+        // What a peer may only receive traffic for is not a primary route (tailcfg.go:453-457): the
+        // subnet of a standby router, an address outside the Tailscale ranges, the exit routes.
+        for allowed in ["10.0.0.0/24", "10.99.0.2/32", "0.0.0.0/0", "::/0"] {
+            let standby = route_test_status(vec![route_test_node("nSTANDBY", &[allowed])]);
+            assert_eq!(
+                status_health(local.clone(), Some(&standby), false),
+                local,
+                "{allowed}"
+            );
+        }
 
         // Self node advertising a subnet while peers do not: Go checks `nm.Peers` only.
         let mut self_only = route_test_status(Vec::new());
-        self_only.self_node = Some(route_test_node("nSELF", &["100.64.0.1/32", "10.0.0.0/24"]));
+        self_only.self_node = Some(route_test_router("nSELF", &["10.0.0.0/24"]));
         assert_eq!(status_health(local.clone(), Some(&self_only), false), local);
-
-        // An exit node offering only the default routes: Go's check reads `PrimaryRoutes`, which
-        // holds subnet routes only (tailcfg.go:453-457; netmap.go:186 "non-exit node routes").
-        let exit = route_test_status(vec![route_test_node(
-            "nEXIT",
-            &["100.64.0.2/32", "0.0.0.0/0", "::/0"],
-        )]);
-        assert_eq!(status_health(local.clone(), Some(&exit), false), local);
 
         // No netmap yet: Go appends the line only inside `if nm != nil` (local.go:1577-1602).
         let mut no_self = routed.clone();
