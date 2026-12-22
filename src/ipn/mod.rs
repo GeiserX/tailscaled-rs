@@ -3007,7 +3007,13 @@ async fn build_until_settled(
                 );
             }
             let redo = if be.take_redo_build(built_generation) {
-                Some(be.begin_rebuild(wif.as_ref(), origin).await)
+                let next = be.begin_rebuild(wif.as_ref(), origin).await;
+                if next.is_err() {
+                    // Nobody builds the reserved generation now. Left in place, it would make every
+                    // later `set` hand its change to a build that does not exist.
+                    be.building_generation = None;
+                }
+                Some(next)
             } else {
                 None
             };
@@ -6577,8 +6583,11 @@ impl Backend {
         // A connect ends an exit-node override too (Go clears both on that edge) — and then THIS
         // command's own verdict applies, so an `up --exit-node <other>` the policy permitted is
         // still a standing override when the reconcile below runs. Order matters: recorded first,
-        // the reset would immediately throw it away.
-        self.reset_exit_node_policy_override("up");
+        // the reset would immediately throw it away. A rebuild is not a connect: it continues the
+        // bring-up or the session that earned the override, so the override stands.
+        if !resume {
+            self.reset_exit_node_policy_override("up");
+        }
         self.record_exit_node_edit(exit_node_edit, "up");
         // System policy has the last word — after `--reset`, after every override this command
         // named, and before the persist. That ordering is the whole contract: an `up` cannot be used
@@ -6643,7 +6652,7 @@ impl Backend {
         let cache_wipe_epoch = cache_coord.inner.lock().await.wipe_epoch;
         let entry = self
             .in_flight_builds
-            .entry(profile::profile_files_key(&profile))
+            .entry(profile::profile_files_key(&self.state_dir, &profile))
             .or_default();
         entry.retain(|(_, rx)| rx.has_changed().is_ok());
         let wait_before_build: Vec<_> = entry
@@ -6706,7 +6715,7 @@ impl Backend {
         profile: &str,
     ) -> std::sync::Arc<ProfileCacheCoordinator> {
         self.cache_coordinators
-            .entry(profile::profile_files_key(profile))
+            .entry(profile::profile_files_key(&self.state_dir, profile))
             .or_default()
             .clone()
     }
@@ -12196,6 +12205,16 @@ mod tests {
         assert!(
             !be.override_exit_node_policy,
             "`up` re-arms the policy: from here on the pinned ExitNodeIP is back in force"
+        );
+
+        // A rebuild after a `set` is not a connect: the node keeps the exit node it was allowed.
+        be.record_exit_node_edit(exitnodepolicy::ExitNodeEdit::Override, "set");
+        be.begin_rebuild(None, UpOrigin::Daemon)
+            .await
+            .expect("rebuild from the saved prefs");
+        assert!(
+            be.override_exit_node_policy,
+            "a rebuild must not put the policy's exit node back"
         );
 
         // A profile switch: the exemption was granted against the profile that asked for it.
@@ -21685,7 +21704,7 @@ mod tests {
             .wipe_epoch += 1;
         let (tx, rx) = tokio::sync::watch::channel(false);
         be.in_flight_builds
-            .entry(profile::profile_files_key(&profile))
+            .entry(profile::profile_files_key(&be.state_dir, &profile))
             .or_default()
             .push((0, rx));
         tx
@@ -22237,6 +22256,43 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// A `set` supersedes the build of an `up`, and the replacement cannot begin because the key
+    /// file is damaged. The `up` fails, and no build is left recorded as running, so a later `set`
+    /// does not wait for one.
+    #[tokio::test]
+    async fn a_replacement_that_cannot_begin_leaves_no_build_in_flight() {
+        let (mut be, dir, control) = racing_backend("replacement-cannot-begin").await;
+        let hold = hold_builds(&mut be).await;
+        let (_, key_path) = profile::profile_paths(&be.state_dir, &be.current_profile);
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let up = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_up(&backend, None, None, UpOptions::default()).await }
+        });
+        wait_for_bring_up_in_flight(&backend).await;
+        drive_set(
+            &backend,
+            SetOptions {
+                hostname: Some("renamed".to_string()),
+                ..SetOptions::default()
+            },
+        )
+        .await
+        .expect("set during bring-up");
+        std::fs::write(&key_path, b"not a key").unwrap();
+        drop(hold);
+        up.await
+            .unwrap()
+            .expect_err("the replacement cannot load the key");
+
+        let be = backend.lock().await;
+        assert!(be.device.is_none() && be.prefs.want_running);
+        assert!(!be.bring_up_in_flight(), "no build is running");
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     /// The same race while `up` is still building: a `set` that supersedes the build, then a
     /// `down`. The `up` must not build again, and the node stays down.
     #[tokio::test]
@@ -22385,12 +22441,14 @@ mod tests {
 
     /// A build of `work` still running when the profile is logged out and `Work` is brought up: on
     /// a case-insensitive file system both use one cache directory, so the `Work` build must wait
-    /// for the `work` one before it opens the directory.
+    /// for the `work` one before it opens the directory. On a case-sensitive one it must not.
     #[tokio::test]
     async fn a_case_variant_profile_build_waits_for_the_one_in_flight() {
         let dir = writer_dir("case-variant-in-flight-build").await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::create_dir_all(dir.join("profiles/work"))
+            .await
+            .unwrap();
         let mut be = backend_for(&dir);
         be.current_profile = "work".to_string();
         let old = be
@@ -22405,10 +22463,11 @@ mod tests {
             .begin_up(UpOptions::default(), None)
             .await
             .expect("begin_up Work");
+        let shared = dir.join("profiles/WORK").exists();
         assert_eq!(
             new.wait_before_build.len(),
-            1,
-            "the Work build must wait for the work build still in flight"
+            usize::from(shared),
+            "the Work build waits for the work build exactly when they share a directory"
         );
         drop(old);
         drop(new);
@@ -22421,12 +22480,15 @@ mod tests {
     #[tokio::test]
     async fn profiles_that_share_a_cache_directory_share_its_coordinator() {
         let dir = writer_dir("cache-coordinator-case").await;
+        std::fs::create_dir_all(dir.join("profiles/work")).unwrap();
+        let shared = dir.join("profiles/WORK").exists();
         let mut be = backend_for(&dir);
         let work = be.profile_cache_coordinator("work");
-        assert!(std::sync::Arc::ptr_eq(
-            &work,
-            &be.profile_cache_coordinator("Work")
-        ));
+        assert_eq!(
+            std::sync::Arc::ptr_eq(&work, &be.profile_cache_coordinator("Work")),
+            shared,
+            "one coordinator exactly when both ids name one directory"
+        );
         assert!(!std::sync::Arc::ptr_eq(
             &be.profile_cache_coordinator(profile::DEFAULT_PROFILE_ID),
             &be.profile_cache_coordinator("DEFAULT")
@@ -22435,6 +22497,7 @@ mod tests {
             &work,
             &be.profile_cache_coordinator("home")
         ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `set` of accept-routes, accept-DNS or exit-node LAN access that lands while `up` builds the
