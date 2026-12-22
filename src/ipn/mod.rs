@@ -2722,6 +2722,8 @@ async fn build_device_with_wait_timeout(
             ));
         }
     }
+    #[cfg(test)]
+    tests::record_build(&pending.cache_dir, &pending.config, authkey.as_ref());
     tailscale::Device::new_with_secret(&pending.config, authkey)
         .await
         .map_err(|e| anyhow!("engine start failed: {e:?}"))
@@ -2829,31 +2831,53 @@ pub async fn drive_up(
         be.begin_up(opts, wif.as_ref()).await
     }?;
 
-    // Phase 2: NO lock held — the slow, network-bound control-plane handshake. Concurrent
-    // `status`/`down` proceed freely here; this is the whole point of the split.
-    let built = build_device(&pending, authkey).await;
+    let mut pending = pending;
+    loop {
+        // Phase 2: NO lock held — the slow, network-bound control-plane handshake. Concurrent
+        // `status`/`down` proceed freely here; this is the whole point of the split.
+        let built = build_device(&pending, authkey.as_ref().map(copy_secret)).await;
+        let built_generation = pending.generation;
 
-    // Phase 3: brief lock — install iff still current, returning any orphan to shut down off-lock.
-    let orphan = {
-        let mut be = backend.lock().await;
-        let orphan = be.finish_up(pending, built).await?;
-        // On a successful install (no orphan → this attempt was current, not superseded), `finish_up`
-        // flipped `has_logged_in` in memory; persist it so the accidental-revert guard's fresh-node
-        // exemption survives a daemon restart. A superseded attempt (orphan present) did NOT install
-        // or flip, so there is nothing to persist. Persist failure is non-fatal: the node is up: a
-        // lost flag just means the next `up` is unguarded once (the benign migration-default outcome).
-        if orphan.is_none()
-            && let Err(e) = be.persist_prefs().await
-        {
-            tracing::warn!(error = %e, "failed to persist has_logged_in after bring-up (node is up; next up may be unguarded once)");
+        // Phase 3: brief lock — install iff still current, returning any orphan to shut down
+        // off-lock. A `set` that changed what this build sends to control superseded it and asked
+        // for a new build (`Backend::take_redo_build`): begin that one in the same locked step, with
+        // this `up`'s own auth key and workload-identity credentials, so a first login stays a login.
+        let (orphan, redo) = {
+            let mut be = backend.lock().await;
+            let orphan = be.finish_up(pending, built).await?;
+            // On a successful install (no orphan → this attempt was current, not superseded),
+            // `finish_up` flipped `has_logged_in` in memory; persist it so the accidental-revert
+            // guard's fresh-node exemption survives a daemon restart. A superseded attempt (orphan
+            // present) did NOT install or flip, so there is nothing to persist. Persist failure is
+            // non-fatal: the node is up: a lost flag just means the next `up` is unguarded once (the
+            // benign migration-default outcome).
+            if orphan.is_none()
+                && let Err(e) = be.persist_prefs().await
+            {
+                tracing::warn!(error = %e, "failed to persist has_logged_in after bring-up (node is up; next up may be unguarded once)");
+            }
+            let redo = if be.take_redo_build(built_generation) {
+                Some(be.begin_up(UpOptions::default(), wif.as_ref()).await)
+            } else {
+                None
+            };
+            (orphan, redo)
+        };
+
+        // Lock released — settle the (rare) superseded device off-lock so a supersede never blocks
+        // the lock for up to SHUTDOWN_TIMEOUT.
+        shutdown_orphan(orphan).await;
+        match redo {
+            None => return Ok(()),
+            Some(next) => pending = next?,
         }
-        orphan
-    };
+    }
+}
 
-    // Lock released — settle the (rare) superseded device off-lock so a supersede never blocks the
-    // lock for up to SHUTDOWN_TIMEOUT.
-    shutdown_orphan(orphan).await;
-    Ok(())
+/// A second handle on an auth key, for a bring-up that builds more than once.
+fn copy_secret(key: &secrecy::SecretString) -> secrecy::SecretString {
+    use secrecy::ExposeSecret as _;
+    secrecy::SecretString::from(key.expose_secret().to_owned())
 }
 
 /// Rebuild the live engine from the caller's ALREADY-updated-and-persisted prefs, without ever
@@ -2868,7 +2892,7 @@ pub async fn drive_up(
 ///
 /// The phases, in order — [`drive_up`]'s phasing plus the preflight:
 ///
-/// 1. **PREFLIGHT under a brief lock** ([`preflight_config`](Backend::preflight_config)) — validate the
+/// 1. **PREFLIGHT under the brief lock of phase 2** ([`preflight_config`](Backend::preflight_config)) — validate the
 ///    rebuilt config BEFORE tearing the live device down. `begin_up` → `stop_device` drops the running
 ///    engine, but the SSH root/feature checks (and the control-URL/route parse) live in `build_config`,
 ///    which `begin_up` only reaches AFTER teardown. If that check fails (e.g. `set --ssh`, or a
@@ -2879,10 +2903,12 @@ pub async fn drive_up(
 ///    node stays up now.)
 /// 2. **Brief lock** — [`begin_up`](Backend::begin_up) from the (already-updated) prefs. **No authkey
 ///    and no WIF creds:** a rebuild resumes from the persisted node key; neither `set` nor
-///    `reload-config` (re)authenticates. NB `begin_up` sets `want_running = true`, which is a no-op on
-///    both callers' rebuild arms — each only reaches one when a device is already up and stays up (the
-///    node-down and stop-me-now cases are decided before we get here), so a rebuild can neither flip a
-///    down node up nor resurrect one the caller asked to stop.
+///    `reload-config` (re)authenticates. NB `begin_up` sets `want_running = true`. Both callers decide
+///    on a rebuild only while a device is up and stays up, and pass the
+///    [`generation`](Backend::generation) they decided at. The lock is released between that
+///    decision and this phase, so a `down` (or an `up`, or a profile switch) can land in between; it
+///    moves the generation, and the rebuild then does nothing. So a rebuild can neither flip a down
+///    node up nor resurrect one the operator asked to stop.
 /// 3. **NO lock held** — the slow, network-bound re-registration handshake ([`build_device`]). This is
 ///    the whole point of the split: concurrent `status`/`down`/`up` proceed freely here.
 /// 4. **Brief lock** — [`finish_up`](Backend::finish_up) installs iff still current (the
@@ -2897,9 +2923,9 @@ pub async fn drive_up(
 ///
 /// A `down`/`up` that lands mid-rebuild correctly supersedes it (the rebuilt device is discarded).
 ///
-/// `set` also lands here while an `up` is still building its device from older prefs
-/// ([`Backend::bring_up_in_flight`]): the rebuild's `begin_up` supersedes that build, so the device
-/// that ends up installed carries the new prefs.
+/// A `set` that lands while an `up` still builds its device from older prefs does not come here:
+/// [`Backend::begin_set`] supersedes that build under its own lock, and the `up` itself builds again
+/// ([`Backend::take_redo_build`]), with its own auth key and credentials.
 ///
 /// **CAVEAT — this is a brief reconnect:** the live engine is torn down and a fresh one stood up, so
 /// the overlay drops and re-registers (a short interruption + a new netmap convergence). Both callers
@@ -2910,17 +2936,23 @@ pub async fn drive_up(
 async fn rebuild_running_device(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     cause: &'static str,
+    decided_at: u64,
 ) -> Result<()> {
-    // Phase 1: PREFLIGHT the rebuilt config under a brief lock, before anything is torn down (see the
-    // doc comment: a bad value must never drop a healthy tunnel).
-    {
-        let be = backend.lock().await;
-        be.preflight_config().await?;
-    }
-    // Phase 2: brief lock — begin a bring-up from the (already-updated) prefs. No authkey and no WIF
-    // creds: a rebuild resumes from the persisted node key, it never (re)authenticates.
+    // Phases 1 and 2 under ONE brief lock: confirm nothing changed the lifecycle since the caller
+    // decided to rebuild, PREFLIGHT the rebuilt config before anything is torn down (see the doc
+    // comment: a bad value must never drop a healthy tunnel), then begin a bring-up from the
+    // (already-updated) prefs. No authkey and no WIF creds: a rebuild resumes from the persisted
+    // node key, it never (re)authenticates.
     let pending = {
         let mut be = backend.lock().await;
+        if be.generation != decided_at {
+            tracing::info!(
+                cause,
+                "rebuild skipped: a down, up or profile switch landed after the decision, and it stands"
+            );
+            return Ok(());
+        }
+        be.preflight_config().await?;
         be.begin_up(UpOptions::default(), None).await
     }?;
     // Phase 3: NO lock held — the slow, network-bound re-registration handshake.
@@ -3003,10 +3035,12 @@ pub async fn drive_set(
     // the live path we ALSO issue the live engine setters here, under the same brief lock: each is a
     // quick actor message (not the off-lock-worthy registration handshake), so we keep them atomic
     // with the prefs-apply rather than hoisting them off-lock via the device's `Arc`.
-    let outcome = {
+    let (outcome, decided_at) = {
         let mut be = backend.lock().await;
-        be.begin_set(opts).await
-    }?;
+        let outcome = be.begin_set(opts).await;
+        (outcome, be.generation)
+    };
+    let outcome = outcome?;
 
     match outcome.action {
         // Node down: persisting was the whole job; nothing live to reconcile.
@@ -3020,7 +3054,7 @@ pub async fn drive_set(
         // `drive_reload_config`'s `ReloadAction::Rebuild`, so it lives in ONE place:
         // `rebuild_running_device` carries the per-phase rationale, and a fix there cannot miss
         // either verb. The brief reconnect is documented on this function and `SetAction::Rebuild`.
-        SetAction::Rebuild => rebuild_running_device(backend, "set").await?,
+        SetAction::Rebuild => rebuild_running_device(backend, "set", decided_at).await?,
     }
 
     // The `--nickname` half failed after the prefs were already persisted (see [`SetOutcome`]). The
@@ -3090,10 +3124,12 @@ pub async fn drive_reload_config(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
 ) -> Result<Option<ReloadAction>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action.
-    let action = {
+    let (action, decided_at) = {
         let mut be = backend.lock().await;
-        be.reload_config().await
-    }?;
+        let action = be.reload_config().await;
+        (action, be.generation)
+    };
+    let action = action?;
     // Not in config mode → no reconcile to run, and nothing was mutated.
     let Some(action) = action else {
         return Ok(None);
@@ -3118,7 +3154,9 @@ pub async fn drive_reload_config(
         // sequence is shared verbatim with `drive_set`'s `SetAction::Rebuild`, so it lives in ONE
         // place — see `rebuild_running_device` for the per-phase rationale (and the brief-reconnect
         // caveat, also documented above).
-        ReloadAction::Rebuild => rebuild_running_device(backend, "reload-config").await?,
+        ReloadAction::Rebuild => {
+            rebuild_running_device(backend, "reload-config", decided_at).await?
+        }
     }
 
     // Report WHICH reconcile actually ran so the daemon can log it: the wire reply is Go's bare `ok`,
@@ -3621,6 +3659,11 @@ pub struct Backend {
     /// supersedes it. [`begin_set`](Backend::begin_set) reads it to tell "node down" from "device
     /// still being built".
     building_generation: Option<u64>,
+    /// A build a `set` superseded while it ran, and the generation that `set` reserved for its
+    /// replacement: `(superseded, reserved)`. The `up` that owns the superseded build starts the
+    /// replacement when it finishes, if the generation is still `reserved`
+    /// ([`take_redo_build`](Backend::take_redo_build)).
+    redo_build: Option<(u64, u64)>,
     /// Wakes status watchers on every lifecycle change (`up`/`down`), carrying the current
     /// [`generation`](Backend::generation). A streaming `status` watcher selects over this *and* the
     /// current device's state receiver, so when a `down`+`up` replaces the device it re-derives the
@@ -4085,6 +4128,7 @@ impl Backend {
             ever_configured,
             generation: 0,
             building_generation: None,
+            redo_build: None,
             boot_attempted_up: false,
             lifecycle_tx,
             prefs_tx,
@@ -5685,10 +5729,11 @@ impl Backend {
             // the prefs as they were, and `finish_up` can hand it only the peer-state prefs
             // (`apply_peer_state_edits_made_during_bring_up`). Hostname and the advertised routes go
             // to control, and their setters wait for registration, so they cannot be applied under
-            // the lock; and a rebuild-only pref has no setter at all. So such a `set` rebuilds: its
-            // `begin_up` supersedes the build in flight, which `finish_up` then discards, and the
-            // new device carries every saved pref together, as Go applies prefs, hostinfo and
-            // routes in one edit (`ipn/ipnlocal/local.go:5893,7041-7048`).
+            // the lock; and a rebuild-only pref has no setter at all. So such a `set` supersedes
+            // the build in flight here, under this lock, and the `up` that owns it builds again
+            // from the saved prefs with its own auth key and credentials (`drive_up`). The old
+            // build never installs, and the new device carries every saved pref together, as Go
+            // applies prefs, hostinfo and routes in one edit (`ipn/ipnlocal/local.go:5893,7041-7048`).
             None if self.bring_up_in_flight()
                 && (needs_rebuild
                     || named_hostname
@@ -5696,11 +5741,12 @@ impl Backend {
                     || named_advertise_exit_node) =>
             {
                 tracing::info!(
-                    action = "rebuild",
+                    action = "rebuild-in-flight",
                     "set: reconcile decided (a bring-up is still building the device from the old \
-                     prefs → rebuild it)"
+                     prefs → its `up` builds it again)"
                 );
-                Ok(SetAction::Rebuild)
+                self.supersede_build_in_flight();
+                Ok(SetAction::PersistedOnly)
             }
             None => {
                 if named_exit_node {
@@ -6309,6 +6355,34 @@ impl Backend {
         self.device.is_none()
             && self.prefs.want_running
             && self.building_generation == Some(self.generation)
+    }
+
+    /// Supersede the build in flight for a `set` that changed what it sends to control, in the same
+    /// locked step as that decision: the build can no longer install, and the generation its
+    /// replacement needs is reserved, so a later `down`, `up` or profile switch cancels the
+    /// replacement too. A second such `set` before the build ends needs nothing more: the
+    /// replacement reads the prefs when it begins.
+    fn supersede_build_in_flight(&mut self) {
+        if matches!(self.redo_build, Some((_, reserved)) if reserved == self.generation) {
+            return;
+        }
+        let superseded = self.generation;
+        self.bump_generation();
+        self.building_generation = Some(self.generation);
+        self.redo_build = Some((superseded, self.generation));
+    }
+
+    /// Whether the `up` that built generation `built` must build again from the current prefs: a
+    /// `set` superseded it ([`supersede_build_in_flight`](Backend::supersede_build_in_flight)), and
+    /// nothing has changed the lifecycle since. Consumes the request either way.
+    fn take_redo_build(&mut self, built: u64) -> bool {
+        match self.redo_build {
+            Some((superseded, reserved)) if superseded == built => {
+                self.redo_build = None;
+                reserved == self.generation && self.prefs.want_running
+            }
+            _ => false,
+        }
     }
 
     fn profile_cache_coordinator(
@@ -9566,6 +9640,7 @@ mod tests {
             ever_configured: false,
             generation: 0,
             building_generation: None,
+            redo_build: None,
             boot_attempted_up: false,
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
             prefs_tx: tokio::sync::watch::channel(()).0,
@@ -20406,15 +20481,281 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// A `set` that changes what goes to control (advertising, hostname, routes) while `up` still
-    /// builds the device rebuilds it, so the installed device carries the new prefs together. The
-    /// case from review: `up` while advertising an exit node, then `set` stops advertising and picks
-    /// an exit node; the old build would install the selector beside the old advertisement.
-    /// Peer-state prefs only persist (`finish_up` applies them), and nothing rebuilds once a `down`
-    /// superseded the build.
+    /// What [`build_device`] was asked to build, per netmap-cache directory (one per test).
+    #[derive(Debug, Clone)]
+    struct RecordedBuild {
+        hostname: Option<String>,
+        advertise_exit_node: bool,
+        authkey: Option<String>,
+        client_id: Option<String>,
+    }
+
+    type BuildLog = Vec<(std::path::PathBuf, RecordedBuild)>;
+    static BUILDS: std::sync::Mutex<BuildLog> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record_build(
+        cache_dir: &std::path::Path,
+        config: &tailscale::Config,
+        authkey: Option<&secrecy::SecretString>,
+    ) {
+        use secrecy::ExposeSecret as _;
+        BUILDS.lock().unwrap().push((
+            cache_dir.to_path_buf(),
+            RecordedBuild {
+                hostname: config.requested_hostname.clone(),
+                advertise_exit_node: config.advertise_exit_node,
+                authkey: authkey.map(|k| k.expose_secret().to_owned()),
+                client_id: config.client_id.clone(),
+            },
+        ));
+    }
+
+    fn recorded_builds(cache_dir: &std::path::Path) -> Vec<RecordedBuild> {
+        BUILDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(dir, _)| dir == cache_dir)
+            .map(|(_, build)| build.clone())
+            .collect()
+    }
+
+    /// Hold every build of the current profile before it starts, until the returned sender is
+    /// dropped: it poses as a build from before a logout that is still shutting down.
+    async fn hold_builds(be: &mut Backend) -> tokio::sync::watch::Sender<bool> {
+        let profile = be.current_profile.clone();
+        be.profile_cache_coordinator(&profile)
+            .inner
+            .lock()
+            .await
+            .wipe_epoch += 1;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        be.in_flight_builds
+            .entry(profile::profile_files_key(&profile))
+            .or_default()
+            .push((0, rx));
+        tx
+    }
+
+    /// A backend for the race tests: its control server accepts and never answers, so a build
+    /// installs a device that stays registering.
+    async fn racing_backend(name: &str) -> (Backend, std::path::PathBuf, std::net::TcpListener) {
+        let dir = writer_dir(name).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        be.prefs.control_url = Some(format!("http://{}", control.local_addr().unwrap()));
+        (be, dir, control)
+    }
+
+    async fn wait_for_bring_up_in_flight(backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>) {
+        for _ in 0..1000 {
+            if backend.lock().await.bring_up_in_flight() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the `up` never started its build");
+    }
+
+    /// Let every spawned task run until it waits (current-thread runtime).
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A `set` of hostname and advertising lands while a first-login `up` (auth key and
+    /// workload-identity credentials) is still building. The `up` builds again from the new prefs,
+    /// with the same key and credentials, and the build from the old prefs never installs.
     #[tokio::test]
-    async fn set_during_bring_up_rebuilds_when_the_build_cannot_take_the_change() {
-        let dir = writer_dir("set-during-bring-up-rebuilds").await;
+    async fn a_set_during_a_real_bring_up_builds_again_with_the_same_registration() {
+        let (mut be, dir, control) = racing_backend("set-during-real-bring-up").await;
+        be.prefs.advertise_exit_node = true;
+        let hold = hold_builds(&mut be).await;
+        let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+
+        let up = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                drive_up(
+                    &backend,
+                    Some(secrecy::SecretString::from("tskey-auth-first-login")),
+                    WifCreds::from_wire(
+                        Some("client-1".to_string()),
+                        Some("secret-1".to_string()),
+                        None,
+                        None,
+                    ),
+                    UpOptions::default(),
+                )
+                .await
+            }
+        });
+        wait_for_bring_up_in_flight(&backend).await;
+        drive_set(
+            &backend,
+            SetOptions {
+                hostname: Some("renamed".to_string()),
+                advertise_exit_node: Some(false),
+                ..SetOptions::default()
+            },
+        )
+        .await
+        .expect("set during bring-up");
+        drop(hold);
+        up.await.unwrap().expect("up");
+
+        let builds = recorded_builds(&cache_dir);
+        assert_eq!(
+            builds.len(),
+            2,
+            "the old build, then one from the new prefs: {builds:?}"
+        );
+        assert!(builds[0].advertise_exit_node);
+        assert_eq!(builds[1].hostname.as_deref(), Some("renamed"));
+        assert!(!builds[1].advertise_exit_node);
+        for build in &builds {
+            assert_eq!(
+                build.authkey.as_deref(),
+                Some("tskey-auth-first-login"),
+                "every build is the same first login: {builds:?}"
+            );
+            assert_eq!(build.client_id.as_deref(), Some("client-1"));
+        }
+        let mut be = backend.lock().await;
+        assert!(be.device.is_some() && be.prefs.want_running);
+        assert_eq!(be.prefs.hostname.as_deref(), Some("renamed"));
+        be.stop_device().await;
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A `down` that lands after a `set` decided to rebuild a running device, before the rebuild
+    /// begins, stands: the node stays down, and the `set`'s pref is saved for the next `up`.
+    #[tokio::test]
+    async fn a_down_racing_a_set_rebuild_stays_down() {
+        let (be, dir, control) = racing_backend("down-racing-set-rebuild").await;
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        drive_up(&backend, None, None, UpOptions::default())
+            .await
+            .expect("up");
+        assert!(backend.lock().await.device.is_some());
+
+        // The lock is fair: queue the `set`, then the `down`, behind a held guard. The `down` then
+        // runs between the `set`'s decision and its rebuild.
+        let guard = backend.lock().await;
+        let set = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                drive_set(
+                    &backend,
+                    SetOptions {
+                        shields_up: Some(true),
+                        ..SetOptions::default()
+                    },
+                )
+                .await
+            }
+        });
+        settle().await;
+        let down = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .lock()
+                    .await
+                    .down(alwayson::Actor::Operator { reason: None })
+                    .await
+            }
+        });
+        settle().await;
+        drop(guard);
+        set.await.unwrap().expect("set");
+        down.await.unwrap().expect("down");
+
+        let be = backend.lock().await;
+        assert!(
+            be.device.is_none(),
+            "the rebuild must not bring the node back up"
+        );
+        assert!(!be.prefs.want_running);
+        assert!(be.prefs.shields_up, "the set's pref is saved");
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The same race while `up` is still building: a `set` that supersedes the build, then a
+    /// `down`. The `up` must not build again, and the node stays down.
+    #[tokio::test]
+    async fn a_down_racing_a_set_during_bring_up_stays_down() {
+        let (mut be, dir, control) = racing_backend("down-racing-set-during-bring-up").await;
+        let hold = hold_builds(&mut be).await;
+        let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let up = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_up(&backend, None, None, UpOptions::default()).await }
+        });
+        wait_for_bring_up_in_flight(&backend).await;
+
+        let guard = backend.lock().await;
+        let set = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                drive_set(
+                    &backend,
+                    SetOptions {
+                        hostname: Some("renamed".to_string()),
+                        ..SetOptions::default()
+                    },
+                )
+                .await
+            }
+        });
+        settle().await;
+        let down = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .lock()
+                    .await
+                    .down(alwayson::Actor::Operator { reason: None })
+                    .await
+            }
+        });
+        settle().await;
+        drop(guard);
+        settle().await;
+        drop(hold);
+        set.await.unwrap().expect("set");
+        down.await.unwrap().expect("down");
+        up.await.unwrap().expect("a superseded up is not an error");
+
+        let builds = recorded_builds(&cache_dir);
+        assert!(
+            builds
+                .iter()
+                .all(|b| b.hostname.as_deref() != Some("renamed")),
+            "nothing builds from the set after the down: {builds:?}"
+        );
+        let be = backend.lock().await;
+        assert!(be.device.is_none() && !be.prefs.want_running);
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Which `set` supersedes a build in flight: one that changes what goes to control
+    /// (advertising, hostname, routes), not a peer-state pref, which `finish_up` applies. A second
+    /// such `set` reserves nothing more, and a `down` cancels the replacement.
+    #[tokio::test]
+    async fn set_during_bring_up_supersedes_the_build_only_when_it_cannot_take_the_change() {
+        let dir = writer_dir("set-during-bring-up-supersedes").await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
@@ -20423,7 +20764,17 @@ mod tests {
             .begin_up(UpOptions::default(), None)
             .await
             .expect("begin_up while advertising");
-        assert!(old.config.advertise_exit_node);
+        let old_generation = old.generation;
+
+        let peer_state = be
+            .begin_set(SetOptions {
+                accept_routes: Some(true),
+                ..SetOptions::default()
+            })
+            .await
+            .expect("accept-routes set during bring-up");
+        assert_eq!(peer_state.action, SetAction::PersistedOnly);
+        assert!(be.redo_build.is_none() && be.generation == old_generation);
 
         let outcome = be
             .begin_set(SetOptions {
@@ -20433,27 +20784,9 @@ mod tests {
             })
             .await
             .expect("set during bring-up");
-        assert_eq!(outcome.action, SetAction::Rebuild);
-        // What `drive_set` does next: a fresh bring-up from the saved prefs supersedes the old one.
-        let new = be
-            .begin_up(UpOptions::default(), None)
-            .await
-            .expect("rebuild begin_up");
-        assert!(!new.config.advertise_exit_node);
-        assert_eq!(
-            new.config.exit_node,
-            Some(tailscale::ExitNodeSelector::Ip(
-                "100.64.0.7".parse().unwrap()
-            ))
-        );
-        assert!(
-            be.finish_up(old, Err(anyhow!("never built")))
-                .await
-                .expect("the old build is superseded, not installed")
-                .is_none()
-        );
-
-        // A hostname edit rebuilds too; a peer-state edit only persists.
+        assert_eq!(outcome.action, SetAction::PersistedOnly);
+        let reserved = be.generation;
+        assert_eq!(be.redo_build, Some((old_generation, reserved)));
         let hostname = be
             .begin_set(SetOptions {
                 hostname: Some("renamed".to_string()),
@@ -20461,29 +20794,44 @@ mod tests {
             })
             .await
             .expect("hostname set during bring-up");
-        assert_eq!(hostname.action, SetAction::Rebuild);
-        let peer_state = be
-            .begin_set(SetOptions {
-                accept_routes: Some(true),
-                ..SetOptions::default()
-            })
-            .await
-            .expect("accept-routes set during bring-up");
-        assert_eq!(peer_state.action, SetAction::PersistedOnly);
+        assert_eq!(hostname.action, SetAction::PersistedOnly);
+        assert_eq!(
+            be.generation, reserved,
+            "a second set reserves nothing more"
+        );
+        assert!(
+            be.finish_up(old, Err(anyhow!("never built")))
+                .await
+                .expect("the old build is superseded, not installed")
+                .is_none()
+        );
+        assert!(be.device.is_none());
+        assert!(be.take_redo_build(old_generation), "the up builds again");
+        assert!(be.redo_build.is_none(), "the request is consumed");
 
-        // `down` supersedes the build: a `set` then only persists and brings nothing up.
+        // A `down` after the `set` cancels the replacement.
+        let next = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up again");
+        let next_generation = next.generation;
+        be.begin_set(SetOptions {
+            hostname: Some("again".to_string()),
+            ..SetOptions::default()
+        })
+        .await
+        .expect("hostname set during the second bring-up");
+        assert!(be.redo_build.is_some());
         be.down(alwayson::Actor::Operator { reason: None })
             .await
             .expect("down");
-        let after_down = be
-            .begin_set(SetOptions {
-                hostname: Some("later".to_string()),
-                ..SetOptions::default()
-            })
-            .await
-            .expect("set after down");
-        assert_eq!(after_down.action, SetAction::PersistedOnly);
-        drop(new);
+        assert!(
+            be.finish_up(next, Err(anyhow!("never built")))
+                .await
+                .expect("superseded")
+                .is_none()
+        );
+        assert!(!be.take_redo_build(next_generation), "the down stands");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
