@@ -659,6 +659,10 @@ pub(super) fn build_config_with_key(
     serve: &ServeConfig,
 ) -> Result<tailscale::Config> {
     let mut config = tailscale::Config::default_from_env();
+    #[cfg(test)]
+    if let Some(key) = super::tests::ENV_AUTH_KEY.with(|k| k.borrow().clone()) {
+        config.auth_key = Some(key);
+    }
     config.key_state = key_state;
     config.requested_hostname = prefs.hostname.clone();
     // Ephemeral defaults to `false` (persistent), matching Go `tailscaled` — a persistent node keeps

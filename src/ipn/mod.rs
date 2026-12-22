@@ -2960,7 +2960,7 @@ async fn build_until_settled(
                     .await;
                 match next {
                     Ok(mut next) if next.config.control_server_url != credentials_server => {
-                        if authkey.is_some() || wif.is_some() {
+                        if authkey.is_some() || wif.is_some() || next.config.auth_key.is_some() {
                             tracing::info!(
                                 cause,
                                 "the control server changed during the bring-up; the new build \
@@ -2970,6 +2970,9 @@ async fn build_until_settled(
                         authkey = None;
                         wif = None;
                         WifCreds::clear_from_config(&mut next.config);
+                        // The engine falls back to the config's own key (`TS_AUTHKEY` /
+                        // `TS_AUTH_KEY`) when it is given none, so clear that one as well.
+                        next.config.auth_key = None;
                         Some(Ok(next))
                     }
                     next => Some(next),
@@ -3254,10 +3257,20 @@ pub async fn drive_reload_config(
         // (idempotent — `apply_config` already set it). No off-lock build needed for a teardown.
         ReloadAction::BringDown => {
             let mut be = backend.lock().await;
-            // `Actor::Daemon`: the daemon reconciling intent `reload_config` has already persisted,
-            // not an operator asking to disconnect — so the always-on gate does not apply (see
-            // `alwayson::Actor::Daemon` for why refusing here would be the wrong shape).
-            be.down(alwayson::Actor::Daemon).await?;
+            // Stop only the lifecycle the reload saw. The lock was released after the decision, so
+            // a newer `up` (or `down`) may have landed since; it moved the generation and it stands,
+            // as it would in Go, where the reload's edit and its teardown are one locked step.
+            if be.generation != decided_at {
+                tracing::info!(
+                    "reload-config: teardown skipped: a newer up or down landed after the reload"
+                );
+            } else {
+                // `Actor::Daemon`: the daemon reconciling intent `reload_config` has already
+                // persisted, not an operator asking to disconnect — so the always-on gate does not
+                // apply (see `alwayson::Actor::Daemon` for why refusing here would be the wrong
+                // shape).
+                be.down(alwayson::Actor::Daemon).await?;
+            }
         }
         // Node up, reloaded config keeps it up → rebuild from the now-updated prefs. The
         // preflight → begin_up → (off-lock) build_device → finish_up → off-lock orphan settle
@@ -20979,7 +20992,8 @@ mod tests {
     }
 
     /// What [`build_device`] was asked to build, per netmap-cache directory (one per test).
-    /// `authkey` is a marker ([`secret_marker`]), never the key itself.
+    /// `authkey` is a marker ([`secret_marker`]) of the key the engine would register with (the
+    /// explicit one, else the config's own, which the environment fills), never the key itself.
     #[derive(Debug, Clone)]
     struct RecordedBuild {
         hostname: Option<String>,
@@ -20988,6 +21002,14 @@ mod tests {
         authkey: Option<u64>,
         client_id: Option<String>,
         client_secret: Option<u64>,
+    }
+
+    thread_local! {
+        /// Stands in for `TS_AUTHKEY` in [`config::build_config_with_key`]'s
+        /// `default_from_env`, for the tests on this thread only (the runtime is current-thread,
+        /// so the bring-up tasks a test spawns run here too).
+        pub(super) static ENV_AUTH_KEY: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// A marker that tells two secrets apart without keeping either.
@@ -21013,7 +21035,10 @@ mod tests {
                 hostname: config.requested_hostname.clone(),
                 advertise_exit_node: config.advertise_exit_node,
                 control: config.control_server_url.to_string(),
-                authkey: authkey.map(|k| secret_marker(k.expose_secret())),
+                authkey: authkey
+                    .map(|k| k.expose_secret().to_owned())
+                    .or_else(|| config.auth_key.clone())
+                    .map(|k| secret_marker(&k)),
                 client_id: config.client_id.clone(),
                 client_secret: config.client_secret.as_deref().map(secret_marker),
             },
@@ -21351,6 +21376,98 @@ mod tests {
         drop(be);
         drop((control, control2, other));
         let _ = tokio::fs::remove_dir_all(&dir2).await;
+    }
+
+    /// The same move of control server during a first login whose key comes from the environment
+    /// (`TS_AUTHKEY`): the engine falls back to the config's own key, so the new build must not
+    /// carry that one either.
+    #[tokio::test]
+    async fn a_reload_that_moves_the_control_server_keeps_the_environment_key_from_it() {
+        let (mut be, dir, control) = racing_backend("reload-moves-control-server-env-key").await;
+        let original = be.prefs.control_url.clone().unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_url = format!("http://{}", other.local_addr().unwrap());
+        let config = use_config(
+            &mut be,
+            &dir,
+            &format!(r#"{{"version":"alpha0","ServerURL":"{original}"}}"#),
+        );
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-from-env".to_string()));
+        let hold = hold_builds(&mut be).await;
+        let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let up = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_up(&backend, None, None, UpOptions::default()).await }
+        });
+        wait_for_bring_up_in_flight(&backend).await;
+        std::fs::write(
+            &config,
+            format!(r#"{{"version":"alpha0","ServerURL":"{other_url}"}}"#),
+        )
+        .unwrap();
+        drive_reload_config(&backend).await.expect("reload");
+        drop(hold);
+        up.await.unwrap().expect("up");
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+
+        let builds = recorded_builds(&cache_dir);
+        assert_eq!(builds.len(), 2, "{builds:?}");
+        assert_eq!(
+            builds[0].authkey,
+            Some(secret_marker("tskey-auth-from-env")),
+            "the first build registers with the environment key"
+        );
+        assert!(builds[1].control.starts_with(&other_url));
+        assert!(
+            builds[1].authkey.is_none(),
+            "no key reaches the new server: {builds:?}"
+        );
+        backend.lock().await.stop_device().await;
+        drop((control, other));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A reload that disables the node, and an operator `up` that lands between the reload's
+    /// decision and its teardown: the `up` is newer, so it stands and the node stays up.
+    #[tokio::test]
+    async fn an_up_racing_a_disabling_reload_stays_up() {
+        let (mut be, dir, control) = racing_backend("up-racing-disabling-reload").await;
+        let config = use_config(&mut be, &dir, r#"{"version":"alpha0"}"#);
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        drive_up(&backend, None, None, UpOptions::default())
+            .await
+            .expect("up");
+        assert!(backend.lock().await.device.is_some());
+        std::fs::write(&config, r#"{"version":"alpha0","Enabled":false}"#).unwrap();
+
+        // The lock is fair: queue the reload, then the `up`, behind a held guard. The `up` then
+        // runs between the reload's decision and its teardown.
+        let guard = backend.lock().await;
+        let reload = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_reload_config(&backend).await }
+        });
+        settle().await;
+        let up = tokio::spawn({
+            let backend = backend.clone();
+            async move { drive_up(&backend, None, None, UpOptions::default()).await }
+        });
+        settle().await;
+        drop(guard);
+        assert_eq!(
+            reload.await.unwrap().expect("reload"),
+            Some(ReloadAction::BringDown)
+        );
+        up.await.unwrap().expect("the newer up");
+
+        let mut be = backend.lock().await;
+        assert!(be.device.is_some(), "the reload must not stop the newer up");
+        assert!(be.prefs.want_running);
+        be.stop_device().await;
+        drop(be);
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     /// A `down` that lands after a `set` decided to rebuild a running device, before the rebuild
