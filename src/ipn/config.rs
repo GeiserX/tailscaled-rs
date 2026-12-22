@@ -247,6 +247,28 @@ async fn check_key_file_readable_inner(
         }
     };
 
+    // The loader's `chmod(0700)` of a `tailscale` state directory is mandatory: unlike the key
+    // file repair, its failure stops the load (pinned engine `src/state_file.rs:50`). On a
+    // read-only mount it fails with EROFS, so refuse now rather than after teardown.
+    #[cfg(unix)]
+    if matches!(plan, StateDirPlan::WillRepairTo0700 { .. }) {
+        let parent = key_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if read_only_mount.unwrap_or_else(|| on_read_only_mount(parent)) {
+            tracing::error!(
+                path = %parent.display(),
+                "the state directory needs its 0700 repair, but its mount is read-only"
+            );
+            return Err(anyhow!(
+                "load key file {}: {:?}",
+                key_path.display(),
+                tailscale::Error::KeyFileWrite
+            ));
+        }
+    }
+
     if plan == StateDirPlan::WillCreate0700 {
         // Parent does not exist yet: `mk_state_dir` will create it at 0700 owned by this euid,
         // so the missing key file is creatable without touching disk during preflight.
@@ -2310,6 +2332,96 @@ mod tests {
 
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `tailscale` state directory that needs the loader's mandatory 0700 repair, on a read-only
+    /// mount: that `chmod` fails with EROFS and stops the load, so the preflight must refuse even
+    /// though the key itself is readable. The same directory on a writable mount passes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_key_file_readable_refuses_a_state_dir_repair_on_a_read_only_mount() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tailnetd-key-preflight-erofs-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ts_dir = dir.join("tailscale");
+        std::fs::create_dir_all(&ts_dir).unwrap();
+        let key_path = ts_dir.join("node.key");
+        let _ = tailscale::config::load_key_file(
+            &key_path,
+            tailscale::config::BadFormatBehavior::Error,
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&ts_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = std::fs::metadata(&ts_dir).unwrap();
+
+        let err = check_key_file_readable_inner(
+            &key_path,
+            meta.uid(),
+            meta.gid(),
+            Some(FsCaps::default()),
+            Some(true),
+        )
+        .await
+        .expect_err("the state directory repair fails on a read-only mount");
+        assert!(format!("{err:#}").contains("KeyFileWrite"), "{err:#}");
+        assert_eq!(
+            std::fs::metadata(&ts_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        check_key_file_readable_inner(
+            &key_path,
+            meta.uid(),
+            meta.gid(),
+            Some(FsCaps::default()),
+            Some(false),
+        )
+        .await
+        .expect("on a writable mount the owner can repair the directory");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `on_read_only_mount` against a real mount: a read-only one where this host has one, and the
+    /// writable temp directory. Skipped (with a note) when no read-only mount can be found; one
+    /// cannot be created without privileges.
+    #[cfg(unix)]
+    #[test]
+    fn on_read_only_mount_reads_real_mounts() {
+        assert!(!on_read_only_mount(&std::env::temp_dir()));
+        let Some(read_only) = find_read_only_mount() else {
+            eprintln!("no read-only mount found on this host; positive case skipped");
+            return;
+        };
+        assert!(
+            on_read_only_mount(&read_only),
+            "{} is on a read-only mount",
+            read_only.display()
+        );
+    }
+
+    /// A directory on a read-only mount: macOS's sealed system volume, or the first `ro` entry of
+    /// Linux's mount table that this process can reach.
+    #[cfg(unix)]
+    fn find_read_only_mount() -> Option<std::path::PathBuf> {
+        if cfg!(target_os = "macos") {
+            return Some(std::path::PathBuf::from("/usr"));
+        }
+        let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+        mounts.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let target = fields.nth(1)?;
+            let options = fields.nth(1)?;
+            let path = std::path::PathBuf::from(target.replace("\\040", " "));
+            (options.split(',').any(|o| o == "ro") && std::fs::metadata(&path).is_ok())
+                .then_some(path)
+        })
     }
 
     #[cfg(unix)]
