@@ -4529,15 +4529,13 @@ async fn dispatch_with_operator_match(
             if let Err(message) = Backend::validate_ping_params(&ip, ping_type.as_deref(), size) {
                 return Response::Error { message };
             }
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                Some(dev) => {
-                    Backend::ping_with_opts(&dev, &ip, timeout_ms, ping_type.as_deref(), size).await
-                }
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
+            // The guard is dropped at the end of this statement, before the reply is awaited.
+            let reply =
+                backend
+                    .lock()
+                    .await
+                    .start_ping(&ip, timeout_ms, ping_type.as_deref(), size);
+            reply.await
         }
         // `debug capture` taps the dataplane for `seconds` then writes a pcap. Off-lock (it runs for
         // multiple seconds — never hold the backend Mutex across it), like `ping`/`whois`/`file_cp`.
