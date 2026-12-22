@@ -176,6 +176,42 @@ fn any_policy_rule(ip_rule_output: &str) -> bool {
         .any(|(pref, _)| rule_at(ip_rule_output, pref).is_some())
 }
 
+/// Reads an `ip -6 rule` probe the way the engine does (exit 0 means IPv6 policy routing).
+///
+/// A kernel without IPv6 or without IPv6 policy routing answers "not supported", and only that
+/// means "unavailable". Any other failure (a missing `ip`, a timeout, a permission error) is an
+/// error, so the IPv6 checks cannot be skipped by accident.
+fn v6_policy_routing(probe_ok: bool, probe_out: &str) -> Result<bool, String> {
+    if probe_ok {
+        return Ok(true);
+    }
+    let unsupported = [
+        "Address family not supported by protocol",
+        "Protocol not supported",
+    ];
+    if unsupported.iter().any(|m| probe_out.contains(m)) {
+        Ok(false)
+    } else {
+        Err(format!("`ip -6 rule` failed: {probe_out:?}"))
+    }
+}
+
+/// Whether IPv6 is usable on the interface, from a read of its `disable_ipv6` knob.
+///
+/// Port of Go v1.106.0 `wgengine/router/osrouter/router_linux.go:972-996`
+/// (`interfaceV6UsableForTun`), which the engine follows: a missing knob means unavailable; any
+/// other read error, and a value `strconv.ParseBool` rejects, mean usable.
+fn v6_usable_on_link(read: std::io::Result<String>) -> bool {
+    match read {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(value) => match value.trim() {
+            "1" | "t" | "T" | "TRUE" | "true" | "True" => false,
+            "0" | "f" | "F" | "FALSE" | "false" | "False" => true,
+            _ => true,
+        },
+    }
+}
+
 /// Whether `ip -o addr` output holds `addr` as an address (not as a prefix of a longer one).
 fn has_address(ip_addr_output: &str, addr: &str) -> bool {
     ip_addr_output
@@ -243,7 +279,10 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     // Whether the kernel has IPv6 policy routing. The engine installs IPv6 rules only then.
-    let v6_policy_routing = host("ip", &["-6", "rule"]).0;
+    // Only the kernel's "not supported" answer means no; any other failure stops the test.
+    let (probe_ok, probe_out) = host("ip", &["-6", "rule"]);
+    let v6_policy_routing = v6_policy_routing(probe_ok, &probe_out)
+        .unwrap_or_else(|e| panic!("cannot tell whether IPv6 policy routing works: {e}"));
 
     let state_dir = unique_state_dir();
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
@@ -269,7 +308,7 @@ where
         // Each status() call is bounded by the same deadline, so a hung call fails the test.
         let deadline = tokio::time::Instant::now() + WAIT;
         let mut last = String::from("no status() call answered");
-        let (self_ipv4, self_name, self_ipv6) = loop {
+        let (self_ipv4, self_name) = loop {
             let Ok(report) = tokio::time::timeout_at(deadline, backend.status()).await else {
                 return Err(format!(
                     "the node never reached Running in TUN mode (last state: {last})"
@@ -278,7 +317,7 @@ where
             if report.state == "Running"
                 && let Some((ipv4, name)) = report.self_ipv4.clone().zip(report.self_name.clone())
             {
-                break (ipv4, name, report.self_ipv6.clone());
+                break (ipv4, name);
             }
             last = report.state;
             if tokio::time::Instant::now() + POLL >= deadline {
@@ -300,17 +339,17 @@ where
         // the kernel has IPv6 policy routing and IPv6 is enabled on the interface, as Go does
         // (router_linux.go:972-996).
         host_until("ip", &["-4", "rule"], |ok, out| ok && has_policy_rules(out)).await?;
-        let v6_on_link =
-            std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{IF_NAME}/disable_ipv6"))
-                .is_ok_and(|v| v.trim() == "0");
-        if v6_policy_routing && v6_on_link && self_ipv6.is_some() {
+        // The engine reads this knob as Go does, and needs no self IPv6 address for the rules.
+        let v6_on_link = v6_usable_on_link(std::fs::read_to_string(format!(
+            "/proc/sys/net/ipv6/conf/{IF_NAME}/disable_ipv6"
+        )));
+        if v6_policy_routing && v6_on_link {
             eprintln!("IPv6 policy rules expected: checking install and removal of both families");
             host_until("ip", &["-6", "rule"], |ok, out| ok && has_policy_rules(out)).await?;
         } else {
             eprintln!(
                 "IPv6 policy rules not expected (kernel policy routing {v6_policy_routing}, IPv6 \
-                 on {IF_NAME} {v6_on_link}, self IPv6 {self_ipv6:?}): checking IPv4 only, and \
-                 that no IPv6 rule is left"
+                 on {IF_NAME} {v6_on_link}): checking IPv4 only, and that no IPv6 rule is left"
             );
         }
 
@@ -458,7 +497,44 @@ async fn tun_host_magicdns_answers_through_the_tun() {
 
 /// Offline tests of the output parsers, so the live checks cannot pass on a misread.
 mod parsers {
-    use super::{any_policy_rule, has_address, has_policy_rules, routes_into};
+    use std::io::{Error, ErrorKind};
+
+    use super::{
+        any_policy_rule, has_address, has_policy_rules, routes_into, v6_policy_routing,
+        v6_usable_on_link,
+    };
+
+    #[test]
+    fn only_a_not_supported_answer_skips_ipv6_rules() {
+        assert_eq!(v6_policy_routing(true, ""), Ok(true));
+        assert_eq!(
+            v6_policy_routing(
+                false,
+                "RTNETLINK answers: Address family not supported by protocol\n"
+            ),
+            Ok(false)
+        );
+        // A missing `ip`, a timeout (exit 124, no output) or another error stops the test.
+        assert!(
+            v6_policy_routing(false, "timeout: failed to run command 'ip': No such file").is_err()
+        );
+        assert!(v6_policy_routing(false, "").is_err());
+        assert!(v6_policy_routing(false, "RTNETLINK answers: Operation not permitted").is_err());
+    }
+
+    #[test]
+    fn the_disable_ipv6_knob_is_read_like_go() {
+        assert!(!v6_usable_on_link(Err(Error::from(ErrorKind::NotFound))));
+        assert!(v6_usable_on_link(Err(Error::from(
+            ErrorKind::PermissionDenied
+        ))));
+        assert!(v6_usable_on_link(Err(Error::other("read failed"))));
+        assert!(v6_usable_on_link(Ok("0\n".into())));
+        assert!(!v6_usable_on_link(Ok("1\n".into())));
+        assert!(!v6_usable_on_link(Ok("true".into())));
+        assert!(v6_usable_on_link(Ok("False".into())));
+        assert!(v6_usable_on_link(Ok("garbage".into())));
+    }
 
     /// `ip -4 rule` on a Linux runner with the engine's rules in.
     const RULES_IN: &str = "0:\tfrom all lookup local\n\
