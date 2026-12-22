@@ -777,6 +777,12 @@ pub enum Request {
         /// foreground session's serve in particular). `None` writes unconditionally, as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         if_match: Option<String>,
+        /// The client knows [`ServeConfig::services`] and [`ServeConfig::drained_services`], so
+        /// leaving them out is a deletion. An older client drops them when it decodes the config it
+        /// edits, and its ETag is still current. Without this mark the daemon refuses a write that
+        /// would delete every saved service or every drain setting.
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        knows_services: bool,
     },
     /// Switch the active profile (Go `tailscale switch <id>`). The daemon tears down the current
     /// device, swaps to the target profile's prefs/key, and persists the pointer. A WRITE (it changes

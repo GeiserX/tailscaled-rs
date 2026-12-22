@@ -1750,10 +1750,14 @@ async fn handle_conn_with_auth_and_timeout(
                             resolved.access,
                             peer_uid,
                             &backend,
+                            &mut reader,
                             &mut write_half,
                         )
                         .await?;
                         drop(resolved.hold);
+                        let Some(response) = response else {
+                            break; // the client hung up, which cancelled the transfer
+                        };
                         write_response(&mut write_half, &response).await?;
                     }
                     Ok(req) => {
@@ -1794,23 +1798,25 @@ async fn handle_conn_with_auth_and_timeout(
 /// A `file cp` that asked for progress: the same gates as its `dispatch` arm (write access, then
 /// the caller-uid rule for a path the daemon opens, then a running engine), then
 /// [`Backend::file_cp_with_progress`]. Its start and progress lines are written to `write_half` as
-/// they come, and the final reply is returned for the caller to write after them. A failed write
-/// (the client went away) drops the transfer, which cancels it, and ends the connection.
+/// they come, and the final reply is returned for the caller to write after them. A client that goes
+/// away drops the transfer, which cancels it: a failed write is an error, and a hang-up seen while
+/// nothing is written returns `None`. Both end the connection.
 async fn serve_file_cp_with_progress(
     req: Request,
     access: Access,
     peer_uid: Option<u32>,
     backend: &Arc<Mutex<Backend>>,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
-) -> Result<Response> {
+) -> Result<Option<Response>> {
     if auth::authorize(&req, access).is_err() {
         tracing::warn!(
             peer_uid = ?peer_uid,
             "denied LocalAPI write: caller lacks write permission (requires root or the same user that owns the daemon)"
         );
-        return Ok(Response::Error {
+        return Ok(Some(Response::Error {
             message: auth::denied_message(&req).into(),
-        });
+        }));
     }
     let Request::FileCp {
         path,
@@ -1827,15 +1833,15 @@ async fn serve_file_cp_with_progress(
             peer_uid = ?peer_uid,
             "denied LocalAPI file cp: cross-uid daemon path access"
         );
-        return Ok(Response::Error { message });
+        return Ok(Some(Response::Error { message }));
     }
     let dev = { backend.lock().await.device_handle() };
     let Some(dev) = dev else {
-        return Ok(Response::Error {
+        return Ok(Some(Response::Error {
             message: "node is not up".into(),
-        });
+        }));
     };
-    let (lines, mut progress) = tokio::sync::mpsc::channel(4);
+    let (lines, progress) = tokio::sync::mpsc::channel(4);
     let send = Backend::file_cp_with_progress(
         &dev,
         &path,
@@ -1844,6 +1850,17 @@ async fn serve_file_cp_with_progress(
         name.as_deref(),
         lines,
     );
+    relay_file_cp(reader, write_half, progress, send).await
+}
+
+/// Write a transfer's `progress` lines until `send` ends, and return its reply. `None` means that
+/// the client hung up first. A stalled transfer writes nothing, so only the read side shows that.
+async fn relay_file_cp(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    mut progress: tokio::sync::mpsc::Receiver<Response>,
+    send: impl std::future::Future<Output = Response>,
+) -> Result<Option<Response>> {
     tokio::pin!(send);
     loop {
         tokio::select! {
@@ -1854,8 +1871,9 @@ async fn serve_file_cp_with_progress(
                 while let Ok(line) = progress.try_recv() {
                     write_response(write_half, &line).await?;
                 }
-                return Ok(response);
+                return Ok(Some(response));
             }
+            () = client_hung_up(reader) => return Ok(None),
         }
     }
 }
@@ -4278,7 +4296,11 @@ async fn dispatch_with_operator_match(
         // `serve tcp|https|http` / `serve reset` (Go SetServeConfig): persist the new config and
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
         // when the node is up; see `Backend::set_serve_config`.
-        Request::SetServeConfig { config, if_match } => {
+        Request::SetServeConfig {
+            config,
+            if_match,
+            knows_services,
+        } => {
             // Go refuses a path or `unix:` handler from anyone but root before it looks at the
             // ETag (`ipn/localapi/serve.go:55-63`), with 401 rather than the 403 of a missing write
             // permission, so the CLI adds no `--operator` hint to it.
@@ -4290,6 +4312,17 @@ async fn dispatch_with_operator_match(
                 return Response::Error { message };
             }
             let mut be = backend.lock().await;
+            // Under the same lock as the write. Go has no such check: there, too, an older client
+            // deletes the services it cannot decode.
+            if !knows_services
+                && ipn::serve::drops_saved_services(&be.serve_config().await, &config)
+            {
+                return Response::Error {
+                    message: "this client is too old to keep the services in the saved serve \
+                              config; update tnet and try again"
+                        .into(),
+                };
+            }
             // The ETag is checked inside, in Go's order (`ipn/ipnlocal/serve.go:355-383`).
             match be
                 .set_serve_config_if_match(&config, if_match.as_deref())
@@ -5334,6 +5367,7 @@ mod tests {
             .send(&Request::SetServeConfig {
                 config,
                 if_match: None,
+                knows_services: true,
             })
             .await;
         conn.hang_up().await;
@@ -5438,6 +5472,7 @@ mod tests {
                     .send(&Request::SetServeConfig {
                         config: cfg,
                         if_match: Some(tag),
+                        knows_services: true,
                     })
                     .await;
                 conn.hang_up().await;
@@ -5468,6 +5503,7 @@ mod tests {
             .send(&Request::SetServeConfig {
                 config: retry,
                 if_match: Some(crate::ipn::serve::serve_config_etag(&live)),
+                knows_services: true,
             })
             .await;
         conn.hang_up().await;
@@ -5488,6 +5524,7 @@ mod tests {
             .send(&Request::SetServeConfig {
                 config,
                 if_match: Some(tag.to_string()),
+                knows_services: true,
             })
             .await;
         conn.hang_up().await;
@@ -5496,6 +5533,97 @@ mod tests {
             Response::Error { message } => Err(message),
             other => panic!("unexpected reply {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_older_client_cannot_delete_the_services_it_does_not_know() {
+        let (dir, backend) = fg_backend("old-client-services").await;
+        let mut saved = tcp_cfg(9000, "127.0.0.1:6000");
+        saved
+            .services
+            .insert("svc:web".into(), crate::localapi::ServiceConfig::default());
+        saved.drained_services.insert("svc:web".into());
+        {
+            let mut be = backend.lock().await;
+            be.set_serve_config(&saved).await.unwrap();
+        }
+        let tag = crate::ipn::serve::serve_config_etag(&saved);
+        // What an older client sends: its own edit, the current tag, no services and no mark.
+        let old_line = format!(
+            r#"{{"cmd":"set_serve_config","config":{{"TCP":{{"9001":{{"TCPForward":"127.0.0.1:6001"}}}}}},"if_match":"{tag}"}}"#
+        );
+        let old: Request = serde_json::from_str(&old_line).unwrap();
+        assert!(matches!(
+            &old,
+            Request::SetServeConfig {
+                knows_services: false,
+                ..
+            }
+        ));
+        let mut conn = fg_connect(&backend);
+        let reply = conn.send(&old).await;
+        conn.hang_up().await;
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("too old")),
+            "{reply:?}"
+        );
+        assert_eq!(get_cfg(&backend).await, saved, "nothing was written");
+
+        // A client that knows the fields deletes them on purpose.
+        assert_eq!(
+            tagged_set(&backend, tcp_cfg(9001, "127.0.0.1:6001"), &tag).await,
+            Ok(())
+        );
+        assert!(get_cfg(&backend).await.services.is_empty());
+        // With no service left to lose, the older client's write goes through again.
+        let tag = crate::ipn::serve::serve_config_etag(&get_cfg(&backend).await);
+        let old: Request = serde_json::from_str(
+            &old_line.replace(old_line.split('"').rev().nth(1).unwrap(), &tag),
+        )
+        .unwrap();
+        let mut conn = fg_connect(&backend);
+        let reply = conn.send(&old).await;
+        conn.hang_up().await;
+        assert!(matches!(reply, Response::Ok { .. }), "{reply:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_cancels_a_stalled_file_cp() {
+        struct Cancelled(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let (read, mut write) = server.into_split();
+        let mut reader = BufReader::new(read);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = Cancelled(Arc::clone(&cancelled));
+        // The sender stays open and sends nothing, as in a transfer that makes no progress.
+        let (_lines, progress) = tokio::sync::mpsc::channel(4);
+        let send = async move {
+            let _guard = guard;
+            std::future::pending::<Response>().await
+        };
+        let relay = relay_file_cp(&mut reader, &mut write, progress, send);
+        tokio::pin!(relay);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut relay)
+                .await
+                .is_err(),
+            "a connected client keeps the transfer"
+        );
+        drop(client);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut relay)
+            .await
+            .expect("a hang-up ends the relay");
+        assert!(ended.unwrap().is_none());
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "the transfer was dropped"
+        );
     }
 
     #[tokio::test]
@@ -5631,6 +5759,7 @@ mod tests {
         match send_one(Request::SetServeConfig {
             config: tcp_direct,
             if_match: None,
+            knows_services: true,
         })
         .await
         {
@@ -5646,6 +5775,7 @@ mod tests {
         match send_one(Request::SetServeConfig {
             config: tcp_symlink,
             if_match: None,
+            knows_services: true,
         })
         .await
         {
@@ -5682,6 +5812,7 @@ mod tests {
         match send_one(Request::SetServeConfig {
             config: fg_outer,
             if_match: None,
+            knows_services: true,
         })
         .await
         {
@@ -5698,6 +5829,7 @@ mod tests {
         match send_one(Request::SetServeConfig {
             config: tcp_other,
             if_match: None,
+            knows_services: true,
         })
         .await
         {
@@ -9282,6 +9414,7 @@ mod tests {
         let set_path = Request::SetServeConfig {
             config: path_cfg,
             if_match: None,
+            knows_services: true,
         };
         match dispatch(
             set_path.clone(),

@@ -1618,6 +1618,7 @@ async fn arm_serve_lanes(
     state_dir: PathBuf,
     profile: String,
     foreground: std::collections::BTreeMap<String, serve::ServeConfig>,
+    tun: bool,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
     // What runs is the persisted background config plus every live foreground serve.
@@ -1625,7 +1626,7 @@ async fn arm_serve_lanes(
         foreground,
         ..serve::load(&state_dir, &profile).await
     });
-    serve::arm_services(&cfg, &device, loops);
+    serve::arm_services(&cfg, &device, tun, loops);
     // LANE 1 — plain TCP-forward: the daemon's own raw accept→dial→splice loops (no TLS).
     for (port_str, handler) in &cfg.tcp {
         let Ok(port) = port_str.parse::<u16>() else {
@@ -6870,9 +6871,10 @@ impl Backend {
         let state_dir = self.state_dir.clone();
         let profile = self.current_profile.clone();
         let foreground = self.current_serve_foreground();
+        let tun = self.prefs.tun_enabled;
         let supervisor = ServeSupervisor::spawn(move |loops| {
             Box::pin(arm_serve_lanes(
-                device, state_dir, profile, foreground, loops,
+                device, state_dir, profile, foreground, tun, loops,
             ))
         });
         self.serve_tasks.push(supervisor);
