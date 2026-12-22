@@ -2841,9 +2841,10 @@ async fn build_device_with_wait_timeout(
     }
     #[cfg(test)]
     tests::record_build(&pending.cache_dir, &pending.config, authkey.as_ref());
-    tailscale::Device::new_with_secret(&pending.config, authkey)
-        .await
-        .map_err(|e| anyhow!("engine start failed: {e:?}"))
+    let built = tailscale::Device::new_with_secret(&pending.config, authkey).await;
+    #[cfg(test)]
+    tests::record_build_finished(&pending.cache_dir);
+    built.map_err(|e| anyhow!("engine start failed: {e:?}"))
 }
 
 /// Gracefully shut down an orphaned device returned by [`Backend::finish_up`] (a device built for a
@@ -8788,6 +8789,20 @@ impl Backend {
         (cfg, etag)
     }
 
+    /// Install a real engine device whose control server refuses every connection, so it never
+    /// registers and never leaves the machine. Returns a second handle on it.
+    #[cfg(test)]
+    pub(crate) async fn install_unregistered_device_for_test(
+        &mut self,
+    ) -> std::sync::Arc<tailscale::Device> {
+        self.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let config = self.build_config().await.expect("build_config");
+        let dev = tailscale::Device::new(&config, None).await.expect("device");
+        let dev = std::sync::Arc::new(dev);
+        self.device = Some(std::sync::Arc::clone(&dev));
+        dev
+    }
+
     /// Give a test backend the netmap name a serve write needs (see [`netmap_name`](Backend::netmap_name)).
     #[cfg(test)]
     pub(crate) fn set_netmap_name_for_test(&mut self, name: &str) {
@@ -10090,6 +10105,12 @@ mod tests {
 
     impl LogLines {
         fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            // While a process has had only one subscriber, `tracing` turns a log line off for good
+            // when a thread without that subscriber is the first to reach it, and tests run on many
+            // threads. A second one that stays around ends that.
+            static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+                std::sync::LazyLock::new(|| tracing_subscriber::fmt().finish().into());
+            std::sync::LazyLock::force(&SECOND);
             let lines = self.clone();
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
@@ -10110,10 +10131,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut be = backend_for(&dir);
-        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
-        let config = be.build_config().await.expect("build_config");
-        let dev = tailscale::Device::new(&config, None).await.expect("device");
-        be.device = Some(std::sync::Arc::new(dev));
+        be.install_unregistered_device_for_test().await;
         (be, dir)
     }
 
@@ -21640,6 +21658,8 @@ mod tests {
         authkey: Option<u64>,
         client_id: Option<String>,
         client_secret: Option<u64>,
+        /// The engine call returned, so the build is on its way to install its device.
+        finished: bool,
     }
 
     thread_local! {
@@ -21679,8 +21699,35 @@ mod tests {
                     .map(|k| secret_marker(&k)),
                 client_id: config.client_id.clone(),
                 client_secret: config.client_secret.as_deref().map(secret_marker),
+                finished: false,
             },
         ));
+    }
+
+    /// Mark the oldest unfinished build of `cache_dir` as finished.
+    pub(super) fn record_build_finished(cache_dir: &std::path::Path) {
+        let mut builds = BUILDS.lock().unwrap();
+        if let Some((_, build)) = builds
+            .iter_mut()
+            .find(|(dir, build)| dir == cache_dir && !build.finished)
+        {
+            build.finished = true;
+        }
+    }
+
+    /// Wait until the first build of `cache_dir` has its device. The bring-up asks for the backend
+    /// lock in the same poll, so on the current-thread runtime it is queued there when this returns.
+    async fn wait_for_first_build_to_finish(cache_dir: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !recorded_builds(cache_dir)
+                .first()
+                .is_some_and(|b| b.finished)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the build must finish");
     }
 
     fn recorded_builds(cache_dir: &std::path::Path) -> Vec<RecordedBuild> {
@@ -22116,6 +22163,7 @@ mod tests {
         let (mut be, dir, control) = racing_backend("disabling-reload-racing-build").await;
         let config = use_config(&mut be, &dir, r#"{"version":"alpha0"}"#);
         let hold = hold_builds(&mut be).await;
+        let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
         let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
         let up = tokio::spawn({
             let backend = backend.clone();
@@ -22133,9 +22181,7 @@ mod tests {
         });
         settle().await;
         drop(hold);
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_first_build_to_finish(&cache_dir).await;
         drop(guard);
         assert_eq!(
             reload.await.unwrap().expect("reload"),

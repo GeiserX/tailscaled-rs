@@ -399,6 +399,92 @@ async fn headscale_rebind_is_non_disruptive() {
     }
 }
 
+/// Live ping teardown test: a `down` while a real probe waits for its answer. The node is
+/// registered, so the ICMP probe opens its raw socket on the overlay and sends an echo to an address
+/// no node owns. `down` must end the probe, shut the engine down and answer the waiting request. Same
+/// `#[ignore]` + env gate as the join test.
+#[tokio::test]
+#[ignore = "requires a running headscale (test-support/headscale) + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see docs/development.md"]
+async fn headscale_down_during_an_unanswered_ping_stops_the_engine() {
+    let (hs_url, hs_authkey) = match (
+        std::env::var("TAILNETD_HS_URL"),
+        std::env::var("TAILNETD_HS_AUTHKEY"),
+    ) {
+        (Ok(u), Ok(k)) if !u.is_empty() && !k.is_empty() => (u, k),
+        _ => {
+            eprintln!(
+                "SKIP headscale_down_during_an_unanswered_ping_stops_the_engine: set \
+                 TAILNETD_HS_URL and TAILNETD_HS_AUTHKEY to run it (see docs/development.md)"
+            );
+            return;
+        }
+    };
+    if std::env::var("TS_RS_EXPERIMENT").as_deref() != Ok("this_is_unstable_software") {
+        eprintln!(
+            "SKIP headscale_down_during_an_unanswered_ping_stops_the_engine: export \
+             TS_RS_EXPERIMENT"
+        );
+        return;
+    }
+
+    let state_dir = unique_state_dir();
+    let _ = tokio::fs::remove_dir_all(&state_dir).await;
+    tokio::fs::create_dir_all(&state_dir)
+        .await
+        .expect("state dir");
+    let mut backend = Backend::load(&state_dir).await.expect("Backend::load");
+    backend
+        .up(
+            Some(secrecy::SecretString::from(hs_authkey)),
+            tailscaled_rs::ipn::UpOptions {
+                hostname: Some("tailscaled-rs-hs-ping-down".to_string()),
+                control_url: Some(hs_url.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("up() against headscale {hs_url} failed: {e:?}"));
+    let settled = {
+        let backend = &backend;
+        wait_until(
+            RUNNING_WAIT,
+            move || backend.status(),
+            |r| r.state == "Running" && r.self_ipv4.is_some(),
+        )
+        .await
+    };
+
+    let ping = tokio::spawn(backend.start_ping("100.127.255.254", Some(3_600_000), None, 0));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let waiting = !ping.is_finished();
+    let engine = backend
+        .device_handle()
+        .as_ref()
+        .map(std::sync::Arc::downgrade);
+    backend
+        .down(Actor::Operator { reason: None })
+        .await
+        .expect("down()");
+    let engine_gone = engine.is_some_and(|dev| dev.upgrade().is_none());
+    let reply = tokio::time::timeout(Duration::from_secs(5), ping).await;
+    backend.shutdown().await;
+    let _ = tokio::fs::remove_dir_all(&state_dir).await;
+
+    if let Err(e) = settled {
+        panic!("node never reached Running with an address against headscale {hs_url}: {e:?}");
+    }
+    assert!(waiting, "the probe must still wait for its answer");
+    assert!(engine_gone, "down must stop the engine despite the probe");
+    let reply = reply
+        .expect("down must end the waiting ping")
+        .expect("ping task");
+    assert!(
+        matches!(&reply, tailscaled_rs::localapi::Response::Error { message }
+            if message.contains("stopped before an answer arrived")),
+        "{reply:?}"
+    );
+}
+
 /// Live `set` test (the live-vs-rebuild reconcile dispatch): bring a node up against headscale, then
 /// drive two `set`s and assert each takes the right reconcile path against the *real* engine:
 ///
