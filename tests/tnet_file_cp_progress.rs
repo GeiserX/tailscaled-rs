@@ -523,18 +523,19 @@ async fn a_refused_target_never_spools_stdin() {
 }
 
 /// Stdin spools beside the daemon's socket, not in the temporary directory: the shipped systemd
-/// units set `PrivateTmp`, so the daemon cannot see the caller's. The path is absolute even for a
-/// relative `--socket`, because the daemon opens it from its own working directory.
+/// units set `PrivateTmp`, so the daemon cannot see the caller's. A relative `--socket` that is a
+/// symlink still gives the absolute path of the real socket's directory.
 #[tokio::test]
 async fn stdin_spools_beside_the_socket() {
     let dir = unique_temp_path("filecp-spool", "");
     std::fs::create_dir_all(dir.join("tmp")).unwrap();
     let listener = UnixListener::bind(dir.join("d.sock")).unwrap();
+    std::os::unix::fs::symlink(dir.join("d.sock"), dir.join("tmp/link.sock")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tnet"));
     cmd.current_dir(&dir).env("TMPDIR", dir.join("tmp"));
     let child = spawn_cp_with(
         cmd,
-        std::path::Path::new("d.sock"),
+        std::path::Path::new("tmp/link.sock"),
         &["--name", "n.bin", "-", "laptop:"],
         Some(b"abc"),
     );

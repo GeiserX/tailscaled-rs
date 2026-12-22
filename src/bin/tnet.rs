@@ -11292,9 +11292,9 @@ async fn spool_stdin(
 /// own user) can write there.
 fn create_spool_file(socket: &std::path::Path) -> Result<(std::fs::File, String)> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    // The daemon opens this path from its own working directory, so a relative `--socket` is made
-    // absolute here.
-    let mut dir = std::path::absolute(socket)
+    // The real directory, absolute: `--socket` may be relative, or a symlink kept in a directory
+    // that the daemon cannot see.
+    let mut dir = std::fs::canonicalize(socket)
         .context("cannot buffer stdin: cannot resolve the daemon socket's directory")?;
     dir.pop();
     let nanos = std::time::SystemTime::now()
