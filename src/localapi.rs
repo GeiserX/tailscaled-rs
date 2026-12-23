@@ -298,12 +298,15 @@ pub enum Request {
         /// (`ipn/backend.go:316-319`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         suspend_when_behind: bool,
-        /// Opt into periodic/change Engine updates (`ipn.NotifyWatchEngineUpdates`, `1 << 0`,
-        /// Go `ipn/backend.go:86`, `cmd/tailscale/cli/debug.go:276`).
+        /// Send [`NotifyView::engine`] every 2 seconds (`ipn.NotifyWatchEngineUpdates`, `1 << 0`,
+        /// Go `ipn/backend.go:86`, `ipn/ipnlocal/local.go:4052,4239-4252`). The first one comes
+        /// after 2 seconds, as in Go. Go's poll reaches every other watcher too, which its own
+        /// comment calls an accident; here only a watch with this bit gets the frames.
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         engine_updates: bool,
         /// Front-load current Taildrive shares (`ipn.NotifyInitialDriveShares`, `1 << 5`,
-        /// Go `ipn/backend.go:103`, `cmd/tailscale/cli/debug.go:277`).
+        /// Go `ipn/backend.go:103`, `cmd/tailscale/cli/debug.go:277`). Refused: there is no
+        /// Taildrive here, so there are no shares to report ([`watch_usage_refusal`]).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         initial_drive_shares: bool,
         /// Front-load current Taildrop outgoing files (`ipn.NotifyInitialOutgoingFiles`, `1 << 6`,
@@ -318,12 +321,14 @@ pub enum Request {
         /// Go `ipn/backend.go:117`, `cmd/tailscale/cli/debug.go:280`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         health_actions: bool,
-        /// Front-load current client version (`ipn.NotifyInitialClientVersion`, `1 << 11`,
-        /// Go `ipn/backend.go:121`, `cmd/tailscale/cli/debug.go:282`).
+        /// Front-load [`NotifyView::client_version`], if control sent one and the update-check pref
+        /// is on (`ipn.NotifyInitialClientVersion`, `1 << 11`, Go `ipn/backend.go:121`,
+        /// `ipn/ipnlocal/local.go:4134-4138`). A version that control sends later reaches every
+        /// masked watch, as in Go (`ipn/ipnlocal/local.go:4738-4749`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         initial_client_version: bool,
-        /// Opt into WireGuard peer session state notifications (`ipn.NotifyPeerWireGuardState`,
-        /// `1 << 18`, Go `ipn/backend.go:212`, `cmd/tailscale/cli/debug.go:286`).
+        /// Send [`NotifyView::peer_state`]: the current WireGuard session states first, then each
+        /// change (`ipn.NotifyPeerWireGuardState`, `1 << 18`, Go `ipn/backend.go:207-212`).
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         peer_wireguard_state: bool,
     },
@@ -1429,7 +1434,7 @@ pub fn watch_upstream_mask(req: &Request) -> Option<u64> {
 /// 4. `NotifySuspendWhenBehind` (`1 << 19`, `suspend_when_behind`) without `NotifyInitialState`
 ///    (`1 << 1`, `initial_state`) — refused verbatim.
 ///
-/// After Go's refusals, this daemon also refuses the feeds it has no producer for yet
+/// After Go's refusals, this daemon also refuses the feeds it has no producer for
 /// ([`WATCH_FEEDS_WITHOUT_PRODUCER`]). Go delivers them; accepting the bit here would stream only
 /// unrelated frames, so a `--count` caller would report success without the data it asked for.
 pub fn watch_usage_refusal(req: &Request) -> Option<String> {
@@ -1461,14 +1466,9 @@ pub fn watch_usage_refusal(req: &Request) -> Option<String> {
 }
 
 /// Go `ipn.NotifyWatchOpt` bits a [`Request::Watch`] can spell but this daemon has no producer
-/// for, with their Go names (`ipn/backend.go:86,103,121,212`). [`watch_usage_refusal`] refuses
-/// them instead of accepting a subscription that would never carry the feed.
-pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 4] = [
-    (1 << 0, "NotifyWatchEngineUpdates"),
-    (1 << 5, "NotifyInitialDriveShares"),
-    (1 << 11, "NotifyInitialClientVersion"),
-    (1 << 18, "NotifyPeerWireGuardState"),
-];
+/// for, with their Go names (`ipn/backend.go:103`). [`watch_usage_refusal`] refuses them instead of
+/// accepting a subscription that would never carry the feed. The engine has no Taildrive.
+pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 1] = [(1 << 5, "NotifyInitialDriveShares")];
 
 /// The daemon's reply to a [`Request`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2963,7 +2963,8 @@ pub struct ProfileEntry {
 /// ## What Phase 1 carries — and what it deliberately does not
 ///
 /// The engine's [`Notify`](tailscale::Notify) carries `state`, `net_map`, `browse_to_url`,
-/// `self_change`, `suspended`, `peers_changed`, `peers_removed` and `peer_changed_patch` — so this
+/// `self_change`, `suspended`, `peers_changed`, `peers_removed`, `peer_changed_patch` and
+/// `peer_state` — so this
 /// view maps all of them (with `state`'s terminal-failure reason split out into
 /// [`error`](NotifyView::error), mirroring how [`StatusReport`] already separates `state` from
 /// `error`). Five further fields are **daemon-built**, sourced from state the engine does not hold
@@ -2978,8 +2979,10 @@ pub struct ProfileEntry {
 ///
 /// [`health`](NotifyView::health) is projected by the daemon from the engine's structured health
 /// state (Go `Notify.Health`); it carries the engine's warnings only (see its field doc).
+/// [`engine`](NotifyView::engine) and [`client_version`](NotifyView::client_version) are read from
+/// the engine next to its bus, and [`peer_state`](NotifyView::peer_state) comes over it.
 ///
-/// The remaining Go `Notify` fields (`Engine`, `FilesWaiting`, …) are intentionally **absent**: the
+/// The remaining Go `Notify` fields (`FilesWaiting`, `DriveShares`, …) are intentionally **absent**: the
 /// fork's engine does not surface them on its bus, so faithfully reflecting what the engine actually
 /// knows means omitting them rather than fabricating empty values.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -3062,7 +3065,7 @@ pub struct NotifyView {
     /// describe prefs identically. DAEMON-built (not an engine `Notify` field — this fork's prefs are
     /// daemon-owned). `None` when this frame carried no prefs change (or the `prefs` bit was unset).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefs: Option<PrefsView>,
+    pub prefs: Option<Box<PrefsView>>,
     /// The effective system policy, if the `policy` mask bit was set (Go `Notify.Policy`, gated by
     /// `ipn.NotifySysPolicyChanges`). A front-loaded snapshot on subscribe, then a fresh one on every
     /// policy change — always the **full** snapshot, never a delta, exactly as Go documents
@@ -3196,6 +3199,66 @@ pub struct NotifyView {
     /// DAEMON-built (the engine's bus has no such field). `None` means "unchanged".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outgoing_files: Option<Vec<OutgoingFileView>>,
+    /// What the WireGuard engine counts (Go `Notify.Engine`, `ipn/backend.go:470`), every 2 seconds
+    /// on a watch that set [`Request::Watch::engine_updates`]. All zero while the node is down.
+    ///
+    /// DAEMON-built (the engine is asked for it). `None` on every other frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<Box<EngineStatusView>>,
+    /// The Tailscale version that control offers this node (Go `Notify.ClientVersion`,
+    /// `ipn/backend.go:500-502`), in Go's JSON shape. Only while the update-check pref is on.
+    ///
+    /// It is about Tailscale's own client, whose version this node reports to control. It says
+    /// nothing about a newer release of this daemon; `tnet update` looks for one.
+    ///
+    /// DAEMON-built (the engine's bus has no such field). `None` means "unchanged".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<Box<tailscale::ClientVersion>>,
+    /// WireGuard session states by stable node id (Go `Notify.PeerState`, `ipn/backend.go:466-468`),
+    /// only on a watch that set [`Request::Watch::peer_wireguard_state`]. The first frame has every
+    /// state that is not `none`; a later one has what changed, `none` included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_state: Option<std::collections::BTreeMap<String, PeerStateView>>,
+}
+
+/// What the WireGuard engine counts (Go `ipn.EngineStatus`, `ipn/backend.go:64-70`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EngineStatusView {
+    /// Bytes received from all active peers.
+    pub r_bytes: u64,
+    /// Bytes sent to all active peers.
+    pub w_bytes: u64,
+    /// How many peers completed a handshake: the size of [`live_peers`](Self::live_peers).
+    pub num_live: usize,
+    /// How many DERP connections are open.
+    pub live_derps: usize,
+    /// The peers that completed a handshake, by public node key (`nodekey:…`).
+    pub live_peers: std::collections::BTreeMap<String, PeerStatusLiteView>,
+}
+
+/// The counters of one live peer (Go `ipnstate.PeerStatusLite`, `ipn/ipnstate/ipnstate.go:214-230`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PeerStatusLiteView {
+    /// The peer's public node key.
+    pub node_key: String,
+    /// Bytes sent to this peer.
+    pub tx_bytes: u64,
+    /// Bytes received from this peer.
+    pub rx_bytes: u64,
+    /// When the last handshake completed, RFC 3339 in UTC.
+    pub last_handshake: String,
+}
+
+/// The WireGuard session state of one peer (Go `ipn.PeerState`, `ipn/backend.go:581-594`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PeerStateView {
+    /// `none`, `handshake`, `established` or `expired`.
+    pub peer_wireguard_state: String,
+    /// When the peer entered that state, RFC 3339 in UTC.
+    pub peer_wireguard_state_at: String,
 }
 
 /// One Taildrop transfer from this node (Go `ipn.OutgoingFile`, `ipn/backend.go:673-682`).
@@ -4360,8 +4423,8 @@ mod tests {
                 Some(*expected_bit),
                 "{field} must map to bit {expected_bit:#x}"
             );
-            // The health and outgoing-file bits have a producer; the other four are refused by name, so a caller
-            // never gets a successful watch that cannot carry the feed it asked for.
+            // Only the Taildrive bit has no producer. It is refused by name, so a caller never gets
+            // a successful watch that cannot carry the feed it asked for.
             let expected = WATCH_FEEDS_WITHOUT_PRODUCER
                 .iter()
                 .find(|(bit, _)| bit == expected_bit)
@@ -4373,17 +4436,12 @@ mod tests {
             );
             assert_eq!(serde_json::to_string(&req).unwrap(), wire);
         }
-        // Several producer-less feeds are named together, in bit order.
-        let req: Request = serde_json::from_str(
-            r#"{"cmd":"watch","initial_state":true,"peer_wireguard_state":true,"engine_updates":true}"#,
-        )
-        .unwrap();
         assert_eq!(
-            watch_usage_refusal(&req).as_deref(),
-            Some(
-                "this daemon does not produce NotifyWatchEngineUpdates, NotifyPeerWireGuardState \
-                 notifications yet"
+            watch_usage_refusal(
+                &serde_json::from_str(r#"{"cmd":"watch","initial_drive_shares":true}"#).unwrap()
             )
+            .as_deref(),
+            Some("this daemon does not produce NotifyInitialDriveShares notifications yet")
         );
     }
 
