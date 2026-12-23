@@ -58,15 +58,11 @@ impl State {
 /// The default TUN interface name to request when the operator gave none, by platform.
 ///
 /// `None` means "let the engine choose its default" (`tailscale0` on Linux, which the kernel
-/// accepts). macOS is special: the engine coerces a `None` name to `tailscale0`, which the kernel
-/// rejects (utun interfaces *must* be named `utun*`), and `tun-rs` also rejects a *bare* `"utun"`
-/// (it parses the trailing digits as the unit, and `""` fails: "cannot parse integer from empty
-/// string"). The only value that works through the engine on macOS is an explicit, currently-free
-/// `utunN`. So on macOS we scan existing interfaces and return the lowest free index. Linux/BSD
-/// return `None` (the engine's `tailscale0` default stands).
+/// accepts). On macOS utun interfaces *must* be named `utun*`, so we scan the existing interfaces and
+/// return the lowest free `utunN`. Linux/BSD return `None` (the engine's `tailscale0` default stands).
 ///
-/// (The real fix is a platform-aware default in the engine — see `docs/ENGINE_ASKS.md` #5 — at
-/// which point this becomes a redundant no-op. Until then it keeps macOS TUN working.)
+/// (The engine now asks macOS for the next free `utunN` itself, so this can go once a run as root on a
+/// Mac has shown that: `docs/ENGINE_ASKS.md` #5.)
 ///
 /// Note the inherent, bounded TOCTOU: another process could claim the chosen `utunN` between this
 /// scan and the engine's device create. That is fine — device creation fails closed (no silent
@@ -356,8 +352,7 @@ mod tests {
         assert_eq!(State::Stopped.as_str(), "Stopped");
     }
 
-    // macOS picks an explicit free `utunN` (the engine default `tailscale0` is rejected, and a bare
-    // `utun` fails tun-rs's unit parse). The utun-picker is macOS-only behavior, so this test —
+    // macOS picks an explicit free `utunN`. The utun-picker is macOS-only behavior, so this test —
     // which exercises it — is `target_os = "macos"`-gated. (`if_addrs` itself is now a general unix
     // dep, used here on macOS for the utun scan and on all unix for the link-change monitor.)
     #[cfg(all(feature = "tun", target_os = "macos"))]

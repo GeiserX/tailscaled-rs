@@ -32,12 +32,12 @@ use crate::localapi::{ConflictPolicy, FileGotReport, Response, WaitingFileReport
 ///
 /// Each family is best-effort: [`ipv4_addr`](tailscale::Device::ipv4_addr) /
 /// [`ipv6_addr`](tailscale::Device::ipv6_addr) `Err` before the netmap assigns the address (and
-/// IPv6 errs permanently in this v4-only fork), so we map `Err → None` and `Ok → Some(addr)`
-/// rather than fail the whole call — a node mid-convergence (or v4-only) reports the addresses it
-/// does have and `None` for the rest.
+/// IPv6 errs permanently in netstack mode, where the daemon leaves it off), so we map `Err → None`
+/// and `Ok → Some(addr)` rather than fail the whole call — a node reports the addresses it does have
+/// and `None` for the rest.
 pub(super) async fn ip_report(dev: &tailscale::Device) -> Response {
     // Each family independently: an unassigned (or, for v6, disabled) address errs — that is a
-    // normal "not yet / not in this fork" signal, so it yields `None`, not a failed call.
+    // normal "not yet / not in this mode" signal, so it yields `None`, not a failed call.
     let ipv4 = dev.ipv4_addr().await.ok().map(|a| a.to_string());
     let ipv6 = dev.ipv6_addr().await.ok().map(|a| a.to_string());
     Response::Ip { ipv4, ipv6 }
@@ -904,15 +904,9 @@ pub(super) async fn re_stun(dev: &tailscale::Device) -> Response {
 /// `tailnet_address.ipv4`), so the two diagnostic surfaces can never drift in how they name a node.
 ///
 /// `port` and `proto` carry Go's flow triple (`whois [--proto tcp|udp] ip[:port]`) through to here.
-/// Neither can change the answer on this engine, and that is checked, not assumed: `Device::whois`
-/// takes a `SocketAddr` whose port its `peer_tracker` immediately discards (`whois_addr` returns
-/// `addr.ip()`), and there is no proxied-flow table for a proto to select within — Go consults both
-/// only in its `ProxyMapper` fallback, which it reaches solely when the address matches NO node in
-/// the netmap. For every address this fork can resolve, Go answers by IP and ignores both too, so
-/// passing them is faithful rather than lossy. `port` is still handed to the engine (it is the
-/// `SocketAddr`'s port, ignored there); `proto` has nowhere to go and is bound below so it is
-/// explicitly accounted for rather than silently dropped. Engine ask #35 is the surface that would
-/// make either matter.
+/// A tailnet IP resolves whatever they are. For another address the engine looks for a connection it
+/// proxied to this host, as Go's `ProxyMapper` fallback does, and there both matter. A bare IP keeps
+/// Go's port 0, which skips that lookup.
 ///
 /// Maps the engine outcome to the wire [`WhoisReport`](crate::localapi::WhoisReport):
 /// - `Ok(Some(w))` → `found: true` with the node name/IPv4 (omitting `node_ipv4` when the node has
@@ -953,6 +947,8 @@ pub(super) async fn whois(
     port: Option<u16>,
     proto: Option<crate::localapi::WhoisProto>,
 ) -> Response {
+    use crate::localapi::WhoisProto;
+
     // Parse first so a bad IP fails closed before the engine round-trip — naming the value. (The
     // device-absent "node is not up" branch now lives at the LocalAPI caller, which only reaches
     // here holding a device handle cloned off-lock; see `Backend::device_handle`.)
@@ -961,16 +957,14 @@ pub(super) async fn whois(
             message: format!("invalid IP {ip:?}"),
         };
     };
-    // The engine resolves by IP only — it discards the `SocketAddr`'s port — so Go's `ip[:port]`
-    // port rides along verbatim and a bare IP keeps Go's own 0 (`netip.AddrPortFrom(ip, 0)`).
+    // A bare IP keeps Go's own port 0 (`netip.AddrPortFrom(ip, 0)`).
     let sock = std::net::SocketAddr::new(addr, port.unwrap_or(0));
-    // Bound, not used: there is no proxied-flow table on this engine for a protocol to select
-    // within (see the doc comment). Recorded in the trace so an operator debugging a flow lookup can
-    // see what the daemon was asked, and so the value is not silently swallowed.
-    if let Some(proto) = proto {
-        tracing::debug!(%proto, %sock, "whois: proto recorded; this engine resolves by IP only");
-    }
-    match dev.whois(sock).await {
+    let owner = match proto {
+        None => dev.whois(sock).await,
+        Some(WhoisProto::Tcp) => dev.whois_proto(tailscale::WhoIsProto::Tcp, sock).await,
+        Some(WhoisProto::Udp) => dev.whois_proto(tailscale::WhoIsProto::Udp, sock).await,
+    };
+    match owner {
         Ok(Some(w)) => {
             // Reuse `StatusNode::from_node` — the exact name+ipv4 derivation `status` renders
             // peers with — so whois and status agree on a node's identity by construction.
@@ -1023,8 +1017,8 @@ pub(super) async fn whois(
 /// `Ok(rtt)` → [`Response::Ping`] with the RTT in milliseconds (and the IP echoed for the CLI), plus
 /// the direct underlay `endpoint` when one exists (so the CLI can render `via <endpoint>` for a
 /// direct path vs `via DERP` for a relayed one, and `--until-direct` knows when to stop);
-/// `Err(e)` → a clear [`Response::Error`] (e.g. an unreachable peer, an IPv6 destination in this
-/// v4-only fork, or TUN mode where there is no application netstack to ping from).
+/// `Err(e)` → a [`Response::Error`] with the engine's reason (e.g. no matching peer, no path to it, or
+/// an IPv6 destination while this node has no IPv6 address).
 /// Validated ping probe kind parsed from the LocalAPI `type` parameter
 /// (`ipn/localapi/localapi.go:1292-1314`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1229,7 +1223,7 @@ fn icmp_answer(r: Result<Response, tokio::sync::oneshot::error::RecvError>) -> R
 /// [`Response::Ping`] or a [`Response::Error`]. The first pong wins, and the losing leg keeps
 /// running. With no pong at all, the ICMP error is returned, prefixed with the disco error when
 /// there was one.
-pub(super) async fn first_pong<E: std::fmt::Debug>(
+pub(super) async fn first_pong<E: std::fmt::Display>(
     mut disco: tokio::sync::oneshot::Receiver<Result<Option<Response>, E>>,
     mut icmp: tokio::sync::oneshot::Receiver<Response>,
 ) -> Response {
@@ -1243,7 +1237,7 @@ pub(super) async fn first_pong<E: std::fmt::Debug>(
                 match r {
                     Ok(Ok(Some(pong))) => return pong,
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => disco_err = Some(format!("{e:?}")),
+                    Ok(Err(e)) => disco_err = Some(e.to_string()),
                     Err(_) => disco_err = Some(PING_LEG_ENDED.to_string()),
                 }
             }
@@ -1303,7 +1297,7 @@ async fn icmp_ping(
         // Bare cause only (no `ping <ip> failed:` prefix): the `tnet ping` CLI wraps this with its
         // own per-attempt label, so prefixing here too would double it.
         Err(e) => Response::Error {
-            message: format!("{e:?}"),
+            message: e.to_string(),
         },
     }
 }
@@ -3172,9 +3166,10 @@ mod tests {
                 crate::ipn::fetch_self_report(&dev, false).await,
             )
         };
-        let (set_dns, domains, me) = tokio::time::timeout(super::super::STATUS_QUERY_TIMEOUT, answers)
-            .await
-            .expect("no answer waits for the network");
+        let (set_dns, domains, me) =
+            tokio::time::timeout(super::super::STATUS_QUERY_TIMEOUT, answers)
+                .await
+                .expect("no answer waits for the network");
         assert!(
             matches!(&set_dns, Response::Error { message } if message == "no nodekey"),
             "{set_dns:?}"
@@ -4417,14 +4412,14 @@ mod tests {
 
     /// Race two legs the way `ping` does. Dropping the set with the losing leg still in it
     /// aborts that leg, so a test that looks at the loser passes its own set.
-    async fn first_pong<E: std::fmt::Debug + Send + 'static>(
+    async fn first_pong<E: std::fmt::Display + Send + 'static>(
         disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
         icmp: impl std::future::Future<Output = Response> + Send + 'static,
     ) -> Response {
         race(&mut tokio::task::JoinSet::new(), disco, icmp).await
     }
 
-    async fn race<E: std::fmt::Debug + Send + 'static>(
+    async fn race<E: std::fmt::Display + Send + 'static>(
         legs: &mut tokio::task::JoinSet<()>,
         disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
         icmp: impl std::future::Future<Output = Response> + Send + 'static,
@@ -4520,7 +4515,7 @@ mod tests {
         match r {
             Response::Error { message } => assert_eq!(
                 message,
-                "disco ping failed: \"ReplyErr\"; ICMP ping failed: Timeout"
+                "disco ping failed: ReplyErr; ICMP ping failed: Timeout"
             ),
             other => panic!("expected an error, got {other:?}"),
         }

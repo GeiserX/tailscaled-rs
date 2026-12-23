@@ -191,6 +191,11 @@ than printing an empty map that would read as "learned nothing yet".
 State (node keys + prefs) lives in `$XDG_STATE_HOME/tailnetd` (override with `TAILNETD_STATE_DIR`);
 the control socket is `<state-dir>/tailnetd.sock` (override with `TAILNETD_SOCKET`).
 
+**IPv6 in kernel-TUN mode.** The interface has the node's IPv6 tailnet address as well as its IPv4 one. A
+listener on `[::]`, such as `--socks5-server=[::]:1080`, `--outbound-http-proxy-listen`, `--debug` or
+`tnet web --listen`, is then also reachable from the tailnet over IPv6, under the same access rules as
+over IPv4. Bind `127.0.0.1` or `[::1]` to keep it on this host. In netstack mode IPv6 is off.
+
 **Crash cleanup (macOS).** In kernel-TUN mode the daemon programs host routes, a MagicDNS resolver and
 files in `/etc/resolver`, and reverses them on a clean shutdown. A `SIGKILL`/panic skips that teardown,
 so they can outlive the daemon: DNS then points at a MagicDNS server that is no longer listening, and
