@@ -60,6 +60,8 @@ pub(super) struct Tailnet {
     /// The tailnet lock key of each node key that control has accepted.
     accepted: HashMap<String, String>,
     pub(super) lock: super::lock_tests::Lock,
+    /// Fields that replace those of every network map.
+    map: Value,
 }
 
 /// A response body that ends when its sender is gone.
@@ -82,6 +84,15 @@ impl Body for Reply {
 /// Start a control server and return its URL.
 pub(crate) async fn control(answer: watch::Receiver<Answer>) -> String {
     control_for(answer, watch::Sender::default()).await
+}
+
+/// The same, with the fields of `map` in place of those of the network map.
+pub(crate) async fn control_with_map(answer: watch::Receiver<Answer>, map: Value) -> String {
+    let tailnet = Tailnet {
+        map,
+        ..Tailnet::default()
+    };
+    control_for(answer, watch::Sender::new(tailnet)).await
 }
 
 /// The same, for a tailnet that the test can look at.
@@ -228,7 +239,7 @@ fn network_map(tailnet: &Tailnet, key: &Value, locked: bool) -> Value {
         })
         .partition(|node| node["Key"] == *key);
     let lock = json!({"Head": "A".repeat(52), "Disabled": false});
-    json!({
+    let mut map = json!({
         "TKAInfo": if locked { lock } else { tailnet.lock.info() },
         "Node": me[0],
         "Peers": peers,
@@ -244,7 +255,11 @@ fn network_map(tailnet: &Tailnet, key: &Value, locked: bool) -> Value {
         "PacketFilter": [{
             "SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
         }],
-    })
+    });
+    for (name, value) in tailnet.map.as_object().into_iter().flatten() {
+        map[name] = value.clone();
+    }
+    map
 }
 
 pub(super) fn login_url(n: u8) -> String {

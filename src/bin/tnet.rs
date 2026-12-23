@@ -2383,6 +2383,14 @@ enum DebugCmd {
     /// string — an honest "unknown", never a fabricated value.
     #[command(alias = "go-buildinfo")]
     BuildInfo,
+    /// Print DERP map.
+    DerpMap,
+    /// Print hostinfo: what this computer reports about itself to control. Local, without the daemon.
+    Hostinfo,
+    /// Print the current network map. The format is for debugging and can change. It holds what the
+    /// engine keeps of the map: this node, its peers, the DERP map and the users, but not the packet
+    /// filter, the SSH policy or the DNS configuration.
+    Netmap,
 }
 
 /// `tnet serve` subcommands. Mirrors the TCP-forward subset of Go `tailscale serve`.
@@ -4555,6 +4563,13 @@ async fn main() -> Result<()> {
                 run_debug_build_info();
                 Ok(())
             }
+            DebugCmd::DerpMap => run_debug_derp_map(&socket).await,
+            DebugCmd::Hostinfo => {
+                // Go writes no line end after it.
+                print!("{}", debug_hostinfo_json(&tailscale::HostInfoData::detect(), &os_hostname())?);
+                Ok(())
+            }
+            DebugCmd::Netmap => run_debug_netmap(&socket).await,
         },
         // `install` / `uninstall` (Go `tailscaled install-system-daemon` / `uninstall-system-daemon`):
         // purely LOCAL, privileged file + service-manager work — they never touch the LocalAPI socket.
@@ -6841,6 +6856,109 @@ async fn run_debug_statedir(socket: &std::path::Path, local: bool, args: &[Strin
             )
         }),
     }
+}
+
+/// `debug derp-map` (Go `runDERPMap`, `cmd/tailscale/cli/debug.go:734-745`).
+async fn run_debug_derp_map(socket: &std::path::Path) -> Result<()> {
+    match round_trip(socket, &Request::DerpMap).await {
+        Ok(Response::DerpMap { derp_map }) => {
+            println!("{}", go_json_escape_html(&to_string_pretty_tabs(&derp_map)?));
+            Ok(())
+        }
+        Ok(Response::Error { message }) => exit_with_daemon_error(&message),
+        Ok(other) => anyhow::bail!("unexpected response to debug derp-map: {other:?}"),
+        Err(e) => Err(e).with_context(|| format!("asking for the DERP map at {}", socket.display())),
+    }
+}
+
+/// `debug netmap` (Go `runNetmap`, `cmd/tailscale/cli/debug.go:721-732`).
+async fn run_debug_netmap(socket: &std::path::Path) -> Result<()> {
+    match round_trip(socket, &Request::DebugNetmap).await {
+        Ok(Response::Netmap { netmap }) => {
+            println!("{}", go_json_escape_html(&to_string_pretty_tabs(&netmap)?));
+            Ok(())
+        }
+        Ok(Response::Error { message }) => exit_with_daemon_error(&message),
+        Ok(other) => anyhow::bail!("unexpected response to debug netmap: {other:?}"),
+        Err(e) => Err(e).with_context(|| format!("asking for the netmap at {}", socket.display())),
+    }
+}
+
+/// Print an error the daemon reported, with the `sudo` hint for a refused command, and exit 1.
+fn exit_with_daemon_error(message: &str) -> ! {
+    eprintln!("error: {message}");
+    if let Some(hint) = current_sudo_hint(message) {
+        eprintln!("\n{hint}");
+    }
+    std::process::exit(1);
+}
+
+/// The JSON of `debug hostinfo` (Go `runHostinfo`, `cmd/tailscale/cli/debug.go:818-823`): the fields
+/// of `tailcfg.Hostinfo` that the engine detects, in Go's order, each left out when it is empty.
+fn debug_hostinfo_json(host: &tailscale::HostInfoData, hostname: &str) -> Result<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Hostinfo<'a> {
+        #[serde(rename = "IPNVersion", skip_serializing_if = "str::is_empty")]
+        ipn_version: &'a str,
+        #[serde(rename = "OS", skip_serializing_if = "str::is_empty")]
+        os: &'a str,
+        #[serde(rename = "OSVersion", skip_serializing_if = "str::is_empty")]
+        os_version: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        container: Option<bool>,
+        #[serde(skip_serializing_if = "is_unknown_env")]
+        env: tailscale::EnvType,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        distro: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        distro_version: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        distro_code_name: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        hostname: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        machine: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        go_arch: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        go_version: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        cloud: &'a str,
+    }
+    fn is_unknown_env(env: &tailscale::EnvType) -> bool {
+        *env == tailscale::EnvType::Unknown
+    }
+    let json = serde_json::to_string_pretty(&Hostinfo {
+        ipn_version: &host.ipn_version,
+        os: &host.os,
+        os_version: &host.os_version,
+        container: host.container,
+        env: host.env,
+        distro: &host.distro,
+        distro_version: &host.distro_version,
+        distro_code_name: &host.distro_code_name,
+        // Go `dnsname.FirstLabel`.
+        hostname: hostname.split('.').next().unwrap_or_default(),
+        machine: &host.machine,
+        go_arch: &host.go_arch,
+        go_version: &host.go_version,
+        cloud: &host.cloud,
+    })?;
+    Ok(go_json_escape_html(&json))
+}
+
+/// The computer's own name (Go `os.Hostname`), empty when the system does not say.
+fn os_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the pointer and the length describe `buf`, which outlives the call. One byte is kept
+    // back, so the name ends in a NUL even when the system cuts it.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 /// Go's leftover-argument refusal for `debug statedir`, verbatim. `runPrintStateDir`
@@ -24515,6 +24633,39 @@ mod tests {
 
     /// Go's `json.Encoder` escapes HTML characters and the two JS line separators; nothing else
     /// changes.
+    #[test]
+    fn debug_hostinfo_prints_gos_fields_in_gos_order() {
+        let host = tailscale::HostInfoData {
+            ipn_version: "1.106.0-t0".into(),
+            os: "linux".into(),
+            os_version: "6.1".into(),
+            go_arch: "amd64".into(),
+            go_version: "go1.27".into(),
+            machine: "x86_64".into(),
+            distro: "debian".into(),
+            distro_version: String::new(),
+            distro_code_name: String::new(),
+            container: Some(false),
+            env: tailscale::EnvType::Unknown,
+            cloud: String::new(),
+        };
+        assert_eq!(
+            super::debug_hostinfo_json(&host, "box.example.com").unwrap(),
+            r#"{
+  "IPNVersion": "1.106.0-t0",
+  "OS": "linux",
+  "OSVersion": "6.1",
+  "Container": false,
+  "Distro": "debian",
+  "Hostname": "box",
+  "Machine": "x86_64",
+  "GoArch": "amd64",
+  "GoVersion": "go1.27"
+}"#
+        );
+        assert!(!super::os_hostname().is_empty());
+    }
+
     #[test]
     fn go_json_escape_html_matches_gos_encoder() {
         assert_eq!(

@@ -1312,6 +1312,25 @@ pub enum Request {
     /// runtime via `TS_DISABLE_FEATURE` (Go `debug-optional-features`,
     /// `ipn/localapi/debug.go:565-572`). Read-only (Go has no access check); node-up independent.
     DebugOptionalFeatures,
+    /// The DERP map in use (Go `derpmap`, `ipn/localapi/localapi.go:1117-1126`); replies with
+    /// [`Response::DerpMap`]. Read-only (Go has no access check).
+    DerpMap,
+    /// The profile of one user of the tailnet (Go `user-profile`,
+    /// `ipn/localapi/localapi.go:1217-1241`); replies with [`Response::UserProfile`]. Read-only.
+    UserProfile {
+        /// The user's id, as a peer carries it.
+        id: i64,
+    },
+    /// The state of the cached TLS certificate for a domain, without fetching one (Go `cert-status`,
+    /// `ipn/localapi/cert.go:26-46`); replies with [`Response::CertStatus`]. Read-only.
+    CertStatus {
+        /// The DNS name of the certificate.
+        domain: String,
+    },
+    /// The current network map, for debugging (Go `debug?action=current-netmap`,
+    /// `ipn/localapi/debug.go:252-264`); replies with [`Response::Netmap`]. Needs write access, as
+    /// everything on Go's `debug` route does.
+    DebugNetmap,
 }
 
 impl Request {
@@ -1469,6 +1488,133 @@ pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 1] = [(1 << 5, "NotifyInit
 
 fn is_zero_u16(v: &u16) -> bool {
     *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Go `tailcfg.DERPMap` (`tailcfg/derpmap.go`), under Go's own field names. The keys of the maps are
+/// region ids as text, in the order Go's encoder writes them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DerpMapView {
+    /// Go `HomeParams`.
+    #[serde(rename = "HomeParams", default, skip_serializing_if = "Option::is_none")]
+    pub home_params: Option<DerpHomeParamsView>,
+    /// Go `Regions`, `None` for Go's `nil`.
+    #[serde(rename = "Regions")]
+    pub regions: Option<std::collections::BTreeMap<String, DerpRegionView>>,
+    /// Go `OmitDefaultRegions`.
+    #[serde(
+        rename = "omitDefaultRegions",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub omit_default_regions: bool,
+}
+
+/// Go `tailcfg.DERPHomeParams`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DerpHomeParamsView {
+    /// Go `RegionScore`.
+    #[serde(
+        rename = "RegionScore",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub region_score: std::collections::BTreeMap<String, f64>,
+}
+
+/// Go `tailcfg.DERPRegion`. The fields are Go's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+#[allow(missing_docs)]
+pub struct DerpRegionView {
+    #[serde(rename = "RegionID")]
+    pub region_id: i64,
+    pub region_code: String,
+    pub region_name: String,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub latitude: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub longitude: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub avoid: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_measure_no_home: bool,
+    pub nodes: Vec<DerpNodeView>,
+}
+
+/// Go `tailcfg.DERPNode`. The fields are Go's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+#[allow(missing_docs)]
+pub struct DerpNodeView {
+    pub name: String,
+    #[serde(rename = "RegionID")]
+    pub region_id: i64,
+    pub host_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert_name: String,
+    #[serde(rename = "IPv4", skip_serializing_if = "String::is_empty")]
+    pub ipv4: String,
+    #[serde(rename = "IPv6", skip_serializing_if = "String::is_empty")]
+    pub ipv6: String,
+    #[serde(rename = "STUNPort", skip_serializing_if = "is_zero_i32")]
+    pub stun_port: i32,
+    #[serde(rename = "STUNOnly", skip_serializing_if = "std::ops::Not::not")]
+    pub stun_only: bool,
+    #[serde(rename = "DERPPort", skip_serializing_if = "is_zero_u16")]
+    pub derp_port: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_for_tests: bool,
+    #[serde(rename = "STUNTestIP", skip_serializing_if = "String::is_empty")]
+    pub stun_test_ip: String,
+    #[serde(rename = "CanPort80", skip_serializing_if = "std::ops::Not::not")]
+    pub can_port_80: bool,
+}
+
+/// Go `tailcfg.UserProfile` (`tailcfg/tailcfg.go:322-334`), under Go's own field names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UserProfileView {
+    /// Go `ID`.
+    #[serde(rename = "ID")]
+    pub id: i64,
+    /// Go `LoginName`, such as `alice@example.com`.
+    pub login_name: String,
+    /// Go `DisplayName`.
+    pub display_name: String,
+    /// Go `ProfilePicURL`.
+    #[serde(rename = "ProfilePicURL", skip_serializing_if = "String::is_empty")]
+    pub profile_pic_url: String,
+    /// Go `Groups`: the groups that control reports to this node.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+}
+
+/// Go `tailcfg.C2NTLSCertInfo`, under Go's own field names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct CertStatusView {
+    /// The certificate is valid now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub valid: bool,
+    /// Why there is no certificate, unless it is missing or expired.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// No certificate for the domain is in the cache.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    /// The certificate has expired.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+    /// Start of the certificate's validity, as RFC 3339.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub not_before: String,
+    /// End of the certificate's validity, as RFC 3339.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub not_after: String,
 }
 
 /// What one ping measured (Go `ipnstate.PingResult`, `ipn/ipnstate/ipnstate.go`).
@@ -1811,6 +1957,20 @@ pub enum Response {
     /// [`Request::DebugOptionalFeatures`], Go `ipn/localapi/debug.go:565-572` /
     /// `apitype.OptionalFeatures`).
     OptionalFeatures(OptionalFeaturesReport),
+    /// The DERP map (reply to [`Request::DerpMap`]).
+    DerpMap {
+        /// `None`, Go's `null`, before the first network map.
+        derp_map: Option<DerpMapView>,
+    },
+    /// A user's profile (reply to [`Request::UserProfile`]).
+    UserProfile(UserProfileView),
+    /// A certificate's state (reply to [`Request::CertStatus`]).
+    CertStatus(CertStatusView),
+    /// The network map (reply to [`Request::DebugNetmap`]).
+    Netmap {
+        /// Go's `netmap.NetworkMap` as JSON, which is not a stable format.
+        netmap: serde_json::Value,
+    },
     /// A command failed.
     Error {
         /// Human-readable detail.

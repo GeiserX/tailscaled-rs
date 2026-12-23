@@ -4816,6 +4816,31 @@ async fn dispatch_with_operator_match(
                 },
             }
         }
+        Request::DerpMap => {
+            let dev = { backend.lock().await.device_handle() };
+            match dev {
+                Some(dev) => Backend::derp_map(&dev).await,
+                None => Response::DerpMap { derp_map: None },
+            }
+        }
+        Request::UserProfile { id } => {
+            let dev = { backend.lock().await.device_handle() };
+            Backend::user_profile(dev.as_deref(), id).await
+        }
+        Request::CertStatus { domain } => {
+            let dev = { backend.lock().await.device_handle() };
+            Backend::cert_status(dev.as_deref(), &domain)
+        }
+        Request::DebugNetmap => {
+            let dev = { backend.lock().await.device_handle() };
+            match dev {
+                Some(dev) => Backend::netmap(&dev).await,
+                // Go's text for a node without a network map.
+                None => Response::Error {
+                    message: "no netmap".into(),
+                },
+            }
+        }
         // `debug-optional-features` (Go `serveDebugOptionalFeatures`, `ipn/localapi/debug.go:565-572`,
         // read-only): report compiled-in optional features and `TS_DISABLE_FEATURE`. Node-up
         // independent, no lock needed.
@@ -9500,10 +9525,7 @@ mod tests {
             .unwrap();
         for tick in 1..=2 {
             let frame = next_notify_frame(&mut conn.reader).await;
-            assert_eq!(
-                frame.engine,
-                Some(Box::default())
-            );
+            assert_eq!(frame.engine, Some(Box::default()));
             assert!(
                 started.elapsed() >= ENGINE_UPDATES_EVERY * tick,
                 "tick {tick} came after {:?}",
@@ -9871,6 +9893,109 @@ mod tests {
         answer.send_replace(Answer::Accept);
         next(&|frame| frame.state.as_deref() == Some("Running")).await;
         watch.abort();
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The network map that control sent, through each verb that shows a part of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_netmap_verbs_answer_from_controls_map() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        use serde_json::json;
+        let (dir, backend) = fg_backend("netmap-verbs").await;
+        let ask = async |request| dispatch(request, Access::ReadOnly, None, &backend).await;
+        let error = |r: Response| match r {
+            Response::Error { message } => message,
+            other => panic!("not an error: {other:?}"),
+        };
+        // Without a node: Go's `null` map, its 404 and its "no netmap".
+        let none = ask(Request::DerpMap).await;
+        assert!(
+            matches!(none, Response::DerpMap { derp_map: None }),
+            "{none:?}"
+        );
+        assert_eq!(
+            error(ask(Request::UserProfile { id: 7 }).await),
+            "no user with that UserID"
+        );
+        let netmap =
+            async || dispatch(Request::DebugNetmap, Access::ReadWrite, None, &backend).await;
+        assert_eq!(error(netmap().await), "no netmap");
+
+        let region = json!({
+            "RegionID": 900, "RegionCode": "tst", "RegionName": "Test", "Latitude": 40.5,
+            "Nodes": [{
+                "Name": "900a", "RegionID": 900, "HostName": "derp.invalid", "IPv4": "127.0.0.1",
+                "IPv6": "none", "STUNPort": -1, "DERPPort": 1, "CanPort80": true,
+            }],
+        });
+        let user = json!({
+            "ID": 7, "LoginName": "alice@example.com", "DisplayName": "Alice",
+            "ProfilePicURL": "https://example.com/a.png", "Groups": ["group:eng"],
+        });
+        let peer = json!({
+            "ID": 2, "StableID": "nPEER", "Name": "peer.tail.ts.net.", "User": 7,
+            "Key": format!("nodekey:{}", "11".repeat(32)),
+            "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32", "10.1.0.0/16"],
+            "Online": false, "Tags": ["tag:a"], "MachineAuthorized": true,
+            "Hostinfo": {"OS": "linux", "Hostname": "peer"},
+        });
+        let answer = tokio::sync::watch::Sender::new(Answer::Accept);
+        let map = json!({
+            "DERPMap": {"Regions": {"900": region}},
+            "UserProfiles": [user],
+            "Peers": [peer],
+            "Domain": "example.com",
+        });
+        let url = control_with_map(answer.subscribe(), map).await;
+        backend.lock().await.install_device_for_test(url).await;
+        let netmap = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            loop {
+                if let Response::Netmap { netmap } = netmap().await {
+                    return netmap;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a netmap");
+
+        let Response::DerpMap { derp_map } = ask(Request::DerpMap).await else {
+            panic!("no DERP map");
+        };
+        let derp_map = serde_json::to_value(derp_map).unwrap();
+        assert_eq!(derp_map, json!({"Regions": {"900": region}}));
+        let Response::UserProfile(profile) = ask(Request::UserProfile { id: 7 }).await else {
+            panic!("no profile");
+        };
+        assert_eq!(serde_json::to_value(profile).unwrap(), user);
+        for (id, text) in [
+            (0, "invalid 'id' parameter"),
+            (-1, "invalid 'id' parameter"),
+            (8, "no user with that UserID"),
+        ] {
+            assert_eq!(error(ask(Request::UserProfile { id }).await), text, "{id}");
+        }
+
+        assert_eq!(netmap["Domain"], "example.com");
+        assert_eq!(netmap["DERPMap"], derp_map);
+        assert_eq!(netmap["UserProfiles"], json!({"7": user}));
+        assert_eq!(netmap["SelfNode"]["Name"], "me.tail.ts.net.");
+        assert_eq!(netmap["NodeKey"], netmap["SelfNode"]["Key"]);
+        assert_eq!(netmap["Peers"], json!([peer]));
+
+        let cert = ask(Request::CertStatus {
+            domain: "me.tail.ts.net".into(),
+        })
+        .await;
+        if cfg!(feature = "acme") {
+            assert!(
+                matches!(&cert, Response::CertStatus(status) if status.missing && !status.valid),
+                "{cert:?}"
+            );
+        } else {
+            assert_eq!(error(cert), "feature not included in this build");
+        }
         backend.lock().await.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
