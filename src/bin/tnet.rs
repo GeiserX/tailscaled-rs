@@ -8679,7 +8679,7 @@ async fn run_ping(
         .with_context(|| format!("pinging at {}", socket.display()))?;
         match reply {
             Response::Ping(report) => {
-                println!("{}", format_ping_line(&report, probe.ping_type()));
+                println!("{}", format_ping_line(&report, &probe));
                 any_pong = true;
                 if probe.ends_at_first_answer() || (until_direct && report.endpoint.is_some()) {
                     return Ok(());
@@ -8702,8 +8702,8 @@ async fn run_ping(
                         println!("{}", sanitize_for_terminal(&missed.message));
                         return Ok(());
                     }
-                    Reason::TimedOut => println!("ping {ip:?} timed out"),
-                    Reason::NoPath => println!("ping {ip:?} timed out (no path to the peer)"),
+                    // Go has one line for both.
+                    Reason::TimedOut | Reason::NoPath => println!("ping {ip:?} timed out"),
                 }
                 if last {
                     if !any_pong {
@@ -9102,7 +9102,10 @@ async fn resolve_host_ip(host: &str) -> Result<String> {
 
 /// The line for one answer, as Go prints it (`cmd/tailscale/cli/ping.go:145-168`). The name comes
 /// from control, so it is made safe for the terminal.
-fn format_ping_line(report: &tailscaled_rs::localapi::PingReport, ping_type: &str) -> String {
+///
+/// `--peerapi` chooses the "hit peerapi" line even when `--tsmp` or `--icmp` chose the ping that was
+/// sent. The answer to such a ping has no URL, and Go prints none.
+fn format_ping_line(report: &tailscaled_rs::localapi::PingReport, probe: &PingProbe) -> String {
     // Go: `time.Duration(...).Round(time.Millisecond)`.
     let latency = format_go_duration((report.rtt_ms.round() as i64).saturating_mul(1_000_000));
     let name = sanitize_for_terminal(&report.node_name);
@@ -9111,7 +9114,7 @@ fn format_ping_line(report: &tailscaled_rs::localapi::PingReport, ping_type: &st
     } else {
         &report.node_ip
     });
-    if ping_type == "peerapi" {
+    if probe.peerapi {
         let url = sanitize_for_terminal(report.peerapi_url.as_deref().unwrap_or_default());
         return format!("hit peerapi of {ip} ({name}) at {url} in {latency}");
     }
@@ -9122,7 +9125,7 @@ fn format_ping_line(report: &tailscaled_rs::localapi::PingReport, ping_type: &st
     } else if let Some(endpoint) = &report.endpoint {
         endpoint.clone()
     } else {
-        ping_type.to_string()
+        probe.ping_type().to_string()
     };
     let port = match report.peerapi_port {
         0 => String::new(),
@@ -28072,44 +28075,56 @@ mod tests {
             node_name: "a\npong from b".into(),
             ..direct.clone()
         };
-        for (report, ping_type, line) in [
+        let disco = PingProbe::default();
+        let ping = |tsmp, icmp, peerapi| PingProbe {
+            tsmp,
+            icmp,
+            peerapi,
+            size: 0,
+        };
+        for (report, probe, line) in [
             (
                 &direct,
-                "disco",
+                disco,
                 "pong from laptop (100.64.0.2) via 192.0.2.9:41641 in 12ms",
             ),
             (
                 &derp,
-                "disco",
+                disco,
                 "pong from laptop (100.64.0.2) via DERP(nyc) in 1.5s",
             ),
             (
                 &relay,
-                "disco",
+                disco,
                 "pong from laptop (100.64.0.2) via peer-relay(192.0.2.9:7777:vni:42) in 12ms",
             ),
             (
                 &tsmp,
-                "TSMP",
+                ping(true, false, false),
                 "pong from laptop (100.64.0.2, 4242) via TSMP in 12ms",
             ),
             (
                 &base,
-                "ICMP",
+                ping(false, true, false),
                 "pong from laptop (100.64.0.2) via ICMP in 12ms",
             ),
             (
                 &peerapi,
-                "peerapi",
+                ping(false, false, true),
                 "hit peerapi of 100.64.0.2 (laptop) at http://100.64.0.2:4242 in 12ms",
             ),
             (
+                &tsmp,
+                ping(true, false, true),
+                "hit peerapi of 100.64.0.2 (laptop) at  in 12ms",
+            ),
+            (
                 &forged,
-                "disco",
+                disco,
                 "pong from a\u{FFFD}pong from b (100.64.0.2) via 192.0.2.9:41641 in 12ms",
             ),
         ] {
-            assert_eq!(format_ping_line(report, ping_type), line);
+            assert_eq!(format_ping_line(report, &probe), line);
         }
     }
 
