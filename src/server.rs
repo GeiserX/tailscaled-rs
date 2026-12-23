@@ -5179,6 +5179,7 @@ async fn dispatch_with_operator_match(
             client_secret,
             id_token,
             audience,
+            auth_exchange_attempts,
             expected_profile,
         } => {
             // The data path is a launch setting in Go; see `check_host_setting_caller`.
@@ -5216,7 +5217,13 @@ async fn dispatch_with_operator_match(
             // with `identity-federation`, refuse loudly here rather than silently dropping the creds
             // (honest-omission — the engine would ignore them, so an operator must not think they
             // took effect).
-            let wif = ipn::WifCreds::from_wire(client_id, client_secret, id_token, audience);
+            let wif = ipn::WifCreds::from_wire(
+                client_id,
+                client_secret,
+                id_token,
+                audience,
+                auth_exchange_attempts,
+            );
             if wif.is_some() && !ipn::identity_federation_built() {
                 return Response::Error {
                     message: "workload-identity flags (--client-id/--client-secret/--id-token/\
@@ -6485,6 +6492,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: Some(empty_profile.clone()),
         };
         let reply = Box::pin(dispatch(up, Access::ReadWrite, None, &backend)).await;
@@ -8636,6 +8644,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         let resolved = resolve_under_profile_hold_with(
@@ -8736,6 +8745,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         let policy = ConnAuth::Policy(AuthPolicy::with_owner_euid(uid));
@@ -11262,6 +11272,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         for uid in [Some(other_uid), None] {

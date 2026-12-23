@@ -3651,10 +3651,10 @@ mod tests {
             pmp: Some(true),
             preferred_derp: Some(10),
             region_latency: [
-            (9, Duration::from_micros(1500)),
-            (10, Duration::from_millis(1)),
-        ]
-        .into(),
+                (9, Duration::from_micros(1500)),
+                (10, Duration::from_millis(1)),
+            ]
+            .into(),
             region_v4_latency: [(10, Duration::from_millis(1))].into(),
             region_v6_latency: [(9, Duration::from_micros(1500))].into(),
             global_v4: Some("192.0.2.1:7".parse().unwrap()),
