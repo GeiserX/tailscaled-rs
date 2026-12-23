@@ -4301,68 +4301,23 @@ async fn dispatch_with_operator_match(
                 },
             }
         }
-        // `lock status` (Go `tailscale lock status`, read-only). Off-lock device call.
-        Request::LockStatus => {
+        // Tailnet Lock (Go `ipn/localapi/tailnetlock.go`). The lock lives in the engine, so every
+        // command needs the node up. Off-lock device calls: some wait for control.
+        request @ (Request::LockStatus
+        | Request::LockLog { .. }
+        | Request::LockInit { .. }
+        | Request::LockModify { .. }
+        | Request::LockAffectedSigs { .. }
+        | Request::LockSign { .. }
+        | Request::LockSignAuthKey { .. }
+        | Request::LockRecoveryStart { .. }
+        | Request::LockRecoveryCosign { .. }
+        | Request::LockRecoveryFinish { .. }
+        | Request::LockDisable { .. }
+        | Request::LockLocalDisable) => {
             let dev = { backend.lock().await.device_handle() };
             match dev {
-                Some(dev) => Backend::lock_status(&dev).await,
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
-        }
-        // `lock log` (Go `tailscale lock log`, read-only). Off-lock device call; needs the node up
-        // (the AUM chain is read from the live engine's synced TKA state).
-        Request::LockLog { limit } => {
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                Some(dev) => Backend::lock_log(&dev, limit).await,
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
-        }
-        // `lock init` (Go `tailscale lock init`): initialize the lock with this node as sole trusted
-        // key. A write (authz'd above) — a control init RPC, off-lock, needs the node up.
-        Request::LockInit { secret_hex } => {
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                Some(dev) => Backend::lock_init(&dev, &secret_hex).await,
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
-        }
-        // `lock sign` (Go `tailscale lock sign`): co-sign a node key into the lock. A write (authz'd
-        // above), but a control RPC, not a backend-state mutation — off-lock device call like the
-        // diagnostics; needs the node up (the RPC goes over the live control connection).
-        Request::LockSign { node_key } => {
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                Some(dev) => Backend::lock_sign(&dev, &node_key).await,
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
-        }
-        // `lock disable` (Go `tailscale lock disable`): present the disablement secret. Same shape as
-        // `lock sign` — a control-RPC write, off-lock, needs the node up.
-        Request::LockDisable { secret_hex } => {
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                Some(dev) => Backend::lock_disable(&dev, &secret_hex).await,
-                None => Response::Error {
-                    message: "node is not up".into(),
-                },
-            }
-        }
-        // `lock local-disable` (Go `tailscale lock local-disable`, `ipn/localapi/tailnetlock.go:237-259`):
-        // stop enforcing the lock on this node only. A write (authz'd above); off-lock device call,
-        // needs the node up (the lock state lives in the live engine).
-        Request::LockLocalDisable => {
-            let dev = { backend.lock().await.device_handle() };
-            match dev {
-                Some(dev) => Backend::lock_local_disable(&dev).await,
+                Some(dev) => Backend::lock_command(&dev, request).await,
                 None => Response::Error {
                     message: "node is not up".into(),
                 },

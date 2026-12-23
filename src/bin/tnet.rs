@@ -1402,13 +1402,11 @@ enum Command {
         #[arg(long, value_name = "TRACK")]
         track: Option<String>,
     },
-    /// Tailnet Lock (TKA) commands. The read-only pair mirrors Go `tailscale lock status` (whether
-    /// lock is in use, the authority head, any pending disablement) and Go `tailscale lock log` (the
-    /// update-chain history, newest first); `init`/`sign`/`disable`/`local-disable` mutate the lock and
-    /// `disablement-kdf` is a pure-local derivation.
+    /// Manage Tailnet Lock (Go `tailscale lock`). With the lock on, a node can connect only after a
+    /// trusted key has signed it. Without a subcommand this prints `lock status`.
     Lock {
         #[command(subcommand)]
-        cmd: LockCmd,
+        cmd: Option<LockCmd>,
     },
     /// DNS commands. Currently `status` (read-only): the control-pushed MagicDNS configuration —
     /// MagicDNS on/off, resolvers in preference order, split-DNS routes and search domains, with
@@ -2491,53 +2489,65 @@ enum MetricsCmd {
 /// `tnet lock` subcommands.
 #[derive(Subcommand)]
 enum LockCmd {
-    /// Initialize Tailnet Lock for this tailnet (Go `tailscale lock init`). The positional arguments
-    /// are Go's, and mean what they mean in Go: the tailnet lock public keys (`tlpub:<hex>`,
-    /// optionally `<key>?<votes>`) initially trusted to sign nodes, and/or pre-computed
-    /// `disablement:<hex>` values. They are NOT a disablement secret — this command MINTS the
-    /// disablement secrets itself (`--gen-disablements`, default 1) and prints them once, after
-    /// which they cannot be shown again. Nothing happens without `--confirm`: without it the command
-    /// prints what it would do and the exact command to re-run.
+    /// Initialize Tailnet Lock for the entire tailnet (Go `tailscale lock init`).
     ///
-    /// What this daemon can initialize is NARROWER than Go, and the difference is refused by name
-    /// rather than reinterpreted. The engine's `tka_init` takes no trusted-key set — it always
-    /// initializes trusting this node's own tailnet lock key alone, with one vote — stores exactly
-    /// one disablement value, which it derives itself from a secret, and exposes no way to read this
-    /// node's lock key back. So `<trusted-key>` arguments, `disablement:` values,
-    /// `--gen-disablement-for-support` and a `--gen-disablements` other than 1 are all refused
-    /// naming what is missing (docs/ENGINE_ASKS.md #36). `tnet lock init --confirm`, with no
-    /// positional arguments, is the whole of the supported subset: this node as the sole trusted
-    /// key, one minted disablement secret, printed once.
+    /// The keys given are the first that may sign nodes and change the lock, and this node's own key
+    /// must be one of them. `tnet lock` prints the key of a node. All nodes that are in the tailnet
+    /// now get a signature, so none loses its connection.
     ///
-    /// Also unlike Go: the engine transmits that one secret to the coordination server as the
-    /// support disablement, which Go does only when asked with `--gen-disablement-for-support`.
-    /// Submit-only either way — the lock takes effect on the next verified netmap sync.
+    /// The command prints one or more disablement secrets, once. Keep them safe: `tnet lock disable`
+    /// needs one of them, and without one nobody can turn the lock off.
+    ///
+    /// Without --confirm the command changes nothing. It prints what it would do, and the command to
+    /// run.
     Init {
-        /// The tailnet lock keys initially trusted to sign nodes (`tlpub:<hex>`, or `<key>?<votes>`
-        /// to weight one), and/or pre-computed `disablement:<hex>` values — Go's positionals. This
-        /// daemon can honour neither (see the command help): they are parsed with Go's grammar and
-        /// then refused, never reinterpreted as something else.
+        /// The keys to trust (`tlpub:<hex>`, or `<key>?<votes>` for a key that weighs more than 1),
+        /// and the values of disablement secrets that you made yourself (`disablement:<hex>`, from
+        /// `tnet lock disablement-kdf`).
         #[arg(value_name = "TRUSTED-KEY")]
         trusted_keys: Vec<String>,
-        /// Number of disablement secrets to generate (Go `--gen-disablements`, default 1). Only the
-        /// default can be initialized here — the engine stores exactly one disablement value.
+        /// Number of disablement secrets to generate (Go `--gen-disablements`). The default is 1, or 0
+        /// with --disablement-secret.
         #[arg(long = "gen-disablements", value_name = "N")]
         gen_disablements: Option<usize>,
-        /// Generate one ADDITIONAL disablement secret and transmit it to the coordination server so
-        /// support can disable the lock (Go `--gen-disablement-for-support`). Refused here — see the
-        /// command help.
+        /// Also generate a disablement secret for the coordination server, so that its support can
+        /// disable the lock (Go `--gen-disablement-for-support`).
         #[arg(long = "gen-disablement-for-support")]
         gen_disablement_for_support: bool,
-        /// Do it (Go `--confirm`). Without this flag the command prints the keys it would trust, how
-        /// many secrets it would mint, and the exact command to re-run — and changes nothing.
+        /// Initialize the lock (Go `--confirm`).
         #[arg(long)]
         confirm: bool,
-        /// NOT a Go flag — an addition, and the only way to choose the secret yourself. Use this
-        /// hex-encoded secret as the lock's single disablement secret instead of minting one. This
-        /// is what `tnet lock init` used to take as its positional argument; it keeps working under
-        /// a name that cannot be confused with Go's `<trusted-key>` positional.
+        /// Use this hex-encoded disablement secret. Not a flag of Go.
         #[arg(long = "disablement-secret", value_name = "HEX-SECRET")]
         disablement_secret: Option<String>,
+    },
+    /// Add trusted signing keys to Tailnet Lock (Go `tailscale lock add`). Run it on a node whose own
+    /// key is trusted.
+    Add {
+        /// The keys to add: `tlpub:<hex>`, or `<key>?<votes>` for a key that weighs more than 1.
+        #[arg(value_name = "PUBLIC-KEY")]
+        keys: Vec<String>,
+    },
+    /// Remove trusted signing keys from Tailnet Lock (Go `tailscale lock remove`). Run it on a node
+    /// whose own key stays trusted. If somebody else may have the key, use `tnet lock revoke-keys`.
+    Remove {
+        /// Sign the nodes again that the removed keys signed, so that they stay connected (Go
+        /// `--re-sign`). With --re-sign=false those nodes are locked out.
+        #[arg(
+            long = "re-sign",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            default_value = "true",
+            value_name = "BOOL",
+            value_parser = parse_go_bool,
+            action = clap::ArgAction::Set,
+            overrides_with = "re_sign"
+        )]
+        re_sign: bool,
+        /// The keys to remove, `tlpub:<hex>`.
+        #[arg(value_name = "PUBLIC-KEY")]
+        keys: Vec<String>,
     },
     /// Show Tailnet Lock status (read-only).
     Status {
@@ -2578,21 +2588,69 @@ enum LockCmd {
         )]
         json: Option<String>,
     },
-    /// Co-sign a node key into Tailnet Lock so that node may join the locked tailnet (Go `tailscale
-    /// lock sign <node-key>`). This node must itself be a trusted signing node under the current
-    /// authority. Submits the signature to control; the local trusted-key state advances on the next
-    /// verified netmap sync. Requires Tailnet Lock to be enabled (`tnet lock status`).
+    /// Sign a node key or an auth key (Go `tailscale lock sign`). Run it on a node whose own key is
+    /// trusted.
+    ///
+    /// `tnet lock sign <node-key> [<rotation-key>]` signs a node, so that it can connect. A node that is
+    /// locked out prints both keys in `tnet lock status`.
+    ///
+    /// `tnet lock sign <auth-key>` signs a pre-approved auth key and prints it in the form that brings
+    /// up nodes under Tailnet Lock.
+    ///
+    /// An argument that starts with `file:` is the path of a file that holds the key.
+    #[command(
+        override_usage = "tnet lock sign <NODE-KEY> [ROTATION-KEY]\n       tnet lock sign <AUTH-KEY>"
+    )]
     Sign {
-        /// The node key to sign, in the `nodekey:<hex>` form (as shown by `tnet status`/`whois`).
-        #[arg(value_name = "NODE-KEY")]
-        node_key: String,
+        /// The keys.
+        #[arg(value_name = "KEY")]
+        keys: Vec<String>,
     },
-    /// Disable Tailnet Lock for the tailnet by presenting the disablement secret (Go `tailscale lock
-    /// disable <secret>`). The secret is the operator-held capability minted when the lock was
-    /// created; control verifies it against the authority's disablement set. IRREVERSIBLE for the
-    /// tailnet — turns the lock off everywhere, not just this node.
+    /// Go's deprecated name for `tnet lock sign <auth-key>`.
+    #[command(name = "tskey-wrap", hide = true)]
+    TskeyWrap {
+        #[arg(value_name = "AUTH-KEY")]
+        keys: Vec<String>,
+    },
+    /// Revoke tailnet lock keys that somebody else may have (Go `tailscale lock revoke-keys`).
+    ///
+    /// The keys lose their trust for the past too: every change they made to the lock is undone, and
+    /// the nodes they signed must be signed again. If a key was not compromised, use `tnet lock
+    /// remove`.
+    ///
+    /// Several signing nodes must agree:
+    ///
+    /// 1. Run `tnet lock revoke-keys <tlpub-keys>` with the keys to revoke.
+    /// 2. Run the `--cosign` command that it prints on another signing node. Take the newest output
+    ///    to the next node.
+    /// 3. When more nodes have signed than there are keys to revoke, run the command with `--finish`
+    ///    instead of `--cosign`.
+    #[command(
+        name = "revoke-keys",
+        verbatim_doc_comment,
+        override_usage = "tnet lock revoke-keys <TAILNET-LOCK-KEY>...\n       tnet lock revoke-keys [--cosign] [--finish] <RECOVERY-BLOB>"
+    )]
+    RevokeKeys {
+        /// Add this node's signature to the recovery blob (Go `--cosign`).
+        #[arg(long)]
+        cosign: bool,
+        /// Finish the recovery: send it to the coordination server (Go `--finish`).
+        #[arg(long)]
+        finish: bool,
+        /// Hash of the last lock change to keep, for advanced users (Go `--fork-from`). Without it the
+        /// change is found automatically.
+        #[arg(long = "fork-from", value_name = "HASH")]
+        fork_from: Option<String>,
+        /// The keys to revoke, or the recovery blob.
+        #[arg(value_name = "KEY-OR-BLOB")]
+        args: Vec<String>,
+    },
+    /// Disable Tailnet Lock for the tailnet (Go `tailscale lock disable`). The lock goes off for every
+    /// node. The secret is sent to every node, so it must count as public after that. If the lock is
+    /// initialized again, new secrets are made.
     Disable {
-        /// The disablement secret, hex-encoded (the value recorded when the lock was initialized).
+        /// A disablement secret, as `tnet lock init` printed it (`disablement-secret:<hex>`, or the hex
+        /// digits alone).
         #[arg(value_name = "SECRET", allow_hyphen_values = true)]
         secret: String,
     },
@@ -4521,64 +4579,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        // `lock status` (Go `tailscale lock status`): fetch + render the TKA status.
-        // `lock init` (Go `tailscale lock init`): initialize the lock with this node as sole trusted key.
-        Command::Lock {
-            cmd:
-                LockCmd::Init {
-                    trusted_keys,
-                    gen_disablements,
-                    gen_disablement_for_support,
-                    confirm,
-                    disablement_secret,
-                },
-        } => {
-            run_lock_init(
-                &socket,
-                &LockInitArgs {
-                    positionals: &trusted_keys,
-                    gen_disablements,
-                    gen_disablement_for_support,
-                    confirm,
-                    supplied_secret: disablement_secret.as_deref(),
-                },
-            )
-            .await
-        }
-        Command::Lock {
-            cmd: LockCmd::Status { json },
-        } => {
-            // Go's `flag` package parses `-json` before `Exec` ever runs, so a bad value fails
-            // without touching the daemon (Go cmd/tailscale/cli/tailnet-lock.go:210).
-            let json = json_schema_flag(json.as_deref())?;
-            run_lock_status(&socket, json).await
-        }
-        // `lock log` (Go `tailscale lock log`): fetch + render the TKA update-chain history.
-        Command::Lock {
-            cmd: LockCmd::Log { limit, json },
-        } => {
-            // Go's `flag` package parses `-json` before `Exec` ever runs, so a bad value fails
-            // without touching the daemon. Parse here, for the same ordering.
-            let json = json_schema_flag(json.as_deref())?;
-            run_lock_log(&socket, limit, json).await
-        }
-        // `lock sign` (Go `tailscale lock sign`): co-sign a node key into the lock.
-        Command::Lock {
-            cmd: LockCmd::Sign { node_key },
-        } => run_lock_sign(&socket, &node_key).await,
-        // `lock disable` (Go `tailscale lock disable`): present the disablement secret.
-        Command::Lock {
-            cmd: LockCmd::Disable { secret },
-        } => run_lock_disable(&socket, &secret).await,
-        // `lock local-disable` (Go `tailscale lock local-disable`): stop enforcing on this node only.
-        Command::Lock {
-            cmd: LockCmd::LocalDisable,
-        } => run_lock_local_disable(&socket).await,
-        // `lock disablement-kdf` (Go `tailscale lock disablement-kdf`): pure-local Argon2i derivation,
-        // no socket round-trip.
-        Command::Lock {
-            cmd: LockCmd::DisablementKdf { secret },
-        } => run_lock_disablement_kdf(&secret),
+        Command::Lock { cmd } => run_lock(&socket, cmd).await,
         // `dns status` (Go `tailscale dns status`): fetch + render the control-pushed MagicDNS config.
         Command::Dns {
             cmd: DnsCmd::Status { all, json },
@@ -8997,15 +8998,29 @@ async fn run_lock_log(
     Ok(())
 }
 
-/// One tailnet-lock trusted key parsed off `lock init`'s positional arguments — Go's `tka.Key` as
-/// far as this CLI needs it (`cmd/tailscale/cli/tailnet-lock.go` `parseTLArgs`): the 32-byte Ed25519
-/// public key and its vote weight (`<key>?<votes>`, default 1).
+/// One trusted key among the arguments of a `lock` command: Go's `tka.Key` as far as `parseTLArgs`
+/// (`cmd/tailscale/cli/tailnet-lock.go:405-452`) fills it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LockTrustedKey {
-    /// The raw 32-byte tailnet-lock public key (the hex after the `tlpub:`/`nlpub:` prefix).
+struct LockKeyArg {
+    /// The 32 bytes of the Ed25519 public key.
     public: [u8; 32],
-    /// Go `tka.Key.Votes` — the key's weight in the authority, 1 unless `?<votes>` said otherwise.
-    votes: u64,
+    /// The weight of its signature, 1 unless `?<votes>` said otherwise.
+    votes: u32,
+}
+
+impl LockKeyArg {
+    /// Go `TLPublic.CLIString`.
+    fn text(&self) -> String {
+        format!("tlpub:{}", lower_hex(&self.public))
+    }
+
+    fn wire(&self) -> tailscaled_rs::localapi::LockTrustedKey {
+        tailscaled_rs::localapi::LockTrustedKey {
+            key: self.text(),
+            votes: self.votes,
+            ..Default::default()
+        }
+    }
 }
 
 /// Parse a tailnet-lock public key the way Go's `key.NLPublic.UnmarshalText` does
@@ -9065,7 +9080,7 @@ fn parse_lock_args(
     args: &[String],
     parse_keys: bool,
     parse_disablements: bool,
-) -> Result<(Vec<LockTrustedKey>, Vec<Vec<u8>>)> {
+) -> Result<(Vec<LockKeyArg>, Vec<Vec<u8>>)> {
     let mut keys = Vec::new();
     let mut disablements = Vec::new();
     for (i, a) in args.iter().enumerate() {
@@ -9095,224 +9110,170 @@ fn parse_lock_args(
             parse_lock_public_key(key_text).map_err(|e| anyhow!("parsing key {n}: {e}"))?;
         let votes = match votes_text {
             Some(v) => v
-                .parse::<u64>()
+                .parse::<u32>()
                 .map_err(|e| anyhow!("parsing key {n} votes: {e}"))?,
             None => 1,
         };
-        keys.push(LockTrustedKey { public, votes });
+        keys.push(LockKeyArg { public, votes });
     }
     Ok((keys, disablements))
 }
 
-/// The `lock init` command line after clap — Go's `nlInitArgs` plus this fork's one addition.
+/// The keys that `lock add`, `lock remove` or `lock revoke-keys` got, and Go's error for none.
+fn lock_key_args(args: &[String]) -> Result<Vec<LockKeyArg>> {
+    let (keys, _) = parse_lock_args(args, true, false)?;
+    if keys.is_empty() {
+        anyhow::bail!("missing argument, expected one or more tailnet lock keys");
+    }
+    Ok(keys)
+}
+
+/// The `lock init` command line after clap: Go's `nlInitArgs`, and `--disablement-secret`.
 struct LockInitArgs<'a> {
-    /// Go's `<trusted-key>...` positionals (which may also carry `disablement:` values).
+    /// The keys to trust and the `disablement:` values.
     positionals: &'a [String],
-    /// Go `--gen-disablements`; `None` = not given, which is Go's default of 1.
+    /// `--gen-disablements`, or `None` without the flag.
     gen_disablements: Option<usize>,
-    /// Go `--gen-disablement-for-support`.
     gen_disablement_for_support: bool,
-    /// Go `--confirm`.
     confirm: bool,
-    /// This fork's `--disablement-secret` (not a Go flag): use this secret instead of minting one.
+    /// `--disablement-secret`.
     supplied_secret: Option<&'a str>,
 }
 
-/// What `lock init` decided to do, once the arguments and the current lock state are both known.
+/// What `lock init` decided to do.
 #[derive(Debug, PartialEq, Eq)]
 enum LockInitPlan {
-    /// Go's `--confirm` two-step: print this and change nothing.
+    /// Without `--confirm`: print this, and change nothing.
     Confirm(String),
-    /// Go's confirmed path: print `preamble` (the trusted keys, which Go prints as soon as it has
-    /// them, confirmed or not), hand `secret_hex` to the daemon, and print `notice` — which carries
-    /// the minted secret — only once the daemon reports success, exactly as Go builds `successMsg`
-    /// before the RPC and prints it after.
-    Init {
-        secret_hex: String,
-        preamble: String,
-        notice: String,
-    },
+    Init(LockInit),
 }
 
-/// Decide what `tnet lock init` does, from its arguments and the lock status the daemon just
-/// reported. A port of Go's `runTailnetLockInit` (`cmd/tailscale/cli/tailnet-lock.go`) minus the
-/// two RPCs, so the whole decision — Go's two refusals, the argument grammar, the `--confirm`
-/// two-step and the minting — is one pure function the tests can drive.
-///
-/// Go's order is kept: the lock-already-enabled refusal comes before the arguments are even parsed
-/// (upstream asks control for the status first), then the argument grammar, then the trusted-key
-/// requirement, then the confirmation gate, and the secrets are minted last.
-///
-/// The trusted-key requirement is where this fork parts company with upstream, and it is the reason
-/// this command's grammar changed: Go refuses when the current node's own lock key is not among the
-/// trusted keys, and *this* daemon cannot even ask that question — the engine's `tka_init` takes no
-/// key set and will not report this node's lock key (docs/ENGINE_ASKS.md #36). Every argument that
-/// asks for something the engine cannot do is therefore refused by name. Accepting them would mean
-/// doing something other than what was asked, silently, with the tailnet's lock.
-///
-/// `mint` is the entropy source, injected so a test can pin the output byte for byte; production
-/// passes [`mint_disablement_secret`].
+/// A confirmed `lock init`.
+#[derive(Debug, PartialEq, Eq)]
+struct LockInit {
+    keys: Vec<LockKeyArg>,
+    /// The values of all disablement secrets.
+    disablement_values: Vec<Vec<u8>>,
+    /// The secret for the coordination server.
+    support_disablement: Option<[u8; 32]>,
+    /// Printed before the daemon is asked.
+    preamble: String,
+    /// The secrets, printed after the daemon has answered.
+    secrets: String,
+}
+
+/// Decide what `lock init` does: Go's `runTailnetLockInit` (`cmd/tailscale/cli/tailnet-lock.go:113-196`)
+/// without its two calls to the daemon. `mint` makes one secret.
 fn plan_lock_init(
     program: &str,
     args: &LockInitArgs<'_>,
-    lock_enabled: bool,
+    status: &tailscaled_rs::localapi::LockReport,
     mint: &mut dyn FnMut() -> Result<[u8; 32]>,
 ) -> Result<LockInitPlan> {
     use std::fmt::Write as _;
 
-    // Go: `if st.Enabled { return errors.New("tailnet lock is already enabled") }`, before anything
-    // else. Initializing an initialized lock is not a thing control would accept anyway; the point
-    // is that the operator hears it in one line instead of a control-side rejection.
-    if lock_enabled {
+    if status.enabled {
         anyhow::bail!("tailnet lock is already enabled");
     }
-
-    let (keys, disablements) = parse_lock_args(args.positionals, true, true)?;
-
-    if !keys.is_empty() {
+    let (keys, mut disablement_values) = parse_lock_args(args.positionals, true, true)?;
+    if !keys.iter().any(|key| key.text() == status.public_key) {
         anyhow::bail!(
-            "this daemon cannot initialize tailnet lock with a chosen trusted-key set. Upstream's \
-             rule is that \"the tailnet lock key of the current node must be one of the trusted \
-             keys during initialization\"; here the engine's `tka_init` takes no key set at all — it \
-             always initializes trusting this node's own tailnet lock key alone, with one vote — \
-             and exposes no way to read that key back, so a key set can neither be honoured nor \
-             checked. Re-run with no <trusted-key> arguments to initialize with this node as the \
-             sole trusted key (docs/ENGINE_ASKS.md #36)"
+            "the tailnet lock key of the current node must be one of the trusted keys during \
+             initialization"
         );
     }
-    if !disablements.is_empty() {
-        anyhow::bail!(
-            "this daemon cannot initialize tailnet lock with a pre-computed disablement value. The \
-             engine's `tka_init` takes a disablement SECRET and derives the value from it itself, \
-             so a value computed offline with `tnet lock disablement-kdf` has nowhere to go. Supply \
-             the secret with --disablement-secret instead, or let this command mint one \
-             (docs/ENGINE_ASKS.md #36)"
-        );
-    }
-    if args.gen_disablement_for_support {
-        anyhow::bail!(
-            "this daemon cannot honour --gen-disablement-for-support: it asks for an ADDITIONAL \
-             disablement secret, minted separately and transmitted to the coordination server, and \
-             the engine's `tka_init` carries exactly one secret — which it already transmits as the \
-             support disablement. The secret this command uses is known to the coordination server \
-             either way, with or without this flag (docs/ENGINE_ASKS.md #36)"
-        );
-    }
-    if args.gen_disablements.is_some() && args.supplied_secret.is_some() {
-        anyhow::bail!(
-            "--gen-disablements can only be used without --disablement-secret: \
-             --disablement-secret supplies the one disablement secret, --gen-disablements asks this \
-             command to mint it"
-        );
-    }
-    let gen_disablements = args.gen_disablements.unwrap_or(1);
-    if args.supplied_secret.is_none() && gen_disablements == 0 {
-        // Upstream never validates this in code, but its help is explicit — "Initializing tailnet
-        // lock requires at least one disablement" — and a lock with no disablement value at all can
-        // never be turned off again, so it is refused here rather than left to control.
-        anyhow::bail!(
-            "initializing tailnet lock requires at least one disablement, so --gen-disablements 0 \
-             cannot be used: a lock with no disablement value could never be disabled"
-        );
-    }
-    if args.supplied_secret.is_none() && gen_disablements != 1 {
-        anyhow::bail!(
-            "this daemon cannot honour --gen-disablements {gen_disablements}: the engine's \
-             `tka_init` stores exactly one disablement value, so only --gen-disablements 1 (the \
-             default) can be initialized (docs/ENGINE_ASKS.md #36)"
-        );
-    }
-    // An unusable secret must fail before the confirmation step, not after it: Go likewise rejects
-    // malformed arguments before it prints anything.
-    if let Some(secret) = args.supplied_secret {
-        hex_decode_lower(secret).context("--disablement-secret must be hex-encoded")?;
+    let supplied = args
+        .supplied_secret
+        .map(hex_decode_lower)
+        .transpose()
+        .context("--disablement-secret must be hex-encoded")?;
+    let generate = args
+        .gen_disablements
+        .unwrap_or(usize::from(supplied.is_none()));
+    if generate == 0
+        && supplied.is_none()
+        && disablement_values.is_empty()
+        && !args.gen_disablement_for_support
+    {
+        // Go's daemon refuses this (`tka/state.go:262-264`). Such a lock could never be turned off.
+        anyhow::bail!("initializing tailnet lock requires at least one disablement");
     }
 
-    // Go prints the trusted keys it is about to write into the genesis, one per line. There is only
-    // ever one here, and this daemon cannot print it — so it is named rather than shown.
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "You are initializing tailnet lock with the following trusted signing keys:"
-    );
-    let _ = writeln!(
-        out,
-        " - the tailnet lock key of this node (the only key this daemon can trust; it cannot print \
-         it)"
-    );
-    let _ = writeln!(out);
+    let mut preamble =
+        "You are initializing tailnet lock with the following trusted signing keys:\n".to_string();
+    for key in &keys {
+        let _ = writeln!(preamble, " - {} (25519 key)", key.text());
+    }
+    preamble.push('\n');
 
     if !args.confirm {
-        match args.supplied_secret {
-            Some(secret) => {
-                let _ = writeln!(
-                    out,
-                    "The disablement secret supplied with --disablement-secret will be used; none \
-                     will be generated."
-                );
-                let _ = writeln!(out, "{SUPPORT_DISABLEMENT_NOTE}");
-                let _ = writeln!(
-                    out,
-                    "\nIf this is correct, please re-run this command with the --confirm flag:"
-                );
-                let _ = writeln!(
-                    out,
-                    "\t{program} lock init --confirm --disablement-secret {secret}"
-                );
-            }
-            None => {
-                // Go's sentence, unpluralized as upstream leaves it.
-                let _ = writeln!(
-                    out,
-                    "{gen_disablements} disablement secrets will be generated."
-                );
-                let _ = writeln!(out, "{SUPPORT_DISABLEMENT_NOTE}");
-                let _ = writeln!(
-                    out,
-                    "\nIf this is correct, please re-run this command with the --confirm flag:"
-                );
-                let _ = writeln!(
-                    out,
-                    "\t{program} lock init --confirm --gen-disablements {gen_disablements}"
-                );
-            }
+        let mut out = preamble;
+        let _ = writeln!(out, "{generate} disablement secrets will be generated.");
+        let mut flags = format!("--gen-disablements {generate} ");
+        if args.gen_disablement_for_support {
+            out.push_str(
+                "A disablement secret will be generated and transmitted to the coordination server, \
+                 for its support.\n",
+            );
+            flags.push_str("--gen-disablement-for-support ");
         }
+        if let Some(secret) = args.supplied_secret {
+            out.push_str("The secret of --disablement-secret will be used.\n");
+            let _ = write!(flags, "--disablement-secret {secret} ");
+        }
+        let _ = writeln!(
+            out,
+            "\nIf this is correct, please re-run this command with the --confirm flag:\n\t{program} \
+             lock init --confirm {flags}{}",
+            // `?` and the shell do not go together.
+            args.positionals
+                .iter()
+                .map(|arg| shell_quote_arg(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         return Ok(LockInitPlan::Confirm(out));
     }
 
-    // Confirmed. `out` already holds the trusted-key block Go prints on this path too; from here the
-    // text is what gets printed only if the daemon accepts the init.
-    let mut notice = String::new();
-    let secret_hex = match args.supplied_secret {
-        Some(secret) => secret.to_string(),
-        None => {
-            let secret = mint()?;
-            let hex = hex_encode_upper(&secret);
-            let _ = writeln!(
-                notice,
-                "{gen_disablements} disablement secrets have been generated and are printed below. \
-                 Take note of them now, they WILL NOT be shown again."
-            );
-            let _ = writeln!(notice, "\tdisablement-secret:{hex}");
-            hex
-        }
+    let mut secrets = String::new();
+    if generate > 0 {
+        let _ = writeln!(
+            secrets,
+            "{generate} disablement secrets have been generated and are printed below. Take note of \
+             them now, they WILL NOT be shown again."
+        );
+    }
+    for _ in 0..generate {
+        let secret = mint()?;
+        let _ = writeln!(
+            secrets,
+            "\tdisablement-secret:{}",
+            hex_encode_upper(&secret)
+        );
+        disablement_values.push(ts_tka::disablement_value(&secret).to_vec());
+    }
+    if let Some(secret) = supplied {
+        disablement_values.push(ts_tka::disablement_value(&secret).to_vec());
+    }
+    let support_disablement = match args.gen_disablement_for_support {
+        true => Some(mint()?),
+        false => None,
     };
-    let _ = writeln!(notice, "{SUPPORT_DISABLEMENT_NOTE}");
-    Ok(LockInitPlan::Init {
-        secret_hex,
-        preamble: out,
-        notice,
-    })
+    if let Some(secret) = &support_disablement {
+        disablement_values.push(ts_tka::disablement_value(secret).to_vec());
+        secrets.push_str(
+            "A disablement secret for support has been generated and transmitted to the coordination \
+             server.\n",
+        );
+    }
+    Ok(LockInitPlan::Init(LockInit {
+        keys,
+        disablement_values,
+        support_disablement,
+        preamble,
+        secrets,
+    }))
 }
-
-/// The one line this fork has to add to Go's `lock init` output: upstream mints a separate secret
-/// for the coordination server only when asked (`--gen-disablement-for-support`), while the engine's
-/// `tka_init` sends the single secret it is given as `TKAInitFinishRequest.SupportDisablement`
-/// unconditionally. An operator who is told nothing would believe the secret is theirs alone.
-const SUPPORT_DISABLEMENT_NOTE: &str = "Note: this daemon's engine also transmits the disablement \
-                                        secret to the coordination server as the support \
-                                        disablement, so its operator can disable the lock. Upstream \
-                                        does that only for --gen-disablement-for-support.";
 
 /// Mint one 32-byte tailnet-lock disablement secret from the OS CSPRNG — Go's
 /// `rand.Read(secret[:])` over `crypto/rand` in `runTailnetLockInit`. Failing to read entropy is
@@ -9339,146 +9300,409 @@ fn hex_encode_upper(bytes: &[u8]) -> String {
     })
 }
 
-/// `lock init` (Go `tailscale lock init`): initialize Tailnet Lock for the tailnet.
-///
-/// Go's shape, kept: ask the daemon for the lock status first (so an already-enabled lock is refused
-/// in one line), decide everything in [`plan_lock_init`], and — only on the confirmed path — send
-/// the init and print the minted secret *after* the daemon accepts it. A failed init must not leave
-/// the operator holding a secret that gates nothing.
-///
-/// The secret is passed straight through on the wire (a local Unix-socket request, like the auth
-/// key) and is never echoed back by the daemon.
-async fn run_lock_init(socket: &std::path::Path, args: &LockInitArgs<'_>) -> Result<()> {
-    let status = match round_trip(socket, &Request::LockStatus)
-        .await
-        .with_context(|| format!("querying lock status at {}", socket.display()))?
-    {
-        Response::Lock(report) => report,
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            if let Some(hint) = current_sudo_hint(&message) {
-                eprintln!("\n{hint}");
-            }
-            std::process::exit(1);
-        }
-        other => anyhow::bail!("unexpected response to lock status: {other:?}"),
-    };
-
-    // Go prints `os.Args[0]` in the re-run line; the operator has to be able to paste it back.
+/// Run a `lock` command.
+async fn run_lock(socket: &std::path::Path, cmd: Option<LockCmd>) -> Result<()> {
     let program = std::env::args()
         .next()
         .unwrap_or_else(|| "tnet".to_string());
-    let plan = plan_lock_init(&program, args, status.enabled, &mut mint_disablement_secret)?;
-    let (secret_hex, notice) = match plan {
+    match cmd {
+        None => run_lock_status(socket, JsonSchemaVersion::default()).await,
+        // Go's `flag` package parses `-json` before the command runs, so a bad value fails without a
+        // request to the daemon.
+        Some(LockCmd::Status { json }) => {
+            run_lock_status(socket, json_schema_flag(json.as_deref())?).await
+        }
+        Some(LockCmd::Log { limit, json }) => {
+            run_lock_log(socket, limit, json_schema_flag(json.as_deref())?).await
+        }
+        Some(LockCmd::Init {
+            trusted_keys,
+            gen_disablements,
+            gen_disablement_for_support,
+            confirm,
+            disablement_secret,
+        }) => {
+            let args = LockInitArgs {
+                positionals: &trusted_keys,
+                gen_disablements,
+                gen_disablement_for_support,
+                confirm,
+                supplied_secret: disablement_secret.as_deref(),
+            };
+            run_lock_init(socket, &program, &args).await
+        }
+        Some(LockCmd::Add { keys }) => {
+            let keys = lock_key_args(&keys)?;
+            enabled_lock_status(socket).await?;
+            let add = keys.iter().map(LockKeyArg::wire).collect();
+            let request = Request::LockModify {
+                add,
+                remove: Vec::new(),
+            };
+            lock_done(socket, &request, "").await
+        }
+        Some(LockCmd::Remove { re_sign, keys }) => {
+            run_lock_remove(socket, &lock_key_args(&keys)?, re_sign).await
+        }
+        Some(LockCmd::Sign { keys }) => run_lock_sign(socket, keys).await,
+        Some(LockCmd::TskeyWrap { keys }) => run_lock_sign_auth_key(socket, &keys).await,
+        Some(LockCmd::RevokeKeys {
+            cosign: false,
+            finish: false,
+            fork_from,
+            args,
+        }) => {
+            let keys = lock_key_args(&args)?;
+            let request = Request::LockRecoveryStart {
+                remove: keys.iter().map(LockKeyArg::text).collect(),
+                fork_from: fork_from.as_deref().map(parse_fork_from).transpose()?,
+            };
+            let recovery =
+                lock_recovery(socket, &request, "generation of recovery AUM failed: ").await?;
+            println!(
+                "Run the following command on another machine with a trusted tailnet lock \
+                 key:\n\t{program} lock revoke-keys --cosign {recovery}"
+            );
+            Ok(())
+        }
+        Some(LockCmd::RevokeKeys {
+            cosign,
+            finish,
+            args,
+            ..
+        }) => run_lock_recovery(socket, &program, cosign, finish, &args).await,
+        Some(LockCmd::Disable { secret }) => {
+            // Go takes only the form with a prefix, which `lock init` prints.
+            let hex = ["disablement-secret:", "disablement:"]
+                .iter()
+                .find_map(|prefix| secret.strip_prefix(prefix))
+                .unwrap_or(&secret);
+            let request = Request::LockDisable {
+                secret_hex: hex.to_string(),
+            };
+            lock_done(socket, &request, "").await
+        }
+        Some(LockCmd::LocalDisable) => lock_done(socket, &Request::LockLocalDisable, "").await,
+        Some(LockCmd::DisablementKdf { secret }) => run_lock_disablement_kdf(&secret),
+    }
+}
+
+/// Send a lock request. An error from the daemon ends the command: it is printed after `context`, with
+/// exit code 1.
+async fn lock_request(
+    socket: &std::path::Path,
+    request: &Request,
+    context: &str,
+) -> Result<Response> {
+    let response = round_trip(socket, request)
+        .await
+        .with_context(|| format!("talking to daemon at {}", socket.display()))?;
+    if let Response::Error { message } = response {
+        eprintln!("error: {context}{message}");
+        if let Some(hint) = current_sudo_hint(&message) {
+            eprintln!("\n{hint}");
+        }
+        std::process::exit(1);
+    }
+    Ok(response)
+}
+
+/// A lock request that answers only that it is done. Go's lock commands print nothing then.
+async fn lock_done(socket: &std::path::Path, request: &Request, context: &str) -> Result<()> {
+    match lock_request(socket, request, context).await? {
+        Response::Ok { .. } => Ok(()),
+        _ => anyhow::bail!("unexpected response to a tailnet lock request"),
+    }
+}
+
+/// A lock request that answers with a recovery.
+async fn lock_recovery(
+    socket: &std::path::Path,
+    request: &Request,
+    context: &str,
+) -> Result<String> {
+    match lock_request(socket, request, context).await? {
+        Response::LockRecovery { recovery } => Ok(recovery.to_uppercase()),
+        _ => anyhow::bail!("unexpected response to a tailnet lock request"),
+    }
+}
+
+async fn lock_status(socket: &std::path::Path) -> Result<tailscaled_rs::localapi::LockReport> {
+    match lock_request(socket, &Request::LockStatus, "").await? {
+        Response::Lock(status) => Ok(status),
+        _ => anyhow::bail!("unexpected response to a tailnet lock request"),
+    }
+}
+
+/// The lock status for a command that needs the lock on.
+async fn enabled_lock_status(
+    socket: &std::path::Path,
+) -> Result<tailscaled_rs::localapi::LockReport> {
+    let status = lock_status(socket).await?;
+    if !status.enabled {
+        anyhow::bail!("tailnet lock is not enabled");
+    }
+    Ok(status)
+}
+
+/// `lock init` (Go `runTailnetLockInit`): get the lock status, decide in [`plan_lock_init`], and with
+/// `--confirm` ask the daemon.
+///
+/// Go prints the secrets only after success. Here a failure prints them too, on stderr: control can
+/// have turned the lock on when only its answer was lost, and without a secret nobody could turn it
+/// off again.
+async fn run_lock_init(
+    socket: &std::path::Path,
+    program: &str,
+    args: &LockInitArgs<'_>,
+) -> Result<()> {
+    let status = lock_status(socket).await?;
+    let init = match plan_lock_init(program, args, &status, &mut mint_disablement_secret)? {
         LockInitPlan::Confirm(text) => {
             print!("{text}");
             return Ok(());
         }
-        LockInitPlan::Init {
-            secret_hex,
-            preamble,
-            notice,
-        } => {
-            // Go prints the trusted keys as soon as it has parsed them, before the init RPC.
-            print!("{preamble}");
-            (secret_hex, notice)
-        }
+        LockInitPlan::Init(init) => init,
     };
-
-    let req = Request::LockInit { secret_hex };
-    match round_trip(socket, &req)
-        .await
-        .with_context(|| format!("talking to daemon at {}", socket.display()))?
-    {
-        Response::Ok { message } => {
-            print!("{notice}");
+    print!("{}", init.preamble);
+    let request = Request::LockInit {
+        trusted_keys: init.keys.iter().map(LockKeyArg::wire).collect(),
+        disablement_values: init
+            .disablement_values
+            .iter()
+            .map(|value| lower_hex(value))
+            .collect(),
+        support_disablement: init.support_disablement.as_ref().map(|s| lower_hex(s)),
+    };
+    let failure = match round_trip(socket, &request).await {
+        Ok(Response::Ok { .. }) => {
+            print!("{}", init.secrets);
             println!("Initialization complete.");
-            println!("{message}");
-            Ok(())
+            return Ok(());
         }
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            if let Some(hint) = current_sudo_hint(&message) {
-                eprintln!("\n{hint}");
-            }
-            std::process::exit(1);
-        }
-        other => anyhow::bail!("unexpected response to lock init: {other:?}"),
+        Ok(Response::Error { message }) => message,
+        Ok(_) => "unexpected response to a tailnet lock request".to_string(),
+        Err(e) => format!("talking to daemon at {}: {e:#}", socket.display()),
+    };
+    eprintln!("error: {failure}");
+    match current_sudo_hint(&failure) {
+        // The daemon did not try.
+        Some(hint) => eprintln!("\n{hint}"),
+        None if !init.secrets.is_empty() => eprintln!(
+            "\nThe coordination server can have enabled the lock although this failed. Keep the \
+             following until `{program} lock status` shows that the lock is off.\n{}",
+            init.secrets.trim_end()
+        ),
+        None => {}
     }
+    std::process::exit(1);
 }
 
-/// `lock sign <node-key>` (Go `tailscale lock sign`): submit a co-signature for the node key into
-/// Tailnet Lock. Prints the daemon's `ok` message (the signature applies on the next netmap sync) or
-/// surfaces the error and exits non-zero.
-async fn run_lock_sign(socket: &std::path::Path, node_key: &str) -> Result<()> {
-    let req = Request::LockSign {
+/// `lock remove` (Go `runTailnetLockRemove`, `cmd/tailscale/cli/tailnet-lock.go:334-402`).
+async fn run_lock_remove(
+    socket: &std::path::Path,
+    keys: &[LockKeyArg],
+    re_sign: bool,
+) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let status = enabled_lock_status(socket).await?;
+    if status.trusted_keys.len() == 1 {
+        anyhow::bail!(
+            "cannot remove the last trusted signing key; use 'tnet lock disable' to disable tailnet \
+             lock instead, or add another signing key before removing one"
+        );
+    }
+    if re_sign {
+        // This node signs again with its own key, so that key has to stay.
+        if keys.iter().any(|key| key.text() == status.public_key) {
+            anyhow::bail!(
+                "cannot remove local trusted signing key while resigning; run command on a different \
+                 node or with --re-sign=false"
+            );
+        }
+        for key in keys {
+            let request = Request::LockAffectedSigs { key: key.text() };
+            let context = format!("affected sigs for key {}: ", hex_encode_upper(&key.public));
+            let signatures = match lock_request(socket, &request, &context).await? {
+                Response::LockSigs { signatures } => signatures,
+                _ => anyhow::bail!("unexpected response to a tailnet lock request"),
+            };
+            for signature in &signatures {
+                let signature = decode_node_key_signature(signature)?;
+                let node = signature
+                    .node_public_key()
+                    .map_err(|e| anyhow!("failed decoding pubkey for signature: {e}"))?;
+                let node_key = tailscale::keys::NodePublicKey::from(node).to_string();
+                let context = format!("failed to sign {node_key}: ");
+                let request = Request::LockSign {
+                    node_key,
+                    rotation_key: signature
+                        .unverified_wrapping_public()
+                        .map(|key| format!("tlpub:{}", lower_hex(key))),
+                };
+                lock_done(socket, &request, &context).await?;
+            }
+        }
+    } else {
+        let confirmed = confirm_lock_remove(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+        );
+        if !confirmed {
+            return Ok(());
+        }
+    }
+    let request = Request::LockModify {
+        add: Vec::new(),
+        remove: keys.iter().map(LockKeyArg::text).collect(),
+    };
+    lock_done(socket, &request, "").await
+}
+
+/// Go's question before `lock remove --re-sign=false`. Go asks only at a terminal. A script goes ahead,
+/// because it gave the flag.
+fn confirm_lock_remove(
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> bool {
+    if !stdout_is_terminal {
+        return true;
+    }
+    let _ = writeln!(
+        output,
+        "Warning\nRemoval of a signing key(s) without resigning nodes (--re-sign=false)\nwill cause any \
+         nodes signed by the given key(s) to be locked out\nof the Tailscale network. Proceed with \
+         caution."
+    );
+    let question = "Are you sure you want to remove the signing key(s)?";
+    let yes = prompt_yes_no(question, true, stdin_is_terminal, input, output);
+    if !yes {
+        let _ = writeln!(output, "aborting removal of signing key(s)");
+    }
+    yes
+}
+
+/// `lock sign` (Go `runTailnetLockSign`, `cmd/tailscale/cli/tailnet-lock.go:494-542`).
+async fn run_lock_sign(socket: &std::path::Path, mut args: Vec<String>) -> Result<()> {
+    // Before the look at the first argument: the file can hold an auth key.
+    for arg in &mut args {
+        if let Some(path) = arg.strip_prefix("file:") {
+            let text = std::fs::read_to_string(path).with_context(|| format!("open {path}"))?;
+            *arg = text.trim().to_string();
+        }
+    }
+    if args
+        .first()
+        .is_some_and(|key| key.starts_with("tskey-auth-"))
+    {
+        return run_lock_sign_auth_key(socket, &args).await;
+    }
+    let (node_key, rotation_key) = match args.as_slice() {
+        [node_key] => (node_key, None),
+        [node_key, rotation_key] => (node_key, Some(rotation_key)),
+        _ => anyhow::bail!("usage: tnet lock sign <node-key> [<rotation-key>]"),
+    };
+    let node_key: tailscale::keys::NodePublicKey = node_key
+        .parse()
+        .map_err(|e| anyhow!("decoding node-key: {e}"))?;
+    let rotation_key = rotation_key
+        .map(|key| parse_lock_public_key(key))
+        .transpose()
+        .map_err(|e| anyhow!("decoding rotation-key: {e}"))?;
+    let request = Request::LockSign {
         node_key: node_key.to_string(),
+        rotation_key: rotation_key.map(|key| format!("tlpub:{}", lower_hex(&key))),
     };
-    match round_trip(socket, &req)
+    let response = round_trip(socket, &request)
         .await
-        .with_context(|| format!("talking to daemon at {}", socket.display()))?
-    {
-        Response::Ok { message } => {
-            println!("ok: {message}");
-            Ok(())
+        .with_context(|| format!("talking to daemon at {}", socket.display()))?;
+    if let Response::Error { message } = &response {
+        if message.contains(tailscaled_rs::localapi::LOCK_NOT_TRUSTED) {
+            eprintln!(
+                "Error: Signing is not available on this device because it does not have a trusted \
+                 tailnet lock key.\n\nTry again on a signing device instead. Tailnet admins can see \
+                 signing devices on the admin panel.\n"
+            );
         }
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            if let Some(hint) = current_sudo_hint(&message) {
-                eprintln!("\n{hint}");
-            }
-            std::process::exit(1);
+        eprintln!("error: {message}");
+        if let Some(hint) = current_sudo_hint(message) {
+            eprintln!("\n{hint}");
         }
-        other => anyhow::bail!("unexpected response to lock sign: {other:?}"),
+        std::process::exit(1);
     }
+    Ok(())
 }
 
-/// `lock disable <secret>` (Go `tailscale lock disable`): present the hex-encoded disablement secret
-/// to turn Tailnet Lock off for the tailnet. Prints the daemon's `ok` message or surfaces the error
-/// and exits non-zero. The secret is passed straight through on the wire (a local Unix-socket
-/// request, like the auth key) and is never echoed back by the daemon.
-async fn run_lock_disable(socket: &std::path::Path, secret: &str) -> Result<()> {
-    let req = Request::LockDisable {
-        secret_hex: secret.to_string(),
+/// `lock sign <auth-key>` (Go `runTskeyWrapCmd`, `cmd/tailscale/cli/tailnet-lock.go:747-798`). The
+/// signed key goes to stdout, for a script to take.
+async fn run_lock_sign_auth_key(socket: &std::path::Path, args: &[String]) -> Result<()> {
+    let [auth_key] = args else {
+        anyhow::bail!("usage: tnet lock sign <auth-key>");
     };
-    match round_trip(socket, &req)
-        .await
-        .with_context(|| format!("talking to daemon at {}", socket.display()))?
-    {
-        Response::Ok { message } => {
-            println!("ok: {message}");
-            Ok(())
-        }
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            if let Some(hint) = current_sudo_hint(&message) {
-                eprintln!("\n{hint}");
-            }
-            std::process::exit(1);
-        }
-        other => anyhow::bail!("unexpected response to lock disable: {other:?}"),
+    if auth_key.contains("--TL") {
+        anyhow::bail!("provided key was already wrapped");
     }
+    let request = Request::LockSignAuthKey {
+        auth_key: auth_key.clone(),
+    };
+    match lock_request(socket, &request, "").await? {
+        Response::LockAuthKey { auth_key } => println!("{auth_key}"),
+        _ => anyhow::bail!("unexpected response to a tailnet lock request"),
+    }
+    Ok(())
 }
 
-/// `lock local-disable` (Go `tailscale lock local-disable`, `cmd/tailscale/cli/tailnet-lock.go:570-590`):
-/// ask the daemon to stop enforcing Tailnet Lock on this node only. Like Go, success prints nothing
-/// (`runTailnetLockLocalDisable` returns the client error or nil). A failure prints the daemon's
-/// error, which carries Go's `tailnet-lock local disable failed: ...` wording, and exits non-zero.
-async fn run_lock_local_disable(socket: &std::path::Path) -> Result<()> {
-    match round_trip(socket, &Request::LockLocalDisable)
-        .await
-        .with_context(|| format!("talking to daemon at {}", socket.display()))?
-    {
-        Response::Ok { .. } => Ok(()),
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            if let Some(hint) = current_sudo_hint(&message) {
-                eprintln!("\n{hint}");
-            }
-            std::process::exit(1);
-        }
-        other => anyhow::bail!("unexpected response to lock local-disable: {other:?}"),
+/// `--fork-from` of `lock revoke-keys`: a hash as base32, or as the hex digits that Go's `lock log`
+/// prints. Returns the base32 form.
+fn parse_fork_from(hash: &str) -> Result<String> {
+    if hash.len() == 64 {
+        let bytes = hex_decode_lower(hash).map_err(|e| anyhow!("invalid fork-from hash: {e}"))?;
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow!("invalid fork-from hash: wrong size"))?;
+        return Ok(ts_tka::AumHash(bytes).to_base32());
     }
+    ts_tka::AumHash::from_base32(hash)
+        .map(|hash| hash.to_base32())
+        .ok_or_else(|| anyhow!("invalid fork-from hash: not a hash of a tailnet lock change"))
+}
+
+/// `lock revoke-keys --cosign` and `--finish` (Go `runTailnetLockRevokeKeys`,
+/// `cmd/tailscale/cli/tailnet-lock.go:889-932`).
+async fn run_lock_recovery(
+    socket: &std::path::Path,
+    program: &str,
+    cosign: bool,
+    finish: bool,
+    args: &[String],
+) -> Result<()> {
+    let [blob] = args else {
+        anyhow::bail!("usage: tnet lock revoke-keys [--cosign] [--finish] <recovery-blob>");
+    };
+    let bytes = hex_decode_lower(blob).map_err(|e| anyhow!("parsing hex: {e}"))?;
+    ts_tka::Aum::from_cbor(&bytes).map_err(|e| anyhow!("decoding recovery AUM: {e}"))?;
+    let mut recovery = lower_hex(&bytes);
+    if cosign {
+        let request = Request::LockRecoveryCosign { recovery };
+        recovery = lock_recovery(socket, &request, "co-signing recovery AUM failed: ").await?;
+        println!(
+            "Co-signing completed successfully.\n\nTo accumulate an additional signature, run the \
+             following command on another machine with a trusted tailnet lock key:\n\t{program} lock \
+             revoke-keys --cosign {recovery}\n\nAlternatively if you are done with co-signing, complete \
+             recovery by running the following command:\n\t{program} lock revoke-keys --finish \
+             {recovery}"
+        );
+    }
+    if finish {
+        let request = Request::LockRecoveryFinish { recovery };
+        lock_done(socket, &request, "submitting recovery AUM failed: ").await?;
+        println!("Recovery completed.");
+    }
+    Ok(())
 }
 
 /// `lock disablement-kdf` (Go `tailscale lock disablement-kdf`): derive the disablement VALUE from a
@@ -21776,7 +22000,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Lock {
-                cmd: LockCmd::LocalDisable
+                cmd: Some(LockCmd::LocalDisable)
             }
         ));
     }
@@ -23552,214 +23776,244 @@ mod tests {
         assert_eq!(e, "invalid hex character in key", "{e}");
     }
 
-    #[test]
-    fn lock_init_never_reads_a_trusted_key_as_a_disablement_secret() {
-        // The regression this command's grammar change is for. Both spellings an operator could
-        // plausibly type used to be swallowed as a "disablement secret":
-        //   * a tailnet lock public key — Go's actual positional — which would have gated the lock
-        //     with a value that is, by construction, public;
-        //   * a bare hex secret, this fork's old positional, which quietly meant something else
-        //     than the same command line does upstream.
-        // Both must now fail, saying what is wrong.
-        let key = vec![TEST_LOCK_KEY.to_string()];
-        let e = plan_lock_init("tnet", &init_args(&key), false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("cannot initialize tailnet lock with a chosen trusted-key set")
-                && e.contains(
-                    "the tailnet lock key of the current node must be one of the trusted keys \
-                     during initialization"
-                ),
-            "{e}"
-        );
-
-        let old_positional = vec!["00112233445566778899aabbccddeeff".to_string()];
-        let e = plan_lock_init(
-            "tnet",
-            &init_args(&old_positional),
-            false,
-            &mut fixed_mint(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            e.contains("parsing key 1: key hex string doesn't have expected type prefix tlpub:"),
-            "a bare hex secret must now be read as Go reads it — a malformed key: {e}"
-        );
+    fn lock_off() -> tailscaled_rs::localapi::LockReport {
+        tailscaled_rs::localapi::LockReport {
+            public_key: TEST_LOCK_KEY.into(),
+            ..Default::default()
+        }
     }
 
+    fn init_error(args: &LockInitArgs<'_>) -> String {
+        let mut never = || panic!("a refused init made a secret");
+        plan_lock_init("tnet", args, &lock_off(), &mut never)
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// What is refused, in Go's order (`cmd/tailscale/cli/tailnet-lock.go:114-145`), also with
+    /// `--confirm`.
     #[test]
-    fn lock_init_refuses_an_already_enabled_lock_before_anything_else() {
-        // Go checks the status first, so this wins even over an unparseable argument list.
+    fn lock_init_refuses_what_go_refuses() {
+        let enabled = tailscaled_rs::localapi::LockReport {
+            enabled: true,
+            ..lock_off()
+        };
         let junk = vec!["not-a-key".to_string()];
-        let e = plan_lock_init("tnet", &init_args(&junk), true, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert_eq!(e, "tailnet lock is already enabled");
+        let e = plan_lock_init("tnet", &init_args(&junk), &enabled, &mut fixed_mint());
+        assert_eq!(
+            e.unwrap_err().to_string(),
+            "tailnet lock is already enabled"
+        );
+
+        for (args, error) in [
+            // A bare hex secret was the argument of this command once.
+            (
+                vec!["00112233445566778899aabbccddeeff".to_string()],
+                "parsing key 1: key hex string doesn't have expected type prefix tlpub:",
+            ),
+            (
+                vec![],
+                "the tailnet lock key of the current node must be one of the trusted keys during \
+                 initialization",
+            ),
+            (
+                vec![format!("tlpub:{}", "22".repeat(32))],
+                "the tailnet lock key of the current node must be one of the trusted keys during \
+                 initialization",
+            ),
+        ] {
+            let mut init = init_args(&args);
+            init.confirm = true;
+            assert_eq!(init_error(&init), error);
+        }
+
+        // A lock without any disablement could never be turned off.
+        let own = vec![TEST_LOCK_KEY.to_string()];
+        let mut none = init_args(&own);
+        none.confirm = true;
+        none.gen_disablements = Some(0);
+        assert_eq!(
+            init_error(&none),
+            "initializing tailnet lock requires at least one disablement"
+        );
+        none.supplied_secret = Some("nothex");
+        assert_eq!(
+            init_error(&none),
+            "--disablement-secret must be hex-encoded"
+        );
     }
 
+    /// Without `--confirm`: Go's text (`cmd/tailscale/cli/tailnet-lock.go:147-168`), and a command to
+    /// paste. No secret is made.
     #[test]
-    fn lock_init_without_confirm_changes_nothing_and_prints_the_rerun_command() {
-        let none: Vec<String> = Vec::new();
-        let plan = plan_lock_init("tnet", &init_args(&none), false, &mut fixed_mint()).unwrap();
-        let LockInitPlan::Confirm(text) = plan else {
-            panic!("without --confirm the plan must be the two-step, not an init");
+    fn lock_init_without_confirm_prints_the_command_to_run() {
+        let preview = |args: &LockInitArgs<'_>| {
+            let mut never = || panic!("a preview made a secret");
+            match plan_lock_init("tnet", args, &lock_off(), &mut never).unwrap() {
+                LockInitPlan::Confirm(text) => text,
+                plan => panic!("expected a preview: {plan:?}"),
+            }
         };
-        assert!(
-            text.starts_with(
-                "You are initializing tailnet lock with the following trusted signing keys:\n"
-            ),
-            "{text}"
+        let other = format!("tlpub:{}", "22".repeat(32));
+        let value = format!("disablement:{}", "33".repeat(32));
+        let keys = vec![
+            TEST_LOCK_KEY.to_string(),
+            format!("{other}?3"),
+            value.clone(),
+        ];
+        let head = format!(
+            "You are initializing tailnet lock with the following trusted signing keys:\n - \
+             {TEST_LOCK_KEY} (25519 key)\n - {other} (25519 key)\n\n"
         );
-        assert!(
-            text.contains("1 disablement secrets will be generated."),
-            "{text}"
+        let run = "\nIf this is correct, please re-run this command with the --confirm flag:\n\ttnet \
+                   lock init --confirm";
+        let rest = format!("{TEST_LOCK_KEY} \"{other}?3\" {value}\n");
+        let mut args = init_args(&keys);
+        assert_eq!(
+            preview(&args),
+            format!(
+                "{head}1 disablement secrets will be generated.\n{run} --gen-disablements 1 {rest}"
+            )
         );
-        assert!(
-            text.contains(
-                "If this is correct, please re-run this command with the --confirm flag:"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("\ttnet lock init --confirm --gen-disablements 1\n"),
-            "the printed command must be runnable as-is: {text}"
-        );
-        // The operator learns about the support disablement BEFORE committing, not after.
-        assert!(
-            text.contains("transmits the disablement secret to the coordination server"),
-            "{text}"
-        );
-        // Nothing was minted: no secret may appear in the preview.
-        assert!(!text.contains("disablement-secret:"), "{text}");
-    }
-
-    #[test]
-    fn lock_init_with_confirm_mints_the_secret_and_prints_it_once() {
-        let none: Vec<String> = Vec::new();
-        let mut args = init_args(&none);
-        args.confirm = true;
-        let plan = plan_lock_init("tnet", &args, false, &mut fixed_mint()).unwrap();
-        let LockInitPlan::Init {
-            secret_hex,
-            preamble,
-            notice,
-        } = plan
-        else {
-            panic!("--confirm must produce an init");
-        };
-        // Go prints the trusted keys on the confirmed path too, not only in the preview.
-        assert!(
-            preamble.starts_with(
-                "You are initializing tailnet lock with the following trusted signing keys:\n"
-            ),
-            "{preamble}"
-        );
-        // 32 bytes of entropy, rendered the way Go renders it (`%X`), and the value handed to the
-        // daemon is the very value printed.
-        assert_eq!(secret_hex, "AB".repeat(32));
-        assert!(
-            notice.contains(
-                "1 disablement secrets have been generated and are printed below. Take note of \
-                 them now, they WILL NOT be shown again."
-            ),
-            "{notice}"
-        );
-        assert!(
-            notice.contains(&format!("\tdisablement-secret:{secret_hex}\n")),
-            "{notice}"
-        );
-        assert!(
-            notice.contains("transmits the disablement secret to the coordination server"),
-            "{notice}"
-        );
-    }
-
-    #[test]
-    fn lock_init_refuses_the_arguments_this_engine_cannot_honour() {
-        let none: Vec<String> = Vec::new();
-
-        // A second disablement value cannot be stored.
-        let mut args = init_args(&none);
         args.gen_disablements = Some(2);
-        let e = plan_lock_init("tnet", &args, false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("cannot honour --gen-disablements 2"), "{e}");
-
-        // Nor may there be none: a lock with no disablement value could never be turned off.
-        let mut args = init_args(&none);
-        args.gen_disablements = Some(0);
-        let e = plan_lock_init("tnet", &args, false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("requires at least one disablement"), "{e}");
-
-        // Nor can a separate one for the coordination server's operator.
-        let mut args = init_args(&none);
         args.gen_disablement_for_support = true;
-        let e = plan_lock_init("tnet", &args, false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("cannot honour --gen-disablement-for-support"),
-            "{e}"
+        assert_eq!(
+            preview(&args),
+            format!(
+                "{head}2 disablement secrets will be generated.\nA disablement secret will be \
+                 generated and transmitted to the coordination server, for its support.\n{run} \
+                 --gen-disablements 2 --gen-disablement-for-support {rest}"
+            )
         );
-
-        // Nor a pre-computed disablement value, whichever prefix it carries.
-        let value = vec!["disablement:00ff".to_string()];
-        let e = plan_lock_init("tnet", &init_args(&value), false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("pre-computed disablement value"), "{e}");
-
-        // Minting and supplying the secret are alternatives, not a combination.
-        let mut args = init_args(&none);
-        args.gen_disablements = Some(1);
-        args.supplied_secret = Some("00ff");
-        let e = plan_lock_init("tnet", &args, false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("--gen-disablements can only be used without --disablement-secret"),
-            "{e}"
+        let mut args = init_args(&keys);
+        args.supplied_secret = Some("00ff10");
+        assert_eq!(
+            preview(&args),
+            format!(
+                "{head}0 disablement secrets will be generated.\nThe secret of --disablement-secret \
+                 will be used.\n{run} --gen-disablements 0 --disablement-secret 00ff10 {rest}"
+            )
         );
     }
 
+    /// With `--confirm`: every secret that is printed has its value in the lock, and the support secret
+    /// is sent and not printed (Go `cmd/tailscale/cli/tailnet-lock.go:170-196`).
     #[test]
-    fn lock_init_can_still_be_given_the_operators_own_secret() {
-        // The capability the old positional had, under a name that cannot be mistaken for Go's.
-        let none: Vec<String> = Vec::new();
-        let mut args = init_args(&none);
+    fn lock_init_with_confirm_makes_the_disablements() {
+        let init = |args: &LockInitArgs<'_>| {
+            let mut n = 0;
+            let mut mint = || {
+                n += 1;
+                Ok([n; 32])
+            };
+            match plan_lock_init("tnet", args, &lock_off(), &mut mint).unwrap() {
+                LockInitPlan::Init(init) => init,
+                plan => panic!("expected an init: {plan:?}"),
+            }
+        };
+        let value = |secret: &[u8]| ts_tka::disablement_value(secret).to_vec();
+        let args = vec![
+            format!("{TEST_LOCK_KEY}?2"),
+            format!("disablement:{}", "33".repeat(32)),
+        ];
+        let mut args = init_args(&args);
+        args.confirm = true;
+        args.gen_disablements = Some(2);
+        args.gen_disablement_for_support = true;
+        args.supplied_secret = Some("00ff10");
+        let made = init(&args);
+        assert_eq!(made.keys.len(), 1);
+        assert_eq!(
+            (made.keys[0].text().as_str(), made.keys[0].votes),
+            (TEST_LOCK_KEY, 2)
+        );
+        assert_eq!(
+            made.disablement_values,
+            [
+                vec![0x33; 32],
+                value(&[1; 32]),
+                value(&[2; 32]),
+                value(&[0x00, 0xff, 0x10]),
+                value(&[3; 32]),
+            ]
+        );
+        assert_eq!(made.support_disablement, Some([3; 32]));
+
+        // The support secret alone is enough, as in Go.
+        let own = vec![TEST_LOCK_KEY.to_string()];
+        let mut support = init_args(&own);
+        support.confirm = true;
+        support.gen_disablements = Some(0);
+        support.gen_disablement_for_support = true;
+        let only_support = init(&support);
+        assert_eq!(only_support.disablement_values, [value(&[1; 32])]);
+        assert_eq!(only_support.support_disablement, Some([1; 32]));
+        assert_eq!(
+            made.preamble,
+            format!(
+                "You are initializing tailnet lock with the following trusted signing keys:\n - \
+                 {TEST_LOCK_KEY} (25519 key)\n\n"
+            )
+        );
+        assert_eq!(
+            made.secrets,
+            format!(
+                "2 disablement secrets have been generated and are printed below. Take note of them \
+                 now, they WILL NOT be shown again.\n\tdisablement-secret:{}\n\t\
+                 disablement-secret:{}\nA disablement secret for support has been generated and \
+                 transmitted to the coordination server.\n",
+                "01".repeat(32),
+                "02".repeat(32)
+            )
+        );
+
+        // Your own secret is enough. It is not printed again.
+        let own = vec![TEST_LOCK_KEY.to_string()];
+        let mut args = init_args(&own);
         args.confirm = true;
         args.supplied_secret = Some("00ff10");
-        let plan = plan_lock_init("tnet", &args, false, &mut fixed_mint()).unwrap();
-        let LockInitPlan::Init {
-            secret_hex, notice, ..
-        } = plan
-        else {
-            panic!("--confirm must produce an init");
-        };
+        let made = init(&args);
+        assert_eq!(made.disablement_values, [value(&[0x00, 0xff, 0x10])]);
         assert_eq!(
-            secret_hex, "00ff10",
-            "the supplied secret must be used verbatim"
+            (made.support_disablement, made.secrets.as_str()),
+            (None, "")
         );
-        assert!(
-            !notice.contains("disablement-secret:"),
-            "a supplied secret is not reprinted: {notice}"
-        );
+    }
 
-        // A malformed secret fails before the confirmation step, not after it.
-        let mut args = init_args(&none);
-        args.supplied_secret = Some("nothex");
-        let e = plan_lock_init("tnet", &args, false, &mut fixed_mint())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("--disablement-secret must be hex-encoded"),
-            "{e}"
-        );
+    /// Go asks before `lock remove --re-sign=false` only when stdout is a terminal, and reads the answer
+    /// only when stdin is one too (`cmd/tailscale/cli/tailnet-lock.go:386-399`, `util/prompt`).
+    #[test]
+    fn lock_remove_without_re_signing_asks_at_a_terminal() {
+        let ask = |stdin, stdout, answer: &str| {
+            let mut out = Vec::new();
+            let yes = confirm_lock_remove(stdin, stdout, &mut answer.as_bytes(), &mut out);
+            (yes, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(ask(true, false, "n\n"), (true, String::new()));
+        let warning = "Warning\nRemoval of a signing key(s) without resigning nodes \
+                       (--re-sign=false)\nwill cause any nodes signed by the given key(s) to be locked \
+                       out\nof the Tailscale network. Proceed with caution.\n";
+        assert_eq!(ask(false, true, "n\n"), (true, warning.to_string()));
+        let question =
+            format!("{warning}Are you sure you want to remove the signing key(s)? [Y/n] ");
+        assert_eq!(ask(true, true, "y\n"), (true, question.clone()));
+        assert_eq!(ask(true, true, "\n"), (true, question.clone()));
+        let aborted = format!("{question}aborting removal of signing key(s)\n");
+        assert_eq!(ask(true, true, "n\n"), (false, aborted));
+    }
+
+    /// `--fork-from` takes a hash as base32 or as hex, and refuses anything else (Go
+    /// `cmd/tailscale/cli/tailnet-lock.go:857-872`).
+    #[test]
+    fn fork_from_is_a_hash_as_base32_or_hex() {
+        let hash = ts_tka::AumHash([0xab; 32]);
+        for text in [hash.to_base32(), "ab".repeat(32), "AB".repeat(32)] {
+            assert_eq!(parse_fork_from(&text).unwrap(), hash.to_base32());
+        }
+        for text in ["", "AB", &"zz".repeat(32), &"€".repeat(20)] {
+            let e = parse_fork_from(text).unwrap_err().to_string();
+            assert!(e.starts_with("invalid fork-from hash: "), "{e}");
+        }
     }
 
     #[test]
@@ -35223,7 +35477,7 @@ mod file_cp_tests {
         // (schema version 0 → unrecognised version: 0), NOT be dropped as bool false.
         for flag in ["--json=0", "-json=0"] {
             let Command::Lock {
-                cmd: LockCmd::Status { json },
+                cmd: Some(LockCmd::Status { json }),
             } = parse_cli_from(["tnet", "lock", "status", flag])
                 .unwrap()
                 .command
@@ -35270,7 +35524,7 @@ mod file_cp_tests {
 
         // Positional secret in `lock disable -secret` is accepted as value, not echoed as a flag.
         let Command::Lock {
-            cmd: LockCmd::Disable { secret: parsed },
+            cmd: Some(LockCmd::Disable { secret: parsed }),
         } = parse_cli_from(["tnet", "lock", "disable", secret])
             .unwrap()
             .command

@@ -53,116 +53,6 @@ pub(super) fn metrics(dev: &tailscale::Device) -> Response {
     }
 }
 
-/// This node's verified copy of the lock (Go `b.tka.authority`), or `None` without one. The engine
-/// gives out the chain of changes that it verified, and the state is what that chain adds up to.
-async fn lock_authority(
-    dev: &tailscale::Device,
-) -> std::result::Result<Option<ts_tka::Authority>, String> {
-    let log = dev
-        .tka_log(usize::MAX)
-        .await
-        .map_err(|e| format!("tailnet lock log query failed: {e}"))?;
-    if log.is_empty() {
-        return Ok(None);
-    }
-    log.iter()
-        .rev()
-        .map(|change| ts_tka::Aum::from_cbor(&change.raw))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .and_then(|chain| ts_tka::Authority::from_chain(&chain))
-        .map(Some)
-        .map_err(|e| format!("reading the tailnet lock state: {e}"))
-}
-
-/// Report Tailnet Lock (TKA) status (Go `TailnetLockStatus`, `ipn/ipnlocal/tailnet-lock.go:588-675`).
-/// As in Go, the lock counts as enabled while this node holds a verified copy of it. What control
-/// announces is not enough: after `lock local-disable` control still announces the lock, and this node
-/// no longer enforces it.
-pub(super) async fn lock_status(dev: &tailscale::Device) -> Response {
-    let (public_key, node_key) = {
-        let keys = dev.watch_key_state();
-        let keys = keys.borrow();
-        (
-            keys.network_lock_key.public_key().cli_string(),
-            keys.node_key.public_key(),
-        )
-    };
-    let mut report = crate::localapi::LockReport {
-        public_key,
-        node_key: node_key.to_string(),
-        ..Default::default()
-    };
-    let authority = match lock_authority(dev).await {
-        Ok(Some(authority)) => authority,
-        Ok(None) => return Response::Lock(report),
-        Err(message) => return Response::Error { message },
-    };
-    report.enabled = true;
-    report.head = authority.head().to_base32();
-    report.state_id = authority.state_ids().0;
-    report.trusted_keys = authority
-        .aum_keys()
-        .into_iter()
-        .map(|key| crate::localapi::LockTrustedKey {
-            key: format!("tlpub:{}", encode_hex(&key.public)),
-            votes: key.votes,
-            metadata: key.meta.into_iter().collect(),
-        })
-        .collect();
-    match dev.tka_status().await {
-        Ok(status) => report.disabled = status.is_some_and(|s| s.disabled),
-        Err(e) => {
-            return Response::Error {
-                message: format!("tailnet lock status query failed: {e}"),
-            };
-        }
-    }
-    // Without a network map there is no signature to look at yet.
-    if let Ok(Ok(node)) = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.self_node()).await {
-        report.node_key_signed = authority
-            .node_key_authorized(&node.node_key.to_bytes(), &node.key_signature)
-            .is_ok();
-        report.node_key_signature = encode_hex(&node.key_signature);
-    }
-    Response::Lock(report)
-}
-
-/// Read the Tailnet Lock update-chain history (Go `tailscale lock log`): up to `limit` changes that
-/// this node holds and verified, newest first. A pure local read, with no request to control.
-///
-/// Hashes are sent as base32 without padding (Go `AUMHash`'s text form), signer key ids as
-/// `tlpub:<hex>`, and the raw CBOR as hex, so the wire [`LockLogEntry`](crate::localapi::LockLogEntry)
-/// is plain text.
-pub(super) async fn lock_log(dev: &tailscale::Device, limit: usize) -> Response {
-    // One entry more than nothing tells "the lock is off" from "no entries were asked for".
-    let mut entries = match dev.tka_log(limit.max(1)).await {
-        Ok(entries) => entries,
-        Err(e) => {
-            return Response::Error {
-                message: format!("tailnet lock log query failed: {e}"),
-            };
-        }
-    };
-    let enabled = !entries.is_empty();
-    entries.truncate(limit);
-    Response::LockLog(crate::localapi::LockLogReport {
-        enabled,
-        entries: entries
-            .into_iter()
-            .map(|e| crate::localapi::LockLogEntry {
-                hash: base32_nopad(&e.aum_hash),
-                change: e.change,
-                signer_key_ids: e
-                    .signer_key_ids
-                    .iter()
-                    .map(|id| format!("tlpub:{}", encode_hex(id)))
-                    .collect(),
-                raw: encode_hex(&e.raw),
-            })
-            .collect(),
-    })
-}
-
 /// Encode bytes as RFC 4648 **standard** base32 with **no** padding — the text form Go's
 /// `tka.AUMHash` marshals to (`base32.StdEncoding.WithPadding(base32.NoPadding)`), and therefore the
 /// form control's authority head arrives in on `TkaStatus::head`. Rendering `tka_log`'s raw
@@ -172,7 +62,7 @@ pub(super) async fn lock_log(dev: &tailscale::Device, limit: usize) -> Response 
 /// Written out here (rather than taking a base32 dependency, or depending on the engine's `ts_tka`
 /// crate just to reach `AumHash::to_base32`) for the same reason [`decode_hex`] is: one small,
 /// self-contained, test-pinned helper beats a dependency for a single use.
-fn base32_nopad(data: &[u8]) -> String {
+pub(super) fn base32_nopad(data: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     // Standard big-endian bit packing: fill a buffer 8 bits at a time, emitting a symbol per whole
@@ -195,135 +85,13 @@ fn base32_nopad(data: &[u8]) -> String {
 
 /// Encode bytes as lowercase hex. The inverse of [`decode_hex`]; used to render the TKA log's signer
 /// key ids and raw AUM CBOR onto the (string-only) wire DTO.
-fn encode_hex(bytes: &[u8]) -> String {
+pub(super) fn encode_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
         // Writing into a String is infallible.
         let _ = write!(s, "{b:02x}");
         s
     })
-}
-
-/// Initialize Tailnet Lock with this node as the sole initial trusted key (the `tnet lock init` / Go
-/// `tailscale lock init` single-node path). Hex-decodes the operator-supplied disablement secret and
-/// calls [`Device::tka_init`](tailscale::Device::tka_init), which builds + signs the genesis
-/// checkpoint (trusting only this node, gated by the secret's Argon2i disablement value) and drives
-/// control's two-phase init RPC. Submit-only (the lock reflects locally on the next verified sync),
-/// reported as [`Response::Ok`]. A malformed-hex secret fails fast (before any RPC). The engine
-/// returns `Unsupported` if the tailnet has other nodes needing (re)signing (multi-node init is a
-/// deferred engine follow-up) or a lock already exists — surfaced as a clear [`Response::Error`]. The
-/// secret is never logged.
-pub(super) async fn lock_init(dev: &tailscale::Device, secret_hex: &str) -> Response {
-    let secret = match decode_hex(secret_hex) {
-        Some(bytes) => bytes,
-        None => {
-            return Response::Error {
-                message: "invalid disablement secret: expected a hex-encoded value".to_string(),
-            };
-        }
-    };
-    match dev.tka_init(secret).await {
-        Ok(()) => Response::Ok {
-            message: "Tailnet Lock initialized with this node as the sole trusted key (applies on \
-                      the next netmap sync; keep the disablement secret safe)"
-                .to_string(),
-        },
-        Err(e) => Response::Error {
-            message: format!("tailnet lock init failed: {e}"),
-        },
-    }
-}
-
-/// Co-sign a node key into Tailnet Lock (the `tnet lock sign` / Go `tailscale lock sign` path).
-/// Parses the `nodekey:<hex>` string into the engine's [`NodePublicKey`](tailscale::keys::NodePublicKey)
-/// and calls [`Device::tka_sign`](tailscale::Device::tka_sign), which submits the signature to control
-/// over the TKA mutation RPC (this node must itself be trusted under the current authority). It does
-/// NOT mutate the local authority — that advances on the next verified netmap sync — so success means
-/// "submitted", which we report as a clear [`Response::Ok`]. A bad node-key string fails fast (before
-/// any RPC); an engine/control error (no lock, untrusted signer, transient) surfaces as
-/// [`Response::Error`].
-pub(super) async fn lock_sign(dev: &tailscale::Device, node_key: &str) -> Response {
-    let nk: tailscale::keys::NodePublicKey = match node_key.parse() {
-        Ok(k) => k,
-        Err(_) => {
-            return Response::Error {
-                message: format!(
-                    "invalid node key {node_key:?}: expected the `nodekey:<hex>` form (as shown by \
-                     `tnet status`/`whois`)"
-                ),
-            };
-        }
-    };
-    match dev.tka_sign(&nk).await {
-        Ok(()) => Response::Ok {
-            message: "node key signed into Tailnet Lock (applies on the next netmap sync)"
-                .to_string(),
-        },
-        Err(e) => Response::Error {
-            message: format!("tailnet lock sign failed: {e}"),
-        },
-    }
-}
-
-/// Disable Tailnet Lock for the tailnet (the `tnet lock disable` / Go `tailscale lock disable` path).
-/// Hex-decodes the operator-supplied disablement secret and calls
-/// [`Device::tka_disable`](tailscale::Device::tka_disable), which presents it to control against the
-/// current authority head. Submit-only (the disablement reflects locally on the next verified sync),
-/// reported as [`Response::Ok`]. A malformed-hex secret fails fast (before any RPC); a control
-/// rejection (invalid secret, no lock) surfaces as [`Response::Error`]. The secret is never logged —
-/// only a generic error is surfaced on failure.
-pub(super) async fn lock_disable(dev: &tailscale::Device, secret_hex: &str) -> Response {
-    let secret = match decode_hex(secret_hex) {
-        Some(bytes) => bytes,
-        None => {
-            return Response::Error {
-                message: "invalid disablement secret: expected a hex-encoded value".to_string(),
-            };
-        }
-    };
-    match dev.tka_disable(secret).await {
-        Ok(()) => Response::Ok {
-            message: "Tailnet Lock disabled for the tailnet (applies on the next netmap sync)"
-                .to_string(),
-        },
-        // Deliberately do NOT echo the secret (or the engine error's inner detail beyond its Display)
-        // — `tka_disable`'s error is already coarse and secret-free.
-        Err(e) => Response::Error {
-            message: format!("tailnet lock disable failed: {e}"),
-        },
-    }
-}
-
-/// Disable Tailnet Lock on this node only (the `tnet lock local-disable` / Go `tailscale lock
-/// local-disable` path). Calls [`Device::tka_force_local_disable`](tailscale::Device::tka_force_local_disable),
-/// the engine's port of Go `TailnetLockForceLocalDisable` (`ipn/ipnlocal/tailnet-lock.go:813-835`): it
-/// records the current authority's `"{id1}:{id2}"` state id in the persisted
-/// `DisallowedTKAStateIDs`, removes the stored chain and stops enforcing. Nothing goes to control.
-///
-/// The denylist reaches disk through the engine's key-state feed, which the daemon's node-key writer
-/// already saves (`Backend::start_key_writer`); Go writes it with the prefs before it replies.
-pub(super) async fn lock_local_disable(dev: &tailscale::Device) -> Response {
-    match dev.tka_force_local_disable().await {
-        Ok(()) => Response::Ok {
-            message: "Tailnet Lock disabled on this node".to_string(),
-        },
-        Err(e) => Response::Error {
-            message: lock_local_disable_error(&e),
-        },
-    }
-}
-
-/// Go's wording for a failed local disable: `serveTKALocalDisable` prefixes the backend error with
-/// `tailnet-lock local disable failed: ` (`ipn/localapi/tailnetlock.go:254-256`), and the backend says
-/// `tailnet-lock is not active` when there is no lock (`errTailnetLockNotActive`,
-/// `ipn/ipnlocal/tailnet-lock.go:51,816-818`). The engine reports that case as
-/// [`std::io::ErrorKind::NotFound`] with its own text, so it is mapped back to Go's.
-fn lock_local_disable_error(e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        "tailnet-lock local disable failed: tailnet-lock is not active".to_string()
-    } else {
-        format!("tailnet-lock local disable failed: {e}")
-    }
 }
 
 /// Go's error when the DNS manager cannot read the OS base configuration
@@ -484,7 +252,7 @@ fn fqdn_without_trailing_dot(s: &str) -> Result<String, String> {
 /// Decode a lowercase/uppercase hex string into bytes; `None` on any non-hex char or an odd length.
 /// A tiny local helper so the crate takes no `hex` dependency for this one use (mirrors the
 /// `hex_encode` on the CLI side).
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
@@ -3435,25 +3203,6 @@ mod tests {
         );
         // An empty capability map (no Services granted) is an empty list, not an error.
         assert!(services_from_cap_map(&std::collections::BTreeMap::new()).is_empty());
-    }
-
-    /// Go `serveTKALocalDisable` answers `tailnet-lock local disable failed: <err>`
-    /// (`ipn/localapi/tailnetlock.go:254-256`), and with no lock the backend error is
-    /// `tailnet-lock is not active` (`ipn/ipnlocal/tailnet-lock.go:51,816-818`). The engine's
-    /// `NotFound` maps to Go's text; any other error keeps its own.
-    #[test]
-    fn lock_local_disable_errors_use_gos_wording() {
-        let not_active =
-            std::io::Error::new(std::io::ErrorKind::NotFound, "tailnet lock is not active");
-        assert_eq!(
-            super::lock_local_disable_error(&not_active),
-            "tailnet-lock local disable failed: tailnet-lock is not active"
-        );
-        let other = std::io::Error::other("removing the stored chain: permission denied");
-        assert_eq!(
-            super::lock_local_disable_error(&other),
-            "tailnet-lock local disable failed: removing the stored chain: permission denied"
-        );
     }
 
     /// Go answers `dns-osconfig` from the OS DNS manager. Only the macOS TUN setup has one that can

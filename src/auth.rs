@@ -425,6 +425,9 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // `lock log` reads the node's already-synced AUM chain locally (no control round-trip, no
         // mutation) — a read, classified exactly like `lock status`.
         | Request::LockLog { .. }
+        // Go's `tka/affected-sigs` only reads the signatures control holds, and its handler has no
+        // access check (`ipn/localapi/tailnetlock.go:285-306`).
+        | Request::LockAffectedSigs { .. }
         | Request::DnsStatus
         | Request::Netcheck
         // `SuggestExitNode` computes a best-exit-node suggestion from the netmap + latency and mutates
@@ -517,10 +520,16 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // granted to the uid named by `TS_PERMIT_CERT_UID` (`Access::ReadAndCert`).
         Request::Cert { .. } => Some("cert access denied"),
         // Tailnet lock mutations change tailnet-wide trust (`ipn/localapi/tailnetlock.go:55-58,
-        // 83-86, 213-216`).
+        // 83-86, 123-126, 213-216, 318-321, 355-358, 386-389`). Go signs an auth key with
+        // `tka/wrap-preauth-key` (150-153) and `tka/modify`, which refuse with the same text.
         Request::LockInit { .. } => Some("lock init access denied"),
         Request::LockSign { .. } => Some("lock sign access denied"),
-        Request::LockDisable { .. } => Some("tailnet-lock modify access denied"),
+        Request::LockDisable { .. }
+        | Request::LockModify { .. }
+        | Request::LockSignAuthKey { .. } => Some("tailnet-lock modify access denied"),
+        Request::LockRecoveryStart { .. }
+        | Request::LockRecoveryCosign { .. }
+        | Request::LockRecoveryFinish { .. } => Some("access denied"),
         // `lock local-disable` drops this node's own enforcement and denylists the authority. Go gates
         // `serveTKALocalDisable` on `PermitWrite` with the same message (`ipn/localapi/tailnetlock.go:237-241`).
         Request::LockLocalDisable => Some("tailnet-lock modify access denied"),
@@ -1105,15 +1114,54 @@ mod tests {
             // tailnetlock.go:83-86, 55-58, 213-216.
             (
                 Request::LockInit {
-                    secret_hex: String::new(),
+                    trusted_keys: Vec::new(),
+                    disablement_values: Vec::new(),
+                    support_disablement: None,
                 },
                 Some("lock init access denied"),
             ),
             (
                 Request::LockSign {
                     node_key: String::new(),
+                    rotation_key: None,
                 },
                 Some("lock sign access denied"),
+            ),
+            // tailnetlock.go:123-126, 150-153.
+            (
+                Request::LockModify {
+                    add: Vec::new(),
+                    remove: Vec::new(),
+                },
+                Some("tailnet-lock modify access denied"),
+            ),
+            (
+                Request::LockSignAuthKey {
+                    auth_key: String::new(),
+                },
+                Some("tailnet-lock modify access denied"),
+            ),
+            // `serveTKAAffectedSigs` (tailnetlock.go:292) has no check.
+            (Request::LockAffectedSigs { key: String::new() }, None),
+            // tailnetlock.go:318-321, 355-358, 386-389.
+            (
+                Request::LockRecoveryStart {
+                    remove: Vec::new(),
+                    fork_from: None,
+                },
+                Some("access denied"),
+            ),
+            (
+                Request::LockRecoveryCosign {
+                    recovery: String::new(),
+                },
+                Some("access denied"),
+            ),
+            (
+                Request::LockRecoveryFinish {
+                    recovery: String::new(),
+                },
+                Some("access denied"),
             ),
             (
                 Request::LockDisable {

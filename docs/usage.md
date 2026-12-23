@@ -137,6 +137,31 @@ not do. `--nickname` is the exception among them: like Go, it also renames the c
 so the name you pick is what `tnet switch --list` shows and what `tnet switch <name>` resolves
 against. `set` never re-authenticates and never changes whether the node is up or down.
 
+`tnet lock` (Go `tailscale lock`) manages Tailnet Lock: with the lock on, a node can connect only
+after a trusted key has signed it. Without a subcommand it prints the status, with this node's lock
+key and, for a node that is locked out, the command that signs it.
+
+```sh
+# Turn the lock on, trusting this node and one more. Without --confirm this only shows what it would do.
+# Keep the disablement secret that it prints: nothing else turns the lock off again.
+tnet lock init --confirm tlpub:<this-node> tlpub:<other-node>
+
+tnet lock sign nodekey:<node> tlpub:<its-lock-key>   # let a new node in
+tnet lock sign tskey-auth-XXXX                       # print an auth key whose nodes are signed already
+tnet lock add tlpub:<key>                            # trust another signing key
+tnet lock remove tlpub:<key>                         # sign its nodes again, then stop trusting it
+tnet lock disable disablement-secret:<secret>        # turn the lock off for the whole tailnet
+tnet lock local-disable                              # stop enforcing it on this node only
+```
+
+`tnet lock remove --re-sign=false` skips the signing, which locks out every node that the key signed,
+so at a terminal it asks first. When a key was stolen, use `tnet lock revoke-keys tlpub:<key>`: it
+also takes back what the key changed. It prints the command to run on the next signing node; once
+more nodes have co-signed than keys are revoked, run it with `--finish`.
+
+If `tnet lock init` fails after the request went out, it still prints the secrets: the control server
+can have turned the lock on although its answer was lost.
+
 `--exit-node` is **resolved before it is stored**, on `up`, `set` and `check-prefs` alike, the way Go
 resolves the argument in its CLI (`exitNodeIPOfArg`). This machine's own tailnet address is refused
 ("cannot use … as an exit node as it is a local IP address to this machine; did you mean
