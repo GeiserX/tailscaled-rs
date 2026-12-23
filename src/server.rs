@@ -2732,7 +2732,9 @@ async fn stream_notify(
             // Forward only the parts of the engine's front-load this client asked for.
             let engine_initial = match first {
                 Some(notify) => {
-                    let notify = retain_requested_initial(*notify, initial_state, initial_netmap);
+                    let mut notify =
+                        retain_requested_initial(*notify, initial_state, initial_netmap);
+                    keep_running_while_logging_in(&mut notify, &dev).await;
                     let self_change = if notify.self_change.is_none() && notify.net_map.is_some() {
                         ipn::fetch_self_report(&dev, had_self).await
                     } else {
@@ -3024,7 +3026,10 @@ async fn stream_epoch<W: BusWatcher>(
                 let _ = finish_lagged(write_half, session, message).await;
                 return EpochEnd::Done;
             }
-            NotifyLoopEvent::Notify(notify) => {
+            NotifyLoopEvent::Notify(mut notify) => {
+                if let Some(dev) = epoch_dev.upgrade() {
+                    keep_running_while_logging_in(&mut notify, &dev).await;
+                }
                 // Go re-sends the self node on netmap / self updates (`SelfChange`). The engine
                 // now delivers `notify.self_change` directly on self-node changes (including for
                 // delta watchers that receive no `net_map` tick). Only fall back to fetching
@@ -3702,6 +3707,19 @@ fn peer_patch_view_from_fields(
         stable_id,
         online,
         last_seen: last_seen.map(|opt| opt.map(|t| t.to_rfc3339())),
+    }
+}
+
+/// A node that waits for a new login while its tunnel works stays `Running` in Go, which then sends
+/// only the URL (`ipn/ipnlocal/local.go:7251-7332`). The engine names the URL as a state of its own.
+pub(crate) async fn keep_running_while_logging_in(
+    notify: &mut tailscale::Notify,
+    dev: &tailscale::Device,
+) {
+    if matches!(notify.state, Some(tailscale::DeviceState::NeedsLogin(_)))
+        && ipn::works_while_logging_in(dev).await
+    {
+        notify.state = Some(tailscale::DeviceState::Running);
     }
 }
 
@@ -4594,7 +4612,7 @@ async fn dispatch_with_operator_match(
                 None
             };
             let be = backend.lock().await;
-            be.bugreport(note.as_deref(), probe.as_ref())
+            be.bugreport(note.as_deref(), probe.as_ref()).await
         }
         // `serve status` (Go GetServeConfig, `ipn/localapi/serve.go:27-44`): read the persisted
         // serve config and its authoritative ETag under one brief lock.
@@ -4955,6 +4973,8 @@ async fn dispatch_with_operator_match(
                 report_posture,
                 reset,
                 force_reauth,
+                // `drive_up` decides: a policy can supply the key.
+                has_auth_key: false,
                 ephemeral,
                 preserve_tun_on_reset,
                 preserve_operator_on_reset,
@@ -4991,7 +5011,7 @@ async fn dispatch_with_operator_match(
                 // registration) is also set. Go returns the error before applying too. Unaffected: a
                 // bare `up`, a change on a down node, a default-synonym swap, or `up --control-url X
                 // --force-reauth`.
-                if be.up_control_url_guard(&opts) {
+                if be.up_control_url_guard(&opts).await {
                     return Response::Error {
                         message: "can't change --login-server without --force-reauth".to_string(),
                     };

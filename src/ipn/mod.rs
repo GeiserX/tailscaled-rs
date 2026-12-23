@@ -85,6 +85,7 @@ pub mod install;
 pub(crate) mod linkmon;
 pub mod outgoing;
 mod profile;
+mod relogin;
 mod revert_guard;
 pub mod selfupdate;
 pub mod serve;
@@ -98,6 +99,8 @@ pub use state::State;
 
 // Crate-internal pure helpers, factored into [`state`] so they are unit-testable without a live
 // `Backend`/engine. Imported here so the method call sites below read unchanged.
+pub(crate) use relogin::works_while_logging_in;
+use relogin::{Relogin, device_report};
 use state::{derive_state_from, state_from_device};
 
 /// How long to wait for a graceful engine shutdown before it is dropped (more violently). Bounds
@@ -2721,6 +2724,9 @@ pub struct PendingUp {
     /// given for ([`Backend::credentials_server`]). `begin_up` already removed the config's own key
     /// and the workload-identity fields; [`build_device`] drops the caller's auth key too.
     withhold_credentials: bool,
+    /// The caller has an auth key or workload-identity credentials for this build (see
+    /// [`Backend::built_with_credentials`]).
+    has_credentials: bool,
 }
 
 /// A superseded device returned by [`Backend::finish_up`] for off-lock teardown by
@@ -3171,7 +3177,10 @@ pub async fn drive_auto_start(
             return Ok(());
         }
         // As in `drive_up_as`: policy only when nothing else supplied a key.
-        let authkey = authkey.or_else(|| be.policy_auth_key());
+        let authkey = match authkey {
+            Some(key) => Some(key),
+            None => be.policy_auth_key().await,
+        };
         let pending = be
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
             .await?;
@@ -3194,12 +3203,18 @@ async fn drive_up_as(
     // lock and BEFORE `begin_up` mutates the prefs: `begin_up` sets `want_running = true` and tears
     // any device down, so a gate read after it would be reading the state this very `up` created,
     // not the state the node was in when the operator asked.
-    let mut authkey = authkey;
+    let (mut authkey, mut opts) = (authkey, opts);
     let pending = {
         let mut be = backend.lock().await;
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
         if authkey.is_none() {
-            authkey = be.policy_auth_key();
+            authkey = be.policy_auth_key().await;
+        }
+        if opts.force_reauth {
+            opts.has_auth_key = authkey.is_some();
+            if wif.is_none() && be.login_in_place(&opts).await? {
+                return Ok(());
+            }
         }
         be.begin_up_from(opts, wif.as_ref(), origin).await
     }?;
@@ -3229,6 +3244,7 @@ async fn build_until_settled(
     origin: UpOrigin,
 ) -> Result<()> {
     loop {
+        pending.has_credentials |= authkey.is_some();
         let built = build_device(&pending, authkey.as_ref().map(copy_secret)).await;
         let built_generation = pending.generation;
         let (orphan, redo) = {
@@ -3678,15 +3694,18 @@ pub struct UpOptions {
     /// explicitly opting into the revert). See [`Backend::begin_up`] and
     /// [`crate::prefs::Prefs::reset_up_managed_to_default`].
     pub reset: bool,
-    /// Force a fresh re-registration (Go `tailscale up --force-reauth`). When set, [`Backend::begin_up`]
-    /// discards the persisted node key before the handshake so the engine registers FRESH (surfacing a
-    /// new login/auth URL for an interactive up) instead of resuming the old registration. A
-    /// **lifecycle action, not a pref**: it mutates no persisted setting, so — like [`reset`](Self::reset)
-    /// — it is deliberately NOT part of [`mentions_any_pref`](Self::mentions_any_pref) (a bare
-    /// `up --force-reauth` stays a bare up and never trips the accidental-revert guard) and NOT part of
-    /// the guard/`--reset` lockstep. Unlike [`Backend::logout`], it keeps the node's up-intent
-    /// (`want_running`); it only re-keys.
+    /// Log in again (Go `tailscale up --force-reauth`). A node that control has accepted keeps its
+    /// key and goes on working until the new login is finished ([`relogin`]). Any other node, one
+    /// that moves to another control server and one with an auth key for this login discard the key
+    /// before the handshake and register anew. A **lifecycle action, not a pref**: it mutates no
+    /// persisted setting, so — like [`reset`](Self::reset) — it is deliberately NOT part of
+    /// [`mentions_any_pref`](Self::mentions_any_pref) (a bare `up --force-reauth` stays a bare up and
+    /// never trips the accidental-revert guard) and NOT part of the guard/`--reset` lockstep. Unlike
+    /// [`Backend::logout`], it keeps the node's up-intent (`want_running`).
     pub force_reauth: bool,
+    /// An auth key comes with this `up`. Set by [`drive_up`], and read only for
+    /// [`force_reauth`](Self::force_reauth).
+    pub has_auth_key: bool,
     /// Ephemeral-node override (Go `tailscale up --ephemeral`). `None` leaves the pref unchanged;
     /// `Some(b)` sets it. A **registration-time intent** (the engine only acts on it when registering
     /// FRESH), so — like Go and like the prefs-layer treatment — it is deliberately NOT part of the
@@ -3707,6 +3726,126 @@ pub struct UpOptions {
     /// When set, [`Backend::begin_up`] refuses the request unless the active profile id matches
     /// this value under the lock that applies the settings, before anything is mutated or stored.
     pub expected_profile: Option<String>,
+}
+
+/// Apply what `opts` names to `prefs`: a patch, or with `--reset` a replacement of every pref that
+/// `up` manages.
+fn apply_up_options(prefs: &mut Prefs, opts: UpOptions) {
+    // `--reset`: reset every up-managed pref this command does not mention back to its default
+    // before applying the named overrides — the operator opting out of the accidental-revert
+    // guard (Go `tailscale up --reset`). Lifecycle/registration prefs
+    // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
+    if opts.reset {
+        let saved_tun = if opts.preserve_tun_on_reset {
+            Some((prefs.tun_enabled, prefs.tun_name.clone(), prefs.tun_mtu))
+        } else {
+            None
+        };
+        let saved_operator = if opts.preserve_operator_on_reset {
+            prefs.operator_user.clone()
+        } else {
+            None
+        };
+        prefs.reset_up_managed_to_default();
+        if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
+            prefs.tun_enabled = tun_enabled;
+            prefs.tun_name = tun_name;
+            prefs.tun_mtu = tun_mtu;
+        }
+        if let Some(op) = saved_operator {
+            prefs.operator_user = Some(op);
+        }
+    }
+
+    if let Some(h) = opts.hostname {
+        prefs.hostname = Some(h);
+    }
+    // Capture an overridden control URL into prefs; it is parsed + applied to the engine config
+    // in `build_config` below.
+    if opts.control_url.is_some() {
+        prefs.control_url = opts.control_url;
+    }
+    // TUN overrides: `Some` sets the persisted pref, `None` leaves it unchanged (so a plain
+    // `up` after a `tun`-enabled `up` keeps TUN). The name/mtu only matter when enabled.
+    // A caller that may not change TUN settings never writes them (see
+    // `UpOptions::preserve_tun_on_reset`).
+    if !opts.preserve_tun_on_reset {
+        if let Some(tun) = opts.tun {
+            prefs.tun_enabled = tun;
+        }
+        if opts.tun_name.is_some() {
+            prefs.tun_name = opts.tun_name;
+        }
+        if opts.tun_mtu.is_some() {
+            prefs.tun_mtu = opts.tun_mtu;
+        }
+    }
+    // Exit-node + route-advertising overrides. Each uses the same "unchanged unless named"
+    // sentinel as the rest of `UpOptions`, but `exit_node` is a *double* `Option`: the OUTER
+    // `Option` is the unchanged sentinel (`None` = leave `prefs.exit_node` as-is), and the
+    // INNER `Option<String>` it carries is the value to store — so binding `en` (itself an
+    // `Option<String>`) and assigning it through both SETS (`Some(Some(sel))`) and CLEARS
+    // (`Some(None)` = stop using an exit node) in one move. `advertise_exit_node` /
+    // `advertise_routes` are plain `Some` = set / `None` = unchanged (a `Some(vec![])` clears
+    // the advertised set). These are persisted as raw selector/CIDR strings here and parsed
+    // into the engine's typed `ExitNodeSelector` / `ipnet::IpNet` in `build_config`.
+    if let Some(en) = opts.exit_node {
+        apply_exit_node_override(prefs, en);
+    }
+    if let Some(ae) = opts.advertise_exit_node {
+        prefs.advertise_exit_node = ae;
+    }
+    if let Some(ar) = opts.advertise_routes {
+        prefs.advertise_routes = ar;
+    }
+    if let Some(tags) = opts.advertise_tags {
+        prefs.advertise_tags = tags;
+    }
+    // Accept-subnet-routes override (Go `up --accept-routes`), same "unchanged unless named"
+    // sentinel as `set`'s accept_routes; baked into the engine Config in `build_config`.
+    if let Some(ar) = opts.accept_routes {
+        prefs.accept_routes = ar;
+    }
+    // Accept-MagicDNS override (Go `up --accept-dns`, default-on), same sentinel; baked into the
+    // engine Config in `build_config`.
+    if let Some(ad) = opts.accept_dns {
+        prefs.accept_dns = ad;
+    }
+    // Ephemeral-node override (Go `up --ephemeral`). Registration-time intent; baked into the
+    // engine Config in `build_config` and only acted on at a fresh register.
+    if let Some(eph) = opts.ephemeral {
+        prefs.ephemeral = eph;
+    }
+    if let Some(su) = opts.shields_up {
+        prefs.shields_up = su;
+    }
+    // Run-SSH-server override (same "unchanged unless named" sentinel). The actual SSH server
+    // task is spawned on install in `finish_up` when this is set; `build_config` (below) also
+    // preflights the feature/root requirements so an impossible `--ssh` fails the bring-up loudly.
+    if let Some(ssh) = opts.ssh {
+        prefs.ssh_enabled = ssh;
+    }
+    // The four Go pref flags `up` shares with `set` (up.go `newUpFlagSet`). Same
+    // "unchanged unless named" sentinel; `operator` is the double `Option` (`Some(None)` clears,
+    // mirroring Go's `--operator=`).
+    //
+    // OPERATOR, matching Go's `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`):
+    // an `up --reset` that did not mention `--operator` preserves `operator_user` when the
+    // invoking peer IS that operator (`preserve_operator_on_reset`), so the operator cannot
+    // lock themselves out of their own daemon. An explicit `--operator=` (`Some(None)`) always
+    // clears it below.
+    if let Some(op) = opts.operator {
+        prefs.operator_user = op;
+    }
+    if let Some(v) = opts.exit_node_allow_lan_access {
+        prefs.exit_node_allow_lan_access = v;
+    }
+    if let Some(v) = opts.advertise_connector {
+        prefs.advertise_app_connector = v;
+    }
+    if let Some(v) = opts.report_posture {
+        prefs.posture_checking = v;
+    }
 }
 
 /// Who asked for a bring-up.
@@ -4269,6 +4408,15 @@ pub struct Backend {
     /// **aborted + awaited** in [`stop_device`](Backend::stop_device) before the device
     /// stops. `None` when down.
     suggestion_task: Option<tokio::task::JoinHandle<()>>,
+    /// The login `up --force-reauth` started on the installed device, and its result. Ends with the
+    /// device.
+    relogin: Option<Relogin>,
+    /// The device that is built now must log in again once it is up. Set by
+    /// [`begin_up`](Backend::begin_up), taken by [`finish_up`](Backend::finish_up).
+    login_after_start: bool,
+    /// The installed device was built with an auth key or workload-identity credentials. The engine
+    /// uses them for every later login too, so an interactive login needs a device without them.
+    built_with_credentials: bool,
     /// The node-key writer for the live device ([`spawn_key_writer`]), joined by
     /// [`stop_device`](Backend::stop_device) so nothing deletes or reuses the key file while a save
     /// may still land.
@@ -4719,6 +4867,9 @@ impl Backend {
             suggested_exit_node_tx,
             outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
+            relogin: None,
+            login_after_start: false,
+            built_with_credentials: false,
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
@@ -5885,13 +6036,10 @@ impl Backend {
     ///   port of Go's `Persist.UserProfile.LoginName != ""` — it is set when the control server
     ///   confirms the registration ([`is_enrolled`](Backend::is_enrolled)) and cleared by `logout` — so it answers "is this node already enrolled", which is
     ///   the intent the guard carries.
-    fn auth_key_gate(&self) -> syspolicy::AuthKeyGate {
-        // The engine's authoritative view, when an engine exists. A cheap, non-blocking `watch`
-        // borrow — the same source `status` and `up_control_url_guard` read.
-        let engine_state = self
-            .device
-            .as_ref()
-            .map(|dev| state_from_device(dev.device_state()).0);
+    async fn auth_key_gate(&self) -> syspolicy::AuthKeyGate {
+        // The engine's authoritative view, when an engine exists: the same source `status` and
+        // `up_control_url_guard` read.
+        let engine_state = self.engine_state().await;
         syspolicy::AuthKeyGate {
             running: engine_state == Some(State::Running),
             needs_login: engine_state == Some(State::NeedsLogin),
@@ -5908,8 +6056,8 @@ impl Backend {
     /// registration credential — and by nothing else: a `set`/`reload-config` rebuild deliberately
     /// resumes from the persisted node key and must never (re)authenticate, which is also why Go
     /// reads this in `Start` and nowhere else.
-    fn policy_auth_key(&self) -> Option<secrecy::SecretString> {
-        match syspolicy::auth_key(self.auth_key_gate()) {
+    async fn policy_auth_key(&self) -> Option<secrecy::SecretString> {
+        match syspolicy::auth_key(self.auth_key_gate().await) {
             // The overwhelmingly common case: no policy file, or one that configures no key.
             syspolicy::AuthKeyDecision::NotConfigured => None,
             syspolicy::AuthKeyDecision::Use(key) => {
@@ -5925,8 +6073,8 @@ impl Backend {
             // state=%v", b.state)`. An administrator whose key is being ignored must be able to find
             // out why from the log, so the reason and the state both go in.
             syspolicy::AuthKeyDecision::Skipped(reason) => {
-                let state = match self.device.as_ref() {
-                    Some(dev) => state_from_device(dev.device_state()).0,
+                let state = match self.engine_state().await {
+                    Some(state) => state,
                     None => self.derive_state(false),
                 };
                 tracing::info!(
@@ -5961,11 +6109,15 @@ impl Backend {
         opts: UpOptions,
     ) -> Result<()> {
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
-        let authkey = authkey.or_else(|| self.policy_auth_key());
+        let authkey = match authkey {
+            Some(key) => Some(key),
+            None => self.policy_auth_key().await,
+        };
         // The single-owner `up` (daemon auto-start / resume at boot) carries no workload-identity
         // creds — it resumes from the persisted node key or a config auth key. WIF registration is
         // driven only through the LocalAPI `up` path (`drive_up`).
-        let pending = self.begin_up_from(opts, None, UpOrigin::Daemon).await?;
+        let mut pending = self.begin_up_from(opts, None, UpOrigin::Daemon).await?;
+        pending.has_credentials |= authkey.is_some();
         let built = build_device(&pending, authkey).await;
         // Single-owner path: settle the (rare) orphan inline. No external lock is held here, so the
         // off-lock requirement is trivially satisfied — but in practice nothing supersedes a
@@ -6476,7 +6628,7 @@ impl Backend {
                             .as_ref()
                             .map(|set| set.iter().cloned().map(tailscale::StableNodeId).collect());
                         let picked: std::result::Result<Option<String>, ()> =
-                            if state_from_device(dev.device_state()).0 == State::Running {
+                            if device_report(dev).await.0 == State::Running {
                                 match tokio::time::timeout(
                                     STATUS_QUERY_TIMEOUT,
                                     dev.suggest_exit_node_allowed(allowed_ids.as_ref()),
@@ -6635,19 +6787,14 @@ impl Backend {
     /// unmentioned = no change), and `--force-reauth` is the escape hatch (it re-registers, which is
     /// exactly what a control-server change requires).
     ///
-    /// "Running" is the node's **actual** reported state — `state_from_device(dev.device_state()) ==
-    /// State::Running` — NOT merely "a device is installed". A device can be present while the node
+    /// "Running" is the node's **actual** reported state — [`State::Running`] in
+    /// [`device_report`] — NOT merely "a device is installed". A device can be present while the node
     /// is `Starting`/`NeedsLogin`/`Expired` (e.g. an interactive `up` installs the device before
     /// login completes); Go gates strictly on `backendState == ipn.Running`, and gating on
-    /// device-presence would over-fire the guard in those non-Running states. Reading
-    /// `device_state()` is a cheap, non-blocking `watch` borrow (the same source `status()` uses).
-    pub fn up_control_url_guard(&self, opts: &UpOptions) -> bool {
-        let running = matches!(
-            self.device
-                .as_ref()
-                .map(|dev| state_from_device(dev.device_state()).0),
-            Some(State::Running)
-        );
+    /// device-presence would over-fire the guard in those non-Running states. A node that logs in again
+    /// while its old key works is `Running`. `status()` uses the same source.
+    pub async fn up_control_url_guard(&self, opts: &UpOptions) -> bool {
+        let running = self.engine_state().await == Some(State::Running);
         control_url::change_blocked(
             self.prefs.control_url.as_deref(),
             opts.control_url.as_deref(),
@@ -6731,6 +6878,89 @@ impl Backend {
             ));
         }
         Ok(())
+    }
+
+    /// The state the installed device reports ([`device_report`]), or `None` without one.
+    async fn engine_state(&self) -> Option<State> {
+        match self.device.as_ref() {
+            Some(dev) => Some(device_report(dev).await.0),
+            None => None,
+        }
+    }
+
+    /// The prefs that `up` with these options would leave, before policy.
+    fn prefs_after_up(&self, opts: &UpOptions) -> Prefs {
+        let mut prefs = self.prefs.clone();
+        apply_up_options(&mut prefs, opts.clone());
+        prefs
+    }
+
+    /// `up --force-reauth` that changes no setting on a node that is up: start the login on the live
+    /// device, so nothing restarts. `false` when this device cannot do that; then
+    /// [`begin_up`](Backend::begin_up) builds a new one.
+    async fn login_in_place(&mut self, opts: &UpOptions) -> Result<bool> {
+        use tailscale::LoginError;
+        self.check_expected_profile(opts.expected_profile.as_deref())?;
+        let Some(device) = self.device.clone() else {
+            return Ok(false);
+        };
+        let same_prefs = || {
+            let json = |prefs: &Prefs| serde_json::to_value(prefs).ok();
+            json(&self.prefs_after_up(opts)) == json(&self.prefs)
+        };
+        if opts.has_auth_key
+            || self.built_with_credentials
+            // `up` judges an exit node against the policy, and ends an override of it.
+            || opts.exit_node.is_some()
+            || self.override_exit_node_policy
+            || self.up_changes_tun_settings(opts.tun, opts.tun_name.as_deref(), opts.tun_mtu)
+            || !same_prefs()
+        {
+            return Ok(false);
+        }
+        let login = tokio::time::timeout(STATUS_QUERY_TIMEOUT, device.start_login_interactive());
+        match login.await {
+            Ok(Ok(login)) => {
+                self.relogin = Some(Relogin::follow(&device, login));
+                Ok(true)
+            }
+            Ok(Err(LoginError::TailnetLocked)) => {
+                Err(anyhow!("up --force-reauth: {}", relogin::TAILNET_LOCKED))
+            }
+            Ok(Err(LoginError::Busy)) | Err(_) => Err(anyhow!(
+                "up --force-reauth: the engine is busy; nothing changed, retry"
+            )),
+            // Its first registration is not finished, or it has stopped.
+            Ok(Err(_)) => Ok(false),
+        }
+    }
+
+    /// Whether `up --force-reauth`, which has to build a new device, can start it with the key the
+    /// node has and log in after that. Otherwise the key is discarded, so that the registration is
+    /// the login:
+    ///
+    /// - without a key that control has accepted there is nothing to keep;
+    /// - a key that control refuses, or that waits for a person or an admin, does not bring the node
+    ///   up, and this is the way out;
+    /// - another control server does not know the key;
+    /// - an auth key can be good for one registration only, so there must not be two.
+    async fn can_log_in_after_start(&self, opts: &UpOptions, wif: Option<&WifCreds>) -> bool {
+        use tailscale::DeviceState;
+        let stuck = match self.current_device_state() {
+            Some(DeviceState::NeedsMachineAuth) => true,
+            Some(DeviceState::Failed(e)) => e.is_permanent(),
+            Some(DeviceState::NeedsLogin(_)) => self.engine_state().await != Some(State::Running),
+            _ => false,
+        };
+        self.is_enrolled()
+            && !stuck
+            && !opts.has_auth_key
+            && wif.is_none()
+            && config::env_auth_key().is_none()
+            && control_url::same_server(
+                self.prefs.control_url.as_deref(),
+                self.prefs_after_up(opts).control_url.as_deref(),
+            )
     }
 
     async fn begin_up_checked(
@@ -6885,6 +7115,15 @@ impl Backend {
             check_windows_tun_prefs_detailed(&prospective, self.target_os(), false, false, policy)?;
         }
 
+        // Whether `--force-reauth` lets the node start with the key it has and logs in after that, as
+        // Go does. A rebuild goes on with a login that is still open.
+        let mut login_after_start = if opts.force_reauth {
+            self.can_log_in_after_start(&opts, wif).await
+        } else {
+            resume
+                && (self.login_after_start
+                    || self.relogin.as_ref().is_some_and(Relogin::is_waiting))
+        };
         // Tear down any existing device first so `up` is idempotent / reconfiguring.
         // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
         // writer for this path is still pending or panicked: plain `up` could otherwise build a
@@ -6915,11 +7154,15 @@ impl Backend {
             tracing::warn!(error = %e, "node-key writer not finished at teardown");
         }
         // A writer that gave up left the accepted key unsaved, so the file still holds the key it
-        // replaced. Plain `up` saves it now and goes on only if it lands; `--force-reauth` discards
-        // the key below, which also clears the entry.
+        // replaced. Plain `up` saves it now and goes on only if it lands; `--force-reauth` that
+        // cannot save it discards the key below, which also clears the entry.
         if !opts.force_reauth {
             self.save_unsaved_key().await?;
+        } else if login_after_start {
+            login_after_start =
+                self.save_unsaved_key().await.is_ok() && self.has_persisted_node_key().await;
         }
+        self.login_after_start = login_after_start;
 
         // `--reset` (Go `tailscale up --reset`): the one path where `up` is a true wholesale REPLACE.
         // Reset every up-managed pref to its default FIRST, then let the overrides below layer on top
@@ -6929,13 +7172,14 @@ impl Backend {
         // REPLACE *contract* by refusing to silently drop an unmentioned non-default pref. `--reset`
         // is exactly the operator opting out of that guard. Lifecycle/registration prefs
         // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
-        // `--force-reauth` (Go `tailscale up --force-reauth`): discard the persisted node key BEFORE
-        // we persist prefs or build the engine, so the rebuilt device cannot resume the old
-        // registration and must register FRESH (an interactive up then reaches `NeedsLogin` and the
-        // CLI surfaces the new auth URL — `build_config`'s key load re-initializes a fresh key, so
-        // the on-disk *content* changes; the file is not left absent). Done after `stop_device` (the
-        // device that held the old key is gone) and before `persist_prefs`/`build_config` (so a wipe
-        // failure aborts the up before anything is persisted — the live device is already down).
+        // `--force-reauth` (Go `tailscale up --force-reauth`) without a key worth keeping: discard the
+        // persisted node key BEFORE we persist prefs or build the engine, so the rebuilt device cannot
+        // resume the old registration and must register FRESH (an interactive up then reaches
+        // `NeedsLogin` and the CLI surfaces the new auth URL — `build_config`'s key load re-initializes
+        // a fresh key, so the on-disk *content* changes; the file is not left absent). Done after
+        // `stop_device` (the device that held the old key is gone) and before
+        // `persist_prefs`/`build_config` (so a wipe failure aborts the up before anything is persisted
+        // — the live device is already down).
         // Unlike `logout`, this keeps the node's up-intent — `want_running`/`logged_out` are set to up
         // below; force-reauth only re-keys, it does not log out. A wipe failure is FATAL here for the
         // same fail-closed reason as in `logout`: proceeding would bring the node back up on the very
@@ -6946,132 +7190,14 @@ impl Backend {
         // live backend's in-memory prefs reset-to-default while nothing was persisted (which a
         // same-process retry / a later `set` would then wrongly read or persist). With this ordering,
         // an aborted `up --reset --force-reauth` is fully no-op on prefs, matching the on-disk state.
-        if opts.force_reauth {
+        if opts.force_reauth && !login_after_start {
             self.discard_node_key()
                 .await
                 .context("up --force-reauth: bring-up aborted before anything was persisted")?;
         }
 
-        // `--reset`: reset every up-managed pref this command does not mention back to its default
-        // before applying the named overrides — the operator opting out of the accidental-revert
-        // guard (Go `tailscale up --reset`). Lifecycle/registration prefs
-        // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
-        // Placed AFTER the force-reauth wipe (above) so a wipe failure can't leave prefs half-reset.
-        if opts.reset {
-            let saved_tun = if opts.preserve_tun_on_reset {
-                Some((
-                    self.prefs.tun_enabled,
-                    self.prefs.tun_name.clone(),
-                    self.prefs.tun_mtu,
-                ))
-            } else {
-                None
-            };
-            let saved_operator = if opts.preserve_operator_on_reset {
-                self.prefs.operator_user.clone()
-            } else {
-                None
-            };
-            self.prefs.reset_up_managed_to_default();
-            if let Some((tun_enabled, tun_name, tun_mtu)) = saved_tun {
-                self.prefs.tun_enabled = tun_enabled;
-                self.prefs.tun_name = tun_name;
-                self.prefs.tun_mtu = tun_mtu;
-            }
-            if let Some(op) = saved_operator {
-                self.prefs.operator_user = Some(op);
-            }
-        }
-
-        if let Some(h) = opts.hostname {
-            self.prefs.hostname = Some(h);
-        }
-        // Capture an overridden control URL into prefs; it is parsed + applied to the engine config
-        // in `build_config` below.
-        if opts.control_url.is_some() {
-            self.prefs.control_url = opts.control_url;
-        }
-        // TUN overrides: `Some` sets the persisted pref, `None` leaves it unchanged (so a plain
-        // `up` after a `tun`-enabled `up` keeps TUN). The name/mtu only matter when enabled.
-        // A caller that may not change TUN settings never writes them (see
-        // `UpOptions::preserve_tun_on_reset`).
-        if !opts.preserve_tun_on_reset {
-            if let Some(tun) = opts.tun {
-                self.prefs.tun_enabled = tun;
-            }
-            if opts.tun_name.is_some() {
-                self.prefs.tun_name = opts.tun_name;
-            }
-            if opts.tun_mtu.is_some() {
-                self.prefs.tun_mtu = opts.tun_mtu;
-            }
-        }
-        // Exit-node + route-advertising overrides. Each uses the same "unchanged unless named"
-        // sentinel as the rest of `UpOptions`, but `exit_node` is a *double* `Option`: the OUTER
-        // `Option` is the unchanged sentinel (`None` = leave `prefs.exit_node` as-is), and the
-        // INNER `Option<String>` it carries is the value to store — so binding `en` (itself an
-        // `Option<String>`) and assigning it through both SETS (`Some(Some(sel))`) and CLEARS
-        // (`Some(None)` = stop using an exit node) in one move. `advertise_exit_node` /
-        // `advertise_routes` are plain `Some` = set / `None` = unchanged (a `Some(vec![])` clears
-        // the advertised set). These are persisted as raw selector/CIDR strings here and parsed
-        // into the engine's typed `ExitNodeSelector` / `ipnet::IpNet` in `build_config`.
-        if let Some(en) = opts.exit_node {
-            apply_exit_node_override(&mut self.prefs, en);
-        }
-        if let Some(ae) = opts.advertise_exit_node {
-            self.prefs.advertise_exit_node = ae;
-        }
-        if let Some(ar) = opts.advertise_routes {
-            self.prefs.advertise_routes = ar;
-        }
-        if let Some(tags) = opts.advertise_tags {
-            self.prefs.advertise_tags = tags;
-        }
-        // Accept-subnet-routes override (Go `up --accept-routes`), same "unchanged unless named"
-        // sentinel as `set`'s accept_routes; baked into the engine Config in `build_config`.
-        if let Some(ar) = opts.accept_routes {
-            self.prefs.accept_routes = ar;
-        }
-        // Accept-MagicDNS override (Go `up --accept-dns`, default-on), same sentinel; baked into the
-        // engine Config in `build_config`.
-        if let Some(ad) = opts.accept_dns {
-            self.prefs.accept_dns = ad;
-        }
-        // Ephemeral-node override (Go `up --ephemeral`). Registration-time intent; baked into the
-        // engine Config in `build_config` and only acted on at a fresh register.
-        if let Some(eph) = opts.ephemeral {
-            self.prefs.ephemeral = eph;
-        }
-        if let Some(su) = opts.shields_up {
-            self.prefs.shields_up = su;
-        }
-        // Run-SSH-server override (same "unchanged unless named" sentinel). The actual SSH server
-        // task is spawned on install in `finish_up` when this is set; `build_config` (below) also
-        // preflights the feature/root requirements so an impossible `--ssh` fails the bring-up loudly.
-        if let Some(ssh) = opts.ssh {
-            self.prefs.ssh_enabled = ssh;
-        }
-        // The four Go pref flags `up` shares with `set` (up.go `newUpFlagSet`). Same
-        // "unchanged unless named" sentinel; `operator` is the double `Option` (`Some(None)` clears,
-        // mirroring Go's `--operator=`).
-        //
-        // OPERATOR, matching Go's `applyImplicitPrefs` (`cmd/tailscale/cli/up.go:1162-1163`):
-        // an `up --reset` that did not mention `--operator` preserves `operator_user` when the
-        // invoking peer IS that operator (`preserve_operator_on_reset`), so the operator cannot
-        // lock themselves out of their own daemon. An explicit `--operator=` (`Some(None)`) always
-        // clears it below.
-        if let Some(op) = opts.operator {
-            self.prefs.operator_user = op;
-        }
-        if let Some(v) = opts.exit_node_allow_lan_access {
-            self.prefs.exit_node_allow_lan_access = v;
-        }
-        if let Some(v) = opts.advertise_connector {
-            self.prefs.advertise_app_connector = v;
-        }
-        if let Some(v) = opts.report_posture {
-            self.prefs.posture_checking = v;
-        }
+        // After the wipe above, so that a wipe failure can't leave prefs half-reset.
+        apply_up_options(&mut self.prefs, opts);
         self.prefs.want_running = true;
         self.prefs.logged_out = false;
         self.ever_configured = true;
@@ -7161,6 +7287,8 @@ impl Backend {
             .collect();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         entry.push((cache_wipe_epoch, done_rx));
+        // Also the key that `default_from_env` found.
+        let has_credentials = wif.is_some() || config.auth_key.is_some();
         Ok(PendingUp {
             config,
             generation: self.generation,
@@ -7170,6 +7298,7 @@ impl Backend {
             wait_before_build,
             _in_flight_done: done_tx,
             withhold_credentials,
+            has_credentials,
         })
     }
 
@@ -7289,7 +7418,8 @@ impl Backend {
             cache_coord: pending_cache_coord,
             wait_before_build: _,
             _in_flight_done,
-            withhold_credentials: _,
+            withhold_credentials,
+            has_credentials,
         } = pending;
         if self.building_generation == Some(pending_generation) {
             self.building_generation = None;
@@ -7373,6 +7503,10 @@ impl Backend {
         // change, as Go does, so a watcher learns of a new pick without anyone asking. Bound to the
         // device lifecycle like the link monitor (torn down in `stop_device`).
         self.spawn_suggestion_task(device.clone());
+        self.built_with_credentials = has_credentials && !withhold_credentials;
+        if std::mem::take(&mut self.login_after_start) {
+            self.relogin = Some(Relogin::after_start(&device));
+        }
         // Persist the node key control accepts after a re-auth (the engine publishes it; the file
         // `build_config` loaded still holds the replaced one). Holds the key feed, not the device.
         self.start_key_writer(device.watch_key_state(), tailscale::config::save_key_file);
@@ -8187,13 +8321,15 @@ impl Backend {
         // Cheap, non-blocking watch borrow → authoritative connection state + any interactive-login
         // URL. `DeviceState::Running` already means "registered, netmap live", so it maps straight to
         // `Running`; the address fill-in below is best-effort on top of that.
-        let device_state = self.device.as_ref().map(|dev| dev.device_state());
         // The tracker's warnings (daemon and engine, both non-blocking); the netmap arm below adds
         // Go's SSH and netmap-derived lines after them.
         let engine_health = self.device.as_ref().map(|dev| dev.health_state());
         let mut health = self.health_warnings(engine_health.as_ref());
-        let (state, auth_url, error) = match device_state {
-            Some(ds) => state_from_device(ds),
+        // Before the device state: the engine drops the URL first and ends the login then, so a report of
+        // a login that has ended carries no URL.
+        let login = self.relogin.as_ref().map(Relogin::report);
+        let (state, auth_url, error) = match self.device.as_ref() {
+            Some(dev) => device_report(dev).await,
             None => (self.derive_state(false), None, None),
         };
 
@@ -8295,6 +8431,7 @@ impl Backend {
             self_name,
             auth_url,
             error,
+            login,
             // Project the persisted prefs into the status view so `tnet status` shows the full
             // configured posture (read straight from prefs — no engine round-trip). Shared with
             // `tnet get` via `prefs_view()` so both surfaces report one identical projection.
@@ -8454,8 +8591,8 @@ impl Backend {
         if !self.prefs.want_running {
             return None;
         }
-        let state = match self.device.as_ref() {
-            Some(dev) => state_from_device(dev.device_state()).0,
+        let state = match self.engine_state().await {
+            Some(state) => state,
             // No engine at all: not `Running`, so upstream's loop would not be alive here.
             None => self.derive_state(false),
         };
@@ -8598,7 +8735,7 @@ impl Backend {
     /// syscalls and, when the node is up, one engine round-trip — and this method then renders the
     /// checks from it plus the local facts only `self` holds. See [`doctor`] for what the pass
     /// covers and why its output is returned rather than logged.
-    pub fn bugreport(
+    pub async fn bugreport(
         &self,
         note: Option<&str>,
         probe: Option<&doctor::Probe>,
@@ -8629,7 +8766,7 @@ impl Backend {
             None => Vec::new(),
             Some(probe) => {
                 let (state, _auth_url, error) = match self.device.as_ref() {
-                    Some(dev) => state_from_device(dev.device_state()),
+                    Some(dev) => device_report(dev).await,
                     None => (self.derive_state(false), None, None),
                 };
                 doctor::checks(
@@ -8880,7 +9017,7 @@ impl Backend {
     pub async fn front_load_suggested_exit_node(
         dev: &tailscale::Device,
     ) -> Option<FrontLoadedSuggestion> {
-        let state = state_from_device(dev.device_state()).0;
+        let state = device_report(dev).await.0;
         let computed = bounded_front_load(state, diag::suggest_exit_node(dev)).await?;
         if syspolicy::policy_generation() != computed.policy_generation {
             return None;
@@ -9930,6 +10067,8 @@ impl Backend {
             task.abort();
             let _ = task.await;
         }
+        // Step 1b'': and the login that `up --force-reauth` started.
+        self.relogin = None;
         {
             let mut guard = self.auto_exit_node_tracker.lock().await;
             guard.resolved_id = None;
@@ -11107,6 +11246,9 @@ mod tests {
             suggested_exit_node_tx: tokio::sync::watch::channel(String::new()).0,
             outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
+            relogin: None,
+            login_after_start: false,
+            built_with_credentials: false,
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
             taildrop_waits: tokio::task::JoinSet::new(),
@@ -12645,12 +12787,12 @@ mod tests {
             ..UpOptions::default()
         };
         assert!(
-            !be.up_control_url_guard(&opts),
+            !be.up_control_url_guard(&opts).await,
             "a down (non-Running) node must not be guarded, even for a real control-server change"
         );
 
         // A bare up (no --control-url) is never a change regardless of state.
-        assert!(!be.up_control_url_guard(&UpOptions::default()));
+        assert!(!be.up_control_url_guard(&UpOptions::default()).await);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -12666,7 +12808,8 @@ mod tests {
         let be = backend_for(&dir);
 
         // No note → no `-note:` segment.
-        let crate::localapi::Response::BugReport { marker, checks } = be.bugreport(None, None)
+        let crate::localapi::Response::BugReport { marker, checks } =
+            be.bugreport(None, None).await
         else {
             panic!("expected BugReport");
         };
@@ -12686,7 +12829,8 @@ mod tests {
         // Two markers taken back-to-back (the `--record` pair) must be DISTINGUISHABLE, even though
         // the seconds stamp is the same — otherwise the before/after bracket is a single value
         // printed twice.
-        let crate::localapi::Response::BugReport { marker: second, .. } = be.bugreport(None, None)
+        let crate::localapi::Response::BugReport { marker: second, .. } =
+            be.bugreport(None, None).await
         else {
             panic!("expected BugReport");
         };
@@ -12697,7 +12841,7 @@ mod tests {
 
         // A note → appended as `-note:<note>`.
         let crate::localapi::Response::BugReport { marker, .. } =
-            be.bugreport(Some("dns broke"), None)
+            be.bugreport(Some("dns broke"), None).await
         else {
             panic!("expected BugReport");
         };
@@ -12709,7 +12853,7 @@ mod tests {
         // A hostile note (newline + ESC + BEL) → control chars replaced with '_', marker stays one
         // line/token.
         let crate::localapi::Response::BugReport { marker, .. } =
-            be.bugreport(Some("evil\n\x1b[2J\x07x"), None)
+            be.bugreport(Some("evil\n\x1b[2J\x07x"), None).await
         else {
             panic!("expected BugReport");
         };
@@ -12746,7 +12890,7 @@ mod tests {
 
         let probe = Backend::diagnose_probe(None).await;
         let crate::localapi::Response::BugReport { marker, checks } =
-            be.bugreport(Some("dns broke"), Some(&probe))
+            be.bugreport(Some("dns broke"), Some(&probe)).await
         else {
             panic!("expected BugReport");
         };
@@ -15110,14 +15254,14 @@ mod tests {
         {
             let mut be = backend.lock().await;
             assert!(be.device.is_some(), "the device is installed");
-            assert!(!be.auth_key_gate().enrolled);
+            assert!(!be.auth_key_gate().await.enrolled);
             be.down(alwayson::Actor::Daemon).await.unwrap();
         }
         recording.abort();
         let be = Backend::load(&dir).await.unwrap();
         assert!(be.ever_configured, "the bring-up wrote its prefs");
         assert!(!be.prefs.has_logged_in, "a restart must not see a login");
-        assert!(!be.auth_key_gate().enrolled);
+        assert!(!be.auth_key_gate().await.enrolled);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -20469,8 +20613,8 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    #[test]
-    fn the_auth_key_gate_opens_only_for_a_node_that_has_never_enrolled() {
+    #[tokio::test]
+    async fn the_auth_key_gate_opens_only_for_a_node_that_has_never_enrolled() {
         // The facts `syspolicy::auth_key` decides on, as this daemon derives them. A fresh node —
         // no registration behind it, no `--config`, no engine — is the fleet-enrolment case: every
         // guard is open.
@@ -20481,7 +20625,7 @@ mod tests {
         ));
         let mut be = backend_for(&dir);
         assert_eq!(
-            be.auth_key_gate(),
+            be.auth_key_gate().await,
             syspolicy::AuthKeyGate {
                 running: false,
                 needs_login: false,
@@ -20496,20 +20640,20 @@ mod tests {
         // ever registering, and that must not lock the node out of the key meant to enrol it.
         be.ever_configured = true;
         assert!(
-            !be.auth_key_gate().enrolled,
+            !be.auth_key_gate().await.enrolled,
             "a prefs.json from a bare `set` is not an enrolment"
         );
         be.prefs.has_logged_in = true;
         assert!(
-            be.auth_key_gate().enrolled,
+            be.auth_key_gate().await.enrolled,
             "a node that completed registration is enrolled"
         );
 
         // A `--config` file is the declarative source for the credential; policy does not reach past
         // it (Go's `b.conf == nil`).
-        assert!(!be.auth_key_gate().config_in_use);
+        assert!(!be.auth_key_gate().await.config_in_use);
         be.set_config_source(crate::conffile::ConfigSource::File(dir.join("cfg.json")));
-        assert!(be.auth_key_gate().config_in_use);
+        assert!(be.auth_key_gate().await.config_in_use);
 
         // With no engine there is no control-plane opinion: `running`/`needs_login` stay false and
         // `enrolled` alone decides. (This is the divergence documented on `auth_key_gate`: the
@@ -20518,7 +20662,7 @@ mod tests {
         be.prefs.want_running = true;
         assert_eq!(be.derive_state(false), State::NeedsLogin);
         assert!(
-            !be.auth_key_gate().needs_login,
+            !be.auth_key_gate().await.needs_login,
             "only the engine may say the control plane wants a fresh login"
         );
 
@@ -24120,6 +24264,130 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// `up --force-reauth` that changes nothing else logs in on the live device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relogin_keeps_the_device_and_its_key_until_it_is_finished() {
+        let dir = writer_dir("relogin-in-place").await;
+        super::relogin_tests::in_place(backend_for(&dir)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relogin_after_a_rebuild_starts_with_the_key_the_node_has() {
+        let dir = writer_dir("relogin-rebuild").await;
+        super::relogin_tests::after_a_rebuild(backend_for(&dir)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relogin_is_refused_with_tailnet_lock() {
+        let dir = writer_dir("relogin-locked").await;
+        super::relogin_tests::with_tailnet_lock(backend_for(&dir)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// On the current thread, where [`ENV_AUTH_KEY`] is.
+    #[tokio::test]
+    async fn relogin_builds_a_new_device_when_the_environment_has_an_auth_key() {
+        let dir = writer_dir("relogin-env-key").await;
+        super::relogin_tests::with_an_environment_key(backend_for(&dir)).await;
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn relogin_at_another_server_does_not_use_the_environment_key() {
+        let dir = writer_dir("relogin-env-key-moved").await;
+        super::relogin_tests::with_an_environment_key_for_another_server(backend_for(&dir)).await;
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Which key a new device starts with after `up --force-reauth`.
+    #[tokio::test]
+    async fn force_reauth_keeps_only_a_key_that_works() {
+        use tailscale::{DeviceState as D, RegistrationError};
+        type Prepare = fn(&mut Backend, &mut UpOptions);
+        fn in_state(be: &mut Backend, state: D) {
+            be.test_device_states.lock().unwrap().push_back(state);
+        }
+        let cases: [(&str, bool, Prepare); 12] = [
+            ("accepted", true, |_, _| {}),
+            ("running", true, |be, _| in_state(be, D::Running)),
+            ("expired", true, |be, _| in_state(be, D::Expired)),
+            ("another setting", true, |_, opts| {
+                opts.hostname = Some("other".into());
+            }),
+            ("the same server", true, |_, opts| {
+                opts.control_url = Some("https://controlplane.tailscale.com".into());
+            }),
+            ("never accepted", false, |be, _| {
+                be.prefs.has_logged_in = false
+            }),
+            ("another server", false, |_, opts| {
+                opts.control_url = Some("https://other.example.com".into());
+            }),
+            ("reset to another server", false, |be, opts| {
+                be.prefs.control_url = Some("https://other.example.com".into());
+                opts.reset = true;
+            }),
+            ("auth key", false, |_, opts| opts.has_auth_key = true),
+            ("approval", false, |be, _| in_state(be, D::NeedsMachineAuth)),
+            ("first login", false, |be, _| {
+                in_state(
+                    be,
+                    D::NeedsLogin("https://login.example/a".parse().unwrap()),
+                );
+            }),
+            ("refused", false, |be, _| {
+                in_state(be, D::Failed(RegistrationError::AuthRejected("no".into())));
+            }),
+        ];
+        for (name, kept, prepare) in cases {
+            let dir = writer_dir("relogin-key").await;
+            let mut be = backend_for(&dir);
+            throwaway_key(&dir, "node.key.json").await;
+            be.prefs.has_logged_in = true;
+            let before = std::fs::read(&be.key_path).unwrap();
+            let mut opts = UpOptions {
+                force_reauth: true,
+                ..UpOptions::default()
+            };
+            prepare(&mut be, &mut opts);
+            assert_ok(be.begin_up(opts, None).await);
+            let after = std::fs::read(&be.key_path).unwrap();
+            assert_eq!(before == after, kept, "{name}");
+            assert_eq!(be.login_after_start, kept, "{name}");
+            // The next plain `up` asks for no login.
+            assert_ok(be.begin_up(UpOptions::default(), None).await);
+            assert!(!be.login_after_start, "{name}");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A key control accepted but the disk refused: `--force-reauth` keeps it once it can be saved,
+    /// and is the way out while it cannot.
+    #[tokio::test(start_paused = true)]
+    async fn force_reauth_saves_the_accepted_key_or_discards_it() {
+        for disk_works in [true, false] {
+            let (mut be, failing, dir, k2) = backend_with_unsaved_key("relogin-unsaved").await;
+            be.prefs.has_logged_in = true;
+            failing.store(!disk_works, std::sync::atomic::Ordering::SeqCst);
+            let k1 = std::fs::read(&be.key_path).unwrap();
+            let opts = UpOptions {
+                force_reauth: true,
+                ..UpOptions::default()
+            };
+            assert_ok(drive(Box::pin(be.begin_up(opts, None))).await);
+            let key = std::fs::read(&be.key_path).unwrap();
+            assert_ne!(key, k1);
+            assert_eq!(key == k2, disk_works);
+            assert_eq!(be.login_after_start, disk_works);
+            assert!(be.unsaved_keys.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn late_start_wait_ends_with_the_device() {
         let dir = writer_dir("late-start-stop").await;
@@ -25078,3 +25346,5 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod late_start_tests;
+#[cfg(test)]
+mod relogin_tests;

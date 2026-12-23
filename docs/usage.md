@@ -57,7 +57,7 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 ./target/release/tnet status
 ./target/release/tnet down
 
-# Force a fresh login (re-register from scratch, keeping your settings):
+# Log in again, keeping your settings (the node stays connected until you finish):
 ./target/release/tnet up --force-reauth
 
 # Bring up and wait (up to 30s) for the node to reach Running — handy in scripts:
@@ -76,10 +76,17 @@ connectivity. The value is a Go duration such as `30s` or `1m30s`; a bare number
 refused, as in Go. Omit it to return as soon as the daemon accepts the up; `0` or a negative
 duration waits forever.
 
-`tnet up --force-reauth` (Go `tailscale up --force-reauth`) discards this node's key and registers
-fresh, surfacing a new login URL — handy to re-authenticate without changing any settings. It may
-briefly bring the connection down while it re-registers, so avoid running it over a remote SSH/RDP
-session you could lock yourself out of.
+`tnet up --force-reauth` (Go `tailscale up --force-reauth`) prints a new login URL and gives this node
+a new key once you have visited it — handy to re-authenticate without changing any settings. Until
+then the node stays connected with the key it has, so nothing happens if nobody visits the URL. If the
+control server refuses the login, `tnet status` shows `login failed:` with the reason, and the node
+keeps its key. Add `--timeout` to wait until the login is finished; a refused login then exits non-zero.
+
+The connection restarts for a moment when the command also changes a setting, or when the node was
+brought up with an auth key. The old key is discarded first, as before, when you pass an auth key or
+change the control server, and when the node has no working login. On a tailnet with Tailnet Lock the
+command is refused, because the new key would need a new signature. So still avoid running it over a
+remote SSH/RDP session you could lock yourself out of.
 
 `tnet up` also answers to the spellings Go's `tailscale up` uses, so a command line copied from Go
 runs unedited: `--auth-key` is an alias of `--authkey` (and, like Go, a value of `file:<path>` under
