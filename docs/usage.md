@@ -226,9 +226,9 @@ Four of Go's `set` flags are **parsed but not modelled**, so a command line port
 refusal that names the gap instead of dying at the parser. For each, the value asking for the state
 this daemon is currently in is accepted, and the other is refused: `--relay-server-port=` and
 `--relay-server-static-endpoints=` (disable / advertise none) are fine, but a port or an endpoint
-list is refused — this build runs no peer relay server; `--sync` is fine and `--no-sync` (Go
-`--sync=false`) is refused — there is no way to stop the map poll while staying up. Those three are
-engine-gated (`docs/ENGINE_ASKS.md` §34). The fourth, `--remote-config`, is refused **by choice and
+list is refused — the engine can run a peer relay server, but this daemon does not start one yet;
+`--sync` is fine and `--no-sync` (Go `--sync=false`) is refused — the engine has no way to stop the
+map poll while staying up (`docs/ENGINE_ASKS.md` §34). The fourth, `--remote-config`, is refused **by choice and
 permanently**: it hands the tailnet admin full remote control of this node's prefs and LocalAPI,
 bypassing the per-feature double opt-in, which this daemon's local authorization model
 (`docs/THREAT_MODEL.md` §4.1) does not grant to the control plane. `--no-remote-config`, Go's

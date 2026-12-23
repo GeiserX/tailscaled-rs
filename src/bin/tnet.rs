@@ -1013,10 +1013,10 @@ struct SetArgs {
     no_exit_node_allow_lan_access: bool,
     /// PARTLY SUPPORTED (Go `--relay-server-port`): the UDP port a peer-relay server binds on
     /// all interfaces (`0` = pick a random unused port), or an EMPTY value
-    /// (`--relay-server-port=`) to disable relay-server functionality. This build runs no peer
-    /// relay, so only the empty (disable) value is honoured — it asks for the state this daemon
-    /// is always in. A port is parsed exactly as Go parses it and then REFUSED by name: see
-    /// [`check_unmodelled_set_flags`] and engine ask #34.
+    /// (`--relay-server-port=`) to disable relay-server functionality. The engine has a peer
+    /// relay, but this daemon does not start it yet, so only the empty (disable) value is
+    /// honoured. A port is parsed exactly as Go parses it and then REFUSED by name: see
+    /// [`check_unmodelled_set_flags`].
     #[arg(long, value_name = "PORT")]
     relay_server_port: Option<String>,
     #[command(flatten)]
@@ -1217,8 +1217,7 @@ enum Command {
         ///
         /// SCOPE: the same as `logout --reason` (which see) — the refusal is enforced by this
         /// daemon, but the audit record a permitted disconnect leaves is written to the daemon's own
-        /// log and NOT forwarded to the control plane, which needs an engine surface that does not
-        /// exist yet (`docs/ENGINE_ASKS.md` #41).
+        /// log and NOT forwarded to the control plane: this daemon does not send it there yet.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`), e.g. `lose-ssh`
@@ -1246,7 +1245,7 @@ enum Command {
         ///
         /// SCOPE: in Go the reason also lands in the node's audit log, which control keeps. Here the
         /// audit record is written to the daemon's own log and is NOT forwarded to the control plane:
-        /// that needs an engine surface that does not exist yet, filed as `docs/ENGINE_ASKS.md` #41.
+        /// this daemon does not send it there yet.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },
@@ -17088,11 +17087,9 @@ fn check_unmodelled_set_flags(flags: &UnmodelledSetFlags) -> Result<()> {
 
     if let Some(port) = port {
         anyhow::bail!(
-            "--relay-server-port={port} is not supported by this build: running a peer relay \
-             server needs a UDP relay listener in the engine's magicsock plus a `Hostinfo.PeerRelay` \
-             advertisement for THIS node, and the pinned engine has neither — its `Config` carries \
-             no relay listen port, and it only READS a peer's relay role. Filed as engine ask #34. \
-             Drop the flag, or pass `--relay-server-port=` (disable), which is what this build \
+            "--relay-server-port={port} is not supported by this build: the engine can run a peer \
+             relay server, but this daemon does not start one yet. Drop the flag, or pass \
+             `--relay-server-port=` (disable), which is what this build \
              always does"
         );
     }
@@ -17104,9 +17101,8 @@ fn check_unmodelled_set_flags(flags: &UnmodelledSetFlags) -> Result<()> {
             .join(",");
         anyhow::bail!(
             "--relay-server-static-endpoints={list} is not supported by this build: static \
-             endpoints are candidates advertised BY a peer relay server, and this build runs none \
-             (see --relay-server-port); the pinned engine's `Config` carries no static-endpoint \
-             list either. Filed as engine ask #34. Drop the flag, or pass \
+             endpoints are candidates advertised BY a peer relay server, and this daemon does not \
+             start one yet (see --relay-server-port). Drop the flag, or pass \
              `--relay-server-static-endpoints=` (advertise none), which is what this build always \
              does"
         );
@@ -30433,6 +30429,17 @@ mod tests {
             );
         }
 
+        // The engine can run a relay. What is missing is this daemon's use of it.
+        for flag in [
+            "--relay-server-port=0",
+            "--relay-server-static-endpoints=192.0.2.1:40000",
+        ] {
+            let err = check_unmodelled_set_flags(&parse_unmodelled_set(&[flag])).unwrap_err();
+            let err = err.to_string();
+            assert!(err.contains("this daemon does not start one yet"), "{err}");
+            assert!(!err.contains("engine ask"), "{err}");
+        }
+
         // `--remote-config` is refused as a product decision, not as an engine gap: the message has
         // to say so, or a reader will file it as another pin-bump wait.
         let err = check_unmodelled_set_flags(&parse_unmodelled_set(&["--remote-config"]))
@@ -30444,17 +30451,11 @@ mod tests {
         );
         assert!(err.contains("double opt-in"), "{err}");
 
-        // The three that ARE engine-gated point at the filed ask instead.
-        for argv in [
-            vec!["--relay-server-port=41641"],
-            vec!["--relay-server-static-endpoints=192.0.2.1:40000"],
-            vec!["--no-sync"],
-        ] {
-            let err = check_unmodelled_set_flags(&parse_unmodelled_set(&argv))
-                .expect_err("engine-gated")
-                .to_string();
-            assert!(err.contains("engine ask #34"), "{argv:?}: {err}");
-        }
+        // The one that IS engine-gated points at the filed ask instead.
+        let err = check_unmodelled_set_flags(&parse_unmodelled_set(&["--no-sync"]))
+            .expect_err("engine-gated")
+            .to_string();
+        assert!(err.contains("engine ask #34"), "{err}");
     }
 
     /// Parse a `tnet up` command line and project it onto the Go `up` spellings that carry no pref,

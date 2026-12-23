@@ -5392,13 +5392,11 @@ impl Backend {
     /// [`profile::resolve_target_to_id`] stops resolving the cleared nickname (Go stops resolving it
     /// too: its name pass reads `lp.Name`, which the else arm has just overwritten).
     ///
-    /// **The gap is the login name, not the branch.** The daemon tracks no account identity, and the
-    /// engine at the pinned rev surfaces none: `Device::status`'s `self_node` is a `StatusNode` with
-    /// no owning user, and `Device::whois` resolves PEERS only — the self node is not in the peer db.
-    /// The engine holds both halves internally (the control runner's self `Node.user_id`, the peer
-    /// tracker's accumulated netmap `UserProfiles` table) but joins them for peers alone, so the ask
-    /// is filed as `docs/ENGINE_ASKS.md` §42; when it lands, this function gains Go's else arm and a
-    /// cleared nickname restores the account name instead of falling back to the id. For a profile
+    /// **The gap is the login name, not the branch.** The daemon stores no account identity with a
+    /// profile. The engine has the self node's user id and its profile
+    /// (`docs/ENGINE_ASKS.md` §42). When the daemon stores the login name at registration, this
+    /// function gains Go's else arm and a cleared nickname restores the account name instead of
+    /// falling back to the id. For a profile
     /// that never logged in, Go's `up` is the zero value and Go writes the same empty name this does
     /// (Go's `--list` then prints an empty Account column where this fork prints the id — a fork
     /// nicety, not the divergence above). Pinned by
@@ -19077,13 +19075,11 @@ mod tests {
         //     else                           { lp.Name = up.LoginName }
         //
         // This port has the first arm exactly. The second arm's VALUE — the account's login name out
-        // of the profile's persisted `tailcfg.UserProfile` — does not exist here: the daemon tracks
-        // no account identity and the engine at the pinned rev surfaces none (`Device::status`'s
-        // `self_node` carries no owning user; `Device::whois` resolves peers only). So a cleared
-        // nickname blanks the name and the readers fall back to the profile id, where Go would show
-        // the account. Filed as `docs/ENGINE_ASKS.md` §42 and pinned here, so the shape of the
-        // deviation is a decision rather than a drift — and so the day the engine can answer
-        // "who owns this node", this test is what has to change.
+        // of the profile's persisted `tailcfg.UserProfile` — does not exist here: the daemon stores
+        // no account identity with a profile. So a cleared nickname blanks the name and the readers
+        // fall back to the profile id, where Go would show the account. The engine can tell who owns
+        // the node (`docs/ENGINE_ASKS.md` §42): the day the daemon stores that, this test is what has
+        // to change.
         let dir = std::env::temp_dir().join(format!("tailnetd-nick-clear-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
