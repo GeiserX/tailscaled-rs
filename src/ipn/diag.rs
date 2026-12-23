@@ -522,7 +522,10 @@ pub(super) async fn cert_pair(
 /// the node's map now, from `bind`.
 ///
 /// Go's CLI probes with a netcheck client of its own. So does this: the node keeps its last report
-/// and the history it picks its home region from, whatever address was asked for here.
+/// and the history it picks its home region from, whatever address was asked for here. But these are
+/// the node's packets, so a node that control limits to TCP on port 443 sends no UDP here either,
+/// unless the caller chose the address (as the engine's own checks; Go
+/// `wgengine/magicsock/magicsock.go:1055-1065`).
 pub(super) async fn netcheck(
     dev: &tailscale::Device,
     bind: tailscale::ProbeBindConfig,
@@ -532,10 +535,30 @@ pub(super) async fn netcheck(
     let _one = ONE.lock().await;
     let map = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.derp_map()).await;
     let regions = map.ok().and_then(Result::ok).flatten();
+    let only_tcp_443 = if bind.is_explicit() {
+        false
+    } else {
+        let node = super::netmap_view::self_node(dev);
+        match tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, node).await {
+            Ok(Ok(node)) => node.is_some_and(|node| node.only_tcp_443()),
+            // Not knowing the limit is no leave to send UDP.
+            Ok(Err(e)) => {
+                return Response::Error {
+                    message: format!("netcheck: reading this node's limits: {e}"),
+                };
+            }
+            Err(_) => {
+                return Response::Error {
+                    message: "netcheck: reading this node's limits took too long".to_string(),
+                };
+            }
+        }
+    };
     let report = match regions.as_ref().and_then(|map| map.regions.as_ref()) {
         Some(regions) => {
             let config = tailscale::NetcheckReportConfig {
                 bind,
+                only_tcp_443,
                 // As the engine's own probes: a node that uses no IPv6 sends none.
                 enable_ipv6: tailscale::Config::default().enable_ipv6,
                 port_map: dev

@@ -10064,6 +10064,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Control can limit a node to TCP on port 443. Then a netcheck of the daemon's own choice of
+    /// address sends no UDP either, as the node's own checks (Go
+    /// `wgengine/magicsock/magicsock.go:1055-1065`). An address that the operator chose is probed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_netcheck_sends_no_udp_from_a_node_limited_to_tcp_443() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        // A STUN server that answers every request.
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = stun.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let (_, from) = stun.recv_from(&mut buf).await.unwrap();
+                let std::net::SocketAddr::V4(addr) = from else {
+                    continue;
+                };
+                // A binding success (RFC 5389) with one XOR-MAPPED-ADDRESS.
+                let cookie = [0x21, 0x12, 0xa4, 0x42];
+                let mut reply = vec![1, 1, 0, 12];
+                reply.extend_from_slice(&buf[4..20]);
+                reply.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+                reply.extend((addr.port() ^ 0x2112).to_be_bytes());
+                let ip = addr.ip().octets();
+                reply.extend(ip.iter().zip(cookie).map(|(ip, cookie)| ip ^ cookie));
+                let _ = stun.send_to(&reply, from).await;
+            }
+        });
+        for limited in [false, true] {
+            let (dir, backend) = fg_backend(&format!("netcheck-443-{limited}")).await;
+            let caps = if limited {
+                serde_json::json!({ "only-tcp-443": null })
+            } else {
+                serde_json::json!({})
+            };
+            let map = serde_json::json!({
+                "Node": {"CapMap": caps},
+                "DERPMap": {"Regions": {"900": {
+                    "RegionID": 900, "RegionCode": "tst", "RegionName": "Test",
+                    "Nodes": [{
+                        "Name": "900a", "RegionID": 900, "HostName": "derp.invalid",
+                        "IPv4": "127.0.0.1", "IPv6": "none", "STUNPort": port, "DERPPort": 1,
+                    }],
+                }}},
+            });
+            let answer = tokio::sync::watch::Sender::new(Answer::Accept);
+            let url = control_with_map(answer.subscribe(), map).await;
+            let dev = backend.lock().await.install_device_for_test(url).await;
+            tokio::time::timeout(std::time::Duration::from_secs(40), async {
+                while !matches!(dev.derp_map().await, Ok(Some(_))) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a DERP map");
+            drop(dev);
+            for (bind_address, udp) in
+                [(None, !limited), (Some("127.0.0.1".parse().unwrap()), true)]
+            {
+                let request = Request::Netcheck {
+                    bind_address,
+                    bind_port: None,
+                };
+                let report = dispatch(request, Access::ReadWrite, None, &backend).await;
+                let Response::Netcheck(report) = report else {
+                    panic!("no network report: {report:?}");
+                };
+                assert_eq!(
+                    report.udp, udp,
+                    "limited: {limited}, bind: {bind_address:?}"
+                );
+            }
+            backend.lock().await.shutdown().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        server.abort();
+    }
+
     /// A watch that asked for something there is none of still gets a first frame, with the version
     /// alone, when Go's `initialBits` has its bit (`ipn/ipnlocal/local.go:4101-4107`).
     #[tokio::test]

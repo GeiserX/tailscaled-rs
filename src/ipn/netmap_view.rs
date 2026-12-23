@@ -113,19 +113,28 @@ fn route_check_view(report: &tailscale::RouteCheckReport) -> RouteCheckView {
     }
 }
 
+/// The self node, `None` before the first network map.
+pub(super) async fn self_node(
+    dev: &tailscale::Device,
+) -> Result<Option<tailscale::NodeInfo>, tailscale::Error> {
+    // `Device::self_node` waits for the first network map, so do not ask without one.
+    if dev.status().await?.self_node.is_none() {
+        return Ok(None);
+    }
+    dev.self_node().await.map(Some)
+}
+
 /// `debug control-knobs` (Go `control-knobs`, `ipn/localapi/debug.go:210-218`): the attributes of the
 /// self node that Go keeps in its `controlknobs.Knobs`. All are off before the first network map.
 pub(super) async fn control_knobs(dev: Option<&tailscale::Device>) -> Response {
     let read = async {
-        let Some(dev) = dev else {
-            return Ok(Default::default());
+        let node = match dev {
+            Some(dev) => self_node(dev).await?,
+            None => None,
         };
-        // `self_node` waits for the first network map, so do not ask without one.
-        if dev.status().await?.self_node.is_none() {
-            return Ok(Default::default());
-        }
-        let node = dev.self_node().await?;
-        Ok::<_, tailscale::Error>(ts_control::ControlKnobs::from_cap_map(&node.cap_map))
+        Ok::<_, tailscale::Error>(node.map_or_else(Default::default, |node| {
+            ts_control::ControlKnobs::from_cap_map(&node.cap_map)
+        }))
     };
     match tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, read).await {
         Ok(Ok(knobs)) => Response::ControlKnobs {
