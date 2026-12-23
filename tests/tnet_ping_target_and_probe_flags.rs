@@ -1,17 +1,13 @@
-//! `tnet ping` must take Go's `<hostname-or-IP>` argument and Go's flag set, and must refuse the
-//! probe shapes it cannot send *as named refusals* rather than as unknown arguments.
+//! `tnet ping` takes Go's `<hostname-or-IP>` argument and Go's flag set, sends the ping type a flag
+//! names, prints Go's lines and ends with Go's exit code.
 //!
-//! Go's `ping` (`cmd/tailscale/cli/ping.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`) resolves
-//! its argument through `tailscaleIPFromArg` — an IP literal as-is, else the peer list by MagicDNS
-//! name, else the host resolver — and carries `--verbose`, `-c`, `--timeout`, `--until-direct`,
-//! `--size` and three ping-type selectors (`--tsmp`, `--icmp`, `--peerapi`). This fork took an `IP`
-//! only, so `tnet ping my-laptop` died at the parser, and none of the four probe shapes existed.
+//! Go's `ping` (`cmd/tailscale/cli/ping.go` @ v1.106.0) resolves its argument through
+//! `tailscaleIPFromArg`: an IP literal as-is, else the peer list by MagicDNS name, else the host
+//! resolver.
 //!
-//! The unit tests beside `ping_target_from_arg` and `ping_probe_refusal` in `src/bin/tnet.rs` pin
-//! the resolution table and the refusal text. What they cannot see is the surface an operator
-//! actually hits: whether clap takes the flags at all, what the positional is called, and *where*
-//! in the command the refusal fires. Those are checked here by running the built `tnet`, the way
-//! `tests/tnet_up_go_flag_spellings.rs` runs it for `up`.
+//! The unit tests beside `ping_target_from_arg` and `format_ping_line` in `src/bin/tnet.rs` pin the
+//! resolution table and the lines. The built `tnet` runs here, because they cannot see whether the
+//! parser takes the flags, what goes over the socket and what the exit code is.
 //!
 //! The flag cases below point `--socket` at a path that does not exist, so any invocation that gets
 //! as far as the daemon fails on the socket. That is the discriminator: a refusal must name the
@@ -103,48 +99,14 @@ fn a_hostname_argument_gets_past_the_parser() {
     );
 }
 
-/// Each engine-gated flag refuses by name, before the daemon is contacted — so the operator is told
-/// about the *flag* rather than about a socket that was never the problem.
+/// A larger `--size` cannot be sent, and is refused before the daemon is contacted.
 #[test]
-fn engine_gated_probe_flags_refuse_by_name_before_any_daemon_contact() {
-    for (args, flag) in [
-        (vec!["--tsmp", "my-laptop"], "--tsmp"),
-        (vec!["--peerapi", "my-laptop"], "--peerapi"),
-        (vec!["--size", "1400", "my-laptop"], "--size"),
-    ] {
-        let out = ping(&args);
-        assert!(
-            !out.status.success(),
-            "{flag} must not succeed; got status {:?}",
-            out.status
-        );
-        let err = stderr(&out);
-        assert!(
-            err.contains(flag) && err.contains("not supported by this fork"),
-            "{flag} should refuse by name; got:\n{err}"
-        );
-        assert!(
-            !err.contains("querying status"),
-            "{flag} must be refused before the daemon is contacted; got:\n{err}"
-        );
-    }
-}
-
-/// `--icmp` is NOT refused: the engine's `Device::ping` is an ICMP-level ping through WireGuard that
-/// skips the local host OS stack, which is exactly what Go's `--icmp` asks for and exactly what this
-/// daemon already sends. It must therefore reach the daemon and fail on the socket.
-#[test]
-fn icmp_is_honoured_rather_than_refused() {
-    let out = ping(&["--icmp", "100.64.0.2"]);
+fn a_larger_size_is_refused_before_any_daemon_contact() {
+    let out = ping(&["--size", "1400", "my-laptop"]);
     let err = stderr(&out);
-    assert!(
-        !err.contains("not supported by this fork"),
-        "--icmp names the probe this fork already sends and must not be refused; got:\n{err}"
-    );
-    assert!(
-        err.contains("querying status"),
-        "--icmp should reach the daemon and fail on the missing socket; got:\n{err}"
-    );
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("ping --size is not supported"), "{err}");
+    assert!(!err.contains("querying status"), "{err}");
 }
 
 /// Go's `--size 0` means "minimum size", which is the probe this fork already sends — so it is
@@ -154,7 +116,7 @@ fn size_zero_is_the_default_probe_and_is_accepted() {
     let out = ping(&["--size", "0", "100.64.0.2"]);
     let err = stderr(&out);
     assert!(
-        !err.contains("not supported by this fork"),
+        !err.contains("not supported"),
         "`--size 0` asks for the probe already being sent; got:\n{err}"
     );
 }
@@ -362,17 +324,147 @@ fn an_unhandled_backend_state_is_named_rather_than_pinged_through() {
     assert_eq!(served.len(), 1, "no probe may be sent: {served:?}");
 }
 
+const RUNNING: &str = r#"{"kind":"status","state":"Running"}"#;
+const DIRECT: &str = r#"{"kind":"ping","rtt_ms":12.4,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop","endpoint":"192.0.2.9:41641"}"#;
+const RELAYED: &str = r#"{"kind":"ping","rtt_ms":80.0,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop","derp_region_id":1,"derp_region_code":"nyc"}"#;
+const BARE: &str = r#"{"kind":"ping","rtt_ms":12.4,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop","peerapi_url":"http://100.64.0.2:4242"}"#;
+const TIMED_OUT: &str = r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"timed_out","message":"ping timed out"}"#;
+const NO_PATH: &str = r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"no_path","message":"no path to the peer"}"#;
+const LOCAL: &str = r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"local_ip","message":"100.64.0.2 is local Tailscale IP"}"#;
+const REFUSED: &str = r#"{"kind":"error","message":"no matching peer"}"#;
+
+const PONG_RELAYED: &str = "pong from laptop (100.64.0.2) via DERP(nyc) in 80ms\n";
+const MISS: &str = "ping \"100.64.0.2\" timed out\n";
+
+/// Go's end-of-run rules (`cmd/tailscale/cli/ping.go:120-186`): what each run prints, its error, its
+/// exit code, and that it sends no ping after the one that ends it.
+#[test]
+fn a_run_ends_as_gos_does() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        replies: &'static [&'static str],
+        out: String,
+        err: &'static str,
+        code: i32,
+    }
+    let pong = |via: &str| format!("pong from laptop (100.64.0.2) via {via} in 12ms\n");
+    for case in [
+        Case {
+            name: "relay-then-direct",
+            args: &["-c", "5"],
+            replies: &[RELAYED, DIRECT],
+            out: PONG_RELAYED.to_string() + &pong("192.0.2.9:41641"),
+            err: "",
+            code: 0,
+        },
+        Case {
+            name: "relay-only",
+            args: &["-c", "1"],
+            replies: &[RELAYED],
+            out: PONG_RELAYED.to_string(),
+            err: "direct connection not established\n",
+            code: 1,
+        },
+        Case {
+            name: "relay-allowed",
+            args: &["-c", "1", "--until-direct=false"],
+            replies: &[RELAYED],
+            out: PONG_RELAYED.to_string(),
+            err: "",
+            code: 0,
+        },
+        Case {
+            name: "none",
+            args: &["-c", "2"],
+            replies: &[TIMED_OUT, NO_PATH],
+            out: format!("{MISS}{} (no path to the peer)\n", MISS.trim_end()),
+            err: "no reply\n",
+            code: 1,
+        },
+        // Go asks for a direct path only after an answer, so a last timeout ends the run well.
+        Case {
+            name: "late-miss",
+            args: &["-c", "2"],
+            replies: &[RELAYED, TIMED_OUT],
+            out: format!("{PONG_RELAYED}{MISS}"),
+            err: "",
+            code: 0,
+        },
+        Case {
+            name: "refused",
+            args: &["-c", "0"],
+            replies: &[REFUSED],
+            out: String::new(),
+            err: "no matching peer\n",
+            code: 1,
+        },
+        Case {
+            name: "local",
+            args: &[],
+            replies: &[LOCAL],
+            out: "100.64.0.2 is local Tailscale IP\n".to_string(),
+            err: "",
+            code: 0,
+        },
+        Case {
+            name: "tsmp",
+            args: &["--tsmp"],
+            replies: &[BARE],
+            out: pong("TSMP"),
+            err: "",
+            code: 0,
+        },
+        Case {
+            name: "icmp",
+            args: &["--icmp"],
+            replies: &[BARE],
+            out: pong("ICMP"),
+            err: "",
+            code: 0,
+        },
+        Case {
+            name: "peerapi",
+            args: &["--peerapi"],
+            replies: &[BARE],
+            out: "hit peerapi of 100.64.0.2 (laptop) at http://100.64.0.2:4242 in 12ms\n"
+                .to_string(),
+            err: "",
+            code: 0,
+        },
+    ] {
+        let name = case.name;
+        let mut replies = vec![RUNNING];
+        replies.extend(case.replies);
+        let (socket, rx) = stub_daemon(name, &replies);
+        let mut args = case.args.to_vec();
+        args.push("100.64.0.2");
+        let out = ping_at(&socket, &args);
+        // A ping past the last reply finds no listener, and fails the run on the socket.
+        let served = requests(&rx);
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(stdout(&out), case.out, "{name}: {}", stderr(&out));
+        assert_eq!(stderr(&out), case.err, "{name}");
+        assert_eq!(out.status.code(), Some(case.code), "{name}");
+        assert_eq!(served.len(), replies.len(), "{name}: {served:?}");
+        let ty = match name {
+            "tsmp" => "TSMP",
+            "icmp" => "ICMP",
+            "peerapi" => "peerapi",
+            _ => "disco",
+        };
+        for request in &served[1..] {
+            let request: serde_json::Value = serde_json::from_str(request).unwrap();
+            assert_eq!(request["type"], ty, "{name}");
+        }
+    }
+}
+
 /// The control for the three above: a `Running` node passes the gate, so the probe IS sent and the
 /// pong is reported. Without this, a gate that refused everything would look just as green.
 #[test]
 fn a_running_node_passes_the_gate_and_pings() {
-    let (socket, rx) = stub_daemon(
-        "run",
-        &[
-            r#"{"kind":"status","state":"Running"}"#,
-            r#"{"kind":"ping","rtt_ms":12.5,"ip":"100.64.0.2","endpoint":"192.0.2.9:41641"}"#,
-        ],
-    );
+    let (socket, rx) = stub_daemon("run", &[r#"{"kind":"status","state":"Running"}"#, DIRECT]);
     let out = ping_at(&socket, &["-c", "1", "100.64.0.2"]);
     let served = requests(&rx);
     let _ = std::fs::remove_file(&socket);
@@ -383,9 +475,9 @@ fn a_running_node_passes_the_gate_and_pings() {
         stderr(&out)
     );
     let printed = stdout(&out);
-    assert!(
-        printed.contains("pong from 100.64.0.2") && printed.contains("via 192.0.2.9:41641"),
-        "the probe's result must be reported; got:\n{printed}"
+    assert_eq!(
+        printed,
+        "pong from laptop (100.64.0.2) via 192.0.2.9:41641 in 12ms\n"
     );
     assert_eq!(served.len(), 2, "status then the probe: {served:?}");
     assert!(
@@ -407,10 +499,7 @@ fn a_running_node_passes_the_gate_and_pings() {
 fn a_starting_node_is_not_gated() {
     let (socket, rx) = stub_daemon(
         "start",
-        &[
-            r#"{"kind":"status","state":"Starting"}"#,
-            r#"{"kind":"ping","rtt_ms":30.0,"ip":"100.64.0.2","endpoint":"192.0.2.9:41641"}"#,
-        ],
+        &[r#"{"kind":"status","state":"Starting"}"#, DIRECT],
     );
     let out = ping_at(&socket, &["-c", "1", "100.64.0.2"]);
     let served = requests(&rx);

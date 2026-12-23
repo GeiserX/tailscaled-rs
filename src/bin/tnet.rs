@@ -1096,37 +1096,24 @@ struct PingArgs {
     /// the argument (an IP literal resolves to itself, so it logs nothing).
     #[arg(long)]
     verbose: bool,
-    /// Do a TSMP-level ping — through WireGuard, but neither host OS stack (Go `--tsmp`).
-    /// **Accepted by the parser, then refused**: nothing in this fork sends or answers a TSMP
-    /// message. TSMP reaches the engine only as an inbound protocol number the dataplane admits
-    /// past the ACL, so a TSMP probe would never be replied to.
+    /// Do a TSMP-level ping (through WireGuard, but not either host OS stack). Stops at the first
+    /// answer.
     #[arg(long)]
     tsmp: bool,
-    /// Do an ICMP-level ping — through WireGuard, but not the local host OS stack (Go
-    /// `--icmp`). **Honoured**, because it is the probe this fork's daemon already sends on
-    /// every `ping`: the engine's `Device::ping` puts an ICMPv4 echo on the overlay netstack,
-    /// never a host socket, and the peer's own OS stack answers it. So the flag changes one
-    /// thing, Go's own `if pingArgs.tsmp || pingArgs.icmp { return nil }`: the run ends at the
-    /// first pong instead of waiting for a direct path.
+    /// Do an ICMP-level ping (through WireGuard, but not the local host OS stack). Stops at the
+    /// first answer.
     #[arg(long)]
     icmp: bool,
-    /// Hit the peer's peerAPI HTTP server instead of pinging it (Go `--peerapi`). **Accepted by
-    /// the parser, then refused**: the engine's peerAPI client exists only to push Taildrop
-    /// files, so there is no probe that reports a peer's peerAPI URL and a latency, and the
-    /// daemon's wire carries neither.
+    /// Try hitting the peer's peerapi HTTP server. Stops at the first answer.
     #[arg(long)]
     peerapi: bool,
-    /// Size of the ping message, disco pings only (Go `--size`; `0` = minimum size). `0` is the
-    /// probe this fork already sends, so it is accepted; **any larger size is refused**,
-    /// because the engine's ping calls take a destination and a timeout and choose the packet
-    /// themselves. Go's flag is a signed int and takes a negative size without complaint; this
-    /// one is unsigned, so `--size=-1` is a parse error rather than a padding request nothing
-    /// can honour.
+    /// Size of the ping message (disco pings only). `0` is the minimum size. A larger size is
+    /// refused, because the engine has no way to pad its pings.
     #[arg(long, value_name = "N", default_value_t = 0)]
     size: u32,
     /// Max number of pings to send (Go `-c`). Default 10; `0` means infinity (ping until a direct
-    /// path is established, or forever if `--no-until-direct`). Prints one result line per
-    /// attempt, then a summary; a failed attempt is counted but does not abort the rest.
+    /// path is established, or forever if `--no-until-direct`). Prints one line per ping; a ping
+    /// without a reply does not end the run.
     #[arg(short = 'c', long, value_name = "N", default_value_t = 10)]
     count: u32,
     /// Stop once a direct (non-DERP) path is established (Go `--until-direct`, **on by default**).
@@ -8411,21 +8398,11 @@ fn ping_timeout_ms(timeout_nanos: Option<i64>) -> Option<u64> {
     })
 }
 
-/// `ping` (Go `tailscale ping [-c N] [--until-direct]`): the engine pings one-at-a-time, so the
-/// count + the `--until-direct` early-stop are a CLI-side loop over `Request::Ping`. Inline (the
-/// loop + summary + exit-code contract); each attempt prints a result line reporting the path the
-/// pong took (`via <endpoint>` direct vs `via DERP` relayed), a failure is counted but does not
-/// abort the rest, and the exit verdict follows Go's [`ping_verdict`].
+/// `ping` (Go `runPing`, `cmd/tailscale/cli/ping.go:98-186`): one [`Request::Ping`] per attempt, one
+/// line per answer, and Go's rules for when the run ends.
 ///
-/// `count == 0` means infinity (Go `-c 0`): loop until a direct path is established (when
-/// `until_direct`) or forever. `until_direct` (Go's default-true) returns as soon as the overlay
-/// upgrades to a direct path — the ICMP echo each attempt sends is itself what nudges magicsock to
-/// attempt that upgrade.
-///
-/// `target` is Go's `<hostname-or-IP>`, resolved by [`resolve_ping_target`] before the first
-/// attempt. `probe` carries Go's four probe-shape knobs: `--icmp` names the probe the daemon
-/// already sends and only ends the run at the first pong, while the other three are refused up
-/// front by [`ping_probe_refusal`] because nothing below this layer can send them.
+/// `count == 0` means no limit. `until_direct` ends the run at the first answer over a direct path.
+/// `target` is Go's `<hostname-or-IP>`, resolved by [`resolve_ping_target`] before the first attempt.
 async fn run_ping(
     socket: &std::path::Path,
     target: String,
@@ -8435,10 +8412,8 @@ async fn run_ping(
     verbose: bool,
     probe: PingProbe,
 ) -> Result<()> {
-    // The engine-gated probe shapes are refused BEFORE the daemon is contacted and before the
-    // argument is resolved, the way `run_ip` refuses an unusable `-4 -6` first: an invocation this
-    // build cannot honour costs no round trip and says the same thing whether the daemon is up.
-    if let Some(message) = ping_probe_refusal(&probe) {
+    // Before the daemon is contacted: a ping that this build cannot send costs no round trip.
+    if let Some(message) = ping_size_refusal(&probe) {
         anyhow::bail!(message);
     }
 
@@ -8448,196 +8423,121 @@ async fn run_ping(
         return Ok(());
     };
 
-    // Go returns from the loop the moment an ICMP-level ping is answered (`if pingArgs.tsmp ||
-    // pingArgs.icmp { return nil }`), and it does so BEFORE the `--until-direct` check — so one
-    // pong is success whatever path it took. Folding that into `until_direct` here is what keeps
-    // the exit verdict honest: with `--icmp` no direct path is being waited for, so its absence
-    // must not become `direct connection not established`.
-    let until_direct = until_direct && !probe.icmp;
-
-    let infinite = count == 0;
-    let mut received = 0u32;
-    let mut went_direct = false;
-    let mut seq = 0u32;
+    let mut any_pong = false;
+    let mut sent = 0u32;
     loop {
-        seq += 1;
-        // The last attempt of a finite run (an infinite run only stops on a direct path or ^C).
-        let last = !infinite && seq >= count;
-        match round_trip(
+        sent = sent.saturating_add(1);
+        let last = count != 0 && sent >= count;
+        let reply = round_trip(
             socket,
             &Request::Ping {
                 ip: ip.clone(),
                 timeout_ms: ping_timeout_ms(timeout),
-                ping_type: Some(if probe.icmp { "ICMP" } else { "disco" }.to_string()),
+                ping_type: Some(probe.ping_type().to_string()),
                 size: probe.size,
             },
         )
         .await
-        {
-            Ok(Response::Ping {
-                rtt_ms,
-                ip,
-                endpoint,
-                peer_relay,
-                probe: reply_probe,
-            }) => {
-                received += 1;
-                let direct = endpoint.is_some();
-                if direct {
-                    went_direct = true;
-                }
-                println!(
-                    "{}",
-                    format_ping_line(
-                        &ip,
-                        rtt_ms,
-                        endpoint.as_deref(),
-                        peer_relay.as_deref(),
-                        reply_probe.as_deref(),
-                        seq,
-                        count
-                    )
-                );
-                // Early stop: a direct (non-DERP) path is exactly what `--until-direct` waits for
-                // (Go returns success here without sending the rest of the count).
-                if until_direct && direct {
-                    break;
-                }
-                // `--icmp` (Go's `if pingArgs.tsmp || pingArgs.icmp { return nil }`): the peer's own
-                // OS stack answered, which is the whole question an ICMP-level ping asks. One pong
-                // ends the run.
-                if probe.icmp {
-                    break;
+        .with_context(|| format!("pinging at {}", socket.display()))?;
+        match reply {
+            Response::Ping(report) => {
+                println!("{}", format_ping_line(&report, probe.ping_type()));
+                any_pong = true;
+                if probe.ends_at_first_answer() || (until_direct && report.endpoint.is_some()) {
+                    return Ok(());
                 }
                 if last {
-                    break;
+                    // Go checks this only after an answer: a run whose last ping timed out succeeds
+                    // when an earlier one was answered.
+                    if until_direct {
+                        ping_failed("direct connection not established");
+                    }
+                    return Ok(());
                 }
-                // Pace at ~1 ping/second like Go, so `-c N` is a steady stream rather than a burst.
-                // Go sleeps ONLY after a pong (a timeout already consumed its own wait), so the
-                // sleep lives in this arm, not after a miss.
+                // Go waits a second after an answer only. A timeout took its own time.
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            Ok(Response::Error { message }) => {
-                // A per-attempt failure (timeout, transient unreachability) is counted as a miss
-                // but does not abort the run — keep pinging like Go. No sleep after a miss: the
-                // per-attempt timeout already elapsed (matches Go's immediate retry on deadline).
-                eprintln!("{}", format_ping_miss(&ip, &message, seq, count));
+            Response::PingUnanswered(missed) => {
+                use tailscaled_rs::localapi::PingUnansweredReason as Reason;
+                match missed.reason {
+                    Reason::LocalIp => {
+                        println!("{}", sanitize_for_terminal(&missed.message));
+                        return Ok(());
+                    }
+                    Reason::TimedOut => println!("ping {ip:?} timed out"),
+                    Reason::NoPath => println!("ping {ip:?} timed out (no path to the peer)"),
+                }
                 if last {
-                    break;
+                    if !any_pong {
+                        ping_failed("no reply");
+                    }
+                    return Ok(());
                 }
             }
-            Ok(other) => anyhow::bail!("unexpected response to ping: {other:?}"),
-            Err(e) => {
-                return Err(e).with_context(|| format!("pinging at {}", socket.display()));
-            }
-        }
-    }
-    // Summary for any multi-attempt run (a single ping's one line is self-explanatory). `seq` is the
-    // number actually sent, which is honest when `--until-direct` stopped the run early.
-    if count != 1 {
-        println!("{}", format_ping_summary(seq, received));
-    }
-    // Exit verdict (Go's end-of-loop logic): non-zero if nothing replied, or if `--until-direct` was
-    // asked for but no direct path was ever established.
-    match ping_verdict(received, went_direct, until_direct) {
-        PingVerdict::Ok => Ok(()),
-        PingVerdict::NoReply => {
-            eprintln!("no reply");
-            std::process::exit(1);
-        }
-        PingVerdict::NoDirect => {
-            eprintln!("direct connection not established");
-            std::process::exit(1);
+            // Every other failure ends the run, as in Go: the next ping would fail the same way.
+            Response::Error { message } => ping_failed(&message),
+            other => anyhow::bail!("unexpected response to ping: {other:?}"),
         }
     }
 }
 
-/// Go's four probe-shape knobs on `ping`, kept together so the refusal has a single input and
-/// `run_ping` a single extra parameter.
-///
-/// Three of the four are engine-gated and refused by [`ping_probe_refusal`]. `--icmp` is not: it
-/// names the probe this fork's daemon already sends, so it is honoured — see [`PingProbe::icmp`].
+/// End `ping` with Go's one-line error and exit code 1.
+fn ping_failed(message: &str) -> ! {
+    eprintln!("{}", sanitize_for_terminal(message));
+    std::process::exit(1);
+}
+
+/// Go's probe-shape flags on `ping`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PingProbe {
-    /// Go `--tsmp`: a TSMP-level ping, through WireGuard but neither host OS stack. Refused.
+    /// Go `--tsmp`.
     tsmp: bool,
-    /// Go `--icmp`: an ICMP-level ping, through WireGuard but not the local host OS stack.
-    ///
-    /// **Honoured**, alone of the three selectors: the daemon sends the request as Go's `ICMP` ping
-    /// type, which the engine's `Device::ping` implements ("an ICMPv4 echo … from this device's own
-    /// tailnet IPv4 over the overlay netstack — never a host socket"; "a peer answers from its own OS
-    /// stack"). Without the flag the daemon sends a `disco` ping. The flag also changes the loop, per
-    /// Go's `if pingArgs.tsmp || pingArgs.icmp { return nil }`: the run ends at the first pong rather
-    /// than waiting for a direct path.
+    /// Go `--icmp`.
     icmp: bool,
-    /// Go `--peerapi`: hit the peer's peerAPI HTTP server instead of pinging it. Refused.
+    /// Go `--peerapi`.
     peerapi: bool,
-    /// Go `--size`: the size of the disco ping message; `0` means the minimum size. `0` is accepted
-    /// (it asks for the probe already being sent); anything larger is refused.
+    /// Go `--size`: the size of a disco ping, or `0` for the minimum.
     size: u32,
 }
 
-/// Refuse the probe shapes this fork cannot send, naming the flag and the layer the gap is at.
-/// `None` ⇒ the invocation asks only for probes that exist here.
-///
-/// Go's `pingType()` turns `--tsmp`/`--icmp`/`--peerapi` into a `tailcfg.PingType` and hands it,
-/// with `--size`, to `LocalClient.PingWithOpts`. Of the four knobs:
-///
-/// * **`--icmp` is honoured**, not refused — see [`PingProbe::icmp`]. The engine's `Device::ping`
-///   *is* an ICMP-level ping through WireGuard that skips the local host OS stack.
-/// * **`--tsmp`** has nothing behind it. TSMP appears in the engine only as an inbound protocol
-///   number the dataplane admits past the ACL (`ts_dataplane`, Go's `case ipproto.TSMP: return
-///   Accept`); nothing constructs a TSMP message and nothing answers one, so a TSMP probe would
-///   never be replied to.
-/// * **`--peerapi`** is not a ping at all: Go opens the peer's peerAPI HTTP server and prints `hit
-///   peerapi of %s (%s) at %s in %s`. The engine has a peerAPI *client*, but only for pushing
-///   Taildrop files — there is no bare probe returning the peer's peerAPI URL and a latency, and
-///   the daemon's wire carries neither.
-/// * **`--size`** has no parameter to set: `Device::ping` and `Device::ping_disco` take a
-///   destination and a timeout, and choose the packet themselves.
-///
-/// Honouring any of the three would report the probe the daemon always sends while claiming to have
-/// measured something else, so they are refused and filed as engine ask #38 (`docs/ENGINE_ASKS.md`)
-/// rather than faked.
-fn ping_probe_refusal(probe: &PingProbe) -> Option<String> {
-    let mut asked: Vec<&str> = Vec::new();
-    if probe.tsmp {
-        asked.push("--tsmp");
+impl PingProbe {
+    /// The LocalAPI ping type. More than one flag is not an error in Go: the first of `--tsmp`,
+    /// `--icmp` and `--peerapi` wins (`pingType`, `cmd/tailscale/cli/ping.go:85-96`).
+    fn ping_type(&self) -> &'static str {
+        if self.tsmp {
+            "TSMP"
+        } else if self.icmp {
+            "ICMP"
+        } else if self.peerapi {
+            "peerapi"
+        } else {
+            "disco"
+        }
     }
-    if probe.peerapi {
-        asked.push("--peerapi");
+
+    /// Whether one answer ends the run whatever path it took (`ping.go:160-173`).
+    fn ends_at_first_answer(&self) -> bool {
+        self.tsmp || self.icmp || self.peerapi
     }
-    if probe.size > 0 {
-        asked.push("--size");
+}
+
+/// Why this `--size` cannot be sent, or `None` for a ping that can. The first two texts are the Go
+/// daemon's (`ipn/localapi/localapi.go:1305-1312`).
+fn ping_size_refusal(probe: &PingProbe) -> Option<String> {
+    let max = tailscaled_rs::localapi::MAX_DISCO_PING_SIZE;
+    if probe.size == 0 {
+        None
+    } else if probe.ping_type() != "disco" {
+        Some("'size' parameter is only supported with disco pings".to_string())
+    } else if probe.size > max {
+        Some(format!("maximum value for 'size' is {max}"))
+    } else {
+        Some(
+            "tnet ping --size is not supported: the engine chooses the size of its pings itself \
+             (engine ask #38, docs/ENGINE_ASKS.md)"
+                .to_string(),
+        )
     }
-    if asked.is_empty() {
-        return None;
-    }
-    // Go's `pingType()` picks ONE selector by precedence (tsmp, then icmp, then peerapi) rather
-    // than refusing a combination, so there is no Go usage refusal to port here. We name every
-    // flag that was asked for instead of only the winning one: they are missing for the same
-    // reason, and dropping them one at a time would be three refusals in a row.
-    let (list, verb) = match asked.as_slice() {
-        [one] => ((*one).to_string(), "is"),
-        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
-        [] => unreachable!("the empty case returned above"),
-    };
-    Some(format!(
-        "tnet ping {list} {verb} not supported by this fork.\n\
-         Go selects the probe with `tailcfg.PingType`: `--tsmp` goes through WireGuard but neither \
-         host OS stack, `--peerapi` is not a ping at all (it opens the peer's peerAPI HTTP server \
-         and prints `hit peerapi of …`), and `--size` pads the disco probe.\n\
-         None of the three exists a layer below. TSMP reaches the tailscale-rs engine only as an \
-         inbound protocol number the dataplane admits past the ACL — nothing builds a TSMP message \
-         and nothing answers one. The engine's peerAPI client exists solely to push Taildrop files; \
-         there is no probe that reports a peer's peerAPI URL and a latency. And \
-         `Device::ping`/`Device::ping_disco` take a destination and a timeout, with no size knob. \
-         Accepting {list} would report the probe this daemon always sends while claiming to have \
-         measured something else, so it is refused instead. Filed as engine ask #38 \
-         (docs/ENGINE_ASKS.md).\n\
-         What works today: `tnet ping <hostname-or-IP>`, and `--icmp` — the ICMP-level ping through \
-         WireGuard is the probe the daemon already sends, so that flag is honoured."
-    ))
 }
 
 /// Where `ping`'s `<hostname-or-IP>` argument resolved to — the port of Go's `tailscaleIPFromArg`
@@ -8962,88 +8862,39 @@ async fn resolve_host_ip(host: &str) -> Result<String> {
     }
 }
 
-/// The process-exit verdict for a `ping` run, decided from the run tally. A separate enum (rather
-/// than threading exit codes inline) so the Go end-of-loop logic is a pure, unit-testable function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PingVerdict {
-    /// At least one reply (and, if `--until-direct`, a direct path was reached) → exit 0.
-    Ok,
-    /// Nothing replied at all → Go's `"no reply"` error, exit non-zero.
-    NoReply,
-    /// `--until-direct` was requested but no direct path was ever established → Go's
-    /// `"direct connection not established"` error, exit non-zero.
-    NoDirect,
-}
-
-/// Decide the `ping` exit verdict (Go's end-of-loop logic), pure → unit-testable.
-///
-/// Go order: no reply at all → `"no reply"`; otherwise if `--until-direct` was set but the path
-/// never went direct → `"direct connection not established"`; otherwise success.
-fn ping_verdict(received: u32, went_direct: bool, until_direct: bool) -> PingVerdict {
-    if received == 0 {
-        PingVerdict::NoReply
-    } else if until_direct && !went_direct {
-        PingVerdict::NoDirect
+/// The line for one answer, as Go prints it (`cmd/tailscale/cli/ping.go:145-168`). The name comes
+/// from control, so it is made safe for the terminal.
+fn format_ping_line(report: &tailscaled_rs::localapi::PingReport, ping_type: &str) -> String {
+    // Go: `time.Duration(...).Round(time.Millisecond)`.
+    let latency = format_go_duration(
+        (report.rtt_ms.round() as i64).saturating_mul(1_000_000),
+    );
+    let name = sanitize_for_terminal(&report.node_name);
+    let ip = sanitize_for_terminal(if report.node_ip.is_empty() {
+        &report.ip
     } else {
-        PingVerdict::Ok
+        &report.node_ip
+    });
+    if ping_type == "peerapi" {
+        let url = sanitize_for_terminal(report.peerapi_url.as_deref().unwrap_or_default());
+        return format!("hit peerapi of {ip} ({name}) at {url} in {latency}");
     }
-}
-
-/// Render the `via …` path descriptor for a ping result line, in Go's order
-/// (`cmd/tailscale/cli/ping.go:154-159`): a peer-relay path ⇒ `via peer-relay(<path>)`; else
-/// `Some(endpoint)` ⇒ a direct path (`via <ip:port>`); else the overlay is DERP-relayed
-/// (`via DERP`). Pure.
-fn ping_via(endpoint: Option<&str>, peer_relay: Option<&str>, probe: Option<&str>) -> String {
-    if probe == Some(tailscaled_rs::localapi::PING_PROBE_ICMP) {
-        return match (peer_relay, endpoint) {
-            (Some(path), _) => format!("via ICMP (cached peer-relay({path}))"),
-            (None, Some(ep)) => format!("via ICMP (cached {ep})"),
-            (None, None) => "via ICMP (DERP)".to_string(),
-        };
-    }
-    match (peer_relay, endpoint) {
-        (Some(path), _) => format!("via peer-relay({path})"),
-        (None, Some(ep)) => format!("via {ep}"),
-        (None, None) => "via DERP".to_string(),
-    }
-}
-
-/// The `seq N` / `seq N/M` attempt label for a ping line. An infinite run (`count == 0`) has no
-/// denominator, so it shows just the attempt number; a finite run shows `N/M`. Pure.
-fn ping_seq_label(seq: u32, count: u32) -> String {
-    if count == 0 {
-        format!("{seq}")
+    let via = if let Some(path) = &report.peer_relay {
+        format!("peer-relay({path})")
+    } else if report.derp_region_id != 0 {
+        format!("DERP({})", report.derp_region_code)
+    } else if let Some(endpoint) = &report.endpoint {
+        endpoint.clone()
     } else {
-        format!("{seq}/{count}")
-    }
-}
-
-/// Format a successful-pong result line: the peer IP, the path (`via …`), the RTT, and the attempt
-/// label. Pure → unit-testable. (Go also prints the node name; our `Response::Ping` carries only the
-/// IP, so the IP stands in — the path + RTT, the operationally meaningful parts, match Go.)
-fn format_ping_line(
-    ip: &str,
-    rtt_ms: f64,
-    endpoint: Option<&str>,
-    peer_relay: Option<&str>,
-    probe: Option<&str>,
-    seq: u32,
-    count: u32,
-) -> String {
+        ping_type.to_string()
+    };
+    let port = match report.peerapi_port {
+        0 => String::new(),
+        port => format!(", {port}"),
+    };
     format!(
-        "pong from {ip} {} in {rtt_ms:.1} ms  (seq {})",
-        ping_via(endpoint, peer_relay, probe),
-        ping_seq_label(seq, count)
-    )
-}
-
-/// Format a missed-attempt line (a per-attempt failure that does not abort the run). The daemon
-/// returns a bare cause (no `ping <ip> failed:` prefix — see [`crate::ipn`]'s `diag::ping`), so this
-/// adds the single attempt label + destination IP. Pure → unit-testable.
-fn format_ping_miss(ip: &str, message: &str, seq: u32, count: u32) -> String {
-    format!(
-        "ping {ip} ({}) failed: {message}",
-        ping_seq_label(seq, count)
+        "pong from {name} ({ip}{port}) via {} in {latency}",
+        sanitize_for_terminal(&via)
     )
 }
 
@@ -15315,18 +15166,6 @@ fn format_ip(ipv4: Option<&str>, ipv6: Option<&str>) -> String {
         out.push_str("(no tailnet address yet)\n");
     }
     out
-}
-
-/// Format the `tnet ping -c N` summary line: how many were sent vs received, with the loss percent.
-/// Pure → unit-testable.
-fn format_ping_summary(sent: u32, received: u32) -> String {
-    let lost = sent.saturating_sub(received);
-    let loss_pct = if sent == 0 {
-        0.0
-    } else {
-        (lost as f64 / sent as f64) * 100.0
-    };
-    format!("--- {sent} sent, {received} received, {loss_pct:.0}% loss ---")
 }
 
 /// Address-family / count selection for `tnet ip` (Go `-4`/`-6`/`-1`). `v4`/`v6` are mutually
@@ -27713,22 +27552,6 @@ mod tests {
     }
 
     #[test]
-    fn format_ping_summary_counts_and_loss() {
-        assert_eq!(
-            format_ping_summary(3, 3),
-            "--- 3 sent, 3 received, 0% loss ---"
-        );
-        assert_eq!(
-            format_ping_summary(4, 1),
-            "--- 4 sent, 1 received, 75% loss ---"
-        );
-        assert_eq!(
-            format_ping_summary(2, 0),
-            "--- 2 sent, 0 received, 100% loss ---"
-        );
-    }
-
-    #[test]
     fn resolve_until_direct_defaults_true_like_go() {
         // Go's `--until-direct` is a bool flag defaulting to true: neither flag → on.
         assert!(resolve_until_direct(None, false), "default must be on (Go)");
@@ -27739,112 +27562,66 @@ mod tests {
         assert!(!resolve_until_direct(None, true));
     }
 
+    /// Go's lines, `cmd/tailscale/cli/ping.go:145-168`.
     #[test]
-    fn ping_verdict_matches_go_end_of_loop() {
-        // No reply at all → "no reply" (regardless of until_direct).
-        assert_eq!(ping_verdict(0, false, true), PingVerdict::NoReply);
-        assert_eq!(ping_verdict(0, false, false), PingVerdict::NoReply);
-        // Replies but never went direct, and --until-direct was asked → "direct not established".
-        assert_eq!(ping_verdict(3, false, true), PingVerdict::NoDirect);
-        // Replies and went direct → ok, even with --until-direct.
-        assert_eq!(ping_verdict(2, true, true), PingVerdict::Ok);
-        // Replies, no direct, but --until-direct OFF → ok (we weren't waiting for direct).
-        assert_eq!(ping_verdict(5, false, false), PingVerdict::Ok);
-    }
-
-    #[test]
-    fn ping_via_distinguishes_direct_and_derp() {
-        // A direct endpoint → `via <ip:port>`; no endpoint → `via DERP` (relayed).
-        assert_eq!(
-            ping_via(Some("100.64.0.2:41641"), None, Some("disco")),
-            "via 100.64.0.2:41641"
-        );
-        assert_eq!(ping_via(None, None, None), "via DERP");
-        // A confirmed peer relay is named as Go names it, not as DERP.
-        assert_eq!(
-            ping_via(None, Some("192.0.2.9:7777:vni:42"), Some("disco")),
-            "via peer-relay(192.0.2.9:7777:vni:42)"
-        );
-        // ICMP fallback results label cached paths distinctly from fresh disco pongs.
-        assert_eq!(
-            ping_via(Some("100.64.0.2:41641"), None, Some("ICMP")),
-            "via ICMP (cached 100.64.0.2:41641)"
-        );
-        assert_eq!(
-            ping_via(None, Some("192.0.2.9:7777:vni:42"), Some("ICMP")),
-            "via ICMP (cached peer-relay(192.0.2.9:7777:vni:42))"
-        );
-        assert_eq!(ping_via(None, None, Some("ICMP")), "via ICMP (DERP)");
-    }
-
-    #[test]
-    fn ping_seq_label_omits_denominator_when_infinite() {
-        // Finite run shows N/M; infinite (`-c 0`) shows just the attempt number.
-        assert_eq!(ping_seq_label(2, 10), "2/10");
-        assert_eq!(ping_seq_label(7, 0), "7");
-    }
-
-    #[test]
-    fn format_ping_line_reports_path_and_rtt() {
-        // Direct path.
-        assert_eq!(
-            format_ping_line(
-                "100.64.0.2",
-                12.34,
-                Some("100.64.0.2:41641"),
-                None,
-                Some("disco"),
-                1,
-                10
+    fn format_ping_line_prints_gos_lines() {
+        use tailscaled_rs::localapi::PingReport;
+        let base = PingReport {
+            rtt_ms: 12.34,
+            ip: "10.0.0.7".into(),
+            node_ip: "100.64.0.2".into(),
+            node_name: "laptop".into(),
+            ..Default::default()
+        };
+        let direct = PingReport {
+            endpoint: Some("192.0.2.9:41641".into()),
+            ..base.clone()
+        };
+        let derp = PingReport {
+            derp_region_id: 1,
+            derp_region_code: "nyc".into(),
+            rtt_ms: 1500.0,
+            ..base.clone()
+        };
+        let relay = PingReport {
+            peer_relay: Some("192.0.2.9:7777:vni:42".into()),
+            ..direct.clone()
+        };
+        let tsmp = PingReport {
+            peerapi_port: 4242,
+            ..base.clone()
+        };
+        let peerapi = PingReport {
+            peerapi_url: Some("http://100.64.0.2:4242".into()),
+            ..base.clone()
+        };
+        let forged = PingReport {
+            node_name: "a\npong from b".into(),
+            ..direct.clone()
+        };
+        for (report, ping_type, line) in [
+            (&direct, "disco", "pong from laptop (100.64.0.2) via 192.0.2.9:41641 in 12ms"),
+            (&derp, "disco", "pong from laptop (100.64.0.2) via DERP(nyc) in 1.5s"),
+            (
+                &relay,
+                "disco",
+                "pong from laptop (100.64.0.2) via peer-relay(192.0.2.9:7777:vni:42) in 12ms",
             ),
-            "pong from 100.64.0.2 via 100.64.0.2:41641 in 12.3 ms  (seq 1/10)"
-        );
-        // DERP-relayed path, infinite count (no denominator).
-        assert_eq!(
-            format_ping_line("100.64.0.2", 50.0, None, None, None, 3, 0),
-            "pong from 100.64.0.2 via DERP in 50.0 ms  (seq 3)"
-        );
-        // Peer-relay path: the line names the relay path the daemon sent (Go `ping.go:154-159`).
-        assert_eq!(
-            format_ping_line(
-                "100.64.0.3",
-                8.0,
-                None,
-                Some("192.0.2.9:7777:vni:42"),
-                Some("disco"),
-                2,
-                10
+            (&tsmp, "TSMP", "pong from laptop (100.64.0.2, 4242) via TSMP in 12ms"),
+            (&base, "ICMP", "pong from laptop (100.64.0.2) via ICMP in 12ms"),
+            (
+                &peerapi,
+                "peerapi",
+                "hit peerapi of 100.64.0.2 (laptop) at http://100.64.0.2:4242 in 12ms",
             ),
-            "pong from 100.64.0.3 via peer-relay(192.0.2.9:7777:vni:42) in 8.0 ms  (seq 2/10)"
-        );
-        // ICMP fallback with a cached endpoint must not masquerade as a fresh disco direct pong.
-        assert_eq!(
-            format_ping_line(
-                "100.64.0.2",
-                14.5,
-                Some("100.64.0.2:41641"),
-                None,
-                Some("ICMP"),
-                1,
-                10
+            (
+                &forged,
+                "disco",
+                "pong from a\u{FFFD}pong from b (100.64.0.2) via 192.0.2.9:41641 in 12ms",
             ),
-            "pong from 100.64.0.2 via ICMP (cached 100.64.0.2:41641) in 14.5 ms  (seq 1/10)"
-        );
-    }
-
-    #[test]
-    fn format_ping_miss_labels_attempt() {
-        // The daemon returns a bare cause (no `ping <ip> failed:` prefix), so the CLI line carries
-        // the IP + attempt label exactly once — no doubled `ping … failed: ping … failed:`.
-        assert_eq!(
-            format_ping_miss("100.64.0.2", "timed out", 2, 10),
-            "ping 100.64.0.2 (2/10) failed: timed out"
-        );
-        // Infinite run: attempt label has no denominator.
-        assert_eq!(
-            format_ping_miss("100.64.0.2", "unreachable", 3, 0),
-            "ping 100.64.0.2 (3) failed: unreachable"
-        );
+        ] {
+            assert_eq!(format_ping_line(report, ping_type), line);
+        }
     }
 
     /// A netmap to resolve `ping` arguments against: this node plus three peers, one of which
@@ -28126,86 +27903,42 @@ mod tests {
     }
 
     #[test]
-    fn ping_probe_refusal_covers_only_what_the_engine_cannot_send() {
-        // The default disco-less invocation, and Go's `--size 0` ("minimum size"), ask for the
-        // probe the daemon already sends.
-        assert_eq!(ping_probe_refusal(&PingProbe::default()), None);
-        assert_eq!(
-            ping_probe_refusal(&PingProbe {
+    fn ping_type_takes_the_first_flag_in_gos_order() {
+        let ty = |tsmp, icmp, peerapi| {
+            PingProbe {
+                tsmp,
+                icmp,
+                peerapi,
                 size: 0,
+            }
+            .ping_type()
+        };
+        assert_eq!(ty(true, true, true), "TSMP");
+        assert_eq!(ty(false, true, true), "ICMP");
+        assert_eq!(ty(false, false, true), "peerapi");
+        assert_eq!(ty(false, false, false), "disco");
+    }
+
+    #[test]
+    fn ping_size_refusal_uses_gos_texts_first() {
+        let refusal = |size, icmp| {
+            ping_size_refusal(&PingProbe {
+                size,
+                icmp,
                 ..Default::default()
-            }),
-            None
-        );
-        // `--icmp` names that same probe — `Device::ping` is an ICMP echo over the overlay
-        // netstack — so it is honoured, not refused.
+            })
+        };
+        assert_eq!(refusal(0, false), None);
+        assert_eq!(refusal(0, true), None);
         assert_eq!(
-            ping_probe_refusal(&PingProbe {
-                icmp: true,
-                ..Default::default()
-            }),
-            None
+            refusal(64, true).unwrap(),
+            "'size' parameter is only supported with disco pings"
         );
-
-        // Each engine-gated flag refuses by name, and says where the gap is.
-        for (probe, flag) in [
-            (
-                PingProbe {
-                    tsmp: true,
-                    ..Default::default()
-                },
-                "--tsmp",
-            ),
-            (
-                PingProbe {
-                    peerapi: true,
-                    ..Default::default()
-                },
-                "--peerapi",
-            ),
-            (
-                PingProbe {
-                    size: 1400,
-                    ..Default::default()
-                },
-                "--size",
-            ),
-        ] {
-            let message =
-                ping_probe_refusal(&probe).unwrap_or_else(|| panic!("{flag} must refuse"));
-            assert!(
-                message.contains(flag),
-                "the refusal must name {flag}; got:\n{message}"
-            );
-            assert!(
-                message.contains("engine ask #38"),
-                "the refusal must point at the filed engine ask; got:\n{message}"
-            );
-            assert!(
-                message.contains("--icmp"),
-                "the refusal must say which probe DOES work; got:\n{message}"
-            );
-        }
-
-        // All three at once are named in one refusal rather than three in a row, and the sentence
-        // agrees in number.
-        let message = ping_probe_refusal(&PingProbe {
-            tsmp: true,
-            icmp: true,
-            peerapi: true,
-            size: 1400,
-        })
-        .expect("three engine-gated flags must refuse");
-        assert!(
-            message.starts_with("tnet ping --tsmp, --peerapi and --size are not supported"),
-            "got:\n{message}"
+        assert_eq!(
+            refusal(65_468, false).unwrap(),
+            "maximum value for 'size' is 65467"
         );
-        // Go's own precedence (tsmp > icmp > peerapi) picks a winner; we refuse the set, so the
-        // honoured `--icmp` must not appear in the refused list.
-        assert!(
-            !message.contains("--tsmp, --icmp"),
-            "`--icmp` is honoured and must not be listed as refused; got:\n{message}"
-        );
+        assert!(refusal(65_467, false).unwrap().contains("not supported"));
     }
 
     #[test]
