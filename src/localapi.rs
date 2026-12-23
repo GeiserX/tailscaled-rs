@@ -1331,6 +1331,17 @@ pub enum Request {
     /// `ipn/localapi/debug.go:252-264`); replies with [`Response::Netmap`]. Needs write access, as
     /// everything on Go's `debug` route does.
     DebugNetmap,
+    /// Which routers answer, of the routes that more than one peer offers (Go `routecheck`,
+    /// `feature/routecheck/localapi.go`); replies with [`Response::RouteCheck`]. Read-only (Go has
+    /// no access check).
+    RouteCheck {
+        /// Probe the routers now and wait for the new report.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        probe: bool,
+        /// How long each router has to answer, at most 60 seconds. Go's default is 5 seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
 }
 
 impl Request {
@@ -1978,6 +1989,11 @@ pub enum Response {
     Netmap {
         /// Go's `netmap.NetworkMap` as JSON, which is not a stable format.
         netmap: serde_json::Value,
+    },
+    /// The routers that answered (reply to [`Request::RouteCheck`]).
+    RouteCheck {
+        /// `None`, Go's `204`, while there is no report.
+        report: Option<RouteCheckView>,
     },
     /// A command failed.
     Error {
@@ -3638,6 +3654,28 @@ pub struct PeerReport {
     /// `PeerStatus.HasCap(nodecap.SuggestExitNode)`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suggest_exit_node: bool,
+}
+
+/// Go `routecheck.Report` (`net/routecheck/report.go`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteCheckView {
+    /// When the report was finished.
+    pub done: chrono::DateTime<chrono::Utc>,
+    /// The routers that answered, in the order of their ids.
+    pub reachable: Vec<ReachableRouterView>,
+}
+
+/// Go `routecheck.Node`, without `apps`: the engine has no connector apps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachableRouterView {
+    /// Control's id of the node.
+    pub id: i64,
+    /// The full DNS name, with the dot at its end.
+    pub name: String,
+    /// The address that was probed.
+    pub addr: std::net::IpAddr,
+    /// The routes that the node offers.
+    pub routes: Vec<ipnet::IpNet>,
 }
 
 /// Go `tailcfg.Location` (`tailcfg/tailcfg.go:884-909`), under Go's own field names.

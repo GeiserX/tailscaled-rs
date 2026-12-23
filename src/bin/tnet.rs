@@ -1617,6 +1617,28 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+    /// Print a reachability report for routes with multiple paths. This is an experimental feature;
+    /// it is not a stable interface.
+    #[command(hide = true)]
+    Routecheck {
+        /// Probe now to generate a new reachability report.
+        #[arg(long)]
+        probe: bool,
+        /// Output format: empty (for human-readable), "json" or "json-line".
+        #[arg(
+            long,
+            value_name = "FMT",
+            default_value = "",
+            hide_default_value = true
+        )]
+        format: String,
+        /// Output in JSON format.
+        #[arg(long)]
+        json: bool,
+        /// Ignored, as Go ignores it.
+        #[arg(value_name = "ARGS", hide = true)]
+        args: Vec<String>,
+    },
     /// Exit-node commands. `list` shows tailnet peers offering to be exit nodes. Mirrors Go
     /// `tailscale exit-node`.
     #[command(name = "exit-node")]
@@ -4765,6 +4787,12 @@ async fn main() -> Result<()> {
             verbose,
         } => run_netcheck(&socket, json, format, every, verbose).await,
         // `exit-node list` (Go `tailscale exit-node list`): reuse Status, filter to exit-node peers.
+        Command::Routecheck {
+            probe,
+            format,
+            json,
+            args: _,
+        } => run_routecheck(&socket, probe, &format, json).await,
         Command::ExitNode {
             cmd: ExitNodeCmd::List { filter, args },
         } => run_exit_node_list(&socket, &filter, &args).await,
@@ -6873,6 +6901,110 @@ async fn run_debug_netmap(socket: &std::path::Path) -> Result<()> {
         Ok(other) => anyhow::bail!("unexpected response to debug netmap: {other:?}"),
         Err(e) => Err(e).with_context(|| format!("asking for the netmap at {}", socket.display())),
     }
+}
+
+/// `routecheck` (Go `runRoutecheck`, `cmd/tailscale/cli/routecheck.go:56-69`).
+async fn run_routecheck(
+    socket: &std::path::Path,
+    probe: bool,
+    format: &str,
+    json: bool,
+) -> Result<()> {
+    let request = Request::RouteCheck {
+        probe,
+        timeout_ms: None,
+    };
+    let format = if json && format.is_empty() {
+        "json"
+    } else {
+        format
+    };
+    match round_trip(socket, &request).await {
+        Ok(Response::RouteCheck {
+            report: Some(report),
+        }) => {
+            print!("{}", format_routecheck(&report, format, &chrono::Local)?);
+            Ok(())
+        }
+        Ok(Response::RouteCheck { report: None }) => anyhow::bail!("routecheck: report pending"),
+        Ok(Response::Error { message }) => anyhow::bail!("routecheck: {message}"),
+        Ok(other) => anyhow::bail!("unexpected response to routecheck: {other:?}"),
+        Err(e) => Err(e).with_context(|| format!("asking for the report at {}", socket.display())),
+    }
+}
+
+/// Render a `routecheck` report (Go `printRouteCheckReport`, `cmd/tailscale/cli/routecheck.go:71-145`):
+/// the routers that answered, for each route that has more than one.
+fn format_routecheck<Tz: chrono::TimeZone>(
+    report: &tailscaled_rs::localapi::RouteCheckView,
+    format: &str,
+    zone: &Tz,
+) -> Result<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use tailscaled_rs::localapi::ReachableRouterView;
+    let mut routes = std::collections::BTreeMap::<_, Vec<&ReachableRouterView>>::new();
+    for router in &report.reachable {
+        for route in &router.routes {
+            routes.entry(*route).or_default().push(router);
+        }
+    }
+    routes.retain(|_, routers| routers.len() > 1);
+
+    if !format.is_empty() {
+        #[derive(serde::Serialize)]
+        struct Report<'a> {
+            done: String,
+            routes: std::collections::BTreeMap<ipnet::IpNet, Vec<&'a ReachableRouterView>>,
+        }
+        let out = Report {
+            done: go_rfc3339_nano(report.done),
+            routes,
+        };
+        let json = match format {
+            "json" => to_string_pretty_tabs(&out)?,
+            "json-line" => serde_json::to_string(&out)?,
+            _ => anyhow::bail!("unknown output format {format:?}"),
+        };
+        // Go's encoder ends the value with a line break, and the command adds one.
+        return Ok(format!("{json}\n\n"));
+    }
+
+    let mut rows = vec![[" PREFIX", "IP", "HOSTNAME"].map(String::from)];
+    for (prefix, mut routers) in routes {
+        routers.sort_by(|a, b| a.name.cmp(&b.name));
+        rows.extend(routers.iter().map(|r| {
+            let name = r.name.strip_suffix('.').unwrap_or(&r.name);
+            [
+                format!(" {prefix}"),
+                r.addr.to_string(),
+                sanitize_for_terminal(name),
+            ]
+        }));
+    }
+    let done = report.done.with_timezone(zone);
+    let offset = match done.format("%:z").to_string() {
+        utc if utc == "+00:00" => "Z".to_string(),
+        offset => offset,
+    };
+    let mut out = format!(
+        "\nReachable routers at {}{offset}:\n",
+        done.format("%Y-%m-%d %H:%M:%S")
+    );
+    for row in go_table(&rows) {
+        out.push('\n');
+        out.push_str(row.trim_end());
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// A UTC time as Go's `time.RFC3339Nano`: the fraction without the zeros at its end.
+fn go_rfc3339_nano(at: chrono::DateTime<chrono::Utc>) -> String {
+    let text = at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let text = text.trim_end_matches('Z').trim_end_matches('0');
+    format!("{}Z", text.trim_end_matches('.'))
 }
 
 /// Print an error the daemon reported, with the `sudo` hint for a refused command, and exit 1.
@@ -25658,6 +25790,61 @@ mod tests {
             !h.contains("bad\nFakeKey"),
             "embedded newline must be neutralized: {h:?}"
         );
+    }
+
+    /// Go `printRouteCheckReport`, `cmd/tailscale/cli/routecheck.go:71-145`.
+    #[test]
+    fn format_routecheck_prints_the_routes_with_several_routers() {
+        use tailscaled_rs::localapi::{ReachableRouterView, RouteCheckView};
+        let router = |id, name: &str, routes: &[&str]| ReachableRouterView {
+            id,
+            name: format!("{name}.example.ts.net."),
+            addr: format!("100.64.0.{id}").parse().unwrap(),
+            routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+        };
+        let report = RouteCheckView {
+            done: "2026-12-01T10:00:00.250Z".parse().unwrap(),
+            reachable: vec![
+                router(1, "zeta", &["10.0.0.0/8", "192.0.2.0/24"]),
+                router(2, "alpha", &["10.0.0.0/8", "2001:db8::/32"]),
+                router(3, "beta", &["2001:db8::/32"]),
+            ],
+        };
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        assert_eq!(
+            super::format_routecheck(&report, "", &zone).unwrap(),
+            "\nReachable routers at 2026-12-01 11:00:00+01:00:\n\
+             \n PREFIX            IP             HOSTNAME\
+             \n 10.0.0.0/8        100.64.0.2     alpha.example.ts.net\
+             \n 10.0.0.0/8        100.64.0.1     zeta.example.ts.net\
+             \n 2001:db8::/32     100.64.0.2     alpha.example.ts.net\
+             \n 2001:db8::/32     100.64.0.3     beta.example.ts.net\n"
+        );
+        let out = super::format_routecheck(&report, "", &chrono::Utc).unwrap();
+        assert!(
+            out.starts_with("\nReachable routers at 2026-12-01 10:00:00Z:\n"),
+            "{out}"
+        );
+
+        let line = super::format_routecheck(&report, "json-line", &zone).unwrap();
+        let alpha = r#"{"id":2,"name":"alpha.example.ts.net.","addr":"100.64.0.2","routes":["10.0.0.0/8","2001:db8::/32"]}"#;
+        let zeta = r#"{"id":1,"name":"zeta.example.ts.net.","addr":"100.64.0.1","routes":["10.0.0.0/8","192.0.2.0/24"]}"#;
+        let beta = r#"{"id":3,"name":"beta.example.ts.net.","addr":"100.64.0.3","routes":["2001:db8::/32"]}"#;
+        assert_eq!(
+            line,
+            format!(
+                r#"{{"done":"2026-12-01T10:00:00.25Z","routes":{{"10.0.0.0/8":[{zeta},{alpha}],"2001:db8::/32":[{alpha},{beta}]}}}}"#
+            ) + "\n\n"
+        );
+        let json = super::format_routecheck(&report, "json", &zone).unwrap();
+        assert!(
+            json.starts_with(
+                "{\n\t\"done\": \"2026-12-01T10:00:00.25Z\",\n\t\"routes\": {\n\t\t\"10"
+            ),
+            "{json}"
+        );
+        let err = super::format_routecheck(&report, "yaml", &zone).unwrap_err();
+        assert_eq!(err.to_string(), r#"unknown output format "yaml""#);
     }
 
     /// Nine days after the fixture's offline peer was last seen.

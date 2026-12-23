@@ -4841,6 +4841,11 @@ async fn dispatch_with_operator_match(
                 },
             }
         }
+        Request::RouteCheck { probe, timeout_ms } => {
+            let dev = { backend.lock().await.device_handle() };
+            let timeout = timeout_ms.map(std::time::Duration::from_millis);
+            Backend::route_check(dev.as_deref(), probe, timeout).await
+        }
         // `debug-optional-features` (Go `serveDebugOptionalFeatures`, `ipn/localapi/debug.go:565-572`,
         // read-only): report compiled-in optional features and `TS_DISABLE_FEATURE`. Node-up
         // independent, no lock needed.
@@ -9921,6 +9926,14 @@ mod tests {
         let netmap =
             async || dispatch(Request::DebugNetmap, Access::ReadWrite, None, &backend).await;
         assert_eq!(error(netmap().await), "no netmap");
+        let route_check = async |probe| {
+            let timeout_ms = Some(20);
+            match ask(Request::RouteCheck { probe, timeout_ms }).await {
+                Response::RouteCheck { report } => report,
+                other => panic!("no report: {other:?}"),
+            }
+        };
+        assert_eq!(route_check(true).await, None);
 
         let region = json!({
             "RegionID": 900, "RegionCode": "tst", "RegionName": "Test", "Latitude": 40.5,
@@ -9940,11 +9953,19 @@ mod tests {
             "Online": false, "Tags": ["tag:a"], "MachineAuthorized": true,
             "Hostinfo": {"OS": "linux", "Hostname": "peer"},
         });
+        // A second router of the same route, so that a probe has something to ask.
+        let mut router = peer.clone();
+        router["ID"] = 3.into();
+        router["StableID"] = "nPEER2".into();
+        router["Name"] = "peer2.tail.ts.net.".into();
+        router["Key"] = format!("nodekey:{}", "22".repeat(32)).into();
+        router["Addresses"] = json!(["100.64.0.3/32"]);
+        router["AllowedIPs"] = json!(["100.64.0.3/32", "10.1.0.0/16"]);
         let answer = tokio::sync::watch::Sender::new(Answer::Accept);
         let map = json!({
             "DERPMap": {"Regions": {"900": region}},
             "UserProfiles": [user],
-            "Peers": [peer],
+            "Peers": [peer, router],
             "Domain": "example.com",
         });
         let url = control_with_map(answer.subscribe(), map).await;
@@ -9982,7 +10003,14 @@ mod tests {
         assert_eq!(netmap["UserProfiles"], json!({"7": user}));
         assert_eq!(netmap["SelfNode"]["Name"], "me.tail.ts.net.");
         assert_eq!(netmap["NodeKey"], netmap["SelfNode"]["Key"]);
-        assert_eq!(netmap["Peers"], json!([peer]));
+        assert_eq!(netmap["Peers"], json!([peer, router]));
+
+        // Control does not switch the background check on, so only a probe makes a report. No
+        // router answers.
+        assert_eq!(route_check(false).await, None);
+        let report = route_check(true).await.expect("a report after the probe");
+        assert_eq!(report.reachable, []);
+        assert_eq!(route_check(false).await, Some(report));
 
         let cert = ask(Request::CertStatus {
             domain: "me.tail.ts.net".into(),

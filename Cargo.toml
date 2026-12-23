@@ -146,7 +146,9 @@ anyhow = "1"
 # directly with the minimal `alloc` feature purely to light up `DateTime::to_rfc3339` (Cargo unifies
 # the feature across the graph), so `status`/`whois` timestamps emit strict RFC3339 (`…T…+00:00`),
 # Go-`ipnstate`-compatible, instead of chrono's space-separated `… UTC` Display form.
-chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+# `clock` gives the local time zone, which `tnet routecheck` prints its report in; `serde` carries a
+# time over the LocalAPI.
+chrono = { version = "0.4", default-features = false, features = ["alloc", "clock", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Secret strings: zeroize-on-drop, no Debug/serialize by default (auth keys / tokens in the daemon).
