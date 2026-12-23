@@ -78,6 +78,7 @@ mod config;
 mod control_url;
 mod diag;
 mod lock;
+mod netmap_view;
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
@@ -9454,6 +9455,32 @@ impl Backend {
     /// [`diag::cert_domains`].
     pub async fn cert_domains(dev: &tailscale::Device) -> crate::localapi::Response {
         diag::cert_domains(dev).await
+    }
+
+    /// The DERP map in use. See [`netmap_view::derp_map`].
+    pub async fn derp_map(dev: &tailscale::Device) -> crate::localapi::Response {
+        netmap_view::derp_map(dev).await
+    }
+
+    /// The profile of user `id`. See [`netmap_view::user_profile`].
+    pub async fn user_profile(
+        dev: Option<&tailscale::Device>,
+        id: i64,
+    ) -> crate::localapi::Response {
+        netmap_view::user_profile(dev, id).await
+    }
+
+    /// The state of the cached certificate for `domain`. See [`netmap_view::cert_status`].
+    pub fn cert_status(
+        dev: Option<&tailscale::Device>,
+        domain: &str,
+    ) -> crate::localapi::Response {
+        netmap_view::cert_status(dev, domain)
+    }
+
+    /// The current network map. See [`netmap_view::netmap`].
+    pub async fn netmap(dev: &tailscale::Device) -> crate::localapi::Response {
+        netmap_view::netmap(dev).await
     }
 
     /// Provision a TLS cert+key for `domain` via the tailnet ACME flow (the `tnet cert` path). Thin

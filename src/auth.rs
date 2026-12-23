@@ -455,6 +455,11 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // `cert-domains` returns the sorted DNS.CertDomains list from the current netmap. Go gates
         // `serveCertDomains` on `PermitRead` (`ipn/localapi/localapi.go:1131-1135`).
         | Request::CertDomains
+        // `derpmap` has no check (localapi.go:1117), and `user-profile` (localapi.go:1222) and
+        // `cert-status` (cert.go:35) ask for `PermitRead`.
+        | Request::DerpMap
+        | Request::UserProfile { .. }
+        | Request::CertStatus { .. }
         // `debug-optional-features` reports compiled-in and env-disabled features. Go's
         // `serveDebugOptionalFeatures` has no write check (`ipn/localapi/debug.go:565-572`).
         | Request::DebugOptionalFeatures => None,
@@ -510,6 +515,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         | Request::DebugRebind
         | Request::DebugReStun
         | Request::DebugStateDir
+        | Request::DebugNetmap
         | Request::DebugPortmap { .. } => Some("debug access denied"),
         // `ReloadConfig` re-reads the `--config` file and RECONFIGURES the running node. Go gates
         // `reloadConfig` on `PermitWrite` with a bare "access denied"
@@ -1333,6 +1339,16 @@ mod tests {
             (Request::CertDomains, None),
             // debug.go:565-572.
             (Request::DebugOptionalFeatures, None),
+            // localapi.go:1117, 1222; cert.go:35; debug.go:40-43.
+            (Request::DerpMap, None),
+            (Request::UserProfile { id: 1 }, None),
+            (
+                Request::CertStatus {
+                    domain: "node.example.ts.net".into(),
+                },
+                None,
+            ),
+            (Request::DebugNetmap, Some("debug access denied")),
         ]
     }
 
