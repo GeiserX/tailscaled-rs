@@ -429,7 +429,10 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         // access check (`ipn/localapi/tailnetlock.go:285-306`).
         | Request::LockAffectedSigs { .. }
         | Request::DnsStatus
-        | Request::Netcheck
+        | Request::Netcheck {
+            bind_address: None,
+            bind_port: None,
+        }
         // `SuggestExitNode` computes a best-exit-node suggestion from the netmap + latency and mutates
         // NOTHING (engaging the node is a separate `set --exit-node`), so it is a read like
         // `status`/`netcheck`. Go's `SuggestExitNode` LocalAPI handler is likewise a GET.
@@ -519,6 +522,9 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         | Request::DebugStateDir
         | Request::DebugNetmap
         | Request::DebugPortmap { .. } => Some("debug access denied"),
+        // Go's CLI probes with its own rights and its own client. Here the daemon binds the socket,
+        // and the report becomes the one the node itself uses.
+        Request::Netcheck { .. } => Some("netcheck bind access denied"),
         // `ReloadConfig` re-reads the `--config` file and RECONFIGURES the running node. Go gates
         // `reloadConfig` on `PermitWrite` with a bare "access denied"
         // (`ipn/localapi/localapi.go:736-739`).
@@ -757,7 +763,10 @@ mod tests {
             "dns status only reads the control-pushed MagicDNS config — a read, gated like status"
         );
         assert!(
-            !requires_write(&Request::Netcheck),
+            !requires_write(&Request::Netcheck {
+                bind_address: None,
+                bind_port: None
+            }),
             "netcheck only reads the net-report (DERP-region latency) — a read, gated like status"
         );
         assert!(
@@ -1195,7 +1204,28 @@ mod tests {
             ),
             // `netcheck` reads `derpmap` (localapi.go:1117, no check); `suggest-exit-node`
             // (localapi.go:1845) and `services` (localapi.go:1937) have no check either.
-            (Request::Netcheck, None),
+            (
+                Request::Netcheck {
+                    bind_address: None,
+                    bind_port: None,
+                },
+                None,
+            ),
+            // Stricter than Go, where the CLI binds the socket.
+            (
+                Request::Netcheck {
+                    bind_address: None,
+                    bind_port: Some(1),
+                },
+                Some("netcheck bind access denied"),
+            ),
+            (
+                Request::Netcheck {
+                    bind_address: Some("127.0.0.1".parse().unwrap()),
+                    bind_port: None,
+                },
+                Some("netcheck bind access denied"),
+            ),
             (Request::SuggestExitNode, None),
             (Request::Services, None),
             // `policy/`: syspolicy_api.go:23-26, reload included.

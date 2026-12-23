@@ -1583,20 +1583,25 @@ enum Command {
         #[command(subcommand)]
         cmd: DnsCmd,
     },
-    /// Show this node's network-conditions report (Go `tailscale netcheck`): the nearest (preferred)
-    /// DERP region and the per-region DERP latency, lowest first. NOTE: this build's net-report
-    /// measures DERP-region latency ONLY — Go's UDP/IPv4/IPv6/MappingVariesByDestIP/PortMapping flags
-    /// are not measured, and DERP regions are shown by id (the engine carries no region name).
+    /// Print an analysis of local network conditions: is UDP blocked, which public address does this
+    /// node have, and how far are the DERP regions? The daemon runs the probes, so the node must be
+    /// up.
     Netcheck {
-        /// Output as JSON (back-compat alias for `--format json`). Prefer `--format`.
+        /// Output as JSON: the same as `--format json`.
         #[arg(long, conflicts_with = "format")]
         json: bool,
-        /// Output format (Go `tailscale netcheck --format`): empty = human-readable, `json` =
-        /// pretty/tab-indented JSON, `json-line` = a single compact JSON line (one report per line,
-        /// handy with `--every`). NOTE: the JSON shape is a reduced fork shape (DERP-region latency
-        /// only — see the report doc) and is not a stable interface, matching Go's own caveat.
+        /// Output format: empty (for human-readable), "json" or "json-line". The JSON is Go's
+        /// `netcheck.Report`, which is not a stable interface.
         #[arg(long, value_name = "FMT", value_parser = ["json", "json-line"])]
         format: Option<String>,
+        /// Send and receive connectivity probes using this locally bound IP address; default:
+        /// OS-assigned. Needs the same rights as `tnet set`.
+        #[arg(long, value_name = "IP")]
+        bind_address: Option<String>,
+        /// Send and receive connectivity probes using this UDP port; default: OS-assigned. Needs the
+        /// same rights as `tnet set`.
+        #[arg(long, value_name = "PORT", allow_negative_numbers = true)]
+        bind_port: Option<i32>,
         /// Repeat after a Go duration (e.g. 500ms, 1m30s) or a whole number of seconds.
         /// Omit or use zero for one report. Negative durations repeat without a pause.
         #[arg(
@@ -1607,13 +1612,8 @@ enum Command {
             value_parser = parse_netcheck_every
         )]
         every: NetcheckEvery,
-        /// Log how long each report took, to stderr (Go `tailscale netcheck --verbose`).
-        ///
-        /// PARTIAL: Go's `--verbose` turns on logging in TWO places — the CLI's own
-        /// `GetReport took <d>; err=<e>` line, and the probe-by-probe chatter of the netcheck client
-        /// it runs in-process. Here the measurement happens in the daemon's engine, not in this
-        /// process, so only the timing line is available; the probe log is engine-side (it would need
-        /// the engine to stream its net-report log over the LocalAPI).
+        /// Verbose logs: how long each report took, to stderr, and the id of each DERP region. The
+        /// log of each probe stays in the daemon.
         #[arg(long)]
         verbose: bool,
     },
@@ -4779,13 +4779,22 @@ async fn main() -> Result<()> {
         Command::Dns {
             cmd: DnsCmd::Query { name, qtype, json },
         } => run_dns_query(&socket, &name, &qtype, json).await,
-        // `netcheck` (Go `tailscale netcheck`): fetch + render the net-report (DERP-region latency).
         Command::Netcheck {
             json,
             format,
             every,
             verbose,
-        } => run_netcheck(&socket, json, format, every, verbose).await,
+            bind_address,
+            bind_port,
+        } => {
+            let env = std::env::var("TS_DEBUG_NETCHECK_UDP_BIND").ok();
+            let bind = tailscale::ProbeBindConfig::from_cli_and_env(
+                bind_address.as_deref(),
+                bind_port,
+                env.as_deref(),
+            )?;
+            run_netcheck(&socket, json, format, every, verbose, bind).await
+        }
         // `exit-node list` (Go `tailscale exit-node list`): reuse Status, filter to exit-node peers.
         Command::Routecheck {
             probe,
@@ -6939,10 +6948,7 @@ fn format_routecheck<Tz: chrono::TimeZone>(
     report: &tailscaled_rs::localapi::RouteCheckView,
     format: &str,
     zone: &Tz,
-) -> Result<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> Result<String> {
     use tailscaled_rs::localapi::ReachableRouterView;
     let mut routes = std::collections::BTreeMap::<_, Vec<&ReachableRouterView>>::new();
     for router in &report.reachable {
@@ -6959,7 +6965,7 @@ where
             routes: std::collections::BTreeMap<ipnet::IpNet, Vec<&'a ReachableRouterView>>,
         }
         let out = Report {
-            done: go_rfc3339_nano(report.done),
+            done: go_time(&report.done, 'T'),
             routes,
         };
         let json = match format {
@@ -6984,27 +6990,15 @@ where
         }));
     }
     let done = report.done.with_timezone(zone);
-    let offset = match done.format("%:z").to_string() {
-        utc if utc == "+00:00" => "Z".to_string(),
-        offset => offset,
-    };
-    let mut out = format!(
-        "\nReachable routers at {}{offset}:\n",
-        done.format("%Y-%m-%d %H:%M:%S")
-    );
+    // To the second.
+    let done = done.clone() - chrono::Duration::nanoseconds(done.timestamp_subsec_nanos().into());
+    let mut out = format!("\nReachable routers at {}:\n", go_time(&done, ' '));
     for row in go_table(&rows) {
         out.push('\n');
         out.push_str(row.trim_end());
     }
     out.push('\n');
     Ok(out)
-}
-
-/// A UTC time as Go's `time.RFC3339Nano`: the fraction without the zeros at its end.
-fn go_rfc3339_nano(at: chrono::DateTime<chrono::Utc>) -> String {
-    let text = at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let text = text.trim_end_matches('Z').trim_end_matches('0');
-    format!("{}Z", text.trim_end_matches('.'))
 }
 
 /// Print an error the daemon reported, with the `sudo` hint for a refused command, and exit 1.
@@ -10238,13 +10232,14 @@ fn parse_netcheck_every(value: &str) -> Result<NetcheckEvery, String> {
     })
 }
 
-/// `netcheck` (Go `tailscale netcheck`): fetch + render the net-report (DERP-region latency).
+/// `netcheck` (Go `runNetcheck`, `cmd/tailscale/cli/netcheck.go:70-156`).
 async fn run_netcheck(
     socket: &std::path::Path,
     json: bool,
     format: Option<String>,
     every: NetcheckEvery,
     verbose: bool,
+    bind: tailscale::ProbeBindConfig,
 ) -> Result<()> {
     // Resolve the output mode: an explicit `--format` wins; the legacy `--json` bool maps to pretty
     // JSON; otherwise human-readable. (clap already rejects `--json` + `--format` together.)
@@ -10261,14 +10256,21 @@ async fn run_netcheck(
         eprintln!("# Warning: this JSON format is not yet considered a stable interface");
     }
 
-    let mut first = true;
+    // Only the text names the regions.
+    let derp_map = match (mode, round_trip(socket, &Request::DerpMap)) {
+        (NetcheckFormat::Human, map) => match map.await? {
+            Response::DerpMap { derp_map } => derp_map.unwrap_or_default(),
+            Response::Error { message } => exit_with_daemon_error(&message),
+            other => anyhow::bail!("unexpected response to netcheck: {other:?}"),
+        },
+        _ => Default::default(),
+    };
     loop {
-        let report = fetch_netcheck_timed(socket, verbose).await?;
-        if !first && matches!(mode, NetcheckFormat::Human | NetcheckFormat::Json) {
-            println!();
-        }
-        first = false;
-        print!("{}", format_netcheck(&report, mode));
+        let report = fetch_netcheck_timed(socket, verbose, bind).await?;
+        print!(
+            "{}",
+            format_netcheck(&report, &derp_map, mode, verbose, &chrono::Local)?
+        );
         let NetcheckEvery::Repeat(interval) = every else {
             return Ok(());
         };
@@ -10288,12 +10290,13 @@ async fn run_netcheck(
 async fn fetch_netcheck_timed(
     socket: &std::path::Path,
     verbose: bool,
+    bind: tailscale::ProbeBindConfig,
 ) -> Result<tailscaled_rs::localapi::NetcheckReport> {
     if !verbose {
-        return fetch_netcheck(socket).await;
+        return fetch_netcheck(socket, bind).await;
     }
     let started = std::time::Instant::now();
-    let report = fetch_netcheck(socket).await?;
+    let report = fetch_netcheck(socket, bind).await?;
     eprintln!("{}", netcheck_verbose_line(started.elapsed()));
     Ok(report)
 }
@@ -10340,16 +10343,15 @@ fn round_to_millisecond(elapsed: std::time::Duration) -> i64 {
 /// produced); a transport error propagates with context.
 async fn fetch_netcheck(
     socket: &std::path::Path,
+    bind: tailscale::ProbeBindConfig,
 ) -> Result<tailscaled_rs::localapi::NetcheckReport> {
-    match round_trip(socket, &Request::Netcheck).await {
-        Ok(Response::Netcheck(r)) => Ok(r),
-        Ok(Response::Error { message }) => {
-            eprintln!("error: {message}");
-            if let Some(hint) = current_sudo_hint(&message) {
-                eprintln!("\n{hint}");
-            }
-            std::process::exit(1);
-        }
+    let request = Request::Netcheck {
+        bind_address: bind.bind_address,
+        bind_port: bind.bind_port,
+    };
+    match round_trip(socket, &request).await {
+        Ok(Response::Netcheck(r)) => Ok(*r),
+        Ok(Response::Error { message }) => exit_with_daemon_error(&message),
         Ok(other) => anyhow::bail!("unexpected response to netcheck: {other:?}"),
         Err(e) => Err(e).with_context(|| format!("querying netcheck at {}", socket.display())),
     }
@@ -14250,85 +14252,108 @@ fn decode_dns_header(response_hex: &str) -> Option<DnsHeader> {
     })
 }
 
-/// Render `tnet netcheck` from a [`NetcheckReport`](tailscaled_rs::localapi::NetcheckReport) (Go
-/// `tailscale netcheck`). Human form prints a Go-`printNetCheckReport`-flavored block: a `Report:`
-/// header, the nearest (preferred) DERP region, and the per-region DERP latency lowest-first (each
-/// latency rounded to 0.1ms, e.g. `23.4ms`), with parenthetical none-lines when there is no preferred
-/// region / no measured latency. It then prints a one-line honest note that Go's
-/// UDP/IPv4/IPv6/`MappingVariesByDestIP`/PortMapping flags are not measured by this build, and that
-/// DERP regions are shown by id (the engine carries no region name).
-///
-/// `json` emits the two fields this build can populate **with Go's field names + value encoding**, so
-/// an upstream JSON consumer parses them: `PreferredDERP` is a plain integer (Go's `int`, `0` for
-/// unknown — never `null`), and `RegionLatency` is a **map keyed by stringified DERP region id with
-/// integer-nanosecond values** (Go's `map[int]time.Duration`, marshalled as ns). The many other Go
-/// `Report` fields (UDP/IPv4/IPv6/PortMapping/GlobalV4…) are genuinely not measured by this build and
-/// are simply absent — a reduction, not a renamed/reshaped field. Two honest non-byte-exact notes vs
-/// Go's `json.MarshalIndent(report, "", "\t")`: the indent is a TAB (matching Go), but JSON object
-/// **key order is `serde_json`'s lexicographic string order** (`"10"` before `"2"`), not Go's numeric
-/// map order — immaterial, since JSON object key order is non-semantic (and Go marks this format
-/// unstable). Pure (returns the string incl. its trailing newline) → unit-testable.
-fn format_netcheck(r: &tailscaled_rs::localapi::NetcheckReport, mode: NetcheckFormat) -> String {
-    if matches!(mode, NetcheckFormat::Json | NetcheckFormat::JsonLine) {
-        use serde_json::{Map, Value, json};
-        let mut root = Map::new();
-        // Go's `PreferredDERP int // or 0 for unknown` — a plain number, 0 when unknown (never null).
-        root.insert("PreferredDERP".into(), json!(r.preferred_derp.unwrap_or(0)));
-        // Go's `RegionLatency map[int]time.Duration`: a JSON object keyed by the stringified region
-        // id, values being the duration as integer NANOSECONDS (how Go marshals `time.Duration`). The
-        // engine carries latency as f64 milliseconds, so ns = round(ms * 1e6). A BTreeMap dedups any
-        // repeated region_id (last write wins) and gives a deterministic build; the FINAL on-the-wire
-        // key order is serde_json's (lexicographic by string), which is fine — object key order is
-        // non-semantic.
-        let mut region_latency: std::collections::BTreeMap<u32, i64> =
-            std::collections::BTreeMap::new();
-        for rl in &r.region_latencies {
-            region_latency.insert(rl.region_id, (rl.latency_ms * 1_000_000.0).round() as i64);
-        }
-        let mut latency_obj = Map::new();
-        for (id, ns) in &region_latency {
-            latency_obj.insert(id.to_string(), json!(ns));
-        }
-        root.insert("RegionLatency".into(), Value::Object(latency_obj));
-        return match mode {
-            // `json`: tab-indented, matching Go's `json.MarshalIndent(report, "", "\t")`.
-            NetcheckFormat::Json => format!(
-                "{}\n",
-                to_string_pretty_tabs(&root).unwrap_or_else(|_| "{}".to_string())
-            ),
-            // `json-line`: one compact JSON object per line (Go's `--format json-line`), so `--every`
-            // emits a clean stream a consumer can read line-by-line.
-            NetcheckFormat::JsonLine => format!(
-                "{}\n",
-                serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string())
-            ),
-            NetcheckFormat::Human => unreachable!("guarded by the matches! above"),
+/// Render one report (Go `printNetCheckReport`, `cmd/tailscale/cli/netcheck.go:158-233`). The times
+/// are in `zone`, the local one.
+fn format_netcheck<Tz: chrono::TimeZone>(
+    r: &tailscaled_rs::localapi::NetcheckReport,
+    derp_map: &tailscaled_rs::localapi::DerpMapView,
+    mode: NetcheckFormat,
+    verbose: bool,
+    zone: &Tz,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let now = chrono::DateTime::parse_from_rfc3339(&r.now)
+        .with_context(|| format!("the time of the report: {:?}", r.now))?
+        .with_timezone(zone);
+    if !matches!(mode, NetcheckFormat::Human) {
+        let mut r = r.clone();
+        r.now = go_time(&now, 'T');
+        let json = match mode {
+            NetcheckFormat::Json => to_string_pretty_tabs(&r)?,
+            _ => serde_json::to_string(&r)?,
         };
+        return Ok(json + "\n");
     }
 
-    let mut out = String::from("Report:\n");
-    match r.preferred_derp {
-        Some(id) => out.push_str(&format!("  * Nearest DERP: region {id}\n")),
-        None => out.push_str("  * Nearest DERP: (none — not measured yet)\n"),
-    }
-    out.push_str("  * DERP latency:\n");
-    if r.region_latencies.is_empty() {
-        out.push_str("      (no DERP latency measured)\n");
+    let opt = |b: Option<bool>| b.map(|b| b.to_string()).unwrap_or_default();
+    let ipv4 = match r.global_v4.as_str() {
+        "" => "(no addr found)".to_string(),
+        addr => format!("yes, {addr}"),
+    };
+    let ipv6 = match r.global_v6.as_str() {
+        "" if r.ipv6 => "(no addr found)".to_string(),
+        "" if r.os_has_ipv6 => "no, but OS has support".to_string(),
+        "" => "no, unavailable in OS".to_string(),
+        addr => format!("yes, {addr}"),
+    };
+    let mappers = [(r.upnp, "UPnP"), (r.pmp, "NAT-PMP"), (r.pcp, "PCP")];
+    let port_mapping = if mappers.iter().all(|(found, _)| found.is_none()) {
+        "not checked".to_string()
     } else {
-        for rl in &r.region_latencies {
-            // Round to 0.1ms (e.g. 23.4ms), matching Go's terse per-region latency rendering.
-            out.push_str(&format!(
-                "      - region {}: {:.1}ms\n",
-                rl.region_id, rl.latency_ms
-            ));
-        }
+        let found = mappers.iter().filter(|(found, _)| *found == Some(true));
+        found.map(|(_, name)| *name).collect::<Vec<_>>().join(", ")
+    };
+    let mut out = String::from("\nReport:\n");
+    writeln!(out, "\t* Time: {}", go_time(&now, ' '))?;
+    writeln!(out, "\t* UDP: {}", r.udp)?;
+    writeln!(out, "\t* IPv4: {ipv4}")?;
+    writeln!(out, "\t* IPv6: {ipv6}")?;
+    let varies = opt(r.mapping_varies_by_dest_ip);
+    writeln!(out, "\t* MappingVariesByDestIP: {varies}")?;
+    writeln!(out, "\t* PortMapping: {port_mapping}")?;
+    if r.captive_portal.is_some() {
+        writeln!(out, "\t* CaptivePortal: {}", opt(r.captive_portal))?;
     }
-    out.push_str(
-        "(note: this build's net-report measures DERP-region latency only — Go's \
-         UDP/IPv4/IPv6/MappingVariesByDestIP/PortMapping flags are not measured, and DERP regions \
-         are shown by id as the engine carries no region name)\n",
-    );
-    out
+    if r.region_latency.is_empty() {
+        out.push_str("\t* Nearest DERP: unknown (no response to latency probes)\n");
+        return Ok(out);
+    }
+    let regions = derp_map.regions.iter().flatten();
+    let preferred = r.preferred_derp.to_string();
+    let nearest = match (
+        r.preferred_derp,
+        regions.clone().find(|(id, _)| **id == preferred),
+    ) {
+        (0, _) => "[none]".to_string(),
+        (_, Some((_, region))) => sanitize_for_terminal(&region.region_name),
+        (id, None) => format!("{id} (region not found in map)"),
+    };
+    writeln!(out, "\t* Nearest DERP: {nearest}")?;
+    out.push_str("\t* DERP latency:\n");
+    let latency = |id: &str| r.region_latency.get(id).copied();
+    let mut rows: Vec<_> = regions.collect();
+    // The regions that answered come first, the nearest first.
+    rows.sort_by_key(|(id, _)| (latency(id).is_none(), latency(id), id.parse::<u32>().ok()));
+    for (id, region) in rows {
+        let latency = latency(id).map_or_else(String::new, |ns| {
+            // To a tenth of a millisecond.
+            let tenths = ns.saturating_add(50_000) / 100_000;
+            format_go_duration(i64::try_from(tenths * 100_000).unwrap_or(i64::MAX))
+        });
+        let number = if verbose {
+            format!("derp{id}, ")
+        } else {
+            String::new()
+        };
+        let code = sanitize_for_terminal(&region.region_code);
+        let name = sanitize_for_terminal(&region.region_name);
+        writeln!(out, "\t\t- {code:>3}: {latency:<7} ({number}{name})")?;
+    }
+    Ok(out)
+}
+
+/// A time as Go's `time.RFC3339Nano`, with `separator` between date and time: the fraction has no
+/// zeros at its end, and UTC is `Z`.
+fn go_time<Tz: chrono::TimeZone>(at: &chrono::DateTime<Tz>, separator: char) -> String {
+    let at = at.fixed_offset();
+    let fraction = format!(".{:09}", at.timestamp_subsec_nanos());
+    let fraction = fraction.trim_end_matches('0').trim_end_matches('.');
+    let offset = match at.offset().local_minus_utc() {
+        0 => "Z".to_string(),
+        _ => at.format("%:z").to_string(),
+    };
+    let (date, time) = (at.format("%Y-%m-%d"), at.format("%H:%M:%S"));
+    format!("{date}{separator}{time}{fraction}{offset}")
 }
 
 /// Render `tnet syspolicy list` / `reload`. The TEXT form is byte-faithful to Go's
@@ -25491,119 +25516,85 @@ mod tests {
         }
     }
 
+    /// Go `printNetCheckReport`, `cmd/tailscale/cli/netcheck.go:158-233`.
     #[test]
-    fn format_netcheck_populated_human_and_json() {
-        use tailscaled_rs::localapi::{NetcheckReport, RegionLatencyView};
-        // Region 10 included DELIBERATELY: it distinguishes serde's lexicographic key order
-        // ("1" < "10" < "7") from numeric order (1 < 7 < 10), so the ordering assertion below is not
-        // vacuous. A duplicate region_id (7) is included to pin the BTreeMap's dedup (last write wins).
-        let report = NetcheckReport {
-            preferred_derp: Some(1),
-            region_latencies: vec![
-                RegionLatencyView {
-                    region_id: 1,
-                    latency_ms: 23.42,
-                },
-                RegionLatencyView {
-                    region_id: 7,
-                    latency_ms: 99.9, // superseded by the dedup entry below
-                },
-                RegionLatencyView {
-                    region_id: 10,
-                    latency_ms: 5.0,
-                },
-                RegionLatencyView {
-                    region_id: 7,
-                    latency_ms: 41.7, // last write for region 7 wins
-                },
-            ],
+    fn format_netcheck_prints_gos_report() {
+        use tailscaled_rs::localapi::{DerpMapView, NetcheckReport};
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let map: DerpMapView = serde_json::from_value(serde_json::json!({"Regions": {
+            "1": {"RegionID": 1, "RegionCode": "nyc", "RegionName": "New York City", "Nodes": []},
+            "2": {"RegionID": 2, "RegionCode": "sf", "RegionName": "San Francisco", "Nodes": []},
+            "10": {"RegionID": 10, "RegionCode": "sea", "RegionName": "Seattle", "Nodes": []},
+        }}))
+        .unwrap();
+        let mut r = NetcheckReport {
+            now: "2026-12-01T10:00:00.120Z".into(),
+            ..Default::default()
         };
-        // Human form: the preferred region, per-region latency lines (formatted to 0.1ms), and the
-        // honest omission note.
-        let h = format_netcheck(&report, NetcheckFormat::Human);
-        assert!(h.contains("Report:"), "{h}");
-        assert!(h.contains("* Nearest DERP: region 1"), "{h}");
-        assert!(h.contains("- region 1: 23.4ms"), "{h}");
-        assert!(h.contains("- region 10: 5.0ms"), "{h}");
-        assert!(
-            h.contains("DERP-region latency only"),
-            "the honest reduced-scope note must be present: {h}"
-        );
-        // JSON form: Go's field names + value encoding — a bare numeric PreferredDERP and a
-        // RegionLatency map keyed by stringified region id with integer-NANOSECOND values
-        // (`map[int]time.Duration` marshalled as ns). 23.42ms = 23_420_000ns; 41.7ms = 41_700_000ns.
-        let j = format_netcheck(&report, NetcheckFormat::Json);
-        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
-        assert_eq!(v["PreferredDERP"], serde_json::json!(1));
-        assert_eq!(v["RegionLatency"]["1"], serde_json::json!(23_420_000_i64));
-        // Dedup: region 7's LAST entry (41.7ms) wins over the earlier 99.9ms.
-        assert_eq!(v["RegionLatency"]["7"], serde_json::json!(41_700_000_i64));
-        assert_eq!(v["RegionLatency"]["10"], serde_json::json!(5_000_000_i64));
-        // Exactly 3 distinct keys (the duplicate 7 was deduped).
-        assert_eq!(v["RegionLatency"].as_object().unwrap().len(), 3, "{j}");
-        // Key order is serde_json's LEXICOGRAPHIC string order ("1" < "10" < "7"), NOT numeric — and
-        // that is fine (JSON object key order is non-semantic). Pin the real behavior so the claim and
-        // the test agree: "10" precedes "7" in the emitted bytes.
-        assert!(
-            j.find("\"10\":").unwrap() < j.find("\"7\":").unwrap(),
-            "RegionLatency keys are serde lexicographic order (\"10\" before \"7\"): {j}"
-        );
-        // Indent is a TAB, matching Go's `json.MarshalIndent(report, "", \"\\t\")`.
-        assert!(
-            j.contains("\n\t\"PreferredDERP\""),
-            "netcheck JSON must use tab indent like Go: {j:?}"
-        );
-    }
-
-    #[test]
-    fn format_netcheck_empty_renders_none_lines() {
-        use tailscaled_rs::localapi::NetcheckReport;
-        // The pre-measurement / default report: no preferred region + no measured latency → the two
-        // none-lines, plus the honest note.
-        let empty = NetcheckReport::default();
-        let h = format_netcheck(&empty, NetcheckFormat::Human);
-        assert!(h.contains("Report:"), "{h}");
-        assert!(
-            h.contains("* Nearest DERP: (none — not measured yet)"),
-            "{h}"
-        );
-        assert!(h.contains("(no DERP latency measured)"), "{h}");
-        assert!(h.contains("DERP-region latency only"), "{h}");
-        // JSON: a default report carries PreferredDERP 0 (Go's "0 for unknown", NOT null) + an empty
-        // RegionLatency object (Go's `map[int]time.Duration`, empty → `{}`, not `[]`).
-        let v: serde_json::Value =
-            serde_json::from_str(&format_netcheck(&empty, NetcheckFormat::Json)).unwrap();
-        assert_eq!(v["PreferredDERP"], serde_json::json!(0));
-        assert_eq!(v["RegionLatency"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn format_netcheck_json_line_is_one_compact_line() {
-        use tailscaled_rs::localapi::{NetcheckReport, RegionLatencyView};
-        // `--format json-line`: a single compact JSON object per report (no tabs/newlines inside), so
-        // `--every` produces a clean line-per-report stream. Same fields as `json`, just compact.
-        let report = NetcheckReport {
-            preferred_derp: Some(2),
-            region_latencies: vec![RegionLatencyView {
-                region_id: 2,
-                latency_ms: 23.4,
-            }],
+        let text = |r: &NetcheckReport, verbose| {
+            format_netcheck(r, &map, NetcheckFormat::Human, verbose, &zone).unwrap()
         };
-        let line = format_netcheck(&report, NetcheckFormat::JsonLine);
-        // Exactly one trailing newline, none embedded, no tab indentation.
         assert_eq!(
-            line.matches('\n').count(),
-            1,
-            "json-line is one line + trailing \\n: {line:?}"
+            text(&r, true),
+            "\nReport:\n\
+             \t* Time: 2026-12-01 11:00:00.12+01:00\n\
+             \t* UDP: false\n\
+             \t* IPv4: (no addr found)\n\
+             \t* IPv6: no, unavailable in OS\n\
+             \t* MappingVariesByDestIP: \n\
+             \t* PortMapping: not checked\n\
+             \t* Nearest DERP: unknown (no response to latency probes)\n"
+        );
+        r.os_has_ipv6 = true;
+        assert!(text(&r, false).contains("\t* IPv6: no, but OS has support\n"));
+        r.ipv6 = true;
+        assert!(text(&r, false).contains("\t* IPv6: (no addr found)\n"));
+
+        r.udp = true;
+        r.global_v4 = "192.0.2.1:7".into();
+        r.global_v6 = "[2001:db8::1]:7".into();
+        r.mapping_varies_by_dest_ip = Some(false);
+        r.upnp = Some(true);
+        r.pmp = Some(false);
+        r.pcp = Some(true);
+        r.captive_portal = Some(false);
+        r.preferred_derp = 10;
+        r.region_latency = [("10".into(), 8_449_999), ("2".into(), 23_450_000)].into();
+        let table = "\nReport:\n\
+             \t* Time: 2026-12-01 11:00:00.12+01:00\n\
+             \t* UDP: true\n\
+             \t* IPv4: yes, 192.0.2.1:7\n\
+             \t* IPv6: yes, [2001:db8::1]:7\n\
+             \t* MappingVariesByDestIP: false\n\
+             \t* PortMapping: UPnP, PCP\n\
+             \t* CaptivePortal: false\n\
+             \t* Nearest DERP: Seattle\n\
+             \t* DERP latency:\n\
+             \t\t- sea: 8.4ms   (Seattle)\n\
+             \t\t-  sf: 23.5ms  (San Francisco)\n\
+             \t\t- nyc:         (New York City)\n";
+        assert_eq!(text(&r, false), table);
+        assert!(text(&r, true).contains("\t\t- sea: 8.4ms   (derp10, Seattle)\n"));
+        r.preferred_derp = 7;
+        assert!(text(&r, false).contains("Nearest DERP: 7 (region not found in map)\n"));
+        r.preferred_derp = 0;
+        assert!(text(&r, false).contains("Nearest DERP: [none]\n"));
+
+        let line = format_netcheck(&r, &map, NetcheckFormat::JsonLine, false, &zone).unwrap();
+        assert!(
+            line.starts_with(r#"{"Now":"2026-12-01T11:00:00.12+01:00","UDP":true,"#),
+            "{line}"
         );
         assert!(
-            !line.trim_end().contains('\n') && !line.contains('\t'),
-            "compact: {line:?}"
+            line.contains(r#""RegionLatency":{"10":8449999,"2":23450000}"#),
+            "{line}"
         );
-        // Still valid JSON with the Go-cased fields + ns-encoded latency (23.4ms → 23_400_000 ns).
-        let v: serde_json::Value = serde_json::from_str(line.trim_end()).expect("valid JSON line");
-        assert_eq!(v["PreferredDERP"], serde_json::json!(2));
-        assert_eq!(v["RegionLatency"]["2"], serde_json::json!(23_400_000_i64));
+        assert_eq!(line.find('\n'), Some(line.len() - 1));
+        let json = format_netcheck(&r, &map, NetcheckFormat::Json, false, &chrono::Utc).unwrap();
+        assert!(
+            json.starts_with("{\n\t\"Now\": \"2026-12-01T10:00:00.12Z\",\n"),
+            "{json}"
+        );
     }
 
     #[test]
@@ -34825,8 +34816,10 @@ users:
                 every,
                 json,
                 format,
+                bind_address,
+                bind_port,
             } => {
-                assert!(verbose);
+                assert!(verbose && bind_address.is_none() && bind_port.is_none());
                 assert_eq!(
                     every,
                     NetcheckEvery::Repeat(std::time::Duration::from_secs(5))

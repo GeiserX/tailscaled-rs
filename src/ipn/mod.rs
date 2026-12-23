@@ -8972,13 +8972,12 @@ impl Backend {
         diag::dns_os_config(tun)
     }
 
-    /// Report the node's network-conditions report (the `tnet netcheck` path). Thin `pub` shim over
-    /// [`diag::netcheck`], kept on `Backend` so the `server.rs` dispatch call site
-    /// (`Backend::netcheck(&dev)`) is uniform with the other off-lock diagnostics. See
-    /// [`diag::netcheck`] for the `netcheck()` → [`NetcheckReport`](crate::localapi::NetcheckReport)
-    /// mapping (and the honest DERP-latency-only scope note).
-    pub async fn netcheck(dev: &tailscale::Device) -> crate::localapi::Response {
-        diag::netcheck(dev).await
+    /// Check the network now. See [`diag::netcheck`].
+    pub async fn netcheck(
+        dev: &tailscale::Device,
+        bind: tailscale::ProbeBindConfig,
+    ) -> crate::localapi::Response {
+        diag::netcheck(dev, bind).await
     }
 
     /// Suggest the best available exit node (the `tnet exit-node suggest` path; the
