@@ -253,29 +253,27 @@ async fn initial_status_is_only_sent_when_asked_for_and_carries_the_id_once() {
         b"{\"cmd\":\"watch\",\"prefs\":true,\"policy\":true}\n",
     )
     .await;
-    for what in ["the prefs front-load", "the policy front-load"] {
-        let view = read_notify(&mut reader, what).await;
-        assert!(
-            view.initial_status.is_none(),
-            "a watch that did not ask for the snapshot must not get one, got {view:?}"
-        );
-    }
+    let view = read_notify(&mut reader, "the prefs and policy front-loads").await;
+    assert!(view.prefs.is_some() && view.policy.is_some(), "{view:?}");
+    assert!(
+        view.initial_status.is_none(),
+        "a watch that did not ask for the snapshot must not get one, got {view:?}"
+    );
 
-    // With `initial_state` as well, the session id rides the snapshot — the first frame written —
-    // and is not repeated on the prefs frame that follows.
+    // With `initial_state` as well, the one first frame has the session id, the snapshot and the
+    // prefs, and nothing repeats them.
     let (_write, mut reader) = open_masked_watch(
         &harness,
         b"{\"cmd\":\"watch\",\"initial_state\":true,\"prefs\":true,\"initial_status\":true}\n",
     )
     .await;
-    let first = read_notify(&mut reader, "the status front-load").await;
+    let first = read_notify(&mut reader, "the first frame").await;
     assert!(
-        first.initial_status.is_some() && first.session_id.is_some(),
-        "the session id rides the first frame written, here the snapshot: {first:?}"
+        first.initial_status.is_some() && first.session_id.is_some() && first.prefs.is_some(),
+        "the first frame has all that the watch asked for: {first:?}"
     );
-    let next = read_notify(&mut reader, "the prefs front-load").await;
-    assert!(next.prefs.is_some(), "prefs follows the snapshot: {next:?}");
-    assert_eq!(next.session_id, None, "the id is not repeated");
+    let next = try_read_watch_status(&mut reader, Duration::from_millis(300)).await;
+    assert!(next.is_none(), "nothing is sent twice: {next:?}");
 
     harness.shutdown_and_verify().await;
 }
@@ -1447,9 +1445,10 @@ async fn a_policy_masked_watch_front_loads_the_snapshot_and_stays_quiet_on_an_un
 ///
 /// Pinned here, on a device-less daemon:
 ///
-/// 1. **Nothing is front-loaded.** `prefs` and `policy` are daemon-owned and go out before the first
-///    epoch; a suggestion has to be ranked by a live engine, so a watcher on a down node is told
-///    nothing — not an empty frame — and waits. That silence is what gives the next frame meaning.
+/// 1. **No pick is front-loaded.** A suggestion has to be ranked by a live engine, so on a down node
+///    the first frame has only the daemon's version (Go makes a `Notify` with `Version` for every
+///    watch with an initial bit, `ipn/ipnlocal/local.go:4099-4101`). After it the stream is silent,
+///    and that silence is what gives the next frame meaning.
 /// 2. **A publish reaches the parked watcher** with the bare stable id (Go's
 ///    `Notify.SuggestedExitNode` is the `StableNodeID`, not the display name) and no field the
 ///    watch did not ask for.
@@ -1499,13 +1498,22 @@ async fn a_suggestion_masked_watch_is_quiet_until_a_pick_moves() {
     .await;
 
     // (1) No device, so no suggestion to front-load, and no `initial_state`, so no session id: the
-    // stream is silent. The wait also gives `serve` time to subscribe this watcher before the
-    // publish below.
+    // first frame has the version alone, and then the stream is silent. The wait also gives `serve`
+    // time to subscribe this watcher before the publish below.
+    let first = read_notify(&mut r, "a watch with an initial bit gets a first frame").await;
+    assert_eq!(
+        first,
+        tailscaled_rs::localapi::NotifyView {
+            version: first.version.clone(),
+            ..Default::default()
+        }
+    );
+    assert!(first.version.is_some(), "{first:?}");
     assert!(
         try_read_watch_status(&mut r, Duration::from_millis(300))
             .await
             .is_none(),
-        "a suggestion-only watch on a device-less daemon must be sent nothing, not an empty frame"
+        "a suggestion-only watch on a device-less daemon is sent nothing after its first frame"
     );
 
     // (2) The first pick of the run is a change, so every watcher hears it.
@@ -1604,7 +1612,7 @@ async fn a_suggestion_masked_watch_is_quiet_until_a_pick_moves() {
 /// socket. Before it, a watcher that wanted a snapshot and a stream opened a second connection for
 /// `status` and could not tell which of the two had seen a transition first.
 ///
-/// Pinned here: the snapshot is the FIRST frame of the session, ahead of the other daemon-built
+/// Pinned here: the snapshot is in the FIRST frame of the session, together with the other
 /// front-loads; it is the same report the `status` verb answers with; it is sent once and never
 /// again; and a status-only watch is sent nothing else.
 ///
@@ -1662,7 +1670,8 @@ async fn an_initial_status_watch_front_loads_the_status_report_once() {
     drop(write_half);
     drop(reader);
 
-    // With every daemon-built bit set, the snapshot still leads, and no later frame repeats it.
+    // With prefs and policy asked for too, the one first frame has all three, and no later frame
+    // repeats the snapshot.
     let stream = UnixStream::connect(&harness.socket_path)
         .await
         .expect("CLI connect to LocalAPI socket for a combined watch");
@@ -1686,16 +1695,15 @@ async fn an_initial_status_watch_front_loads_the_status_report_once() {
     assert_eq!(
         frames.first().and_then(|f| f.initial_status.as_deref()),
         Some(&one_shot),
-        "the status snapshot must be the session's first frame: {frames:?}"
+        "the status snapshot must be in the session's first frame: {frames:?}"
     );
     assert!(
         frames[1..].iter().all(|f| f.initial_status.is_none()),
         "no frame after the first may carry the snapshot again: {frames:?}"
     );
     assert!(
-        frames[1..].iter().any(|f| f.prefs.is_some())
-            && frames[1..].iter().any(|f| f.policy.is_some()),
-        "the prefs and policy front-loads follow the snapshot: {frames:?}"
+        frames[0].prefs.is_some() && frames[0].policy.is_some(),
+        "the prefs and policy front-loads share the snapshot's frame: {frames:?}"
     );
 
     // With `initial_state` too, the snapshot is still the first frame written, so the session id
