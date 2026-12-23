@@ -431,13 +431,13 @@ pub enum Request {
         /// the wire backward-compatible with clients that omit it.
         #[serde(default)]
         reset: bool,
-        /// Force a fresh re-registration (Go `tailscale up --force-reauth`). When set, the daemon
-        /// discards the persisted node key before the bring-up handshake, so the engine cannot
-        /// resume the old registration and instead registers FRESH — surfacing a new login/auth URL
-        /// for an interactive (authkey-less) up. This is a **lifecycle action, not a pref**: it
-        /// changes no persisted setting, so it is NOT part of the accidental-revert guard / `--reset`
-        /// lockstep, and a bare `up --force-reauth` (no other flags) stays a bare up (never trips the
-        /// guard). `#[serde(default)]` keeps the wire backward-compatible with clients that omit it.
+        /// Log in again (Go `tailscale up --force-reauth`). A node that control has accepted keeps its
+        /// key and goes on working until the new login is finished; [`StatusReport::login`] tells how
+        /// far it is and [`StatusReport::auth_url`] has the URL to visit. Any other node registers
+        /// with a new key. This is a **lifecycle action, not a pref**: it changes no persisted
+        /// setting, so it is NOT part of the accidental-revert guard / `--reset` lockstep, and a bare
+        /// `up --force-reauth` (no other flags) stays a bare up (never trips the guard).
+        /// `#[serde(default)]` keeps the wire backward-compatible with clients that omit it.
         #[serde(default)]
         force_reauth: bool,
         /// Register as an ephemeral node (Go `tailscale up --ephemeral`). `None` leaves the pref
@@ -2133,6 +2133,18 @@ pub struct FileTargetReport {
     pub online: Option<bool>,
 }
 
+/// How far a login on a node that is already up is (see [`StatusReport::login`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LoginReport {
+    /// Whether the login has ended, one way or the other.
+    pub finished: bool,
+    /// Why it ended without a new key, in control's words. The node keeps the key it had. Go sends
+    /// this as `ipn.Notify.ErrMessage`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// A snapshot of daemon + netmap state.
 ///
 /// Container-level `#[serde(default)]`: every field is omittable on the wire and falls back to
@@ -2153,10 +2165,11 @@ pub struct StatusReport {
     pub self_ipv4: Option<String>,
     /// This node's display name, once known.
     pub self_name: Option<String>,
-    /// The interactive-login authorization URL, set only when `state == "NeedsLogin"` because the
-    /// engine reported `DeviceState::NeedsLogin(url)` — i.e. an `up` with no usable auth key needs a
-    /// human to authorize the node in a browser. `None` in every other state. The CLI prints this so
-    /// `tnet up` (no `--authkey`) yields a clickable login link.
+    /// The interactive-login authorization URL, set while the engine reports
+    /// `DeviceState::NeedsLogin(url)` — i.e. an `up` with no usable auth key needs a human to
+    /// authorize the node in a browser. `state` is then `NeedsLogin`, or `Running` while a node logs
+    /// in again and its old key still works, as in Go. The CLI prints this so `tnet up` (no
+    /// `--authkey`) yields a clickable login link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_url: Option<String>,
     /// A terminal registration-failure reason, set only when the engine reported
@@ -2173,6 +2186,10 @@ pub struct StatusReport {
     /// dwelling the full auth-URL poll window implying that login will help.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The login that `up --force-reauth` started on a node that keeps its key until the login is
+    /// finished. `None` when there was none since the node came up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<LoginReport>,
     /// A snapshot of the node's persisted configuration intent (its [`Prefs`](crate::prefs::Prefs)),
     /// so `tnet status` can show the full posture — exit node, advertised routes/exit, accept-routes,
     /// SSH, TUN — the way Go `tailscale status` reflects the active prefs. Read straight from the
@@ -5595,6 +5612,7 @@ mod tests {
             self_name: Some("node-a".to_string()),
             auth_url: None,
             error: None,
+            login: None,
             prefs: Default::default(),
             self_ipv6: None,
             active_exit_node: None,
@@ -5644,6 +5662,7 @@ mod tests {
             self_name: None,
             auth_url: Some("https://login.example.com/a/abc123".to_string()),
             error: None,
+            login: None,
             prefs: Default::default(),
             self_ipv6: None,
             active_exit_node: None,
@@ -5683,6 +5702,7 @@ mod tests {
             self_name: None,
             auth_url: None,
             error: Some("authentication rejected by control: invalid key".to_string()),
+            login: None,
             prefs: Default::default(),
             self_ipv6: None,
             active_exit_node: None,
@@ -5716,6 +5736,7 @@ mod tests {
             self_name: Some("node-a".to_string()),
             auth_url: None,
             error: None,
+            login: None,
             prefs: Default::default(),
             self_ipv6: None,
             active_exit_node: None,
@@ -5746,6 +5767,7 @@ mod tests {
             self_name: None,
             auth_url: Some("https://login.example.com/a/abc123".to_string()),
             error: None,
+            login: None,
             prefs: Default::default(),
             self_ipv6: None,
             active_exit_node: None,
@@ -5774,6 +5796,7 @@ mod tests {
             self_name: None,
             auth_url: None,
             error: Some("authentication rejected by control: invalid key".to_string()),
+            login: None,
             prefs: Default::default(),
             self_ipv6: None,
             active_exit_node: None,

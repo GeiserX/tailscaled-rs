@@ -468,10 +468,11 @@ struct UpArgs {
     /// is a true wholesale replace rather than a patch of just the flags you passed.
     #[arg(long)]
     reset: bool,
-    /// Force re-authentication: discard this node's key and register fresh, surfacing a new login
-    /// URL (Go `tailscale up --force-reauth`). WARNING: this may bring the Tailscale connection
-    /// down while it re-registers, so do NOT run it remotely over SSH/RDP — you may lock yourself
-    /// out. It changes no settings (your prefs are kept); it only forces a new login.
+    /// Force re-authentication: print a new login URL and give this node a new key once you have
+    /// visited it (Go `tailscale up --force-reauth`). Until then the node stays connected with the key
+    /// it has. WARNING: this may bring the Tailscale connection down, so do NOT run it remotely over
+    /// SSH/RDP — you may lock yourself out. It changes no settings (your prefs are kept); it only
+    /// forces a new login.
     #[arg(
         long,
         num_args = 0..=1,
@@ -4390,7 +4391,7 @@ async fn main() -> Result<()> {
         // `wait` (Go `tailscale wait`): poll until the node is Running with a tailnet IP, honoring an
         // optional timeout. Handled inline (it loops + has its own exit-code contract), not a
         // one-shot request.
-        Command::Wait { timeout } => wait_for_running(&socket, WaitDeadline::new(timeout)?)
+        Command::Wait { timeout } => wait_for_running(&socket, WaitDeadline::new(timeout)?, false)
             .await
             .with_context(|| format!("waiting for the node to come up at {}", socket.display())),
         // `whoami` (Go `tailscale whoami`): resolve this node's own identity — Status to learn the
@@ -5080,27 +5081,25 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                     .await
                     .unwrap_or(AuthOutcome::None)
                 {
-                    AuthOutcome::Url(url) => {
+                    AuthOutcome::Url { url, state } => {
                         if json {
-                            // Go's auth-URL JSON path: `{AuthURL, BackendState}`. An auth URL is only
-                            // ever set in the `NeedsLogin` state (the engine reports
-                            // `DeviceState::NeedsLogin(url)`), so emit that state literal rather than
-                            // burning a second status round-trip just to read back a value we already
-                            // know — simple and correct.
-                            println!("{}", up_json_string(Some(&url), Some("NeedsLogin"), None));
+                            // Go's auth-URL JSON path: `{AuthURL, BackendState}`.
+                            println!("{}", up_json_string(Some(&url), Some(&state), None));
                         } else {
                             println!();
                             println!("To authenticate this node, visit:");
                             println!("    {url}");
                             println!();
                             qr.print(&url);
-                            println!(
-                                "(the node will finish connecting automatically once authorized; \
-                                  run `tnet status` to check)"
-                            );
+                            println!("{}", after_login_hint(&state));
                         }
                     }
-                    AuthOutcome::Failed(reason) => {
+                    outcome @ (AuthOutcome::Failed(_) | AuthOutcome::LoginFailed(_)) => {
+                        let (reason, kept) = match outcome {
+                            AuthOutcome::LoginFailed(reason) => (reason, true),
+                            AuthOutcome::Failed(reason) => (reason, false),
+                            _ => unreachable!(),
+                        };
                         // Registration hard-failed. An interactive `up` that terminally fails must
                         // not exit 0 implying success, and must not tell the operator to log in —
                         // re-running with the same key loops forever. Surface the reason and exit
@@ -5120,6 +5119,8 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                                     Some(&failure_reason_text(&reason)),
                                 )
                             );
+                        } else if kept {
+                            eprintln!("{}", login_failure_text(&reason));
                         } else {
                             eprintln!();
                             eprintln!("registration failed: {}", failure_reason_text(&reason));
@@ -5139,8 +5140,10 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
             // printed FIRST, so an interactive up still surfaces it before waiting (Go waits for
             // Running regardless of interactive vs keyed). A timeout is a non-zero exit — the daemon
             // accepted the up, but the node did not come up in time.
+            // With `--force-reauth` a node can be `Running` all along, on the key it had: Go then waits
+            // for the new key too (up.go:729-765).
             if up_timeout.is_some()
-                && let Err(e) = wait_for_running(socket, deadline).await
+                && let Err(e) = wait_for_running(socket, deadline, force_reauth).await
             {
                 // A timeout failing the wait is a terminal `up` failure. In JSON mode report it as
                 // `{BackendState, Error}` (Go's `printUpDoneJSON` error path) rather than the human
@@ -5368,18 +5371,15 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
                     .await
                     .unwrap_or(AuthOutcome::None)
                 {
-                    AuthOutcome::Url(url) => {
+                    AuthOutcome::Url { url, state } => {
                         println!();
                         println!("To authenticate this node, visit:");
                         println!("    {url}");
                         println!();
                         qr.print(&url);
-                        println!(
-                            "(the node will finish connecting automatically once authorized; \
-                             run `tnet status` to check)"
-                        );
+                        println!("{}", after_login_hint(&state));
                     }
-                    AuthOutcome::Failed(reason) => {
+                    AuthOutcome::Failed(reason) | AuthOutcome::LoginFailed(reason) => {
                         eprintln!();
                         eprintln!("login failed: {}", failure_reason_text(&reason));
                         std::process::exit(1);
@@ -5388,7 +5388,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
                 }
             }
             if login_timeout.is_some()
-                && let Err(e) = wait_for_running(socket, deadline).await
+                && let Err(e) = wait_for_running(socket, deadline, true).await
             {
                 eprintln!("{e:#}");
                 std::process::exit(1);
@@ -15172,6 +15172,9 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
         let _ = writeln!(out, "To authenticate this node, visit:");
         let _ = writeln!(out, "    {url}");
     }
+    if let Some(reason) = s.login.as_ref().and_then(|login| login.error.as_deref()) {
+        let _ = writeln!(out, "{}", login_failure_text(reason));
+    }
     // Terminal registration failure: distinct from `auth_url`, registration hard-failed.
     if let Some(reason) = s.error.as_deref() {
         out.push_str(&registration_failure_text(reason));
@@ -15710,7 +15713,13 @@ impl WaitDeadline {
 /// immediately"); on a `--tun` node we additionally confirm the kernel interface actually carries the
 /// tailnet IP before returning (via [`tun_interface_has_ip`]), so a script chaining off `tnet up
 /// --tun --timeout N` doesn't proceed before the address is usable.
-async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> Result<()> {
+///
+/// With `login`, a login that `--force-reauth` started has to be finished too.
+async fn wait_for_running(
+    socket: &std::path::Path,
+    deadline: WaitDeadline,
+    login: bool,
+) -> Result<()> {
     loop {
         // A failed round-trip (daemon not up yet / socket missing) is NOT fatal — keep waiting, like
         // Go's backoff loop while tailscaled comes up. The per-poll meaning is decided by the pure
@@ -15722,7 +15731,7 @@ async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> R
         if let Ok(Response::Status(s)) =
             deadline.run(round_trip(socket, &Request::status())).await?
         {
-            match wait_decision(&s) {
+            match wait_decision(&s, login) {
                 WaitStep::Done => return Ok(()),
                 // TUN mode: the node is Running with a tailnet IP, but Go `wait` also requires the
                 // kernel interface to actually carry that IP before returning. Done once it does;
@@ -15737,6 +15746,7 @@ async fn wait_for_running(socket: &std::path::Path, deadline: WaitDeadline) -> R
                 WaitStep::Failed(reason) => {
                     anyhow::bail!("node registration failed: {}", failure_reason_text(&reason))
                 }
+                WaitStep::LoginFailed(reason) => anyhow::bail!(login_failure_text(&reason)),
                 WaitStep::Keep => {}
             }
         }
@@ -15763,6 +15773,8 @@ enum WaitStep {
     /// at the print/bail site, like [`classify_auth`]). Fail fast; the engine's retries
     /// cannot fix it, so waiting longer is futile.
     Failed(String),
+    /// The login that the caller waits for ended without a new key, with control's **raw** reason.
+    LoginFailed(String),
     /// Nothing actionable yet — keep polling until the deadline. Covers both "not up yet" and a
     /// pending interactive login (`auth_url` set, which is transient, not a failure).
     Keep,
@@ -15775,8 +15787,17 @@ enum WaitStep {
 /// interface carries the IP). Otherwise a `Some(error)` is a terminal failure
 /// ([`Failed`](WaitStep::Failed), the raw reason — the caller sanitizes); otherwise — including a
 /// pending `auth_url` (interactive login is transient, not a failure) — we [`Keep`](WaitStep::Keep)
-/// waiting.
-fn wait_decision(s: &tailscaled_rs::localapi::StatusReport) -> WaitStep {
+/// waiting. With `login`, the login of `--force-reauth` comes before all that, because the node can be
+/// `Running` on its old key until the login is finished.
+fn wait_decision(s: &tailscaled_rs::localapi::StatusReport, login: bool) -> WaitStep {
+    if login && let Some(login) = &s.login {
+        if let Some(reason) = &login.error {
+            return WaitStep::LoginFailed(reason.clone());
+        }
+        if !login.finished && s.error.is_none() {
+            return WaitStep::Keep;
+        }
+    }
     if s.state == "Running"
         && let Some(ip) = first_tailnet_ip(s.self_ipv4.as_deref(), s.self_ipv6.as_deref())
     {
@@ -15831,11 +15852,15 @@ const AUTH_URL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// render differently: a login URL arrived, registration *terminally failed*, or nothing actionable
 /// surfaced before the deadline.
 enum AuthOutcome {
-    /// The control auth URL the operator must visit to authorize the node.
-    Url(String),
+    /// The control auth URL the operator must visit to authorize the node, and the node's state:
+    /// `Running` while its old key still works.
+    Url { url: String, state: String },
     /// Registration hard-failed (terminal `error`); the reason is control's Display string. The
     /// operator must re-authenticate with a fresh key — re-running with the same one loops forever.
     Failed(String),
+    /// The login of `--force-reauth` ended without a new key, for control's reason. The node keeps the
+    /// key it had.
+    LoginFailed(String),
     /// Nothing to prompt: the node authorized instantly (pre-approved / `Running`) or no URL/error
     /// appeared before the deadline. The operator can re-run `tnet status`.
     None,
@@ -15850,11 +15875,34 @@ fn classify_auth(s: &tailscaled_rs::localapi::StatusReport) -> AuthOutcome {
     if let Some(reason) = s.error.as_deref() {
         return AuthOutcome::Failed(reason.to_owned());
     }
+    if let Some(reason) = s.login.as_ref().and_then(|login| login.error.as_deref()) {
+        return AuthOutcome::LoginFailed(reason.to_owned());
+    }
     if let Some(url) = s.auth_url.as_deref() {
-        return AuthOutcome::Url(url.to_owned());
+        return AuthOutcome::Url {
+            url: url.to_owned(),
+            state: s.state.clone(),
+        };
     }
     // Already past NeedsLogin (authorized / running) — nothing to prompt.
     AuthOutcome::None
+}
+
+/// The line under a login URL: what happens to a node in `state` until the login is finished.
+fn after_login_hint(state: &str) -> &'static str {
+    if state == "Running" {
+        "(the node stays connected with its old key until you finish; run `tnet status` to check)"
+    } else {
+        "(the node will finish connecting automatically once authorized; run `tnet status` to check)"
+    }
+}
+
+/// What to print for a login that ended without a new key.
+fn login_failure_text(reason: &str) -> String {
+    format!(
+        "login failed: {} (the node keeps the key it had)",
+        failure_reason_text(reason)
+    )
 }
 
 /// After an interactive (authkey-less) `up`, poll `status` for up to [`AUTH_URL_POLL`] to surface
@@ -15874,9 +15922,17 @@ async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
             match classify_auth(&s) {
                 // A pending URL or a terminal failure are both decisive — return at once. The
                 // failure case is the early-bail: we do NOT keep polling the full window.
-                outcome @ (AuthOutcome::Url(_) | AuthOutcome::Failed(_)) => return outcome,
+                outcome @ (AuthOutcome::Url { .. }
+                | AuthOutcome::Failed(_)
+                | AuthOutcome::LoginFailed(_)) => return outcome,
                 // Already authorized / running before any URL appeared — nothing to prompt.
-                AuthOutcome::None if s.state == "Running" => return AuthOutcome::None,
+                // With `--force-reauth` it can run on its old key while the URL is on its way.
+                AuthOutcome::None
+                    if s.state == "Running"
+                        && s.login.as_ref().is_none_or(|login| login.finished) =>
+                {
+                    return AuthOutcome::None;
+                }
                 // Still in flight (e.g. NoState/Starting and no URL yet) — keep polling.
                 AuthOutcome::None => {}
             }
@@ -20814,7 +20870,7 @@ mod tests {
         let mut s = report("NeedsLogin");
         s.auth_url = Some("https://login.example.com/a/abc123".to_string());
         match classify_auth(&s) {
-            AuthOutcome::Url(url) => assert_eq!(url, "https://login.example.com/a/abc123"),
+            AuthOutcome::Url { url, .. } => assert_eq!(url, "https://login.example.com/a/abc123"),
             _ => panic!("expected Url"),
         }
     }
@@ -27717,6 +27773,7 @@ mod tests {
             self_name: Some("node-a".to_string()),
             auth_url: None,
             error: None,
+            login: None,
             prefs: PrefsView::default(),
             self_ipv6: None,
             active_exit_node: None,
@@ -27805,6 +27862,7 @@ mod tests {
             self_name: Some("node-a".to_string()),
             auth_url: None,
             error: None,
+            login: None,
             prefs: PrefsView::default(),
             self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
             active_exit_node: Some("peer-b".to_string()),
@@ -28382,7 +28440,8 @@ mod tests {
         // round-trip fail (which `wait` tolerates), so only the timeout ends the loop.
         let dead = std::path::Path::new("/tmp/tnet-wait-nope-does-not-exist.sock");
         let start = tokio::time::Instant::now();
-        let r = wait_for_running(dead, WaitDeadline::new(Some(1_000_000_000)).unwrap()).await;
+        let r =
+            wait_for_running(dead, WaitDeadline::new(Some(1_000_000_000)).unwrap(), false).await;
         assert!(
             r.is_err(),
             "wait against a dead socket must time out to Err"
@@ -29896,7 +29955,7 @@ mod tests {
         let dead = std::path::Path::new("/tmp/tnet-wait-forever-nope.sock");
         let res = tokio::time::timeout(
             std::time::Duration::from_millis(300),
-            wait_for_running(dead, WaitDeadline::new(Some(0)).unwrap()),
+            wait_for_running(dead, WaitDeadline::new(Some(0)).unwrap(), false),
         )
         .await;
         assert!(
@@ -29917,7 +29976,7 @@ mod tests {
             self_ipv4: Some("100.64.0.1".to_string()),
             ..Default::default()
         };
-        assert_eq!(wait_decision(&running), WaitStep::Done);
+        assert_eq!(wait_decision(&running, false), WaitStep::Done);
 
         // (a') Running + a tailnet IP, TUN mode → AwaitInterfaceIp (Go `wait` additionally confirms the
         // kernel interface carries the IP; the impure caller does that check). Carries the IP to find.
@@ -29931,7 +29990,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            wait_decision(&running_tun),
+            wait_decision(&running_tun, false),
             WaitStep::AwaitInterfaceIp("100.64.0.1".to_string()),
             "a TUN-mode Running node must await the kernel interface IP (Go checkForInterfaceIP)"
         );
@@ -29943,7 +30002,7 @@ mod tests {
             self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
             ..Default::default()
         };
-        assert_eq!(wait_decision(&running_ipv6_only), WaitStep::Done);
+        assert_eq!(wait_decision(&running_ipv6_only, false), WaitStep::Done);
 
         let running_ipv6_only_tun = StatusReport {
             state: "Running".to_string(),
@@ -29955,7 +30014,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            wait_decision(&running_ipv6_only_tun),
+            wait_decision(&running_ipv6_only_tun, false),
             WaitStep::AwaitInterfaceIp("fd7a:115c:a1e0::1".to_string())
         );
 
@@ -29970,7 +30029,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            wait_decision(&running_dual_stack_tun),
+            wait_decision(&running_dual_stack_tun, false),
             WaitStep::AwaitInterfaceIp("100.64.0.1".to_string())
         );
 
@@ -29981,7 +30040,10 @@ mod tests {
             error: Some("stale".to_string()),
             ..Default::default()
         };
-        assert_eq!(wait_decision(&running_with_stale_error), WaitStep::Done);
+        assert_eq!(
+            wait_decision(&running_with_stale_error, false),
+            WaitStep::Done
+        );
 
         // (b) A terminal error (and not yet Running) → Failed, carrying the reason.
         let failed = StatusReport {
@@ -29990,7 +30052,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            wait_decision(&failed),
+            wait_decision(&failed, false),
             WaitStep::Failed("authkey expired".to_string()),
             "a terminal registration error must fail fast with the reason"
         );
@@ -30004,7 +30066,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            wait_decision(&pending_login),
+            wait_decision(&pending_login, false),
             WaitStep::Keep,
             "a pending auth_url is transient — keep waiting, do not fail"
         );
@@ -30014,7 +30076,45 @@ mod tests {
             state: "Starting".to_string(),
             ..Default::default()
         };
-        assert_eq!(wait_decision(&starting), WaitStep::Keep);
+        assert_eq!(wait_decision(&starting, false), WaitStep::Keep);
+
+        // `--force-reauth`: the node runs on its old key until the login is finished.
+        let login = |finished, error: Option<&str>| StatusReport {
+            login: Some(tailscaled_rs::localapi::LoginReport {
+                finished,
+                error: error.map(str::to_owned),
+            }),
+            ..running.clone()
+        };
+        let (open, done, refused) = (
+            login(false, None),
+            login(true, None),
+            login(true, Some("no")),
+        );
+        assert_eq!(wait_decision(&open, true), WaitStep::Keep);
+        assert_eq!(wait_decision(&done, true), WaitStep::Done);
+        assert_eq!(
+            wait_decision(&refused, true),
+            WaitStep::LoginFailed("no".into())
+        );
+        for s in [&open, &done, &refused] {
+            assert_eq!(wait_decision(s, false), WaitStep::Done, "`tnet wait`");
+        }
+        let failed_open = StatusReport {
+            login: open.login.clone(),
+            ..failed.clone()
+        };
+        assert!(matches!(
+            wait_decision(&failed_open, true),
+            WaitStep::Failed(_)
+        ));
+        assert!(matches!(classify_auth(&refused), AuthOutcome::LoginFailed(r) if r == "no"));
+        assert!(matches!(classify_auth(&open), AuthOutcome::None));
+        assert!(
+            format_status(&refused, StatusFilter::default())
+                .contains("login failed: no (the node keeps the key it had)")
+        );
+        assert!(!format_status(&open, StatusFilter::default()).contains("login failed"));
 
         // (e) A hostile error string (control-influenced): `wait_decision` carries the RAW reason
         // (it's a pure classifier — the caller sanitizes at the bail site, like `classify_auth`).
@@ -30026,7 +30126,7 @@ mod tests {
             error: Some("evil\x1b[2J\x07reason\nsecond line".to_string()),
             ..Default::default()
         };
-        match wait_decision(&hostile) {
+        match wait_decision(&hostile, false) {
             WaitStep::Failed(reason) => {
                 assert_eq!(
                     reason, "evil\x1b[2J\x07reason\nsecond line",

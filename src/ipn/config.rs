@@ -880,6 +880,15 @@ fn check_key_dir_creatable(key_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The auth key in `TS_AUTHKEY` or `TS_AUTH_KEY`, which every build carries.
+pub(super) fn env_auth_key() -> Option<String> {
+    #[cfg(test)]
+    if let Some(key) = super::tests::ENV_AUTH_KEY.with(|k| k.borrow().clone()) {
+        return Some(key);
+    }
+    tailscale::config::auth_key_from_env()
+}
+
 /// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
 /// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
 /// legacy one with a rename, and that rename could land over a key the node-key writer has just
@@ -891,10 +900,7 @@ pub(super) fn build_config_with_key(
     serve: &ServeConfig,
 ) -> Result<tailscale::Config> {
     let mut config = tailscale::Config::default_from_env();
-    #[cfg(test)]
-    if let Some(key) = super::tests::ENV_AUTH_KEY.with(|k| k.borrow().clone()) {
-        config.auth_key = Some(key);
-    }
+    config.auth_key = env_auth_key();
     config.key_state = key_state;
     config.requested_hostname = prefs.hostname.clone();
     // Ephemeral defaults to `false` (persistent), matching Go `tailscaled` — a persistent node keeps

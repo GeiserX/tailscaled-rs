@@ -1,0 +1,275 @@
+//! `up --force-reauth` on a real engine, against a control server on 127.0.0.1.
+
+use std::{sync::Arc, time::Duration};
+
+use tailscale::{Device, DeviceState};
+use tokio::sync::{Mutex, watch};
+
+use super::{
+    Backend, State, UpOptions, drive_up,
+    late_start_tests::{Answer, control, login_url},
+    rebuild_running_device,
+};
+use crate::localapi::StatusReport;
+
+type Shared = Arc<Mutex<Backend>>;
+
+fn force() -> UpOptions {
+    UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    }
+}
+
+/// The first status that `wanted` accepts.
+async fn status(be: &Shared, what: &str, wanted: impl Fn(&StatusReport) -> bool) -> StatusReport {
+    let mut last = None;
+    let seen = async {
+        loop {
+            let status = be.lock().await.status().await;
+            if wanted(&status) {
+                return status;
+            }
+            last = Some((status.state, status.auth_url, status.error, status.login));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(40), seen).await;
+    seen.unwrap_or_else(|_| panic!("{what}: {last:?}"))
+}
+
+/// Wait until the login with the URL number `n` waits for a person on a node that still works.
+async fn asked(be: &Shared, n: u8) {
+    let url = login_url(n);
+    // Right after a rebuild the engine can still be taking in the first network map.
+    let works = |s: &StatusReport| s.state == "Running" && s.self_ipv4.is_some();
+    let asked = |s: &StatusReport| s.auth_url.as_ref() == Some(&url) && works(s);
+    let status = status(be, "a login URL on a node that works", asked).await;
+    let login = status.login.expect("a login");
+    assert!(!login.finished && login.error.is_none(), "{login:?}");
+}
+
+async fn device(be: &Shared) -> Arc<Device> {
+    be.lock().await.device.clone().unwrap()
+}
+
+async fn key(be: &Shared) -> Vec<u8> {
+    std::fs::read(&be.lock().await.key_path).unwrap()
+}
+
+/// A node that control has accepted.
+async fn running(
+    mut be: Backend,
+    answer: &watch::Sender<Answer>,
+    auth_key: Option<&str>,
+) -> Shared {
+    be.prefs.control_url = Some(control(answer.subscribe()).await);
+    let be = Arc::new(Mutex::new(be));
+    let auth_key = auth_key.map(secrecy::SecretString::from);
+    drive_up(&be, auth_key, None, UpOptions::default())
+        .await
+        .unwrap();
+    let up = status(&be, "up", |s| s.self_ipv4.is_some()).await;
+    assert_eq!((up.state.as_str(), up.login), ("Running", None));
+    be
+}
+
+pub(super) async fn in_place(be: Backend) {
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let (first, k1) = (device(&be).await, key(&be).await);
+
+    // A login that nobody finishes changes nothing, and asking again gives the same URL.
+    answer.send_replace(Answer::LoginUrl(1));
+    for _ in 0..2 {
+        drive_up(&be, None, None, force()).await.unwrap();
+        asked(&be, 1).await;
+    }
+    assert!(Arc::ptr_eq(&first, &device(&be).await));
+    assert_eq!(key(&be).await, k1);
+    {
+        let be = be.lock().await;
+        assert_eq!(be.engine_state().await, Some(State::Running));
+        assert!(!be.auth_key_gate().await.needs_login);
+        let other = UpOptions {
+            control_url: Some("https://other.example".into()),
+            ..UpOptions::default()
+        };
+        assert!(be.up_control_url_guard(&other).await);
+    }
+    // The watch feed names the URL and keeps the state.
+    let mut notify = tailscale::Notify::default();
+    notify.state = Some(first.device_state());
+    assert!(matches!(notify.state, Some(DeviceState::NeedsLogin(_))));
+    crate::server::keep_running_while_logging_in(&mut notify, &first).await;
+    assert_eq!(notify.state, Some(DeviceState::Running));
+
+    // Control refuses it.
+    answer.send_replace(Answer::Refusal);
+    let ended = |s: &StatusReport| s.login.as_ref().is_some_and(|login| login.finished);
+    let refused = status(&be, "refused", ended).await;
+    let reason = refused.login.unwrap().error.expect("a reason");
+    assert!(reason.contains("no such key"), "{reason}");
+    assert_eq!(
+        (refused.state.as_str(), refused.auth_url),
+        ("Running", None)
+    );
+    assert_eq!(key(&be).await, k1);
+
+    // The next one is finished: the same device has a new key, and it is saved.
+    answer.send_replace(Answer::LoginUrl(2));
+    drive_up(&be, None, None, force()).await.unwrap();
+    asked(&be, 2).await;
+    answer.send_replace(Answer::Accept);
+    let done = status(&be, "logged in", ended).await;
+    assert_eq!(done.login.unwrap().error, None);
+    status(&be, "up again", |s| {
+        s.state == "Running" && s.auth_url.is_none()
+    })
+    .await;
+    assert!(Arc::ptr_eq(&first, &device(&be).await));
+    let saved = async {
+        while key(&be).await == k1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
+    saved.expect("the new key is saved");
+    drop(first);
+    be.lock().await.stop_device().await;
+}
+
+pub(super) async fn after_a_rebuild(be: Backend) {
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, Some("tskey-auth-once")).await;
+    let k1 = key(&be).await;
+    let mut before = device(&be).await;
+    answer.send_replace(Answer::LoginUrl(1));
+
+    // The engine would use the auth key again, so the login gets a device without it.
+    drive_up(&be, None, None, force()).await.unwrap();
+    asked(&be, 1).await;
+    let mut now = device(&be).await;
+    assert!(!Arc::ptr_eq(&before, &now));
+    assert!(!be.lock().await.built_with_credentials);
+    before = now;
+
+    // Another setting needs a new device too.
+    let opts = UpOptions {
+        hostname: Some("renamed".into()),
+        ..force()
+    };
+    drive_up(&be, None, None, opts).await.unwrap();
+    asked(&be, 1).await;
+    now = device(&be).await;
+    assert!(!Arc::ptr_eq(&before, &now));
+    before = now;
+
+    // A `set` that rebuilds the device goes on with the login.
+    let generation = be.lock().await.generation;
+    rebuild_running_device(&be, "set", generation)
+        .await
+        .unwrap();
+    asked(&be, 1).await;
+    assert!(!Arc::ptr_eq(&before, &device(&be).await));
+    assert_eq!(key(&be).await, k1);
+
+    // A plain `up` does not.
+    drive_up(&be, None, None, UpOptions::default())
+        .await
+        .unwrap();
+    let up = status(&be, "up", |s| s.self_ipv4.is_some()).await;
+    assert_eq!((up.login, up.auth_url), (None, None));
+    drop(before);
+    be.lock().await.stop_device().await;
+}
+
+fn set_environment_key() {
+    super::tests::ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-from-env".into()));
+}
+
+/// Every build carries the auth key of the environment, also one that nobody gave a key for. The
+/// engine would use it for the login, so the login needs a new registration.
+pub(super) async fn with_an_environment_key(be: Backend) {
+    set_environment_key();
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let k1 = key(&be).await;
+    let generation = be.lock().await.generation;
+    rebuild_running_device(&be, "set", generation)
+        .await
+        .unwrap();
+    status(&be, "rebuilt", |s| s.self_ipv4.is_some()).await;
+    assert!(be.lock().await.built_with_credentials, "after a set");
+    let before = device(&be).await;
+
+    drive_up(&be, None, None, force()).await.unwrap();
+    status(&be, "registered again", |s| s.self_ipv4.is_some()).await;
+    assert!(!Arc::ptr_eq(&before, &device(&be).await));
+    assert_ne!(key(&be).await, k1);
+    drop(before);
+
+    // The start at boot is another path.
+    let mut be = be.lock().await;
+    be.up(None, UpOptions::default()).await.unwrap();
+    assert!(be.built_with_credentials, "after a start at boot");
+    be.stop_device().await;
+}
+
+/// A node that moved to another control server runs without the key, which was not given for that
+/// server. The login stays on this device: a new registration would send the key there.
+pub(super) async fn with_an_environment_key_for_another_server(be: Backend) {
+    set_environment_key();
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let generation = {
+        let mut be = be.lock().await;
+        be.prefs.control_url = Some(control(answer.subscribe()).await);
+        be.generation
+    };
+    rebuild_running_device(&be, "set", generation)
+        .await
+        .unwrap();
+    status(&be, "moved", |s| s.self_ipv4.is_some()).await;
+    assert!(!be.lock().await.built_with_credentials);
+    let (moved, k1) = (device(&be).await, key(&be).await);
+
+    answer.send_replace(Answer::LoginUrl(1));
+    drive_up(&be, None, None, force()).await.unwrap();
+    assert!(Arc::ptr_eq(&moved, &device(&be).await));
+    asked(&be, 1).await;
+    assert_eq!(key(&be).await, k1);
+    drop(moved);
+    be.lock().await.stop_device().await;
+}
+
+/// The engine gives a node no new key while Tailnet Lock is on, because nobody signs that key.
+pub(super) async fn with_tailnet_lock(be: Backend) {
+    let answer = watch::Sender::new(Answer::AcceptLocked);
+    let be = running(be, &answer, None).await;
+    let (first, k1) = (device(&be).await, key(&be).await);
+    let locked = async {
+        while !matches!(first.tka_status().await, Ok(Some(lock)) if lock.is_enabled()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let locked = tokio::time::timeout(Duration::from_secs(20), locked).await;
+    locked.expect("the node knows of the lock");
+    let refused = drive_up(&be, None, None, force()).await.unwrap_err();
+    assert!(refused.to_string().contains("Tailnet Lock"), "{refused:#}");
+    assert!(Arc::ptr_eq(&first, &device(&be).await));
+
+    let opts = UpOptions {
+        hostname: Some("renamed".into()),
+        ..force()
+    };
+    drive_up(&be, None, None, opts).await.unwrap();
+    let ended = |s: &StatusReport| s.login.as_ref().is_some_and(|login| login.finished);
+    let status = status(&be, "refused", ended).await;
+    let reason = status.login.unwrap().error.expect("a reason");
+    assert!(reason.contains("Tailnet Lock"), "{reason}");
+    assert_eq!((status.state.as_str(), status.auth_url), ("Running", None));
+    assert_eq!(key(&be).await, k1);
+    drop(first);
+    be.lock().await.stop_device().await;
+}

@@ -36,15 +36,27 @@ use super::{Backend, UpOptions, build_device, serve};
 pub(crate) enum Answer {
     /// Control drops every connection.
     Down,
-    /// A login URL with this number. The follow-up request then waits for another answer.
+    /// A login URL with this number for a node key that was not accepted before. The follow-up
+    /// request then waits for another answer.
     LoginUrl(u8),
     Refusal,
     /// Success, and the network map.
     Accept,
+    /// The same, for a tailnet with Tailnet Lock.
+    AcceptLocked,
+}
+
+impl Answer {
+    fn accepts(self) -> bool {
+        matches!(self, Self::Accept | Self::AcceptLocked)
+    }
 }
 
 /// The nodes that asked for a network map, in that order, each as its last map request.
 type Nodes = watch::Sender<Vec<Value>>;
+
+/// The node keys that control has accepted.
+type Accepted = std::sync::Arc<Mutex<HashSet<String>>>;
 
 /// A response body that ends when its sender is gone.
 struct Reply(mpsc::UnboundedReceiver<Bytes>);
@@ -69,12 +81,19 @@ pub(crate) async fn control(answer: watch::Receiver<Answer>) -> String {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let key = *X25519::genkey();
     let nodes = Nodes::default();
+    let accepted = Accepted::default();
     tokio::spawn(async move {
         while let Ok((conn, _)) = listener.accept().await {
             if *answer.borrow() == Answer::Down {
                 continue;
             }
-            tokio::spawn(connection(conn, key, answer.clone(), nodes.clone()));
+            tokio::spawn(connection(
+                conn,
+                key,
+                answer.clone(),
+                nodes.clone(),
+                accepted.clone(),
+            ));
         }
     });
     url
@@ -86,6 +105,7 @@ async fn connection(
     key: [u8; 32],
     answer: watch::Receiver<Answer>,
     nodes: Nodes,
+    accepted: Accepted,
 ) {
     let key = <X25519 as DH>::Key::from_slice(&key);
     let mut head = Vec::new();
@@ -138,8 +158,9 @@ async fn connection(
     let (from_client, to_client) = noise.get_ciphers();
     let (plain, http) = tokio::io::duplex(1 << 16);
     tokio::spawn(records(conn, plain, from_client, to_client));
-    let service =
-        hyper::service::service_fn(move |request| respond(request, answer.clone(), nodes.clone()));
+    let service = hyper::service::service_fn(move |request| {
+        respond(request, answer.clone(), nodes.clone(), accepted.clone())
+    });
     hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
         .serve_connection(hyper_util::rt::TokioIo::new(http), service)
         .await
@@ -186,7 +207,7 @@ async fn records(
 
 /// The network map for the node with `key`. The nodes have the addresses 100.64.0.1, 100.64.0.2 and
 /// so on, and may connect to each other.
-fn network_map(nodes: &[Value], key: &Value) -> Value {
+fn network_map(nodes: &[Value], key: &Value, locked: bool) -> Value {
     let (me, peers): (Vec<Value>, Vec<Value>) = nodes
         .iter()
         .enumerate()
@@ -202,7 +223,9 @@ fn network_map(nodes: &[Value], key: &Value) -> Value {
             })
         })
         .partition(|node| node["Key"] == *key);
+    let lock = json!({"Head": "A".repeat(52), "Disabled": false});
     json!({
+        "TKAInfo": if locked { lock } else { Value::Null },
         "Node": me[0],
         "Peers": peers,
         // The engine gives a peer without a relay region no route. Nothing answers at this relay.
@@ -220,7 +243,7 @@ fn network_map(nodes: &[Value], key: &Value) -> Value {
     })
 }
 
-fn login_url(n: u8) -> String {
+pub(super) fn login_url(n: u8) -> String {
     format!("https://login.example/a/{n}")
 }
 
@@ -228,6 +251,7 @@ async fn respond(
     request: Request<Incoming>,
     mut answer: watch::Receiver<Answer>,
     nodes: Nodes,
+    accepted: Accepted,
 ) -> Result<Response<Reply>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
@@ -235,17 +259,27 @@ async fn respond(
     let (reply, reply_body) = mpsc::unbounded_channel();
     if path == "/machine/register" {
         let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
+        let key = body["NodeKey"].as_str().unwrap_or_default().to_owned();
+        let known = accepted.lock().unwrap().contains(&key);
         let ready = |answer: &Answer| match answer {
             Answer::Down => false,
+            Answer::LoginUrl(_) if known => true,
             Answer::LoginUrl(n) => offered != login_url(*n),
-            Answer::Refusal | Answer::Accept => true,
+            Answer::Refusal | Answer::Accept | Answer::AcceptLocked => true,
         };
         let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
+        let answer = match answer {
+            Some(Answer::LoginUrl(_)) if known => Some(Answer::Accept),
+            answer => answer,
+        };
+        if answer.is_some_and(Answer::accepts) {
+            accepted.lock().unwrap().insert(key);
+        }
         let mut response = json!({
             "User": {"ID": 1},
             "Login": {"ID": 2, "Provider": "", "LoginName": ""},
             "NodeKeyExpired": false,
-            "MachineAuthorized": matches!(answer, Some(Answer::Accept)),
+            "MachineAuthorized": answer.is_some_and(Answer::accepts),
             "AuthURL": "",
             "Error": "",
         });
@@ -265,12 +299,14 @@ async fn respond(
             },
         );
         if stream {
-            let sent = |answer: &Answer| *answer == Answer::Accept;
-            answer.wait_for(sent).await.map(drop).ok();
+            let known = accepted.lock().unwrap().contains(key.as_str().unwrap());
+            let sent = |answer: &Answer| known || answer.accepts();
+            let sent = answer.wait_for(sent).await.map(|answer| *answer);
+            let locked = sent.ok() == Some(Answer::AcceptLocked);
             tokio::spawn(async move {
                 let mut nodes = nodes.subscribe();
                 loop {
-                    let map = network_map(&nodes.borrow_and_update(), &key).to_string();
+                    let map = network_map(&nodes.borrow_and_update(), &key, locked).to_string();
                     let mut frame = (map.len() as u32).to_le_bytes().to_vec();
                     frame.extend(map.as_bytes());
                     if reply.send(frame.into()).is_err() || nodes.changed().await.is_err() {

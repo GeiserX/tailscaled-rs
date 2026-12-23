@@ -453,6 +453,7 @@ mod tests {
             // --- DIRECTIVE: not a pref; bypasses or is exempt from the guard, NOT in mentions_any_pref ---
             reset: _,        // its own guard-BYPASS path (caller skips the guard when set).
             force_reauth: _, // re-key lifecycle action; excluded from mentions_any_pref + the guard.
+            has_auth_key: _, // set by `drive_up`, read only with `force_reauth`.
             // --- REGISTRATION-TIME: up-settable but never reverts (PATCH merge + honored only on a
             //     fresh register), so it IS in mentions_any_pref (mentioning it makes up non-bare, Go-
             //     faithfully checking the OTHER prefs) but is NOT a guard arm and NOT in --reset. ---

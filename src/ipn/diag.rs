@@ -551,7 +551,11 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
 /// `ipn/localapi/localapi.go:1098-1115`).
 pub(super) async fn set_dns(dev: &tailscale::Device, name: &str, value: &str) -> Response {
     // Go asks about the control connection before the arguments (`ipn/ipnlocal/local.go:8131-8148`).
-    let state = dev.device_state();
+    let state = if super::works_while_logging_in(dev).await {
+        tailscale::DeviceState::Running
+    } else {
+        dev.device_state()
+    };
     // A failed registration of a node that has no network map yet is its first one: control never
     // took its key. The engine answers this at once in that state.
     let has_map = matches!(state, tailscale::DeviceState::Failed(_))

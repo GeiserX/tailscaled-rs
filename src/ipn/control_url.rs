@@ -12,8 +12,8 @@
 //!
 //! This fork treated `control_url` as an ordinary `up` pref override (gated only by the generic
 //! accidental-revert guard), so it lacked this protection. [`change_blocked`] supplies it. The
-//! `--force-reauth` escape hatch already exists (it discards the node key so the rebuilt engine
-//! registers fresh — see [`crate::ipn::Backend::begin_up`]).
+//! `--force-reauth` escape hatch already exists (with another server it discards the node key, so the
+//! rebuilt engine registers fresh — see [`crate::ipn::Backend::begin_up`]).
 //!
 //! ## Faithful synonym handling
 //!
@@ -47,6 +47,11 @@ fn normalize(url: Option<&str>) -> Option<&str> {
     }
 }
 
+/// Whether two `control_url` prefs name the same control server.
+pub(super) fn same_server(a: Option<&str>, b: Option<&str>) -> bool {
+    normalize(a) == normalize(b)
+}
+
 /// Whether an `up` must be **refused** for changing the control URL on a Running node without
 /// `--force-reauth` — the Rust analogue of Go's `controlURLChanged && backendState==Running &&
 /// !forceReauth` check.
@@ -73,8 +78,7 @@ pub(super) fn change_blocked(
     let Some(_) = proposed else {
         return false;
     };
-    let changed = normalize(current) != normalize(proposed);
-    changed && running && !force_reauth
+    !same_server(current, proposed) && running && !force_reauth
 }
 
 #[cfg(test)]
