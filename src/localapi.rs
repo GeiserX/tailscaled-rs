@@ -2597,8 +2597,9 @@ fn is_zero_i32(n: &i32) -> bool {
     *n == 0
 }
 
-/// Tailnet Lock (TKA) status in a [`Response::Lock`] reply (Go `tailscale lock status`, read-only
-/// subset). Mirrors the engine's `ts_control::TkaStatus`.
+/// Tailnet Lock (TKA) status in a [`Response::Lock`] reply (Go `ipnstate.TailnetLockStatus`,
+/// `ipn/ipnlocal/tailnet-lock.go:588-675`). Go's `VisiblePeers` and `FilteredPeers` are not here: the
+/// engine does not say which peers the lock shuts out.
 ///
 /// Container-level `#[serde(default)]`: every field is omittable on the wire and falls back to
 /// [`LockReport::default`], so a JSON document missing any field deserializes instead of
@@ -2606,13 +2607,43 @@ fn is_zero_i32(n: &i32) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LockReport {
-    /// Whether Tailnet Lock is in use (control sent TKA info for this node).
+    /// Whether this node holds a verified lock and enforces it.
     pub enabled: bool,
-    /// The base32 `AUMHash` of control's latest authority head (empty when none / not enabled).
+    /// The base32 `AUMHash` of the newest change this node holds (empty when not enabled).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head: String,
     /// Whether control believes Tailnet Lock should be disabled (a disablement is pending).
     pub disabled: bool,
+    /// This node's tailnet lock key, `tlpub:<hex>`. Present with or without a lock: `lock init` and
+    /// `lock add` take it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub public_key: String,
+    /// This node's node key, `nodekey:<hex>`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_key: String,
+    /// Whether the lock authorizes this node's key.
+    pub node_key_signed: bool,
+    /// The signature that control sent for this node's key, as hex-encoded CBOR. Empty for none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_key_signature: String,
+    /// The keys that may sign nodes and change the lock.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<LockTrustedKey>,
+    /// Go `StateID`: the first half of the number that `lock init` gave this lock.
+    pub state_id: u64,
+}
+
+/// One trusted key of a [`LockReport`] (Go `ipnstate.TKAKey`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LockTrustedKey {
+    /// The public key, `tlpub:<hex>`.
+    pub key: String,
+    /// The weight of its signature.
+    pub votes: u32,
+    /// Free-form notes, for example that the key belongs to a signed auth key.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: std::collections::BTreeMap<String, String>,
 }
 
 /// Tailnet Lock (TKA) update-chain history in a [`Response::LockLog`] reply (Go `tailscale lock
@@ -2626,8 +2657,7 @@ pub struct LockReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LockLogReport {
-    /// Whether Tailnet Lock is in use (control sent TKA info for this node) — the same signal
-    /// [`LockReport::enabled`] carries.
+    /// Whether this node holds a verified lock, as [`LockReport::enabled`] says.
     pub enabled: bool,
     /// The update-chain entries, **head-first** (newest → oldest), already truncated to the
     /// requested limit by the engine.

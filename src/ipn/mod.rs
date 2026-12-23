@@ -8800,15 +8800,13 @@ impl Backend {
     }
 
     /// Report Tailnet Lock status (the `tnet lock status` path). Thin `pub` shim over
-    /// [`diag::lock_status`]. See it for the `tka_status` → [`LockReport`](crate::localapi::LockReport)
-    /// mapping.
+    /// [`diag::lock_status`].
     pub async fn lock_status(dev: &tailscale::Device) -> crate::localapi::Response {
         diag::lock_status(dev).await
     }
 
     /// Read the Tailnet Lock update-chain history (the `tnet lock log` path). Thin `pub` shim over
-    /// [`diag::lock_log`]. See it for the `tka_log` → [`LockLogReport`](crate::localapi::LockLogReport)
-    /// mapping (and why `tka_status` is queried alongside).
+    /// [`diag::lock_log`].
     pub async fn lock_log(dev: &tailscale::Device, limit: usize) -> crate::localapi::Response {
         diag::lock_log(dev, limit).await
     }

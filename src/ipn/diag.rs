@@ -53,54 +53,89 @@ pub(super) fn metrics(dev: &tailscale::Device) -> Response {
     }
 }
 
-/// Report Tailnet Lock (TKA) status (the `tnet lock status` / Go `tailscale lock status` read-only
-/// path). Maps the engine's `Device::tka_status()` → `Option<TkaStatus>` to the wire
-/// [`LockReport`](crate::localapi::LockReport): `Some` → enabled with control's authority head +
-/// disablement flag; `None` → not enabled (no TKA info for this node). An engine error surfaces as a
-/// clear [`Response::Error`]. Read-only — enforcement stays engine-side; this only reports status.
-pub(super) async fn lock_status(dev: &tailscale::Device) -> Response {
-    match dev.tka_status().await {
-        Ok(Some(s)) => Response::Lock(crate::localapi::LockReport {
-            enabled: true,
-            head: s.head,
-            disabled: s.disabled,
-        }),
-        Ok(None) => Response::Lock(crate::localapi::LockReport {
-            enabled: false,
-            ..Default::default()
-        }),
-        Err(e) => Response::Error {
-            message: format!("tailnet lock status query failed: {e}"),
-        },
+/// This node's verified copy of the lock (Go `b.tka.authority`), or `None` without one. The engine
+/// gives out the chain of changes that it verified, and the state is what that chain adds up to.
+async fn lock_authority(
+    dev: &tailscale::Device,
+) -> std::result::Result<Option<ts_tka::Authority>, String> {
+    let log = dev
+        .tka_log(usize::MAX)
+        .await
+        .map_err(|e| format!("tailnet lock log query failed: {e}"))?;
+    if log.is_empty() {
+        return Ok(None);
     }
+    log.iter()
+        .rev()
+        .map(|change| ts_tka::Aum::from_cbor(&change.raw))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .and_then(|chain| ts_tka::Authority::from_chain(&chain))
+        .map(Some)
+        .map_err(|e| format!("reading the tailnet lock state: {e}"))
 }
 
-/// Read the Tailnet Lock update-chain history (the `tnet lock log` / Go `tailscale lock log`
-/// read-only path). Calls [`Device::tka_log`](tailscale::Device::tka_log) — the Rust analog of Go
-/// `LocalClient.NetworkLockLog` — for up to `limit` entries of this node's already-synced + verified
-/// AUM chain, **head-first** (newest → oldest). A pure local read: no control round-trip, no
-/// mutation.
-///
-/// The engine's `TkaLogEntry` carries raw bytes; they are rendered to their text forms HERE so the
-/// wire [`LockLogEntry`](crate::localapi::LockLogEntry) stays plain strings: the AUM hash as RFC 4648
-/// base32 (no padding) — Go `AUMHash`'s text form, and the same encoding `lock status` reports the
-/// head in — and the signer key ids as `tlpub:<hex>` (Go's tailnet-lock key-id rendering). The raw
-/// CBOR is hex-encoded and carried verbatim for out-of-band decoding.
-///
-/// [`tka_status`](tailscale::Device::tka_status) is queried alongside purely to set
-/// [`LockLogReport::enabled`](crate::localapi::LockLogReport::enabled): an empty entry list on its own
-/// cannot tell "lock is not in use" apart from "lock is on but no chain has synced to this node yet",
-/// and the CLI must say which. Either engine call failing surfaces as a clear [`Response::Error`].
-pub(super) async fn lock_log(dev: &tailscale::Device, limit: usize) -> Response {
-    let enabled = match dev.tka_status().await {
-        Ok(status) => status.is_some(),
+/// Report Tailnet Lock (TKA) status (Go `TailnetLockStatus`, `ipn/ipnlocal/tailnet-lock.go:588-675`).
+/// As in Go, the lock counts as enabled while this node holds a verified copy of it. What control
+/// announces is not enough: after `lock local-disable` control still announces the lock, and this node
+/// no longer enforces it.
+pub(super) async fn lock_status(dev: &tailscale::Device) -> Response {
+    let (public_key, node_key) = {
+        let keys = dev.watch_key_state();
+        let keys = keys.borrow();
+        (
+            keys.network_lock_key.public_key().cli_string(),
+            keys.node_key.public_key(),
+        )
+    };
+    let mut report = crate::localapi::LockReport {
+        public_key,
+        node_key: node_key.to_string(),
+        ..Default::default()
+    };
+    let authority = match lock_authority(dev).await {
+        Ok(Some(authority)) => authority,
+        Ok(None) => return Response::Lock(report),
+        Err(message) => return Response::Error { message },
+    };
+    report.enabled = true;
+    report.head = authority.head().to_base32();
+    report.state_id = authority.state_ids().0;
+    report.trusted_keys = authority
+        .aum_keys()
+        .into_iter()
+        .map(|key| crate::localapi::LockTrustedKey {
+            key: format!("tlpub:{}", encode_hex(&key.public)),
+            votes: key.votes,
+            metadata: key.meta.into_iter().collect(),
+        })
+        .collect();
+    match dev.tka_status().await {
+        Ok(status) => report.disabled = status.is_some_and(|s| s.disabled),
         Err(e) => {
             return Response::Error {
                 message: format!("tailnet lock status query failed: {e}"),
             };
         }
-    };
-    let entries = match dev.tka_log(limit).await {
+    }
+    // Without a network map there is no signature to look at yet.
+    if let Ok(Ok(node)) = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.self_node()).await {
+        report.node_key_signed = authority
+            .node_key_authorized(&node.node_key.to_bytes(), &node.key_signature)
+            .is_ok();
+        report.node_key_signature = encode_hex(&node.key_signature);
+    }
+    Response::Lock(report)
+}
+
+/// Read the Tailnet Lock update-chain history (Go `tailscale lock log`): up to `limit` changes that
+/// this node holds and verified, newest first. A pure local read, with no request to control.
+///
+/// Hashes are sent as base32 without padding (Go `AUMHash`'s text form), signer key ids as
+/// `tlpub:<hex>`, and the raw CBOR as hex, so the wire [`LockLogEntry`](crate::localapi::LockLogEntry)
+/// is plain text.
+pub(super) async fn lock_log(dev: &tailscale::Device, limit: usize) -> Response {
+    // One entry more than nothing tells "the lock is off" from "no entries were asked for".
+    let mut entries = match dev.tka_log(limit.max(1)).await {
         Ok(entries) => entries,
         Err(e) => {
             return Response::Error {
@@ -108,6 +143,8 @@ pub(super) async fn lock_log(dev: &tailscale::Device, limit: usize) -> Response 
             };
         }
     };
+    let enabled = !entries.is_empty();
+    entries.truncate(limit);
     Response::LockLog(crate::localapi::LockLogReport {
         enabled,
         entries: entries

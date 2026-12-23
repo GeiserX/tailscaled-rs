@@ -12441,67 +12441,241 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Render `tnet lock status` from a [`LockReport`](tailscaled_rs::localapi::LockReport). Human form
-/// states whether Tailnet Lock is in use and, if so, the authority head + any pending disablement;
-/// `json` accepts Go's versioned `--json` flag (`cmd/tailscale/cli/tailnet-lock.go:227-236`),
-/// emitting JSON for schema version 1 and refusing any other version with `unrecognised version: N`.
-/// Pure → unit-testable.
+/// Render `tnet lock status` (Go `printTailnetLockStatus`, `cmd/tailscale/cli/tailnet-lock.go:227-315`).
+/// Go's table of locked-out peers is missing, because the engine does not say which peers those are.
+/// The authority head and the pending disablement are lines that Go does not have.
+/// `json` accepts Go's versioned `--json` flag and refuses versions other than 1 with its text.
 fn format_lock_status(
     r: &tailscaled_rs::localapi::LockReport,
     json: JsonSchemaVersion,
 ) -> Result<String> {
+    use std::fmt::Write as _;
     if json.is_set {
         if json.version != 1 {
             anyhow::bail!("unrecognised version: {}", json.version);
         }
-        // Go's schema-1 document is `tslockjsonv1.StatusResponse`
-        // (cmd/tailscale/tslockjsonv1/tailnet-lock-status.go:11-51), filled by
-        // feature/tailnetlock/tslockjsonv1/status.go: the envelope, `Enabled`, and `Head` only
-        // when lock is on. The node-key, signature, trusted-key and peer fields are omitted here
-        // because the daemon's `LockReport` does not carry them yet; emitting them empty would
-        // assert "no trusted keys" when the truth is "unknown". Go has no pending-disablement
-        // field, so `disabled` stays in the human form only.
-        let doc = LockStatusDocumentV1 {
-            schema_version: "1",
-            enabled: r.enabled,
-            head: (r.enabled && !r.head.is_empty()).then_some(r.head.as_str()),
-        };
+        let doc = lock_status_document_v1(r)?;
         let body = serde_json::to_string_pretty(&doc).context("encoding the lock status")?;
         return Ok(format!("{}\n", go_json_escape_html(&body)));
     }
-    // Status line + a blank line, matching Go `runTailnetLockStatus` (tailnet-lock.go: prints
-    // `Tailnet Lock is {ENABLED.|NOT enabled.}` then an unconditional `fmt.Println()`). The wording is
-    // byte-for-byte Go's — no "on this tailnet" suffix.
-    if !r.enabled {
-        return Ok("Tailnet Lock is NOT enabled.\n\n".to_string());
+    let enabled = if r.enabled { "ENABLED" } else { "NOT enabled" };
+    let mut out = format!("Tailnet Lock is {enabled}.\n\n");
+    let known = !r.node_key.is_empty() && !r.public_key.is_empty();
+    if r.enabled && known {
+        if r.node_key_signed {
+            let _ = writeln!(
+                out,
+                "This node is accessible under Tailnet Lock. Node signature:\n{}",
+                describe_node_key_signature(&decode_node_key_signature(&r.node_key_signature)?)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "This node is LOCKED OUT by Tailnet Lock, and action is required to establish \
+                 connectivity.\nRun the following command on a node with a trusted key:\n\ttnet \
+                 lock sign {} {}",
+                r.node_key, r.public_key
+            );
+        }
+        out.push('\n');
     }
-    let mut out = String::from("Tailnet Lock is ENABLED.\n\n");
-    // The rich Go sections (this-node key, trusted-keys table, filtered peers) are engine-gated — the
-    // engine's read-only `tka_status` carries only the authority head + a pending-disablement signal
-    // (ENGINE_ASKS #17). `authority head` is itself a fork-specific extra (Go has no such line).
-    if !r.head.is_empty() {
-        // `head` is control's AUMHash, copied verbatim from the engine with no daemon-side charset
-        // check — sanitize before terminal display (defense-in-depth, like the dns/file formatters).
-        out.push_str(&format!(
-            "  authority head: {}\n",
-            sanitize_for_terminal(&r.head)
-        ));
+    if !r.public_key.is_empty() {
+        let _ = writeln!(out, "This node's tailnet-lock key: {}\n", r.public_key);
     }
-    if r.disabled {
-        out.push_str("  status: a disablement is pending (control signalled disable).\n");
+    if r.enabled && !r.trusted_keys.is_empty() {
+        out.push_str("Trusted signing keys:\n");
+        for key in &r.trusted_keys {
+            let _ = write!(out, "\t{}\t{}\t", key.key, key.votes);
+            if key.key == r.public_key {
+                out.push_str("(self)");
+            }
+            if key
+                .metadata
+                .get("purpose")
+                .is_some_and(|p| p == "pre-auth key")
+            {
+                match key.metadata.get("authkey_stableid") {
+                    Some(id) if !id.is_empty() => {
+                        let _ = write!(out, "(pre-auth key {})", sanitize_for_terminal(id));
+                    }
+                    _ => out.push_str("(pre-auth key)"),
+                }
+            }
+            out.push('\n');
+        }
+    }
+    if r.enabled && !r.head.is_empty() {
+        let _ = writeln!(out, "\nAuthority head: {}", sanitize_for_terminal(&r.head));
+    }
+    if r.enabled && r.disabled {
+        out.push_str("A disablement is pending (control signalled disable).\n");
     }
     Ok(out)
 }
 
-/// Go's `tslockjsonv1.StatusResponse` as far as the daemon can fill it (field order is Go's).
+/// The signature in a `LockReport`.
+fn decode_node_key_signature(hex: &str) -> Result<ts_tka::NodeKeySignature> {
+    let cbor = hex_decode_lower(hex).context("decoding the node key signature")?;
+    ts_tka::decode_node_key_signature(&cbor)
+        .map_err(|e| anyhow!("decoding the node key signature: {e}"))
+}
+
+/// Go `SigKind.String` (`tka/sig.go:57-70`).
+fn sig_kind_name(kind: ts_tka::SigKind) -> &'static str {
+    match kind {
+        ts_tka::SigKind::Invalid => "invalid",
+        ts_tka::SigKind::Direct => "direct",
+        ts_tka::SigKind::Rotation => "rotation",
+        ts_tka::SigKind::Credential => "credential",
+    }
+}
+
+/// Go `NodeKeySignature.String` (`tka/sig.go:108-139`).
+fn describe_node_key_signature(sig: &ts_tka::NodeKeySignature) -> String {
+    use base64::Engine as _;
+    let mut lines = Vec::new();
+    let (mut sig, mut indent) = (Some(sig), String::new());
+    while let Some(s) = sig {
+        lines.push(format!("{indent}SigKind: {}", sig_kind_name(s.sig_kind)));
+        if !s.pubkey.is_empty() {
+            // The node key's binary form is `np` and its 32 bytes. Go's `ShortString` is the first
+            // five characters of its base64 form.
+            let text = match s.pubkey.strip_prefix(b"np") {
+                Some(key) if key.len() == 32 => {
+                    let text = base64::engine::general_purpose::STANDARD.encode(key);
+                    format!("[{}]", &text[..5])
+                }
+                _ => "<error: not a node key>".to_string(),
+            };
+            lines.push(format!("{indent}Pubkey: {text}"));
+        }
+        for (name, key) in [("KeyID", &s.key_id), ("WrappingPubkey", &s.wrapping_pubkey)] {
+            if !key.is_empty() {
+                lines.push(format!("{indent}{name}: tlpub:{}", lower_hex(key)));
+            }
+        }
+        sig = s.nested.as_deref();
+        if sig.is_some() {
+            lines.push(format!("{indent}Nested:"));
+            indent.push_str("  ");
+        }
+    }
+    lines.join("\n")
+}
+
+/// Go's `tslockjsonv1.StatusResponse` (`cmd/tailscale/tslockjsonv1/tailnet-lock-status.go:11-51`, filled
+/// by `feature/tailnetlock/tslockjsonv1/status.go`), in Go's field order. `VisiblePeers` and
+/// `FilteredPeers` are left out: an empty list would say that no peer is locked out, and the daemon
+/// does not know that.
 #[derive(serde::Serialize)]
 struct LockStatusDocumentV1<'a> {
     #[serde(rename = "SchemaVersion")]
     schema_version: &'static str,
     #[serde(rename = "Enabled")]
     enabled: bool,
-    #[serde(rename = "Head", skip_serializing_if = "Option::is_none")]
-    head: Option<&'a str>,
+    #[serde(rename = "PublicKey", skip_serializing_if = "str::is_empty")]
+    public_key: &'a str,
+    #[serde(rename = "NodeKey", skip_serializing_if = "str::is_empty")]
+    node_key: &'a str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    lock: Option<LockStatusEnabledV1<'a>>,
+}
+
+/// The fields that Go sends only while the lock is enabled.
+#[derive(serde::Serialize)]
+struct LockStatusEnabledV1<'a> {
+    #[serde(rename = "Head", skip_serializing_if = "str::is_empty")]
+    head: &'a str,
+    #[serde(rename = "NodeKeySigned")]
+    node_key_signed: bool,
+    #[serde(rename = "NodeKeySignature")]
+    node_key_signature: NodeKeySignatureV1,
+    #[serde(rename = "TrustedKeys")]
+    trusted_keys: Vec<TkaKeyV1>,
+    #[serde(rename = "State", skip_serializing_if = "go_omitzero_uint")]
+    state_id: u64,
+}
+
+/// Go's `tslockjsonv1.NodeKeySignature` (`cmd/tailscale/tslockjsonv1/tka.go:53-77`).
+#[derive(serde::Serialize)]
+struct NodeKeySignatureV1 {
+    #[serde(rename = "SigKind")]
+    sig_kind: &'static str,
+    #[serde(rename = "PublicKey", skip_serializing_if = "String::is_empty")]
+    public_key: String,
+    #[serde(rename = "KeyID", skip_serializing_if = "String::is_empty")]
+    key_id: String,
+    #[serde(rename = "Signature")]
+    signature: String,
+    #[serde(rename = "Nested", skip_serializing_if = "Option::is_none")]
+    nested: Option<Box<NodeKeySignatureV1>>,
+    #[serde(rename = "WrappingPublicKey", skip_serializing_if = "String::is_empty")]
+    wrapping_public_key: String,
+}
+
+/// Go's `nodeKeySignature` (`feature/tailnetlock/tslockjsonv1/tka.go:41-59`). Go writes the node key's
+/// binary form after `tlpub:` too.
+fn node_key_signature_v1(sig: &ts_tka::NodeKeySignature) -> NodeKeySignatureV1 {
+    let key = |key: &[u8]| match key {
+        [] => String::new(),
+        key => format!("tlpub:{}", lower_hex(key)),
+    };
+    NodeKeySignatureV1 {
+        sig_kind: sig_kind_name(sig.sig_kind),
+        public_key: key(&sig.pubkey),
+        key_id: key(&sig.key_id),
+        signature: base64_url_padded(&sig.signature),
+        nested: sig
+            .nested
+            .as_deref()
+            .map(|nested| Box::new(node_key_signature_v1(nested))),
+        wrapping_public_key: key(&sig.wrapping_pubkey),
+    }
+}
+
+fn lock_status_document_v1(
+    r: &tailscaled_rs::localapi::LockReport,
+) -> Result<LockStatusDocumentV1<'_>> {
+    let lock = if r.enabled {
+        // Without a signature Go encodes its zero value.
+        let node_key_signature = if r.node_key_signature.is_empty() {
+            NodeKeySignatureV1 {
+                sig_kind: sig_kind_name(ts_tka::SigKind::Invalid),
+                public_key: String::new(),
+                key_id: String::new(),
+                signature: String::new(),
+                nested: None,
+                wrapping_public_key: String::new(),
+            }
+        } else {
+            node_key_signature_v1(&decode_node_key_signature(&r.node_key_signature)?)
+        };
+        Some(LockStatusEnabledV1 {
+            head: &r.head,
+            node_key_signed: r.node_key_signed,
+            node_key_signature,
+            trusted_keys: r
+                .trusted_keys
+                .iter()
+                .map(|key| TkaKeyV1 {
+                    kind: "25519".to_string(),
+                    votes: key.votes.into(),
+                    public: key.key.clone(),
+                    meta: key.metadata.clone(),
+                })
+                .collect(),
+            state_id: r.state_id,
+        })
+    } else {
+        None
+    };
+    Ok(LockStatusDocumentV1 {
+        schema_version: "1",
+        enabled: r.enabled,
+        public_key: &r.public_key,
+        node_key: &r.node_key,
+        lock,
+    })
 }
 
 /// Render `tnet lock log` from a [`LockLogReport`](tailscaled_rs::localapi::LockLogReport), mirroring
@@ -23590,7 +23764,7 @@ mod tests {
 
     #[test]
     fn format_lock_status_human_and_json() {
-        use tailscaled_rs::localapi::LockReport;
+        use tailscaled_rs::localapi::{LockReport, LockTrustedKey};
         // Not enabled: Go's exact wording (no "on this tailnet" suffix) + the trailing blank line Go
         // prints unconditionally after the status line.
         let off = LockReport::default();
@@ -23604,27 +23778,125 @@ mod tests {
             "Tailnet Lock is NOT enabled.\n\n",
             "must byte-match Go's `Tailnet Lock is NOT enabled.` + blank line"
         );
-        // Enabled with a head + pending disablement.
-        let on = LockReport {
-            enabled: true,
-            head: "tka-aumhash-abc".into(),
-            disabled: true,
+        // Without a lock Go still prints this node's key, for `lock init` and `lock add`.
+        let own = format!("tlpub:{}", "11".repeat(32));
+        let node = format!("nodekey:{}", "00".repeat(32));
+        let off_with_key = LockReport {
+            public_key: own.clone(),
+            node_key: node.clone(),
+            ..Default::default()
         };
-        let h = format_lock_status(&on, human).unwrap();
-        // Status line is byte-exact Go wording, followed by the blank line.
-        assert!(h.starts_with("Tailnet Lock is ENABLED.\n\n"), "{h}");
-        assert!(h.contains("tka-aumhash-abc"), "{h}");
-        assert!(h.contains("disablement is pending"), "{h}");
-        // JSON shape (typed bools) for schema version 1.
-        // Go's schema-1 `tslockjsonv1.StatusResponse`: envelope first, Go field names and order,
-        // and `Head` only when lock is on (feature/tailnetlock/tslockjsonv1/status.go).
         assert_eq!(
-            format_lock_status(&on, json_v1).unwrap(),
-            "{\n  \"SchemaVersion\": \"1\",\n  \"Enabled\": true,\n  \"Head\": \"tka-aumhash-abc\"\n}\n"
+            format_lock_status(&off_with_key, human).unwrap(),
+            format!("Tailnet Lock is NOT enabled.\n\nThis node's tailnet-lock key: {own}\n\n")
         );
         assert_eq!(
-            format_lock_status(&off, json_v1).unwrap(),
-            "{\n  \"SchemaVersion\": \"1\",\n  \"Enabled\": false\n}\n"
+            format_lock_status(&off_with_key, json_v1).unwrap(),
+            format!(
+                "{{\n  \"SchemaVersion\": \"1\",\n  \"Enabled\": false,\n  \"PublicKey\": \
+                 \"{own}\",\n  \"NodeKey\": \"{node}\"\n}}\n"
+            )
+        );
+
+        // A lock that does not authorize this node, with a pre-auth key among the trusted ones.
+        let other = format!("tlpub:{}", "22".repeat(32));
+        let key = |key: &str, votes, metadata: &[(&str, &str)]| LockTrustedKey {
+            key: key.into(),
+            votes,
+            metadata: metadata
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let purpose = ("purpose", "pre-auth key");
+        let mut on = LockReport {
+            enabled: true,
+            head: "HEAD".into(),
+            disabled: true,
+            trusted_keys: vec![
+                key(&own, 1, &[]),
+                key(&other, 2, &[purpose, ("authkey_stableid", "kABC")]),
+                key(&other, 1, &[purpose]),
+            ],
+            state_id: 7,
+            ..off_with_key
+        };
+        let keys = format!(
+            "This node's tailnet-lock key: {own}\n\nTrusted signing keys:\n\t{own}\t1\t(self)\n\
+             \t{other}\t2\t(pre-auth key kABC)\n\t{other}\t1\t(pre-auth key)\n\n\
+             Authority head: HEAD\nA disablement is pending (control signalled disable).\n"
+        );
+        assert_eq!(
+            format_lock_status(&on, human).unwrap(),
+            format!(
+                "Tailnet Lock is ENABLED.\n\nThis node is LOCKED OUT by Tailnet Lock, and action is \
+                 required to establish connectivity.\nRun the following command on a node with a \
+                 trusted key:\n\ttnet lock sign {node} {own}\n\n{keys}"
+            )
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&format_lock_status(&on, json_v1).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "SchemaVersion": "1", "Enabled": true, "PublicKey": own, "NodeKey": node,
+                "Head": "HEAD", "NodeKeySigned": false,
+                "NodeKeySignature": {"SigKind": "invalid", "Signature": ""},
+                "TrustedKeys": [
+                    {"Kind": "25519", "Votes": 1, "Public": own},
+                    {"Kind": "25519", "Votes": 2, "Public": other,
+                     "Meta": {"purpose": "pre-auth key", "authkey_stableid": "kABC"}},
+                    {"Kind": "25519", "Votes": 1, "Public": other,
+                     "Meta": {"purpose": "pre-auth key"}},
+                ],
+                "State": 7,
+            })
+        );
+
+        // A rotated signature: Go indents the one inside it.
+        let direct = ts_tka::NodeKeySignature {
+            sig_kind: ts_tka::SigKind::Direct,
+            pubkey: [b"np".as_slice(), &[0; 32]].concat(),
+            key_id: vec![0x22; 32],
+            signature: vec![0xff; 64],
+            nested: None,
+            wrapping_pubkey: vec![0x11; 32],
+        };
+        let rotation = ts_tka::NodeKeySignature {
+            sig_kind: ts_tka::SigKind::Rotation,
+            pubkey: [b"np".as_slice(), &[0xff; 32]].concat(),
+            key_id: Vec::new(),
+            signature: vec![0; 64],
+            nested: Some(Box::new(direct)),
+            wrapping_pubkey: Vec::new(),
+        };
+        on.node_key_signed = true;
+        on.node_key_signature = lower_hex(&rotation.serialize());
+        assert_eq!(
+            format_lock_status(&on, human).unwrap(),
+            format!(
+                "Tailnet Lock is ENABLED.\n\nThis node is accessible under Tailnet Lock. Node \
+                 signature:\nSigKind: rotation\nPubkey: [/////]\nNested:\n  SigKind: direct\n  \
+                 Pubkey: [AAAAA]\n  KeyID: {other}\n  WrappingPubkey: {own}\n\n{keys}"
+            )
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&format_lock_status(&on, json_v1).unwrap()).unwrap();
+        assert_eq!(json["NodeKeySigned"], true);
+        assert_eq!(
+            json["NodeKeySignature"],
+            serde_json::json!({
+                "SigKind": "rotation",
+                "PublicKey": format!("tlpub:6e70{}", "ff".repeat(32)),
+                "Signature": base64_url_padded(&[0; 64]),
+                "Nested": {
+                    "SigKind": "direct",
+                    "PublicKey": format!("tlpub:6e70{}", "00".repeat(32)),
+                    "KeyID": other,
+                    "Signature": base64_url_padded(&[0xff; 64]),
+                    "WrappingPublicKey": own,
+                },
+            })
         );
         // Unrecognised schema versions (0, 2, -1) are refused with Go's exact text.
         for bad in [0, 2, -1] {
@@ -34962,11 +35234,7 @@ mod file_cp_tests {
             let parsed = parse_json_schema_version(json.as_deref().unwrap()).unwrap();
             assert!(parsed.is_set);
             assert_eq!(parsed.version, 0);
-            let report = tailscaled_rs::localapi::LockReport {
-                enabled: false,
-                head: String::new(),
-                disabled: false,
-            };
+            let report = tailscaled_rs::localapi::LockReport::default();
             let err = format_lock_status(&report, parsed).unwrap_err().to_string();
             assert!(
                 err.contains("unrecognised version: 0"),
