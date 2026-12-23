@@ -4297,6 +4297,23 @@ impl SetOptions {
     }
 }
 
+/// What a prefs change tells every watch ([`Backend::watch_prefs`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrefsTick {
+    /// The update-check pref at the last change.
+    update_check: bool,
+    /// How many times update checks were turned on.
+    checks_turned_on: u64,
+}
+
+impl PrefsTick {
+    /// How many times update checks were turned on. A watch that finds a new number here missed that,
+    /// even when the pref is the same as when it last looked.
+    pub(crate) fn checks_turned_on(&self) -> u64 {
+        self.checks_turned_on
+    }
+}
+
 /// The reply of a [`Backend::spawn_taildrop_wait`] task: the engine's result, or a `RecvError`
 /// when `stop_device` ended the wait first.
 pub type TaildropWaitReply = tokio::sync::oneshot::Receiver<
@@ -4400,13 +4417,17 @@ pub struct Backend {
     /// new receiver rather than going deaf. Bumped in lockstep with `generation` via
     /// [`bump_generation`](Backend::bump_generation).
     lifecycle_tx: tokio::sync::watch::Sender<u64>,
-    /// Wakes prefs watchers (a masked `Watch` with the `prefs` bit) on every prefs change. A tick
-    /// channel (`()` payload): a receiver re-reads [`prefs_view`](Backend::prefs_view) on each tick
-    /// rather than the value riding the channel — the same "tick, then re-read the source" pattern
-    /// the streaming `status` watcher uses for state. Bumped from [`persist_prefs`](Backend::persist_prefs),
+    /// Wakes prefs watchers (every masked `Watch`) on every prefs change. A receiver re-reads
+    /// [`prefs_view`](Backend::prefs_view) on each tick rather than the prefs riding the channel — the
+    /// same "tick, then re-read the source" pattern the streaming `status` watcher uses for state.
+    /// Ticks coalesce, so what a late reader could not tell from the prefs is counted in
+    /// [`PrefsTick`]. Bumped from [`persist_prefs`](Backend::persist_prefs),
     /// the single chokepoint EVERY prefs mutation (`up`/`set`/`logout`/`switch`/`reload-config`)
     /// funnels through, so one send-site covers them all. Daemon-owned (the engine has no prefs cell).
-    prefs_tx: tokio::sync::watch::Sender<()>,
+    prefs_tx: tokio::sync::watch::Sender<PrefsTick>,
+    /// The last version that a device now gone got from control (Go `lastClientVersion`,
+    /// `ipn/ipnlocal/local.go:445`). See [`last_client_version`](Backend::last_client_version).
+    client_version: Option<tailscale::ClientVersion>,
     /// The last exit-node suggestion published, AND the channel that publishes it to every masked
     /// `Watch`. The held value is this fork's `LocalBackend.lastSuggestedExitNode`, a
     /// `tailcfg.StableNodeID` with Go's zero value: the empty string until a suggestion has been
@@ -4869,7 +4890,7 @@ impl Backend {
             .await
             .with_context(|| format!("loading prefs from {}", prefs_path.display()))?;
         let (lifecycle_tx, _) = tokio::sync::watch::channel(0u64);
-        let (prefs_tx, _) = tokio::sync::watch::channel(());
+        let (prefs_tx, _) = tokio::sync::watch::channel(PrefsTick::default());
         // No suggestion has been computed yet this process — the cell starts at Go's zero value, so
         // the first real suggestion of the run always counts as a change and always reaches watchers.
         let (suggested_exit_node_tx, _) = tokio::sync::watch::channel(String::new());
@@ -4897,6 +4918,7 @@ impl Backend {
             boot_attempted_up: false,
             lifecycle_tx,
             prefs_tx,
+            client_version: None,
             suggested_exit_node_tx,
             outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
@@ -4949,6 +4971,7 @@ impl Backend {
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
         // boot). IN MEMORY ONLY — see `reconcile_sys_policy` for why loading must not write.
         backend.reconcile_sys_policy("profile load");
+        backend.adopt_profile_prefs(false);
         Ok(backend)
     }
 
@@ -5648,7 +5671,7 @@ impl Backend {
         self.forget_suggested_exit_node();
         self.outgoing_files.forget();
         self.reconcile_sys_policy("new profile");
-        let _ = self.prefs_tx.send(());
+        self.adopt_profile_prefs(true);
         Ok(SwitchOutcome::Switched {
             id: self.current_profile.clone(),
             state: self.derive_state(false),
@@ -5850,9 +5873,7 @@ impl Backend {
         // profile's prefs too, so a switch cannot be used to step out from under it. In memory only
         // (the swap above already persisted everything a switch owes to disk).
         self.reconcile_sys_policy("profile switch");
-        if carried_operator {
-            let _ = self.prefs_tx.send(());
-        }
+        self.adopt_profile_prefs(carried_operator);
         // The device is down (we tore it down above and never auto-`up` the target), so the target's
         // state is already final — derive it from the same source `status` uses. `have_self_node` is
         // false for the same reason: no device, hence no netmap.
@@ -9598,6 +9619,7 @@ impl Backend {
     #[cfg(test)]
     pub(crate) fn set_update_check_for_test(&mut self, check: bool) {
         self.prefs.auto_update_check = check;
+        self.adopt_profile_prefs(false);
     }
 
     /// The live foreground serves that belong to the current profile, keyed by session id.
@@ -10146,6 +10168,7 @@ impl Backend {
         // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
         // device; `stop` ends the engine under it, so its key feed closes and its state is free.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        self.client_version = self.last_client_version();
         if let Some(dev) = self.device.take() {
             dev.stop();
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -10255,19 +10278,40 @@ impl Backend {
             .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
         // Every persist of a finished login passes here, so this is where a new profile is listed.
         self.register_current_profile().await?;
-        // Wake any prefs watchers (a masked `Watch` with the `prefs` bit) — this is the single
-        // chokepoint every prefs mutation funnels through, so one tick here covers up/set/logout/
-        // switch/reload-config. A failed send (no subscribers) is fine — `watch::Sender::send` errors
-        // only when there are zero receivers, which is the common case (no one is watching prefs).
-        let _ = self.prefs_tx.send(());
+        // Wake any prefs watchers — this is the single chokepoint every prefs mutation funnels
+        // through, so one tick here covers up/set/logout/switch/reload-config. `send_modify` also
+        // stores the tick when nobody is watching, so the next change is compared with this one.
+        let checks = self.prefs.auto_update_check;
+        self.prefs_tx.send_modify(|tick| {
+            tick.checks_turned_on += u64::from(checks && !tick.update_check);
+            tick.update_check = checks;
+        });
         Ok(())
     }
 
-    /// Subscribe to prefs-change ticks (a masked `Watch` with the `prefs` bit). The receiver re-reads
+    /// The prefs of another profile are in place, and `tick` wakes the prefs watchers. That is not a
+    /// change of the update-check pref: Go sends the client version when the pref is edited
+    /// (`setPrefsLocked`, `ipn/ipnlocal/local.go:5956-5962`), not on a switch.
+    fn adopt_profile_prefs(&self, tick: bool) {
+        let checks = self.prefs.auto_update_check;
+        self.prefs_tx.send_if_modified(|last| {
+            last.update_check = checks;
+            tick
+        });
+    }
+
+    /// The last version control offered this node, on this device or on an earlier one.
+    pub(crate) fn last_client_version(&self) -> Option<tailscale::ClientVersion> {
+        let live = self.device.as_ref();
+        live.and_then(|dev| dev.watch_client_version().borrow().clone())
+            .or_else(|| self.client_version.clone())
+    }
+
+    /// Subscribe to prefs-change ticks (every masked `Watch`). The receiver re-reads
     /// [`prefs_view`](Backend::prefs_view) on each tick. `subscribe()` starts synced (no spurious
     /// initial tick), so a watcher emits its first prefs frame from its own initial snapshot, not from
     /// this channel.
-    pub fn watch_prefs(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn watch_prefs(&self) -> tokio::sync::watch::Receiver<PrefsTick> {
         self.prefs_tx.subscribe()
     }
 
@@ -11307,7 +11351,8 @@ mod tests {
             credentials_server: None,
             boot_attempted_up: false,
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
-            prefs_tx: tokio::sync::watch::channel(()).0,
+            prefs_tx: tokio::sync::watch::channel(PrefsTick::default()).0,
+            client_version: None,
             // No suggestion computed yet, exactly as a freshly-loaded backend starts.
             suggested_exit_node_tx: tokio::sync::watch::channel(String::new()).0,
             outgoing_files: outgoing::OutgoingFiles::default(),
@@ -19867,6 +19912,36 @@ mod tests {
         assert!(persisted.run_web_client);
         assert!(persisted.exit_node_allow_lan_access);
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Go sends the client version when the update-check pref is edited to on
+    /// (`ipn/ipnlocal/local.go:5956-5962`), and not on a profile switch (`:8805-8820`). An edit counts
+    /// from what the profile in use had.
+    #[tokio::test]
+    async fn only_an_edit_turns_update_checks_on() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-checks-on-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        let set = |on| SetOptions {
+            update_check: Some(on),
+            ..SetOptions::default()
+        };
+        let turned_on = |be: &Backend| be.watch_prefs().borrow().checks_turned_on();
+        be.create_profile("off").await.unwrap();
+        be.begin_set(set(false)).await.unwrap();
+        be.switch_profile("default").await.unwrap();
+        be.begin_set(set(true)).await.unwrap();
+        assert_eq!(turned_on(&be), 0, "the pref was on in this profile");
+        be.switch_profile("off").await.unwrap();
+        be.begin_set(set(true)).await.unwrap();
+        assert_eq!(turned_on(&be), 1);
+        be.begin_set(set(true)).await.unwrap();
+        assert_eq!(turned_on(&be), 1);
+        be.begin_set(set(false)).await.unwrap();
+        be.begin_set(set(true)).await.unwrap();
+        assert_eq!(turned_on(&be), 2);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

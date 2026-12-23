@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use crate::auth::{self, Access, AuthPolicy};
 use crate::ipn::alwayson;
 use crate::ipn::syspolicy;
-use crate::ipn::{self, Backend};
+use crate::ipn::{self, Backend, PrefsTick};
 use crate::localapi::{Request, Response, watch_usage_refusal};
 
 /// Max bytes for a single newline-delimited request line. LocalAPI requests are tiny JSON, so this
@@ -2362,18 +2362,18 @@ async fn stream_notify(
     // prefs only when the `prefs` bit is set; suggestion pushes are served to every masked watcher,
     // because Go sends a changed suggestion to `allClients` whatever their mask.
     // So is the list of outgoing files.
-    // `checks_on` is whether update checks were on when this watch last looked: turning them on sends
-    // the known version again.
-    let (mut life, mut prefs_rx, mut suggested_rx, mut outgoing_rx, mut checks_on) = {
+    // `checks_seen` is how often this watch knows update checks to have been turned on: once more
+    // sends the known version again.
+    let (mut life, mut prefs_rx, mut suggested_rx, mut outgoing_rx) = {
         let be = backend.lock().await;
         (
             be.watch_lifecycle(),
             be.watch_prefs(),
             be.watch_suggested_exit_node(),
             be.outgoing_files().subscribe(),
-            be.prefs_view().update_check,
         )
     };
+    let mut checks_seen = prefs_rx.borrow().checks_turned_on();
     // The policy registry is process-global (like Go's `rsop` store list), so its tick channel is
     // subscribed WITHOUT the backend lock — but still before the first device is derived, for the same
     // reason: a reload landing between here and the first select must not be lost.
@@ -2411,8 +2411,8 @@ async fn stream_notify(
     let mut last_health: Option<tailscale::HealthState> = None;
     // `initial_outgoing_files` front-load (Go `NotifyInitialOutgoingFiles`): owed to the first epoch.
     let mut outgoing_pending = initial_outgoing_files;
-    // `initial_client_version` front-load (Go `NotifyInitialClientVersion`): owed to the first epoch
-    // with a device. `seen_version` is the last version this watch knows of, `None` before the first
+    // `initial_client_version` front-load (Go `NotifyInitialClientVersion`): owed to the first frame,
+    // with a device or without. `seen_version` is the last version this watch knows of, `None` before the first
     // epoch: a version that came while no watcher was attached is told by comparing with it.
     let mut version_pending = engine_feeds.initial_client_version;
     let mut seen_version: Option<Option<tailscale::ClientVersion>> = None;
@@ -2431,7 +2431,7 @@ async fn stream_notify(
             session.replay();
             session.collect_front_load();
             life.borrow_and_update();
-            prefs_rx.borrow_and_update();
+            checks_seen = prefs_rx.borrow_and_update().checks_turned_on();
             policy_rx.borrow_and_update();
             suggested_rx.borrow_and_update();
             status_pending = initial_status;
@@ -2441,7 +2441,6 @@ async fn stream_notify(
             outgoing_rx.borrow_and_update();
             outgoing_pending = initial_outgoing_files;
             version_pending = engine_feeds.initial_client_version;
-            checks_on = backend.lock().await.prefs_view().update_check;
         };
     }
 
@@ -2506,9 +2505,17 @@ async fn stream_notify(
             // No engine frame is coming, so the first frame goes out with what there is: a client
             // that reads one frame for its session id, as a foreground `serve` does, is not left
             // waiting for an `up`.
-            if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
-                .await
-                .is_err()
+            if send_front_load(
+                write_half,
+                &mut session,
+                backend,
+                prefs,
+                policy,
+                initial,
+                &mut version_pending,
+            )
+            .await
+            .is_err()
             {
                 return Ok(()); // client hung up
             }
@@ -2529,14 +2536,13 @@ async fn stream_notify(
                     if res.is_err() {
                         return Ok(()); // prefs sender dropped (daemon gone)
                     }
-                    let version = seen_version.clone().flatten();
                     if serve_prefs_tick(
                         write_half,
                         &mut session,
                         backend,
                         prefs,
-                        &mut checks_on,
-                        version,
+                        &mut prefs_rx,
+                        &mut checks_seen,
                     )
                     .await
                     .is_err()
@@ -2709,9 +2715,17 @@ async fn stream_notify(
                     return Ok(()); // client hung up
                 }
                 // No engine frame is coming either.
-                if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
-                    .await
-                    .is_err()
+                if send_front_load(
+                    write_half,
+                    &mut session,
+                    backend,
+                    prefs,
+                    policy,
+                    initial,
+                    &mut version_pending,
+                )
+                .await
+                .is_err()
                 {
                     return Ok(()); // client hung up
                 }
@@ -2843,9 +2857,17 @@ async fn stream_notify(
                 return Ok(()); // client hung up
             }
             if bus_closed {
-                if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
-                    .await
-                    .is_err()
+                if send_front_load(
+                    write_half,
+                    &mut session,
+                    backend,
+                    prefs,
+                    policy,
+                    initial,
+                    &mut version_pending,
+                )
+                .await
+                .is_err()
                 {
                     return Ok(()); // client hung up
                 }
@@ -2884,12 +2906,12 @@ async fn stream_notify(
             return Ok(()); // client hung up
         }
 
-        // The client version: owed as the front-load, or new since the last epoch.
+        // A client version that is new since the last epoch.
         {
             let version = versions.borrow_and_update().clone();
             let missed = seen_version.as_ref().is_some_and(|seen| *seen != version);
             seen_version = Some(version.clone());
-            if (std::mem::take(&mut version_pending) || missed)
+            if missed
                 && emit_client_version_frame(write_half, &mut session, backend, version)
                     .await
                     .is_err()
@@ -2898,9 +2920,17 @@ async fn stream_notify(
             }
         }
 
-        if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
-            .await
-            .is_err()
+        if send_front_load(
+            write_half,
+            &mut session,
+            backend,
+            prefs,
+            policy,
+            initial,
+            &mut version_pending,
+        )
+        .await
+        .is_err()
         {
             return Ok(()); // client hung up
         }
@@ -2927,7 +2957,7 @@ async fn stream_notify(
                 last_health: &mut last_health,
                 versions: Some(versions),
                 seen_version: &mut seen_version,
-                checks_on: &mut checks_on,
+                checks_seen: &mut checks_seen,
                 engine_tick: engine_tick.as_mut(),
                 resume: resume_notify.as_ref(),
             },
@@ -3015,7 +3045,7 @@ enum FirstFrameOutcome<W, D> {
 /// The daemon-side feeds a device epoch selects on next to the engine's bus.
 struct EpochFeeds<'a> {
     life: &'a mut tokio::sync::watch::Receiver<u64>,
-    prefs_rx: &'a mut tokio::sync::watch::Receiver<()>,
+    prefs_rx: &'a mut tokio::sync::watch::Receiver<PrefsTick>,
     policy_rx: &'a mut tokio::sync::watch::Receiver<()>,
     suggested_rx: &'a mut tokio::sync::watch::Receiver<String>,
     outgoing_rx: &'a mut tokio::sync::watch::Receiver<Vec<crate::localapi::OutgoingFileView>>,
@@ -3032,8 +3062,8 @@ struct EpochFeeds<'a> {
     versions: Option<tokio::sync::watch::Receiver<Option<tailscale::ClientVersion>>>,
     /// The last version this watch knows of.
     seen_version: &'a mut Option<Option<tailscale::ClientVersion>>,
-    /// Whether update checks were on when this watch last looked.
-    checks_on: &'a mut bool,
+    /// How often this watch knows update checks to have been turned on.
+    checks_seen: &'a mut u64,
     /// The 2-second tick of `engine_updates`, when the watch asked for it.
     engine_tick: Option<&'a mut tokio::time::Interval>,
     /// This session's `resume_ipn_bus` signal, when it has a session id.
@@ -3102,7 +3132,7 @@ async fn stream_epoch<W: BusWatcher>(
         last_health,
         mut versions,
         seen_version,
-        checks_on,
+        checks_seen,
         mut engine_tick,
         resume,
     } = feeds;
@@ -3220,8 +3250,7 @@ async fn stream_epoch<W: BusWatcher>(
             }
             // A prefs tick is served in place, without disturbing this device epoch's bus stream.
             NotifyLoopEvent::Prefs => {
-                let version = seen_version.clone().flatten();
-                if serve_prefs_tick(write_half, session, backend, prefs, checks_on, version)
+                if serve_prefs_tick(write_half, session, backend, prefs, prefs_rx, checks_seen)
                     .await
                     .is_err()
                 {
@@ -3470,7 +3499,7 @@ async fn probe_retiring_watcher_lag<W: BusWatcher>(watcher: &mut W) -> Option<St
 async fn next_notify_loop_event<W: BusWatcher>(
     watcher: &mut W,
     life: &mut tokio::sync::watch::Receiver<u64>,
-    prefs_rx: &mut tokio::sync::watch::Receiver<()>,
+    prefs_rx: &mut tokio::sync::watch::Receiver<PrefsTick>,
     policy_rx: &mut tokio::sync::watch::Receiver<()>,
     suggested_rx: &mut tokio::sync::watch::Receiver<String>,
     policy: bool,
@@ -3583,9 +3612,10 @@ async fn write_notify(
     write_response(write_half, &Response::Notify(session.stamp(view))).await
 }
 
-/// Send the first frame of a watch, with the prefs and the policy when it asked for them. A no-op
-/// once it went out. A frame with nothing on it but the version goes out only for a watch with one of
-/// Go's `initialBits` (`initial`). Returns `Err` if the client hung up.
+/// Send the first frame of a watch, with the prefs, the policy and the known client version (`version`,
+/// settled here) when it asked for them. A no-op once it went out. A frame with nothing on it but the
+/// daemon's version goes out only for a watch with one of Go's `initialBits` (`initial`). Returns
+/// `Err` if the client hung up.
 async fn send_front_load(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
@@ -3593,9 +3623,14 @@ async fn send_front_load(
     prefs: bool,
     policy: bool,
     initial: bool,
+    version: &mut bool,
 ) -> Result<()> {
     if !session.is_collecting() {
         return Ok(());
+    }
+    if std::mem::take(version) {
+        let known = backend.lock().await.last_client_version();
+        emit_client_version_frame(write_half, session, backend, known).await?;
     }
     if prefs {
         emit_prefs_frame(write_half, session, backend).await?;
@@ -3618,16 +3653,32 @@ async fn serve_prefs_tick(
     session: &mut NotifySession,
     backend: &Arc<Mutex<Backend>>,
     prefs: bool,
-    checks_on: &mut bool,
-    version: Option<tailscale::ClientVersion>,
+    prefs_rx: &mut tokio::sync::watch::Receiver<PrefsTick>,
+    checks_seen: &mut u64,
 ) -> Result<()> {
-    let checks = backend.lock().await.prefs_view().update_check;
-    let were_on = std::mem::replace(checks_on, checks);
-    if checks && !were_on {
-        emit_client_version_frame(write_half, session, backend, version).await?;
+    // The prefs change under the backend lock, so what is read under one lock belongs together: no
+    // prefs go out that already have the checks on, ahead of the version.
+    let (version, view) = {
+        let be = backend.lock().await;
+        let turned_on = prefs_rx.borrow_and_update().checks_turned_on();
+        let again = std::mem::replace(checks_seen, turned_on) != turned_on;
+        let view = be.prefs_view();
+        let send = again && view.update_check;
+        (send.then(|| be.last_client_version()).flatten(), view)
+    };
+    if version.is_some() {
+        let frame = crate::localapi::NotifyView {
+            client_version: version.map(Box::new),
+            ..Default::default()
+        };
+        write_notify(write_half, session, frame).await?;
     }
     if prefs {
-        emit_prefs_frame(write_half, session, backend).await?;
+        let frame = crate::localapi::NotifyView {
+            prefs: Some(Box::new(view)),
+            ..Default::default()
+        };
+        write_notify(write_half, session, frame).await?;
     }
     Ok(())
 }
@@ -9361,8 +9412,8 @@ mod tests {
     struct QuietFeeds {
         _life_tx: tokio::sync::watch::Sender<u64>,
         life: tokio::sync::watch::Receiver<u64>,
-        _prefs_tx: tokio::sync::watch::Sender<()>,
-        prefs_rx: tokio::sync::watch::Receiver<()>,
+        _prefs_tx: tokio::sync::watch::Sender<PrefsTick>,
+        prefs_rx: tokio::sync::watch::Receiver<PrefsTick>,
         _policy_tx: tokio::sync::watch::Sender<()>,
         policy_rx: tokio::sync::watch::Receiver<()>,
         _sugg_tx: tokio::sync::watch::Sender<String>,
@@ -9372,13 +9423,13 @@ mod tests {
         last_health: Option<tailscale::HealthState>,
         versions_tx: tokio::sync::watch::Sender<Option<tailscale::ClientVersion>>,
         seen_version: Option<Option<tailscale::ClientVersion>>,
-        checks_on: bool,
+        checks_seen: u64,
     }
 
     impl QuietFeeds {
         fn new() -> Self {
             let (_life_tx, life) = tokio::sync::watch::channel(0u64);
-            let (_prefs_tx, prefs_rx) = tokio::sync::watch::channel(());
+            let (_prefs_tx, prefs_rx) = tokio::sync::watch::channel(PrefsTick::default());
             let (_policy_tx, policy_rx) = tokio::sync::watch::channel(());
             let (_sugg_tx, suggested_rx) = tokio::sync::watch::channel(String::new());
             let outgoing = crate::ipn::outgoing::OutgoingFiles::default();
@@ -9396,7 +9447,7 @@ mod tests {
                 last_health: None,
                 versions_tx: tokio::sync::watch::channel(None).0,
                 seen_version: None,
-                checks_on: false,
+                checks_seen: 0,
             }
         }
 
@@ -9414,7 +9465,7 @@ mod tests {
                 last_health: &mut self.last_health,
                 versions: Some(self.versions_tx.subscribe()),
                 seen_version: &mut self.seen_version,
-                checks_on: &mut self.checks_on,
+                checks_seen: &mut self.checks_seen,
                 engine_tick: None,
                 resume: None,
             }
@@ -9872,6 +9923,142 @@ mod tests {
             };
             let more = tokio::time::timeout(std::time::Duration::from_millis(300), more).await;
             assert!(more.is_err(), "the version came again");
+        }
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A node whose control server offers `version`, once the node has heard of it.
+    async fn node_with_version(
+        backend: &Arc<Mutex<Backend>>,
+        version: &tailscale::ClientVersion,
+    ) -> tokio::sync::watch::Sender<crate::ipn::late_start_tests::Answer> {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        let answer = tokio::sync::watch::Sender::new(Answer::Accept);
+        let map = serde_json::json!({ "ClientVersion": version });
+        let url = control_with_map(answer.subscribe(), map).await;
+        let dev = backend.lock().await.install_device_for_test(url).await;
+        let mut versions = dev.watch_client_version();
+        let known = tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            versions.wait_for(Option::is_some),
+        );
+        known.await.expect("a version in time").unwrap();
+        answer
+    }
+
+    async fn set_update_check(backend: &mut Backend, on: bool) {
+        let set = crate::ipn::SetOptions {
+            update_check: Some(on),
+            ..Default::default()
+        };
+        backend.begin_set(set).await.unwrap();
+    }
+
+    /// Go keeps the version on the backend, not on the node (`ipn/ipnlocal/local.go:445,4738-4749`),
+    /// and asks only for the mask bit and the pref (`:4134-4138`). So a watch hears it after a `down`
+    /// too, and from a new node that control has told nothing yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_known_version_outlives_its_node() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        let (dir, backend) = fg_backend("version-outlives").await;
+        let version = client_version("1.110.0");
+        let _answer = node_with_version(&backend, &version).await;
+        let version = Some(Box::new(version));
+        let line =
+            r#"{"cmd":"watch","initial_state":true,"prefs":true,"initial_client_version":true}"#;
+        let mut watch = send_line(&backend, line).await;
+        let first = next_notify_frame(&mut watch.reader).await;
+        assert_eq!(first.client_version, version);
+        let id = first.session_id.expect("a session id");
+
+        let down = fg_connect(&backend)
+            .send(&Request::Down { reason: None })
+            .await;
+        assert!(matches!(down, Response::Ok { .. }), "{down:?}");
+        assert!(backend.lock().await.device_handle().is_none());
+        let resume = Request::ResumeIpnBus {
+            session: id.clone(),
+        };
+        let resumed = fg_connect(&backend).send(&resume).await;
+        assert!(matches!(resumed, Response::Ok { .. }), "{resumed:?}");
+        let again = loop {
+            let frame = next_notify_frame(&mut watch.reader).await;
+            if frame.session_id.is_some() {
+                break frame;
+            }
+        };
+        assert_eq!(again.session_id, Some(id));
+        assert!(again.prefs.is_some());
+        assert_eq!(again.client_version, version, "resumed while down");
+
+        let line = r#"{"cmd":"watch","initial_client_version":true}"#;
+        let first = next_notify_frame(&mut send_line(&backend, line).await.reader).await;
+        assert_eq!(first.client_version, version, "opened while down");
+        set_update_check(&mut *backend.lock().await, false).await;
+        let first = next_notify_frame(&mut send_line(&backend, line).await.reader).await;
+        assert_eq!(first.client_version, None, "checks are off");
+        set_update_check(&mut *backend.lock().await, true).await;
+
+        // This node waits for a login, so control tells it nothing.
+        let answer = tokio::sync::watch::Sender::new(Answer::LoginUrl(1));
+        let url = control_with_map(answer.subscribe(), serde_json::json!({})).await;
+        backend.lock().await.install_device_for_test(url).await;
+        let first = next_notify_frame(&mut send_line(&backend, line).await.reader).await;
+        assert_eq!(first.client_version, version, "on the next node");
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Go compares the old and the new prefs where they change (`ipn/ipnlocal/local.go:5956-5962`).
+    /// A watch that looks only after both changes still hears that the checks were turned on, and
+    /// hears the version before the prefs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_that_looks_late_hears_that_checks_were_turned_on() {
+        let (dir, backend) = fg_backend("late-look").await;
+        let version = client_version("1.110.0");
+        let _answer = node_with_version(&backend, &version).await;
+        let version = Some(Box::new(version));
+        let with_prefs = r#"{"cmd":"watch","prefs":true}"#;
+        let mut with_prefs = send_line(&backend, with_prefs).await;
+        assert!(
+            next_notify_frame(&mut with_prefs.reader)
+                .await
+                .prefs
+                .is_some()
+        );
+        let without = r#"{"cmd":"watch","initial_outgoing_files":true}"#;
+        let mut without = send_line(&backend, without).await;
+        let first = next_notify_frame(&mut without.reader).await;
+        assert!(first.outgoing_files.is_some());
+
+        for node in [true, false] {
+            if !node {
+                let down = fg_connect(&backend)
+                    .send(&Request::Down { reason: None })
+                    .await;
+                assert!(matches!(down, Response::Ok { .. }), "{down:?}");
+            }
+            {
+                // No watch can read the prefs between the two changes.
+                let mut be = backend.lock().await;
+                set_update_check(&mut be, false).await;
+                set_update_check(&mut be, true).await;
+            }
+            for (watch, prefs) in [(&mut with_prefs, true), (&mut without, false)] {
+                loop {
+                    let frame = next_notify_frame(&mut watch.reader).await;
+                    if frame.client_version.is_some() {
+                        assert_eq!(frame.client_version, version);
+                        break;
+                    }
+                    // A `down` changes the prefs as well.
+                    assert!(frame.prefs.is_none() || !node, "prefs first: {frame:?}");
+                }
+                if prefs {
+                    while next_notify_frame(&mut watch.reader).await.prefs.is_none() {}
+                }
+            }
         }
         backend.lock().await.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
@@ -10512,7 +10699,7 @@ mod tests {
         for round in 0..64 {
             let (tx, mut watcher, _dropped) = ScriptedBusWatcher::pair();
             let (life_tx, mut life) = tokio::sync::watch::channel(0u64);
-            let (_prefs_tx, mut prefs) = tokio::sync::watch::channel(());
+            let (_prefs_tx, mut prefs) = tokio::sync::watch::channel(PrefsTick::default());
             let (_policy_tx, mut policy) = tokio::sync::watch::channel(());
             let (_sugg_tx, mut sugg) = tokio::sync::watch::channel(String::new());
 
@@ -10572,7 +10759,7 @@ mod tests {
         // 5. Lifecycle sender dropped -> Shutdown (no false lag)
         let (_tx, mut w, _) = ScriptedBusWatcher::pair();
         let (life_tx, mut life) = tokio::sync::watch::channel(0u64);
-        let (_prefs_tx, mut prefs) = tokio::sync::watch::channel(());
+        let (_prefs_tx, mut prefs) = tokio::sync::watch::channel(PrefsTick::default());
         let (_policy_tx, mut policy) = tokio::sync::watch::channel(());
         let (_sugg_tx, mut sugg) = tokio::sync::watch::channel(String::new());
         drop(life_tx);
