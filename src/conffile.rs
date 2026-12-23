@@ -217,12 +217,12 @@ pub struct ConfigVAlpha {
     /// forward-compat parse is not worth a new way for a valid Go config to fail.
     pub static_endpoints: Vec<String>,
     /// WARNED. Go `RelayServerPort` — the UDP port for the peer-relay server to bind (`0` picks a
-    /// random port, an absent value disables the relay server). Engine-gated: the pinned engine has no
-    /// relay listener to bind and cannot advertise the role (`docs/ENGINE_ASKS.md` §34), which is why
-    /// `tnet set --relay-server-port` honours only the disable form and refuses a port by name.
+    /// random port, an absent value disables the relay server). The engine has a relay server, but this
+    /// daemon does not start it yet, which is why `tnet set --relay-server-port` honours only the
+    /// disable form and refuses a port by name.
     pub relay_server_port: Option<u16>,
     /// WARNED. Go `RelayServerStaticEndpoints` — static `IP:port` endpoints to advertise as relay
-    /// candidates. Only meaningful alongside `RelayServerPort`, which is engine-gated too. Raw
+    /// candidates. Only meaningful alongside `RelayServerPort`, which is not used yet either. Raw
     /// strings, for the same reason as [`static_endpoints`](ConfigVAlpha::static_endpoints).
     pub relay_server_static_endpoints: Vec<String>,
 }

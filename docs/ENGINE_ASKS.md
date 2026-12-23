@@ -1074,7 +1074,10 @@ tsd-rst. — daemon lane
 
 ---
 
-## 27. `Device::tka_local_disable()` — disable tailnet lock for THIS node only (for `tnet lock local-disable`)
+## 27. ✅ SHIPPED — `Device::tka_local_disable()` — disable tailnet lock for THIS node only (for `tnet lock local-disable`)
+
+> **Closed.** The engine has `Device::tka_local_disable` and `tnet lock local-disable` uses it. The text
+> below is the ask as filed.
 
 > ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock local-disable`. The text below is the
 > original ask.
@@ -1097,7 +1100,10 @@ mutations), a thin LocalAPI verb + dispatch. Consumed via a pin bump. Tracked in
 
 ---
 
-## 28. Incremental peer deltas on the IPN bus — `Notify.PeerChangedPatch` / `PeersChanged` / `PeersRemoved` (for WatchNotifications peer-delta parity)
+## 28. ✅ SHIPPED — Incremental peer deltas on the IPN bus — `Notify.PeerChangedPatch` / `PeersChanged` / `PeersRemoved` (for WatchNotifications peer-delta parity)
+
+> **Closed.** The engine's bus sends `peers_changed`, `peers_removed` and `peer_changed_patch`, and a
+> watch that sets `peer_changes` or `peer_patches` gets them. The text below is the ask as filed.
 
 **Why:** the daemon's WatchNotifications feed (`tnet`'s masked `Watch` → `Response::Notify`, bead
 tsd-iqq.11) is built on `Device::watch_ipn_bus`. At the current engine the bus's `Notify.net_map` is the
@@ -1344,7 +1350,12 @@ status-code-only. Tracked in daemon bead tsd-iqq.5. — daemon lane
 
 ---
 
-## 34. A peer-relay server (listen port + static endpoints) and a config-sync kill switch — for the last four Go `set` pref flags
+## 34. ✅ PARTLY SHIPPED — A peer-relay server (listen port + static endpoints) and a config-sync kill switch — for the last four Go `set` pref flags
+
+> **Status 2026-12-23:** the relay half, (1) to (4), shipped after v0.68.0
+> (`Config::relay_server_port`, `Config::relay_server_static_endpoints` and their live setters). The
+> daemon does not use it yet, so `tnet set --relay-server-port=<port>` is still refused. (5), the
+> config-sync kill switch, is open. The text below is the ask as filed.
 
 **Why:** Go's `tailscale set` (`cmd/tailscale/cli/set.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`)
 registers four pref flags this fork models no pref for. Three of them are engine-gated; the fourth is
@@ -1873,7 +1884,11 @@ both flags (`src/bin/tnet.rs`, `src/server.rs`) goes away. `down` gets there onl
 `send_audit_log` (`logout` can ride either shape), so option 1 on its own retires half the note.
 Consumed via a pin bump. — daemon lane
 
-## 42. The self node's owning user — a login name on `Status` (for Go's `--nickname=` restore and the profile `Account` column)
+## 42. ✅ SHIPPED IN THE ENGINE, not used yet — The self node's owning user — a login name on `Status` (for Go's `--nickname=` restore and the profile `Account` column)
+
+> **Status 2026-12-23:** shipped after v0.68.0: the self node has its user id, and
+> `Device::user_profile` looks the user up. The daemon does not store the login name with the profile
+> yet. The text below is the ask as filed.
 
 **Why:** Go names a login profile in TWO arms. `profileManager.setProfilePrefs`
 (`ipn/ipnlocal/profiles.go:450` @ `53a0d659afa51835dd7a9283873cca44261454f8`):
