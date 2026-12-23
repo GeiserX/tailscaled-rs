@@ -2893,14 +2893,8 @@ enum DnsCmd {
 enum ExitNodeCmd {
     /// List tailnet peers offering to be exit nodes (Go `tailscale exit-node list`).
     List {
-        /// Filter exit nodes by country (Go `tailscale exit-node list --filter`, same help text).
-        ///
-        /// Go matches this case-insensitively against each peer's `Location.Country` and errors with
-        /// `no exit nodes found for "<filter>"` when nothing matches. The pinned engine surfaces no
-        /// per-peer `Location` (engine ask #37), so every peer here has an empty country and a
-        /// non-empty filter can only ever reach that error — which is exactly what Go prints for a
-        /// tailnet whose exit nodes declare no location. An empty value (`--filter=`) means "no
-        /// filter", as it does upstream.
+        /// Filter exit nodes by country. Upper and lower case are the same. With a filter, every node
+        /// of the country is listed, not only the best one of each city.
         #[arg(long, value_name = "COUNTRY", default_value = "")]
         filter: String,
         /// Go's `runExitNodeList` refuses any positional before it contacts the daemon
@@ -2914,19 +2908,8 @@ enum ExitNodeCmd {
     /// candidate by DERP-region proximity / latency and prints its name plus the `tnet set
     /// --exit-node=<id>` command to engage it. Prints a clear notice when no candidate is available.
     Suggest {
-        /// NOT SUPPORTED by this build (Go `--force-probe`): probe route reachability now and rank
-        /// the suggestion off that fresh report instead of the cached one. Parsed but refused, for
-        /// the same reason the refused `serve` flags are: a command line copied from Go gets an
-        /// error naming the missing capability rather than clap's opaque "unexpected argument", and
-        /// the grammar stays a superset so the same command line keeps working the day the gap
-        /// closes.
-        ///
-        /// Go's flag reaches `LocalClient.SuggestExitNodeWithProbe`, which re-runs the
-        /// `net/routecheck` peer-reachability probe first. The pinned engine has no routecheck
-        /// subsystem and `Device::suggest_exit_node()` takes no probe hint — see
-        /// `docs/ENGINE_ASKS.md` #40. Silently ignoring the flag would answer a request for a
-        /// freshly probed ranking with the cached-netcheck one; the refusal is
-        /// [`check_exit_node_suggest_flags`].
+        /// Perform a routecheck probe before suggesting. Refused in this build: the engine can probe
+        /// (`tnet routecheck --probe`), but its suggestion does not use the result yet.
         #[arg(long = "force-probe")]
         force_probe: bool,
     },
@@ -4566,7 +4549,10 @@ async fn main() -> Result<()> {
             DebugCmd::DerpMap => run_debug_derp_map(&socket).await,
             DebugCmd::Hostinfo => {
                 // Go writes no line end after it.
-                print!("{}", debug_hostinfo_json(&tailscale::HostInfoData::detect(), &os_hostname())?);
+                print!(
+                    "{}",
+                    debug_hostinfo_json(&tailscale::HostInfoData::detect(), &os_hostname())?
+                );
                 Ok(())
             }
             DebugCmd::Netmap => run_debug_netmap(&socket).await,
@@ -6862,12 +6848,17 @@ async fn run_debug_statedir(socket: &std::path::Path, local: bool, args: &[Strin
 async fn run_debug_derp_map(socket: &std::path::Path) -> Result<()> {
     match round_trip(socket, &Request::DerpMap).await {
         Ok(Response::DerpMap { derp_map }) => {
-            println!("{}", go_json_escape_html(&to_string_pretty_tabs(&derp_map)?));
+            println!(
+                "{}",
+                go_json_escape_html(&to_string_pretty_tabs(&derp_map)?)
+            );
             Ok(())
         }
         Ok(Response::Error { message }) => exit_with_daemon_error(&message),
         Ok(other) => anyhow::bail!("unexpected response to debug derp-map: {other:?}"),
-        Err(e) => Err(e).with_context(|| format!("asking for the DERP map at {}", socket.display())),
+        Err(e) => {
+            Err(e).with_context(|| format!("asking for the DERP map at {}", socket.display()))
+        }
     }
 }
 
@@ -8984,9 +8975,7 @@ async fn resolve_host_ip(host: &str) -> Result<String> {
 /// from control, so it is made safe for the terminal.
 fn format_ping_line(report: &tailscaled_rs::localapi::PingReport, ping_type: &str) -> String {
     // Go: `time.Duration(...).Round(time.Millisecond)`.
-    let latency = format_go_duration(
-        (report.rtt_ms.round() as i64).saturating_mul(1_000_000),
-    );
+    let latency = format_go_duration((report.rtt_ms.round() as i64).saturating_mul(1_000_000));
     let name = sanitize_for_terminal(&report.node_name);
     let ip = sanitize_for_terminal(if report.node_ip.is_empty() {
         &report.ip
@@ -11275,32 +11264,27 @@ async fn run_exit_node_list(socket: &std::path::Path, filter: &str, args: &[Stri
     };
     print!(
         "{}",
-        format_exit_node_list(&status.peers, status.active_exit_node_id.as_deref(), filter)?
+        format_exit_node_list(
+            &status.peers,
+            status.active_exit_node_id.as_deref(),
+            filter,
+            chrono::DateTime::from_timestamp(unix_now(), 0).unwrap_or_default(),
+        )?
     );
     Ok(())
 }
 
-/// Refuse `exit-node suggest --force-probe`, the one flag of Go's `exit-node suggest` grammar this
-/// build cannot honor.
+/// Refuse `exit-node suggest --force-probe`.
 ///
-/// Go's `--force-probe` routes the suggestion through `LocalClient.SuggestExitNodeWithProbe`, which
-/// re-runs the `net/routecheck` peer-reachability probe and ranks off that fresh report. The pinned
-/// engine (`9d847a6e`) has no routecheck subsystem at all and `Device::suggest_exit_node()` takes no
-/// probe hint, so the flag is refused rather than ignored: ignoring it would answer a request for a
-/// freshly probed ranking with the cached-netcheck one and say nothing about the substitution. The
-/// engine ask is `docs/ENGINE_ASKS.md` #40; until it lands, this is the honest answer.
-///
-/// Go itself only registers the flag when the routecheck build feature is compiled in, and its own
-/// `SuggestExitNodeWithProbe` returns `feature.ErrUnavailable` otherwise — so a refusal, not a
-/// silent downgrade, is also what Go does with the subsystem missing.
+/// Go probes the routers and ranks the exit nodes off that fresh report. The engine can probe, but
+/// its suggestion does not read the report, so to accept the flag would promise a ranking that this
+/// build does not make (`docs/ENGINE_ASKS.md` #40).
 fn check_exit_node_suggest_flags(force_probe: bool) -> Result<()> {
     if force_probe {
         anyhow::bail!(
-            "--force-probe is not supported by this build: a fresh reachability probe needs the \
-             engine's peer route-reachability subsystem (Go `net/routecheck`), which the pinned \
-             engine does not have, and its exit-node suggestion takes no probe hint. Refused \
-             rather than ignored — ignoring it would rank off the cached netcheck while you asked \
-             for a freshly probed report. Drop --force-probe for the suggestion this build can make"
+            "--force-probe is not supported by this build: the engine's exit-node suggestion does \
+             not use the reachability report of a routecheck probe. `tnet routecheck --probe` \
+             prints that report"
         );
     }
     Ok(())
@@ -14334,173 +14318,204 @@ fn format_policy(r: &tailscaled_rs::localapi::PolicyReport, json: bool) -> Strin
     out
 }
 
-/// The STATUS cell of one `tnet exit-node list` row — a port of Go's `peerStatus`
-/// (cmd/tailscale/cli/exitnode.go): `selected but offline` / `offline` (each with a last-seen
-/// suffix when known) / `selected` / `-`.
+/// The STATUS cell of one `tnet exit-node list` row (Go `peerStatus`,
+/// `cmd/tailscale/cli/exitnode.go:192-212`).
 ///
-/// `selected` means "this peer is the exit node traffic is currently egressing through", which Go
-/// reads from `PeerStatus.ExitNode` and this fork gets by matching the peer's stable id against
-/// `StatusReport::active_exit_node_id` — the same value, from the daemon's route updater.
-///
-/// TWO honest deviations, both from fields the pinned engine does not surface:
-///
-/// - Go gates the offline wording on `!peer.Active` (no traffic in the last couple of minutes) and
-///   only then looks at `Online`, so upstream labels a *selected but idle* exit node "selected but
-///   offline" even while it is online. `StatusNode` has no `Active` analogue, so liveness here is
-///   `online` alone (`Some(false)` = offline, matching [`peer_status_cell`]); an idle-but-online
-///   selected exit node reads "selected" rather than Go's "selected but offline".
-/// - Go's last-seen suffix is relative (`, last seen 5m ago`, its `lastSeenFmt`). The daemon carries
-///   `last_seen` as an absolute RFC3339 instant and this CLI already renders it verbatim in
-///   `tnet status`, so the same absolute spelling is used here rather than a second time formatter.
-///
-/// Pure → unit-testable.
+/// A peer that no traffic went to in the last minutes is "selected but offline" even when it is
+/// online, as in Go.
 fn exit_node_peer_status(
     p: &tailscaled_rs::localapi::PeerReport,
     active_exit_node_id: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let selected =
         !p.stable_id.is_empty() && active_exit_node_id.is_some_and(|id| id == p.stable_id);
-    if p.online == Some(false) {
-        // `last_seen` is a daemon-formatted timestamp, not free-form control text, but it rides the
-        // netmap so it gets the same sanitizing as every other cell.
-        let last_seen = match p.last_seen.as_deref() {
-            Some(seen) => format!(", last seen {}", sanitize_for_terminal(seen)),
-            None => String::new(),
-        };
-        return if selected {
-            format!("selected but offline{last_seen}")
-        } else {
-            format!("offline{last_seen}")
-        };
+    if !p.active {
+        let last_seen = p.last_seen.as_deref().map(|seen| last_seen_fmt(seen, now));
+        let last_seen = last_seen.unwrap_or_default();
+        if selected {
+            return format!("selected but offline{last_seen}");
+        }
+        if p.online != Some(true) {
+            return format!("offline{last_seen}");
+        }
     }
-    if selected {
-        return "selected".to_string();
-    }
-    "-".to_string()
+    if selected { "selected" } else { "-" }.to_string()
 }
 
-/// Render `tnet exit-node list` — Go's five columns (IP, HOSTNAME, COUNTRY, CITY, STATUS), its two
-/// error paths and its trailing hints. A port of `runExitNodeList` +
-/// `filterFormatAndSortExitNodes` (cmd/tailscale/cli/exitnode.go).
+/// Go `lastSeenFmt` (`cmd/tailscale/cli/cli.go:573-587`): how long ago an RFC 3339 time was, in one
+/// unit. Empty for a time that does not parse.
+fn last_seen_fmt(seen: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(seen) = chrono::DateTime::parse_from_rfc3339(seen) else {
+        return String::new();
+    };
+    let minutes = now.signed_duration_since(seen).num_minutes().max(1);
+    let (n, unit) = match minutes {
+        ..60 => (minutes, 'm'),
+        60..1440 => (minutes / 60, 'h'),
+        _ => (minutes / 1440, 'd'),
+    };
+    format!(", last seen {n}{unit} ago")
+}
+
+/// Seconds since the Unix epoch.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A city of the exit-node list, and the peers to show for it (Go `filteredCity`).
+struct ExitNodeCity<'a> {
+    name: &'a str,
+    peers: Vec<&'a tailscaled_rs::localapi::PeerReport>,
+}
+
+/// Group the exit nodes by country and city (Go `filterFormatAndSortExitNodes`,
+/// `cmd/tailscale/cli/exitnode.go:239-337`): the countries by name, and their cities by name.
 ///
-/// `Err` is returned for both of Go's failure paths, so like Go the command exits non-zero:
-/// `no exit nodes found` when no peer advertises a default route, and `no exit nodes found for
-/// "<filter>"` when `--filter` matches nothing.
+/// In a named country each city shows the node with the highest priority and the one in use, or
+/// every node when there is a `filter`. A country with more than one city starts with the city
+/// "Any", which shows the best node of the country. Nodes without a location have the empty country,
+/// and all of them are shown.
 ///
-/// WHAT THE COUNTRY/CITY COLUMNS SAY HERE. Go groups peers by `Location.CountryCode` then
-/// `Location.CityCode`, keeps the highest-`Location.Priority` node per city, and synthesises an
-/// "Any" city for a multi-city country. The pinned engine surfaces no per-peer `Location`: the wire
-/// type exists (`ts_control_serde::Location`, reached through `HostInfo.location`) but
-/// `ts_control::Node` does not retain it and `StatusNode` does not carry it, so `PeerReport` has
-/// nothing to group by (engine ask #37). That is not a reason to drop the columns: Go's own code
-/// substitutes the zero `Location` for a peer without one, which collapses the whole grouping to a
-/// single unnamed country holding a single unnamed city, applies no priority reduction ("Countries
-/// without location data should not be filtered further") and adds no "Any" row — and then prints
-/// `cmp.Or(name, "-")`, i.e. `-`. So every peer on this build takes Go's no-location path, and this
-/// renders exactly what `tailscale exit-node list` renders for exit nodes that declare no location:
-/// all of them, in DNS-name order, with `-` for country and city.
+/// One difference: Go looks a city up by its code alone, so of two countries with the same city code
+/// (or without one) the second loses its nodes to the first. Here a city belongs to its country.
+fn group_exit_nodes<'a>(
+    mut peers: Vec<&'a tailscaled_rs::localapi::PeerReport>,
+    active_exit_node_id: Option<&str>,
+    filter: &str,
+) -> Vec<(&'a str, Vec<ExitNodeCity<'a>>)> {
+    use std::collections::BTreeMap;
+    peers.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut countries: BTreeMap<&str, (&str, BTreeMap<&str, ExitNodeCity>)> = BTreeMap::new();
+    for peer in peers {
+        let [country, country_code, city, city_code] = match &peer.location {
+            Some(l) => [&l.country, &l.country_code, &l.city, &l.city_code].map(String::as_str),
+            None => [""; 4],
+        };
+        if !filter.is_empty() && country.to_lowercase() != filter.to_lowercase() {
+            continue;
+        }
+        let (_, cities) = countries
+            .entry(country_code)
+            .or_insert((country, BTreeMap::new()));
+        let city = cities.entry(city_code).or_insert(ExitNodeCity {
+            name: city,
+            peers: Vec::new(),
+        });
+        city.peers.push(peer);
+    }
+    let best_first = |peers: &mut Vec<&tailscaled_rs::localapi::PeerReport>| {
+        peers.sort_by_key(|p| std::cmp::Reverse(p.location.as_ref().map_or(0, |l| l.priority)));
+    };
+    let mut countries: Vec<_> = countries
+        .into_values()
+        .map(|(country, cities)| (country, cities.into_values().collect::<Vec<_>>()))
+        .collect();
+    for (country, cities) in &mut countries {
+        if country.is_empty() {
+            continue;
+        }
+        let mut all = Vec::new();
+        for city in cities.iter_mut() {
+            best_first(&mut city.peers);
+            all.extend_from_slice(&city.peers);
+            if filter.is_empty() {
+                let mut first = true;
+                city.peers.retain(|p| {
+                    std::mem::take(&mut first)
+                        || active_exit_node_id.is_some_and(|id| id == p.stable_id)
+                });
+            }
+        }
+        cities.sort_by_key(|city| city.name);
+        best_first(&mut all);
+        if cities.len() > 1 {
+            all.truncate(1);
+            cities.insert(
+                0,
+                ExitNodeCity {
+                    name: "Any",
+                    peers: all,
+                },
+            );
+        }
+    }
+    countries.sort_by_key(|(country, _)| *country);
+    countries
+}
+
+/// Render `tnet exit-node list` (Go `runExitNodeList`, `cmd/tailscale/cli/exitnode.go:100-150`).
 ///
-/// The layout reproduces Go's `tabwriter.NewWriter(Stdout, 10, 5, 5, ' ', 0)` — minwidth 10,
-/// padding 5 — including the trailing whitespace it leaves on each row (Go terminates the STATUS
-/// cell with a tab, so that column is padded like the others) and the blank line it opens with.
-///
-/// The hostname is control-supplied (netmap), so it is run through `sanitize_for_terminal` before
-/// display — both to strip terminal escapes and so an embedded `\n`/`\t` can't forge a fake
-/// exit-node row or shift a column (same hardening as `format_file_targets`/`format_whois`; see
-/// THREAT_MODEL §4.8). Go does no such sanitizing. Pure → unit-testable.
+/// An error when no peer is an exit node, and when `filter` matches none. Names and locations come
+/// from other nodes, so they are made safe for the terminal, which Go does not do.
 fn format_exit_node_list(
     peers: &[tailscaled_rs::localapi::PeerReport],
     active_exit_node_id: Option<&str>,
     filter: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
-    let mut exits: Vec<&tailscaled_rs::localapi::PeerReport> =
-        peers.iter().filter(|p| p.is_exit_node).collect();
-    // Go: `if len(peers) == 0 { return errors.New("no exit nodes found") }` — an error with a
-    // non-zero exit, checked before any filtering, not a printed placeholder.
+    let exits: Vec<_> = peers.iter().filter(|p| p.is_exit_node).collect();
     if exits.is_empty() {
         anyhow::bail!("no exit nodes found");
     }
-    // Go sorts by DNSName first, "as code below doesn't break ties and our input comes from a random
-    // range-over-map". The daemon's netmap order is just as arbitrary, so sort the same way to get
-    // Go's row order.
-    exits.sort_by(|a, b| a.name.cmp(&b.name));
-
-    // Go's country filter is `filterBy != "" && !strings.EqualFold(loc.Country, filterBy)`, over a
-    // `Location` that is the zero value for a peer that declares none. No peer here carries one, so
-    // every country is "" and any non-empty filter drops every peer, leaving Go's
-    // `len(Countries) == 0 && filter != ""` error. An empty `--filter=` means "no filter", as upstream.
-    if !filter.is_empty() {
+    let can_suggest = exits.iter().any(|p| p.suggest_exit_node);
+    let countries = group_exit_nodes(exits, active_exit_node_id, filter);
+    if countries.is_empty() {
         anyhow::bail!("no exit nodes found for {filter:?}");
     }
-
-    // Go's header is written as `"\n %s\t%s\t%s\t%s\t%s\t"`, so the leading space belongs to the
-    // first cell.
-    let header = [" IP", "HOSTNAME", "COUNTRY", "CITY", "STATUS"];
-    let rows: Vec<[String; 5]> = exits
-        .iter()
-        .map(|p| {
-            [
-                // Go prints `peer.TailscaleIPs[0]` (`cmd/tailscale/cli/exitnode.go:144`).
-                format!(
-                    " {}",
-                    sanitize_for_terminal(peer_addrs(p).iter().next().unwrap_or(""))
-                ),
-                // Go prints `strings.Trim(peer.DNSName, ".")`; the daemon's display name is an FQDN
-                // without the root dot, so trimming is a no-op on real data and a safeguard otherwise.
-                sanitize_for_terminal(p.name.trim_matches('.')),
-                // `cmp.Or(country.Name, "-")` / `cmp.Or(city.Name, "-")` — see the note above.
-                "-".to_string(),
-                "-".to_string(),
-                exit_node_peer_status(p, active_exit_node_id),
-            ]
-        })
-        .collect();
-
-    // Go's tabwriter (minwidth 10, padding 5, padchar ' '): a column is
-    // `max(minwidth, widest cell + padding)` wide, counted in runes, and every tab-terminated cell is
-    // padded to it. All five cells are tab-terminated upstream, so the STATUS column is padded too and
-    // rows end in whitespace — kept, so the output is byte-identical to `tailscale exit-node list`.
-    const MIN_WIDTH: usize = 10;
-    const PADDING: usize = 5;
-    let mut widths = [MIN_WIDTH; 5];
-    for (c, cell) in header.iter().enumerate() {
-        widths[c] = widths[c].max(cell.chars().count() + PADDING);
-    }
-    for row in &rows {
-        for (c, cell) in row.iter().enumerate() {
-            widths[c] = widths[c].max(cell.chars().count() + PADDING);
-        }
-    }
-    let render_row = |row: &[String; 5], out: &mut String| {
-        for (c, cell) in row.iter().enumerate() {
-            let pad = widths[c].saturating_sub(cell.chars().count());
-            out.push_str(cell);
-            out.push_str(&" ".repeat(pad));
-        }
+    let or_dash = |name: &str| match name {
+        "" => "-".to_string(),
+        name => sanitize_for_terminal(name),
     };
-
-    // Every Go row is written as `"\n" + cells`, so the table opens with a blank line and each row is
-    // terminated by the next one; the last is terminated by the first of Go's two trailing
-    // `fmt.Fprintln(w)`, the second of which leaves the blank line before the hints.
-    let mut out = String::new();
-    out.push('\n');
-    render_row(&header.map(String::from), &mut out);
-    for row in &rows {
-        out.push('\n');
-        render_row(row, &mut out);
+    let mut rows = vec![[" IP", "HOSTNAME", "COUNTRY", "CITY", "STATUS"].map(String::from)];
+    for (country, cities) in &countries {
+        for city in cities {
+            rows.extend(city.peers.iter().map(|p| {
+                let ip = peer_addrs(p).iter().next().unwrap_or("");
+                [
+                    format!(" {}", sanitize_for_terminal(ip)),
+                    sanitize_for_terminal(p.name.trim_matches('.')),
+                    or_dash(country),
+                    or_dash(city.name),
+                    exit_node_peer_status(p, active_exit_node_id, now),
+                ]
+            }));
+        }
     }
-    out.push('\n');
-    out.push('\n');
-    // Go's two unconditional hint lines, naming this fork's binary. Its third ("To have Tailscale
-    // suggest an exit node") is printed only when some peer carries the `suggest-exit-node` node
-    // attribute; the engine surfaces no per-peer capability map, so it is omitted rather than guessed.
+    let mut out = String::new();
+    for row in go_table(&rows) {
+        // Go ends the last cell with a tab too, so its padding stays.
+        out.push('\n');
+        out.push_str(&row);
+    }
     out.push_str(
-        "# To view the complete list of exit nodes for a country, use `tnet exit-node list --filter=` followed by the country name.\n",
+        "\n\n# To view the complete list of exit nodes for a country, use `tnet exit-node list --filter=` followed by the country name.\n\
+         # To use an exit node, use `tnet set --exit-node=` followed by the IP or hostname.\n",
     );
-    out.push_str(
-        "# To use an exit node, use `tnet set --exit-node=` followed by the IP or hostname.\n",
-    );
+    if can_suggest {
+        out.push_str("# To have Tailscale suggest an exit node, use `tnet exit-node suggest`.\n");
+    }
     Ok(out)
+}
+
+/// The rows of a table as Go's `tabwriter.NewWriter(Stdout, 10, 5, 5, ' ', 0)` lines them up: a
+/// column is as wide as its widest cell and 5 more, at least 10. The last cell is padded too.
+fn go_table<const N: usize>(rows: &[[String; N]]) -> Vec<String> {
+    let mut widths = [10; N];
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = cell.chars().count().saturating_add(5).max(*width);
+        }
+    }
+    let line = |row: &[String; N]| -> String {
+        let cells = row.iter().zip(widths);
+        cells
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect()
+    };
+    rows.iter().map(line).collect()
 }
 
 /// Render `tnet switch --list`: one line per profile, `* ` marking the current one, then the id and
@@ -16023,6 +16038,10 @@ fn format_status_json(
         }
         if let Some(path) = &p.peer_relay {
             pm.insert("PeerRelay".into(), json!(path));
+        }
+        pm.insert("Active".into(), json!(p.active));
+        if let Some(location) = &p.location {
+            pm.insert("Location".into(), json!(location));
         }
         peers.insert(key, Value::Object(pm));
     }
@@ -25641,6 +25660,11 @@ mod tests {
         );
     }
 
+    /// Nine days after the fixture's offline peer was last seen.
+    fn list_now() -> chrono::DateTime<chrono::Utc> {
+        "2026-06-20T06:00:00Z".parse().unwrap()
+    }
+
     /// The three exit-node peers used by the rendering tests below, deliberately handed to the
     /// renderer in an order that is neither DNS-name order nor IP order (Go sorts by DNS name).
     fn exit_node_list_fixture() -> Vec<tailscaled_rs::localapi::PeerReport> {
@@ -25668,16 +25692,114 @@ mod tests {
                 stable_id: "nA".into(),
                 is_exit_node: true,
                 online: Some(true),
+                active: true,
                 ..Default::default()
             },
         ]
     }
 
+    /// Go groups by country and city, keeps the best node of a city and the one in use, and adds
+    /// "Any" to a country with more than one city (`cmd/tailscale/cli/exitnode.go:239-337`).
+    #[test]
+    fn format_exit_node_list_groups_by_location_like_go() {
+        use tailscaled_rs::localapi::{LocationView, PeerReport};
+        let node = |n: u8, country: [&str; 2], city: [&str; 2], priority| PeerReport {
+            name: format!("exit{n}.example.ts.net"),
+            ipv4: format!("100.64.0.{n}"),
+            stable_id: format!("n{n}"),
+            is_exit_node: true,
+            online: Some(true),
+            suggest_exit_node: n == 1,
+            location: Some(LocationView {
+                country: country[0].into(),
+                country_code: country[1].into(),
+                city: city[0].into(),
+                city_code: city[1].into(),
+                priority,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sweden = ["Sweden", "SE"];
+        let canada = ["Canada", "CA"];
+        let peers = [
+            node(1, sweden, ["Stockholm", "STO"], 10),
+            node(2, sweden, ["Stockholm", "STO"], 30),
+            node(3, sweden, ["Stockholm", "STO"], 20),
+            node(4, canada, ["Vancouver", "YVR"], 5),
+            node(5, canada, ["Calgary", "YYC"], 9),
+            // The same city code as in another country.
+            node(6, ["Italy", "IT"], ["Stockholm Sud", "STO"], 1),
+            PeerReport {
+                name: "home.example.ts.net".into(),
+                ipv4: "100.64.0.7".into(),
+                stable_id: "n7".into(),
+                is_exit_node: true,
+                online: Some(true),
+                ..Default::default()
+            },
+        ];
+        let rows = |active, filter: &str| -> Vec<String> {
+            let out = format_exit_node_list(&peers, active, filter, list_now()).unwrap();
+            let rows = out.lines().skip(2).take_while(|l| !l.is_empty());
+            rows.map(|l| {
+                l.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(".example.ts.net", "")
+            })
+            .collect()
+        };
+        assert_eq!(
+            rows(Some("n1"), ""),
+            [
+                "100.64.0.7 home - - -",
+                "100.64.0.5 exit5 Canada Any -",
+                "100.64.0.5 exit5 Canada Calgary -",
+                "100.64.0.4 exit4 Canada Vancouver -",
+                "100.64.0.6 exit6 Italy Stockholm Sud -",
+                "100.64.0.2 exit2 Sweden Stockholm -",
+                "100.64.0.1 exit1 Sweden Stockholm selected but offline",
+            ]
+        );
+        assert_eq!(
+            rows(None, "sWEDEN"),
+            [
+                "100.64.0.2 exit2 Sweden Stockholm -",
+                "100.64.0.3 exit3 Sweden Stockholm -",
+                "100.64.0.1 exit1 Sweden Stockholm -",
+            ]
+        );
+        let err = format_exit_node_list(&peers, None, "Norway", list_now()).unwrap_err();
+        assert_eq!(err.to_string(), r#"no exit nodes found for "Norway""#);
+        let hint = "# To have Tailscale suggest an exit node, use `tnet exit-node suggest`.\n";
+        let out = format_exit_node_list(&peers, None, "", list_now()).unwrap();
+        assert!(out.ends_with(hint), "{out}");
+        let out = format_exit_node_list(&peers[1..], None, "", list_now()).unwrap();
+        assert!(!out.contains(hint), "{out}");
+    }
+
+    /// Go `lastSeenFmt`, `cmd/tailscale/cli/cli.go:573-587`.
+    #[test]
+    fn last_seen_fmt_uses_one_unit() {
+        let ago = |seconds: i64| {
+            let seen = list_now() - chrono::Duration::seconds(seconds);
+            super::last_seen_fmt(&seen.to_rfc3339(), list_now())
+        };
+        assert_eq!(ago(-30), ", last seen 1m ago");
+        assert_eq!(ago(30), ", last seen 1m ago");
+        assert_eq!(ago(59 * 60 + 59), ", last seen 59m ago");
+        assert_eq!(ago(3600), ", last seen 1h ago");
+        assert_eq!(ago(24 * 3600 - 1), ", last seen 23h ago");
+        assert_eq!(ago(49 * 3600), ", last seen 2d ago");
+        assert_eq!(super::last_seen_fmt("never", list_now()), "");
+    }
+
     #[test]
     fn format_exit_node_list_prints_gos_five_columns_in_dns_name_order() {
         let peers = exit_node_list_fixture();
-        let out =
-            format_exit_node_list(&peers, None, "").expect("two peers advertise a default route");
+        let out = format_exit_node_list(&peers, None, "", list_now())
+            .expect("two peers advertise a default route");
         let lines: Vec<&str> = out.lines().collect();
         // Go opens with a blank line, then the header, then one row per exit node.
         assert_eq!(lines[0], "", "Go's leading `\\n` must survive: {out:?}");
@@ -25704,10 +25826,7 @@ mod tests {
             lines[2]
         );
         // Go's STATUS wording, and its last-seen suffix on the offline peer.
-        assert!(
-            lines[3].contains("offline, last seen 2026-06-11T05:19:14+00:00"),
-            "{out:?}"
-        );
+        assert!(lines[3].contains("offline, last seen 9d ago"), "{out:?}");
         // Go's two trailing hint lines, after a blank separator line.
         assert_eq!(lines[4], "", "{out:?}");
         assert!(
@@ -25757,7 +25876,7 @@ mod tests {
             "row shows the IPv6: {row:?}"
         );
 
-        let list = format_exit_node_list(&[v6_only], None, "").unwrap();
+        let list = format_exit_node_list(&[v6_only], None, "", list_now()).unwrap();
         assert!(
             list.lines()
                 .any(|l| l.starts_with(" fd7a:115c:a1e0::8 ") && l.contains("six.tail0123.ts.net")),
@@ -25771,7 +25890,8 @@ mod tests {
         // `max(10, widest cell + 5)` wide and every cell is padded to it, so the header cell and the
         // row cell of a column start at the same offset.
         let peers = exit_node_list_fixture();
-        let out = format_exit_node_list(&peers, None, "").expect("fixture has exit nodes");
+        let out =
+            format_exit_node_list(&peers, None, "", list_now()).expect("fixture has exit nodes");
         let lines: Vec<&str> = out.lines().collect();
         let hostname_column = lines[1]
             .find("HOSTNAME")
@@ -25790,12 +25910,14 @@ mod tests {
         // Go's `peerStatus` prints `selected` for the peer traffic currently egresses through, and
         // `selected but offline` when that peer is also offline.
         let peers = exit_node_list_fixture();
-        let out = format_exit_node_list(&peers, Some("nA"), "").expect("fixture has exit nodes");
+        let out = format_exit_node_list(&peers, Some("nA"), "", list_now())
+            .expect("fixture has exit nodes");
         assert!(
             out.lines().nth(2).is_some_and(|l| l.contains("selected")),
             "the active exit node's row should say `selected`: {out:?}"
         );
-        let out = format_exit_node_list(&peers, Some("nC"), "").expect("fixture has exit nodes");
+        let out = format_exit_node_list(&peers, Some("nC"), "", list_now())
+            .expect("fixture has exit nodes");
         assert!(
             out.lines()
                 .nth(3)
@@ -25815,10 +25937,12 @@ mod tests {
             is_exit_node: false,
             ..Default::default()
         }];
-        let err = format_exit_node_list(&none, None, "").expect_err("no exit nodes → error");
+        let err =
+            format_exit_node_list(&none, None, "", list_now()).expect_err("no exit nodes → error");
         assert_eq!(err.to_string(), "no exit nodes found");
         // The empty case is judged before the filter, exactly as upstream.
-        let err = format_exit_node_list(&none, None, "Canada").expect_err("no exit nodes → error");
+        let err = format_exit_node_list(&none, None, "Canada", list_now())
+            .expect_err("no exit nodes → error");
         assert_eq!(err.to_string(), "no exit nodes found");
     }
 
@@ -25827,11 +25951,12 @@ mod tests {
         // Go: `no exit nodes found for %q`. No peer here carries a `Location`, so Go's
         // case-insensitive country match fails for every peer and any non-empty filter lands here.
         let peers = exit_node_list_fixture();
-        let err = format_exit_node_list(&peers, None, "Canada").expect_err("no peer has a country");
+        let err = format_exit_node_list(&peers, None, "Canada", list_now())
+            .expect_err("no peer has a country");
         assert_eq!(err.to_string(), r#"no exit nodes found for "Canada""#);
         // `--filter=` (empty) is "no filter" upstream, so it must still list.
         assert!(
-            format_exit_node_list(&peers, None, "").is_ok(),
+            format_exit_node_list(&peers, None, "", list_now()).is_ok(),
             "an empty filter must not be treated as a filter"
         );
     }
@@ -25848,7 +25973,7 @@ mod tests {
             online: Some(true),
             ..Default::default()
         }];
-        let out = format_exit_node_list(&peers, None, "").expect("one exit node");
+        let out = format_exit_node_list(&peers, None, "", list_now()).expect("one exit node");
         // Blank line + header + one peer row + blank line + two hint lines, nothing forged.
         assert_eq!(out.lines().count(), 6, "forged extra row: {out:?}");
         assert!(out.contains('\u{FFFD}'), "newline not neutralized: {out:?}");
@@ -25896,11 +26021,9 @@ mod tests {
         };
         assert!(force_probe, "--force-probe must reach the sub-verb");
 
-        // …and it must be REFUSED, not ignored: this build ranks off the cached netcheck, so
-        // answering a probe request with that silently would report something the flag did not ask
-        // for.
+        // …and it must be refused, not ignored: this build ranks without the probe's report.
         let err = check_exit_node_suggest_flags(force_probe)
-            .expect_err("this build has no reachability probe")
+            .expect_err("the suggestion does not use the probe")
             .to_string();
         assert!(err.contains("--force-probe"), "{err}");
         assert!(err.contains("not supported by this build"), "{err}");
@@ -27751,15 +27874,31 @@ mod tests {
             ..direct.clone()
         };
         for (report, ping_type, line) in [
-            (&direct, "disco", "pong from laptop (100.64.0.2) via 192.0.2.9:41641 in 12ms"),
-            (&derp, "disco", "pong from laptop (100.64.0.2) via DERP(nyc) in 1.5s"),
+            (
+                &direct,
+                "disco",
+                "pong from laptop (100.64.0.2) via 192.0.2.9:41641 in 12ms",
+            ),
+            (
+                &derp,
+                "disco",
+                "pong from laptop (100.64.0.2) via DERP(nyc) in 1.5s",
+            ),
             (
                 &relay,
                 "disco",
                 "pong from laptop (100.64.0.2) via peer-relay(192.0.2.9:7777:vni:42) in 12ms",
             ),
-            (&tsmp, "TSMP", "pong from laptop (100.64.0.2, 4242) via TSMP in 12ms"),
-            (&base, "ICMP", "pong from laptop (100.64.0.2) via ICMP in 12ms"),
+            (
+                &tsmp,
+                "TSMP",
+                "pong from laptop (100.64.0.2, 4242) via TSMP in 12ms",
+            ),
+            (
+                &base,
+                "ICMP",
+                "pong from laptop (100.64.0.2) via ICMP in 12ms",
+            ),
             (
                 &peerapi,
                 "peerapi",

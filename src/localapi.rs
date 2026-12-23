@@ -1490,6 +1490,10 @@ fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
@@ -1499,7 +1503,11 @@ fn is_zero_f64(v: &f64) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DerpMapView {
     /// Go `HomeParams`.
-    #[serde(rename = "HomeParams", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "HomeParams",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub home_params: Option<DerpHomeParamsView>,
     /// Go `Regions`, `None` for Go's `nil`.
     #[serde(rename = "Regions")]
@@ -3620,6 +3628,43 @@ pub struct PeerReport {
     /// that predate this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_host_keys: Vec<String>,
+    /// Where the peer says it is (Go `PeerStatus.Location`), if it says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationView>,
+    /// Traffic went to the peer in the last two minutes (Go `PeerStatus.Active`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
+    /// Control lets this node suggest the peer as an exit node (Go
+    /// `PeerStatus.HasCap(nodecap.SuggestExitNode)`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suggest_exit_node: bool,
+}
+
+/// Go `tailcfg.Location` (`tailcfg/tailcfg.go:884-909`), under Go's own field names.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct LocationView {
+    /// Country name, such as `Canada`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country: String,
+    /// ISO 3166-1 alpha-2 country code, such as `CA`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country_code: String,
+    /// City name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub city: String,
+    /// Short code of the city.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub city_code: String,
+    /// Degrees north.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub latitude: f64,
+    /// Degrees east.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub longitude: f64,
+    /// The exit node to prefer at one location is the one with the highest priority.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub priority: u64,
 }
 
 #[cfg(test)]

@@ -2910,6 +2910,18 @@ pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerRepo
         // Carried so `tnet ssh` can pin the host key; empty when control advertised none (the engine
         // never fabricates them).
         ssh_host_keys: p.ssh_host_keys,
+        location: p.location.map(|loc| crate::localapi::LocationView {
+            country: loc.country,
+            country_code: loc.country_code,
+            city: loc.city,
+            city_code: loc.city_code,
+            latitude: loc.latitude.unwrap_or_default(),
+            longitude: loc.longitude.unwrap_or_default(),
+            priority: loc.priority as u64,
+        }),
+        active: p.active,
+        // Go `nodecap.SuggestExitNode`.
+        suggest_exit_node: p.capabilities.iter().any(|cap| cap == "suggest-exit-node"),
     }
 }
 
@@ -9471,10 +9483,7 @@ impl Backend {
     }
 
     /// The state of the cached certificate for `domain`. See [`netmap_view::cert_status`].
-    pub fn cert_status(
-        dev: Option<&tailscale::Device>,
-        domain: &str,
-    ) -> crate::localapi::Response {
+    pub fn cert_status(dev: Option<&tailscale::Device>, domain: &str) -> crate::localapi::Response {
         netmap_view::cert_status(dev, domain)
     }
 
@@ -10805,6 +10814,35 @@ mod tests {
 
     /// A peer that goes over a confirmed peer relay keeps that path, and the DERP region the
     /// engine reports beside it, in the `PeerReport` that `status` and the `watch` netmap share.
+    #[test]
+    fn peer_report_carries_what_exit_node_list_shows() {
+        let location = tailscale::Location {
+            country: "Canada".into(),
+            country_code: "CA".into(),
+            city: "Squamish".into(),
+            city_code: "YSE".into(),
+            latitude: Some(49.7),
+            longitude: None,
+            priority: 100,
+        };
+        let report = peer_report_from_status_node(tailscale::StatusNode {
+            location: Some(location),
+            active: true,
+            capabilities: vec!["suggest-exit-node".into()],
+            ..crate::ipn::test_status_node()
+        });
+        assert_eq!(
+            serde_json::to_value(report.location).unwrap(),
+            serde_json::json!({
+                "Country": "Canada", "CountryCode": "CA", "City": "Squamish", "CityCode": "YSE",
+                "Latitude": 49.7, "Priority": 100,
+            })
+        );
+        assert!(report.active && report.suggest_exit_node);
+        let bare = peer_report_from_status_node(crate::ipn::test_status_node());
+        assert!(bare.location.is_none() && !bare.active && !bare.suggest_exit_node);
+    }
+
     #[test]
     fn peer_report_carries_the_peer_relay_path() {
         let node = tailscale::StatusNode {
