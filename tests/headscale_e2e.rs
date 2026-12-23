@@ -742,7 +742,7 @@ async fn headscale_readonly_diagnostics_on_running_node() {
         None => None,
     };
     let netcheck = match &device {
-        Some(dev) => Some(Backend::netcheck(dev).await),
+        Some(dev) => Some(Backend::netcheck(dev, Default::default()).await),
         None => None,
     };
     drop(device);

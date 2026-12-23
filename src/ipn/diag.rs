@@ -518,36 +518,61 @@ pub(super) async fn cert_pair(
     }
 }
 
-/// Report this node's network-conditions report (the `tnet netcheck` / Go `tailscale netcheck`
-/// read-only path). Maps the engine's `Device::netcheck()` → `tailscale::NetcheckReport` to the wire
-/// [`NetcheckReport`](crate::localapi::NetcheckReport): the preferred DERP region id is copied
-/// through, and each per-region latency becomes a [`RegionLatencyView`](crate::localapi::RegionLatencyView)
-/// with the `Duration` pre-rendered to milliseconds (so the wire DTO stays plain numbers and never
-/// has to name the engine's `Duration`). The engine list is already latency-ascending, so it is
-/// emitted in order.
-///
-/// Unlike [`dns_status`], `netcheck` returns the report **directly** (not an `Option`): the engine
-/// defaults to an empty report (no preferred region, empty latency list) before the first
-/// measurement, which renders cleanly. An engine error surfaces as a clear [`Response::Error`].
-/// HONEST REDUCED SCOPE: this fork's net-report measures only DERP-region latency — Go's
-/// UDP/IPv4/IPv6/`MappingVariesByDestIP`/PortMapping flags are not measured, and regions carry no
-/// name — see [`NetcheckReport`](crate::localapi::NetcheckReport). Read-only — measures, mutates nothing.
-pub(super) async fn netcheck(dev: &tailscale::Device) -> Response {
-    match dev.netcheck().await {
-        Ok(report) => Response::Netcheck(crate::localapi::NetcheckReport {
-            preferred_derp: report.preferred_derp,
-            region_latencies: report
-                .region_latencies
-                .iter()
-                .map(|r| crate::localapi::RegionLatencyView {
-                    region_id: r.region_id,
-                    latency_ms: r.latency.as_secs_f64() * 1000.0,
-                })
-                .collect(),
-        }),
+/// `netcheck` (Go `runNetcheck`, `cmd/tailscale/cli/netcheck.go:70-156`): probe the DERP regions of
+/// the node's map now, from `bind`.
+pub(super) async fn netcheck(
+    dev: &tailscale::Device,
+    bind: tailscale::ProbeBindConfig,
+) -> Response {
+    let config = tailscale::NetcheckReportConfig {
+        bind,
+        ..Default::default()
+    };
+    match dev.run_netcheck(config).await {
+        Ok(report) => Response::Netcheck(Box::new(netcheck_report(&report))),
         Err(e) => Response::Error {
-            message: format!("netcheck failed: {e:?}"),
+            message: e.to_string(),
         },
+    }
+}
+
+fn netcheck_report(r: &tailscale::FullNetcheckReport) -> crate::localapi::NetcheckReport {
+    use std::collections::BTreeMap;
+    let latency = |regions: &BTreeMap<u32, std::time::Duration>| {
+        let regions = regions.iter();
+        regions
+            .map(|(id, d)| (id.to_string(), d.as_nanos() as u64))
+            .collect()
+    };
+    fn counters<A: ToString>(seen: &BTreeMap<A, usize>) -> Option<BTreeMap<String, u64>> {
+        let seen: BTreeMap<_, _> = seen
+            .iter()
+            .map(|(a, n)| (a.to_string(), *n as u64))
+            .collect();
+        (!seen.is_empty()).then_some(seen)
+    }
+    crate::localapi::NetcheckReport {
+        now: r.now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        udp: r.udp,
+        ipv6: r.ipv6,
+        ipv4: r.ipv4,
+        ipv6_can_send: r.ipv6_can_send,
+        ipv4_can_send: r.ipv4_can_send,
+        os_has_ipv6: r.os_has_ipv6,
+        icmpv4: r.icmpv4,
+        mapping_varies_by_dest_ip: r.mapping_varies_by_dest_ip,
+        upnp: r.upnp,
+        pmp: r.pmp,
+        pcp: r.pcp,
+        preferred_derp: r.preferred_derp.unwrap_or(0),
+        region_latency: latency(&r.region_latency),
+        region_v4_latency: latency(&r.region_v4_latency),
+        region_v6_latency: latency(&r.region_v6_latency),
+        global_v4_counters: counters(&r.global_v4_counters),
+        global_v6_counters: counters(&r.global_v6_counters),
+        global_v4: r.global_v4.map(|a| a.to_string()).unwrap_or_default(),
+        global_v6: r.global_v6.map(|a| a.to_string()).unwrap_or_default(),
+        captive_portal: r.captive_portal,
     }
 }
 
@@ -3612,6 +3637,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_netcheck_report_keeps_what_the_engine_measured() {
+        use std::time::Duration;
+        let r = tailscale::FullNetcheckReport {
+            now: "2026-12-01T10:00:00.5Z".parse().unwrap(),
+            udp: true,
+            ipv4: true,
+            ipv4_can_send: true,
+            mapping_varies_by_dest_ip: Some(false),
+            pmp: Some(true),
+            preferred_derp: Some(10),
+            region_latency: [
+            (9, Duration::from_micros(1500)),
+            (10, Duration::from_millis(1)),
+        ]
+        .into(),
+            region_v4_latency: [(10, Duration::from_millis(1))].into(),
+            region_v6_latency: [(9, Duration::from_micros(1500))].into(),
+            global_v4: Some("192.0.2.1:7".parse().unwrap()),
+            global_v4_counters: [("192.0.2.1:7".parse().unwrap(), 2)].into(),
+            captive_portal: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(super::netcheck_report(&r)).unwrap(),
+            serde_json::json!({
+                "Now": "2026-12-01T10:00:00.500000000Z",
+                "UDP": true, "IPv6": false, "IPv4": true,
+                "IPv6CanSend": false, "IPv4CanSend": true, "OSHasIPv6": false, "ICMPv4": false,
+                "MappingVariesByDestIP": false, "UPnP": null, "PMP": true, "PCP": null,
+                "PreferredDERP": 10,
+                "RegionLatency": {"9": 1_500_000, "10": 1_000_000},
+                "RegionV4Latency": {"10": 1_000_000}, "RegionV6Latency": {"9": 1_500_000},
+                "GlobalV4Counters": {"192.0.2.1:7": 2}, "GlobalV6Counters": null,
+                "GlobalV4": "192.0.2.1:7", "GlobalV6": "", "CaptivePortal": true,
+            })
+        );
     }
 
     #[test]

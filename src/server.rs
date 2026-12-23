@@ -4641,12 +4641,18 @@ async fn dispatch_with_operator_match(
             let tun = { backend.lock().await.prefs_tun() };
             Backend::dns_os_config(tun)
         }
-        // `netcheck` (Go `tailscale netcheck`, read-only). Off-lock device call; needs the node up
-        // (the net-report measurements come from the live engine).
-        Request::Netcheck => {
+        // `netcheck` (Go `tailscale netcheck`). Off-lock: the probes take seconds.
+        Request::Netcheck {
+            bind_address,
+            bind_port,
+        } => {
             let dev = { backend.lock().await.device_handle() };
+            let bind = tailscale::ProbeBindConfig {
+                bind_address,
+                bind_port,
+            };
             match dev {
-                Some(dev) => Backend::netcheck(&dev).await,
+                Some(dev) => Backend::netcheck(&dev, bind).await,
                 None => Response::Error {
                     message: "node is not up".into(),
                 },
@@ -10004,6 +10010,32 @@ mod tests {
         assert_eq!(netmap["SelfNode"]["Name"], "me.tail.ts.net.");
         assert_eq!(netmap["NodeKey"], netmap["SelfNode"]["Key"]);
         assert_eq!(netmap["Peers"], json!([peer, router]));
+
+        // The map's only DERP region does not answer.
+        let bind_address = Some("127.0.0.1".parse().unwrap());
+        for (bind_address, bind_port) in [(None, None), (bind_address, Some(0))] {
+            let request = Request::Netcheck {
+                bind_address,
+                bind_port,
+            };
+            let Response::Netcheck(report) =
+                dispatch(request, Access::ReadWrite, None, &backend).await
+            else {
+                panic!("no network report");
+            };
+            assert!(!report.udp && report.preferred_derp == 0, "{report:?}");
+            assert!(report.region_latency.is_empty(), "{report:?}");
+        }
+        // An address of no interface here.
+        let request = Request::Netcheck {
+            bind_address: Some("192.0.2.1".parse().unwrap()),
+            bind_port: None,
+        };
+        let text = error(dispatch(request, Access::ReadWrite, None, &backend).await);
+        assert!(
+            text.starts_with("netcheck: failed to bind probe socket"),
+            "{text}"
+        );
 
         // Control does not switch the background check on, so only a probe makes a report. No
         // router answers.

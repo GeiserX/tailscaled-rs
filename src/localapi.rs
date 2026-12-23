@@ -726,11 +726,19 @@ pub enum Request {
     /// cannot read one. A **write**: Go requires write access "for privacy reasons" (`dns-osconfig dump
     /// access denied`). Does not need the node up.
     DnsOsConfig,
-    /// Report this node's network-conditions report (Go `tailscale netcheck`). Replies with
-    /// [`Response::Netcheck`]. Read-only — gated like [`Status`](Request::Status). Requires the node
-    /// to be up (the measurements come from the live engine's net-report). NOTE: this fork's
-    /// net-report measures ONLY DERP-region latency (see [`NetcheckReport`]).
-    Netcheck,
+    /// Check the network now (Go `tailscale netcheck`, which probes in the CLI itself): is UDP
+    /// blocked, which public address does the node have, and how far are the DERP regions? Replies
+    /// with [`Response::Netcheck`]. Read-only without a bind address and port. With one, the daemon
+    /// opens the socket for the caller and the report replaces the node's own, so that needs write
+    /// access.
+    Netcheck {
+        /// The local address to probe from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_address: Option<std::net::IpAddr>,
+        /// The local UDP port to probe from; 0 lets the system choose.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_port: Option<u16>,
+    },
     /// Ask the daemon to suggest the best available exit node (Go `tailscale exit-node suggest` →
     /// `LocalClient.SuggestExitNode`). Replies with [`Response::ExitNodeSuggestion`] carrying the
     /// suggested node — or `None` when no eligible candidate passes `AllowedSuggestedExitNodes`
@@ -1808,7 +1816,7 @@ pub enum Response {
     DnsOsConfig(DnsOsConfigReport),
     /// The node's network-conditions report (reply to [`Request::Netcheck`]), rendered by
     /// `tnet netcheck`.
-    Netcheck(NetcheckReport),
+    Netcheck(Box<NetcheckReport>),
     /// The suggested exit node (reply to [`Request::SuggestExitNode`]), rendered by `tnet exit-node
     /// suggest`. `suggestion` is `None` when no eligible candidate passes the
     /// `AllowedSuggestedExitNodes` policy filter (Go's empty `apitype.ExitNodeSuggestionResponse`
@@ -3102,42 +3110,72 @@ pub struct DnsQueryReport {
     pub response_hex: String,
 }
 
-/// The node's network-conditions report in a [`Response::Netcheck`] reply (Go `tailscale netcheck`).
-/// Mirrors the engine's `tailscale::NetcheckReport`, but as this crate's own wire type with the
-/// per-region latency pre-rendered to milliseconds (so the CLI renders our DTO, never the engine's
-/// `Duration`). HONEST REDUCED SCOPE: this fork's net-report measures ONLY DERP-region latency, so
-/// Go's UDP/IPv4/IPv6/`MappingVariesByDestIP`/PortMapping(UPnP/PMP/PCP) fields are NOT carried, and
-/// DERP regions are identified by id (the engine exposes no region name/code) — the CLI renderer
-/// notes both omissions, mirroring the dns-status/serve honest-omission pattern.
-///
-/// Derives `PartialEq` but **not** `Eq`: [`RegionLatencyView::latency_ms`] is an `f64`, which is not
-/// `Eq` (NaN), so the report cannot be `Eq` either.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+/// Go `netcheck.Report` (`net/netcheck/netcheck.go:91-131`), under Go's own field names. A `None` is
+/// something that was not checked.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
 pub struct NetcheckReport {
-    /// The id of the preferred (lowest-latency) DERP region this node homes to (engine
-    /// `NetcheckReport::preferred_derp`, Go `Report.PreferredDERP`). `None` before the first
-    /// measurement / when no region was reachable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_derp: Option<u32>,
-    /// Per-region measured latencies, in the engine's latency-ascending order (engine
-    /// `NetcheckReport::region_latencies`, Go `Report.RegionLatency`). The first entry, when present,
-    /// is the [`preferred_derp`](NetcheckReport::preferred_derp) region. Empty before the first
-    /// measurement.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub region_latencies: Vec<RegionLatencyView>,
-}
-
-/// One DERP region's measured latency in a [`NetcheckReport`] (engine `tailscale::RegionLatency`),
-/// with the latency pre-rendered to milliseconds. Derives `PartialEq` but **not** `Eq` (the `f64`
-/// [`latency_ms`](RegionLatencyView::latency_ms) is not `Eq`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct RegionLatencyView {
-    /// The DERP region id (engine `RegionLatency::region_id`, Go `tailcfg.DERPRegionID`). The engine
-    /// carries no region name/code, so the CLI renders this id.
-    pub region_id: u32,
-    /// The measured round-trip latency to the region's closest DERP node, in milliseconds (engine
-    /// `RegionLatency::latency`, a `Duration`, rendered via `as_secs_f64() * 1000.0`).
-    pub latency_ms: f64,
+    /// When the report was made, RFC 3339.
+    pub now: String,
+    /// A STUN server answered over UDP.
+    #[serde(rename = "UDP")]
+    pub udp: bool,
+    /// A server answered over IPv6.
+    #[serde(rename = "IPv6")]
+    pub ipv6: bool,
+    /// A server answered over IPv4.
+    #[serde(rename = "IPv4")]
+    pub ipv4: bool,
+    /// An IPv6 packet could be sent.
+    #[serde(rename = "IPv6CanSend")]
+    pub ipv6_can_send: bool,
+    /// An IPv4 packet could be sent.
+    #[serde(rename = "IPv4CanSend")]
+    pub ipv4_can_send: bool,
+    /// The system could bind a socket to `::1`.
+    #[serde(rename = "OSHasIPv6")]
+    pub os_has_ipv6: bool,
+    /// A server answered an ICMPv4 echo.
+    #[serde(rename = "ICMPv4")]
+    pub icmpv4: bool,
+    /// The public IPv4 address differs from one server to the next.
+    #[serde(rename = "MappingVariesByDestIP")]
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    /// The router speaks UPnP.
+    #[serde(rename = "UPnP")]
+    pub upnp: Option<bool>,
+    /// The router speaks NAT-PMP.
+    #[serde(rename = "PMP")]
+    pub pmp: Option<bool>,
+    /// The router speaks PCP.
+    #[serde(rename = "PCP")]
+    pub pcp: Option<bool>,
+    /// The nearest DERP region, 0 when it is not known.
+    #[serde(rename = "PreferredDERP")]
+    pub preferred_derp: u32,
+    /// Nanoseconds to each DERP region that answered. The keys are text, so that they sort as in
+    /// Go's JSON.
+    pub region_latency: BTreeMap<String, u64>,
+    /// The same over IPv4.
+    #[serde(rename = "RegionV4Latency")]
+    pub region_v4_latency: BTreeMap<String, u64>,
+    /// The same over IPv6.
+    #[serde(rename = "RegionV6Latency")]
+    pub region_v6_latency: BTreeMap<String, u64>,
+    /// How many servers saw each public IPv4 address. Go's `null` when none did.
+    #[serde(rename = "GlobalV4Counters")]
+    pub global_v4_counters: Option<BTreeMap<String, u64>>,
+    /// How many servers saw each public IPv6 address.
+    #[serde(rename = "GlobalV6Counters")]
+    pub global_v6_counters: Option<BTreeMap<String, u64>>,
+    /// The public IPv4 address and port, empty when there is none.
+    #[serde(rename = "GlobalV4")]
+    pub global_v4: String,
+    /// The public IPv6 address and port, empty when there is none.
+    #[serde(rename = "GlobalV6")]
+    pub global_v6: String,
+    /// Something on the network answers in place of the servers, such as a login page.
+    pub captive_portal: Option<bool>,
 }
 
 /// The suggested exit node in a [`Response::ExitNodeSuggestion`] reply (Go `tailscale exit-node
@@ -5967,52 +6005,43 @@ mod tests {
     }
 
     #[test]
-    fn netcheck_request_response_round_trip() {
-        // `netcheck` discriminant + the Netcheck(NetcheckReport) reply must survive the wire (the CLI
-        // and daemon are separate processes agreeing only on this JSON format).
+    fn netcheck_carries_the_bind_address_and_port() {
+        for (request, wire) in [
+            (
+                Request::Netcheck {
+                    bind_address: None,
+                    bind_port: None,
+                },
+                r#"{"cmd":"netcheck"}"#,
+            ),
+            (
+                Request::Netcheck {
+                    bind_address: Some("::1".parse().unwrap()),
+                    bind_port: Some(0),
+                },
+                r#"{"cmd":"netcheck","bind_address":"::1","bind_port":0}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+            let back: Request = serde_json::from_str(wire).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), wire);
+        }
+    }
+
+    /// Go's `json.Marshal` of a `netcheck.Report` that nothing answered, field for field.
+    #[test]
+    fn an_empty_netcheck_report_is_gos() {
         assert_eq!(
-            serde_json::to_string(&Request::Netcheck).unwrap(),
-            r#"{"cmd":"netcheck"}"#
+            serde_json::to_string(&NetcheckReport::default()).unwrap(),
+            concat!(
+                r#"{"Now":"","UDP":false,"IPv6":false,"IPv4":false,"IPv6CanSend":false,"#,
+                r#""IPv4CanSend":false,"OSHasIPv6":false,"ICMPv4":false,"#,
+                r#""MappingVariesByDestIP":null,"UPnP":null,"PMP":null,"PCP":null,"#,
+                r#""PreferredDERP":0,"RegionLatency":{},"RegionV4Latency":{},"#,
+                r#""RegionV6Latency":{},"GlobalV4Counters":null,"GlobalV6Counters":null,"#,
+                r#""GlobalV4":"","GlobalV6":"","CaptivePortal":null}"#,
+            )
         );
-        assert!(matches!(
-            serde_json::from_str::<Request>(r#"{"cmd":"netcheck"}"#).unwrap(),
-            Request::Netcheck
-        ));
-        let report = NetcheckReport {
-            preferred_derp: Some(1),
-            region_latencies: vec![
-                RegionLatencyView {
-                    region_id: 1,
-                    latency_ms: 23.4,
-                },
-                RegionLatencyView {
-                    region_id: 2,
-                    latency_ms: 41.7,
-                },
-            ],
-        };
-        let resp = Response::Netcheck(report.clone());
-        let json = serde_json::to_string(&resp).unwrap();
-        match serde_json::from_str::<Response>(&json).unwrap() {
-            Response::Netcheck(r) => assert_eq!(r, report),
-            other => panic!("expected Netcheck, got {other:?}"),
-        }
-        // The empty/pre-measurement report (every field default) round-trips too, and its empty
-        // collection + None preferred are omitted from the wire (skip_serializing_if).
-        let empty = Response::Netcheck(NetcheckReport::default());
-        let empty_json = serde_json::to_string(&empty).unwrap();
-        assert!(
-            !empty_json.contains("preferred_derp"),
-            "None preferred_derp must be omitted: {empty_json}"
-        );
-        assert!(
-            !empty_json.contains("region_latencies"),
-            "empty region_latencies must be omitted: {empty_json}"
-        );
-        match serde_json::from_str::<Response>(&empty_json).unwrap() {
-            Response::Netcheck(r) => assert_eq!(r, NetcheckReport::default()),
-            other => panic!("expected Netcheck, got {other:?}"),
-        }
     }
 
     #[test]
