@@ -1,5 +1,6 @@
-//! What `tnet routecheck` and `tnet debug control-knobs` ask the daemon, and what they print, against
-//! a stub daemon. Go v1.106.0 `cmd/tailscale/cli/routecheck.go:33-69` and `debug.go:1488-1500`.
+//! What `tnet routecheck`, `tnet debug control-knobs` and `tnet debug derp-map` ask the daemon, and
+//! what they print, against a stub daemon. Go v1.106.0 `cmd/tailscale/cli/routecheck.go:33-69` and
+//! `debug.go:734-745,1488-1500`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -81,5 +82,18 @@ fn control_knobs_prints_the_answer_and_takes_no_arguments() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("unexpected arguments"),
         "{out:?}"
+    );
+}
+
+/// Before the first network map the daemon has no DERP map (Go `cmd/tailscale/cli/debug.go:734-745`).
+#[test]
+fn derp_map_without_a_map_prints_gos_empty_one() {
+    let reply = r#"{"kind":"derp_map","derp_map":null}"#;
+    let (out, request) = tnet("derp-map", &["debug", "derp-map"], reply);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(request.unwrap()["cmd"], "derp_map");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{\n\t\"Regions\": null\n}\n"
     );
 }
