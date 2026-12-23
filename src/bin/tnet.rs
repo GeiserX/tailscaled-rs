@@ -6901,6 +6901,8 @@ async fn run_debug_statedir(socket: &std::path::Path, local: bool, args: &[Strin
 async fn run_debug_derp_map(socket: &std::path::Path) -> Result<()> {
     match round_trip(socket, &Request::DerpMap).await {
         Ok(Response::DerpMap { derp_map }) => {
+            // Go's CLI reads the daemon's `null` into an empty map (`client/local/local.go:1178-1188`).
+            let derp_map = derp_map.unwrap_or_default();
             println!(
                 "{}",
                 go_json_escape_html(&to_string_pretty_tabs(&derp_map)?)
