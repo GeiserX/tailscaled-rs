@@ -224,7 +224,7 @@ fn an_enabled_lock_is_refused() {
     let daemon = StubDaemon::start(vec![Response::Lock(LockReport {
         enabled: true,
         head: "AAAA".into(),
-        disabled: false,
+        ..Default::default()
     })]);
     let out = daemon.tnet(&["lock", "init", "--confirm"]);
     assert!(!out.status.success());

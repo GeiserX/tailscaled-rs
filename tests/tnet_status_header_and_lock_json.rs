@@ -149,7 +149,12 @@ async fn lock_status_json_accepts_go_schema_versions_and_refuses_unknown() {
         // Go's schema-1 `tslockjsonv1.StatusResponse` field names, not the old lowercase shape.
         assert_eq!(
             v,
-            json!({"SchemaVersion": "1", "Enabled": true, "Head": "aum-head-123"})
+            json!({
+                "SchemaVersion": "1", "Enabled": true, "Head": "aum-head-123",
+                "NodeKeySigned": false,
+                "NodeKeySignature": {"SigKind": "invalid", "Signature": ""},
+                "TrustedKeys": [],
+            })
         );
     }
 
