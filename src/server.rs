@@ -4844,6 +4844,7 @@ async fn dispatch_with_operator_match(
             ssh,
             operator,
             exit_node_allow_lan_access,
+            linux_netfilter,
             advertise_connector,
             report_posture,
             reset,
@@ -4924,6 +4925,7 @@ async fn dispatch_with_operator_match(
                 ssh,
                 operator,
                 exit_node_allow_lan_access,
+                linux_netfilter,
                 advertise_connector,
                 report_posture,
                 reset,
@@ -5006,6 +5008,7 @@ async fn dispatch_with_operator_match(
             report_posture,
             webclient,
             exit_node_allow_lan_access,
+            linux_netfilter,
             expected_profile,
         } => {
             let opts = ipn::SetOptions {
@@ -5026,6 +5029,7 @@ async fn dispatch_with_operator_match(
                 report_posture,
                 webclient,
                 exit_node_allow_lan_access,
+                linux_netfilter,
                 expected_profile,
             };
             // `tailscale set` with no flags names no prefs: reject it as a usage error before touching
@@ -6108,6 +6112,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: Some(empty_profile.clone()),
         };
         let set_reply = Box::pin(dispatch(set_nick, Access::ReadWrite, None, &backend)).await;
@@ -6145,6 +6150,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -8293,6 +8299,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: true,
@@ -8392,6 +8399,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: true,
@@ -8718,6 +8726,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: None,
         };
         let _ = dispatch(set_op, Access::ReadWrite, Some(0), &backend).await;
@@ -8749,6 +8758,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: None,
         };
         let _ = dispatch(clear_op, Access::ReadWrite, Some(0), &backend).await;
@@ -10566,6 +10576,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,

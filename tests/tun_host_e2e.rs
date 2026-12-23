@@ -12,15 +12,16 @@
 //! 3. systemd-resolved lists `100.100.100.100` as the interface's DNS server;
 //! 4. the host resolver answers the node's own MagicDNS name with its tailnet address. That query
 //!    goes from systemd-resolved through the route into the TUN, and the engine answers it;
-//! 5. after shutdown the interface, its table 52 routes, the policy rules of both families and
-//!    its resolver settings are gone.
+//! 5. the firewall has the `ts-*` chains, and `set` changes them on the running node;
+//! 6. after shutdown the interface, its table 52 routes, the policy rules of both families, its
+//!    resolver settings and its firewall chains are gone.
 //!
 //! Every inspection must exit 0, so a failed command never counts as a clean host, and each
 //! check polls until the state settles. Every host command runs under coreutils `timeout`.
 //!
-//! `tun_host_routes_and_dns_are_programmed_and_removed` covers 1-3 and 5.
+//! `tun_host_routes_and_dns_are_programmed_and_removed` covers 1-3 and 6.
 //! `tun_host_magicdns_answers_through_the_tun` covers 4, and also asks quad-100 directly over UDP
-//! and TCP. CI runs both.
+//! and TCP. `tun_host_firewall_follows_the_settings` covers 5. CI runs all three.
 //!
 //! Host commands block until they finish, and a DNS query only gets its answer if the engine's
 //! tasks keep running meanwhile. So every command runs on tokio's blocking pool, on a
@@ -45,7 +46,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use tailscaled_rs::ipn::alwayson::Actor;
-use tailscaled_rs::ipn::{Backend, UpOptions};
+use tailscaled_rs::ipn::{Backend, SetOptions, UpOptions};
+use tailscaled_rs::prefs::LinuxNetfilterEdit;
 
 /// The engine's default Linux interface name, which the daemon keeps when `--tun-name` is unset.
 const IF_NAME: &str = "tailscale0";
@@ -273,11 +275,11 @@ fn live_env(test: &str) -> Option<(String, String)> {
 
 /// Brings a node up in TUN mode, runs `checks` with its tailnet IPv4 and MagicDNS name, then
 /// always shuts it down and checks the host was put back.
-async fn with_tun_node<F, Fut>(hs_url: String, hs_authkey: String, checks: F)
-where
-    F: FnOnce(String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
-{
+async fn with_tun_node(
+    hs_url: String,
+    hs_authkey: String,
+    checks: impl AsyncFnOnce(&mut Backend, String, String) -> Result<(), String>,
+) {
     // Whether the kernel has IPv6 policy routing. The engine installs IPv6 rules only then.
     // Only the kernel's "not supported" answer means no; any other failure stops the test.
     let (probe_ok, probe_out) = host("ip", &["-6", "rule"]);
@@ -353,7 +355,7 @@ where
             );
         }
 
-        checks(self_ipv4, fqdn).await
+        checks(&mut backend, self_ipv4, fqdn).await
     }
     .await;
 
@@ -395,16 +397,28 @@ where
     })
     .await
     .unwrap_or_else(|e| panic!("systemd-resolved still lists {IF_NAME} after the shutdown: {e}"));
+    firewall_until(|rules| !rules.contains("ts-"))
+        .await
+        .unwrap_or_else(|e| panic!("firewall chains outlived the shutdown: {e}"));
 }
 
-/// Checks 1-3 and 5 of the module docs: what the engine programs on the host, and its removal.
+/// Polls the IPv4 firewall until `ok` accepts it: the filter and the nat table as `iptables -S`
+/// prints them. A failed command never counts.
+async fn firewall_until(ok: impl Fn(&str) -> bool) -> Result<(), String> {
+    let script = "iptables -w 5 -S && iptables -w 5 -t nat -S";
+    host_until("sh", &["-c", script], |status, out| status && ok(out))
+        .await
+        .map(drop)
+}
+
+/// Checks 1-3 and 6 of the module docs: what the engine programs on the host, and its removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires root, Linux with systemd-resolved, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
 async fn tun_host_routes_and_dns_are_programmed_and_removed() {
     let Some((url, key)) = live_env("tun_host_routes_and_dns_are_programmed_and_removed") else {
         return;
     };
-    with_tun_node(url, key, |self_ipv4, _fqdn| async move {
+    with_tun_node(url, key, async |_, self_ipv4, _fqdn| {
         // 1. The tailnet address is on the kernel interface.
         host_until(
             "ip",
@@ -447,7 +461,7 @@ async fn tun_host_magicdns_answers_through_the_tun() {
     let Some((url, key)) = live_env("tun_host_magicdns_answers_through_the_tun") else {
         return;
     };
-    with_tun_node(url, key, |self_ipv4, fqdn| async move {
+    with_tun_node(url, key, async |_, self_ipv4, fqdn| {
         host_until("resolvectl", &["dns", IF_NAME], |ok, out| {
             ok && out.contains(QUAD_100)
         })
@@ -489,6 +503,92 @@ async fn tun_host_magicdns_answers_through_the_tun() {
             {
                 return Err(format!("{e}\n{}", diagnose(&fqdn).await));
             }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Check 5 of the module docs: Go's rules (v1.106.0 `util/linuxfw/iptables_runner.go:351-376,
+/// 453-520,697-719`) are in the kernel, and each `set` changes them without a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and iptables, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
+async fn tun_host_firewall_follows_the_settings() {
+    let Some((url, key)) = live_env("tun_host_firewall_follows_the_settings") else {
+        return;
+    };
+    // Each rule by the start and the end of its line: a comment can sit in between.
+    const CHAIN: (&str, &str) = ("-N ts-forward", "");
+    const JUMP: (&str, &str) = ("-A FORWARD ", " -j ts-forward");
+    const SNAT: (&str, &str) = ("-A ts-postrouting ", " -j MASQUERADE");
+    const STATEFUL: (&str, &str) = ("-A ts-forward ", " ! --ctstate RELATED,ESTABLISHED -j DROP");
+    with_tun_node(url, key, async |backend, _self_ipv4, _fqdn| {
+        // What the firewall has: the chains, the jump to them, the SNAT rule, the stateful rule.
+        let expect = async |step: &str, want: [bool; 4]| {
+            let has = |rules: &str| {
+                [CHAIN, JUMP, SNAT, STATEFUL].map(|(start, end)| {
+                    rules
+                        .lines()
+                        .any(|l| l.starts_with(start) && l.trim_end().ends_with(end))
+                })
+            };
+            firewall_until(|rules| has(rules) == want)
+                .await
+                .map_err(|e| format!("{step}: want {want:?}: {e}"))
+        };
+        expect("by default", [true, true, true, false]).await?;
+        let none = LinuxNetfilterEdit::default();
+        for (step, linux_netfilter, want) in [
+            (
+                "stateful filtering on",
+                LinuxNetfilterEdit {
+                    stateful_filtering: Some(true),
+                    ..none
+                },
+                [true, true, true, true],
+            ),
+            (
+                "SNAT off",
+                LinuxNetfilterEdit {
+                    snat_subnet_routes: Some(false),
+                    ..none
+                },
+                [true, true, false, true],
+            ),
+            (
+                "nodivert",
+                LinuxNetfilterEdit {
+                    netfilter_mode: Some(tailscale::NetfilterMode::NoDivert),
+                    ..none
+                },
+                [true, false, false, true],
+            ),
+            (
+                "off",
+                LinuxNetfilterEdit {
+                    netfilter_mode: Some(tailscale::NetfilterMode::Off),
+                    ..none
+                },
+                [false; 4],
+            ),
+            (
+                "everything back on",
+                LinuxNetfilterEdit {
+                    snat_subnet_routes: Some(true),
+                    stateful_filtering: Some(false),
+                    netfilter_mode: Some(tailscale::NetfilterMode::On),
+                },
+                [true, true, true, false],
+            ),
+        ] {
+            backend
+                .set(SetOptions {
+                    linux_netfilter,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("{step}: {e:#}"))?;
+            expect(step, want).await?;
         }
         Ok(())
     })

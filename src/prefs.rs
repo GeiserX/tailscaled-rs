@@ -343,6 +343,17 @@ pub struct Prefs {
     /// of the exit-node routes when it is `true`. The userspace netstack has no host routes to
     /// shape, as Go documents for a platform with no host router. It is never advertised to control.
     pub exit_node_allow_lan_access: bool,
+    /// Whether this node replaces the source address of the traffic that it forwards for the
+    /// tailnet with its own (Go `tailscale up/set --snat-subnet-routes`, stored there negated as
+    /// `ipn.Prefs.NoSNAT`). Default `true`. See [`linux_netfilter`](Prefs::linux_netfilter).
+    pub snat_subnet_routes: bool,
+    /// Whether forwarded traffic towards the tailnet must belong to a connection that the tailnet
+    /// opened (Go `tailscale up/set --stateful-filtering`, stored there negated as
+    /// `ipn.Prefs.NoStatefulFiltering`). Default `false`. Linux only.
+    pub stateful_filtering: bool,
+    /// How much of the Linux firewall this node manages (Go `tailscale up/set --netfilter-mode` /
+    /// `ipn.Prefs.NetfilterMode`). Default `on`, on Synology `off`.
+    pub netfilter_mode: tailscale::NetfilterMode,
     /// Directory where inbound Taildrop files are received (Go `tailscale file`). `None` = Taildrop
     /// receiving is off (the engine refuses inbound transfers, fail-closed). When set, it maps to the
     /// engine's `Config.taildrop_dir`; peers can then send files to this node and `tnet file
@@ -405,6 +416,10 @@ impl Default for Prefs {
             posture_checking: false,
             run_web_client: false,
             exit_node_allow_lan_access: false,
+            // Go `ipn.NewPrefs()` (`ipn/prefs.go:769-783`).
+            snat_subnet_routes: true,
+            stateful_filtering: false,
+            netfilter_mode: default_netfilter_mode(),
             taildrop_dir: None,
             tun_enabled: false,
             tun_name: None,
@@ -414,7 +429,98 @@ impl Default for Prefs {
     }
 }
 
+/// Whether this host is a Synology NAS (Go `distro.Get()`, `version/distro/distro.go:77`).
+pub fn is_synology() -> bool {
+    cfg!(target_os = "linux") && Path::new("/usr/syno").is_dir()
+}
+
+/// Go `defaultNetfilterMode` (`cmd/tailscale/cli/up.go:169-174`).
+fn default_netfilter_mode() -> tailscale::NetfilterMode {
+    if is_synology() {
+        tailscale::NetfilterMode::Off
+    } else {
+        tailscale::NetfilterMode::On
+    }
+}
+
+/// Go `preftype.ParseNetfilterMode` (`types/preftype/netfiltermode.go:22-33`).
+pub fn parse_netfilter_mode(value: &str) -> Option<tailscale::NetfilterMode> {
+    match value {
+        "" | "off" => Some(tailscale::NetfilterMode::Off),
+        "nodivert" => Some(tailscale::NetfilterMode::NoDivert),
+        "on" => Some(tailscale::NetfilterMode::On),
+        _ => None,
+    }
+}
+
+/// Go `NetfilterMode.String` (`types/preftype/netfiltermode.go:35-46`).
+pub fn netfilter_mode_str(mode: tailscale::NetfilterMode) -> &'static str {
+    match mode {
+        tailscale::NetfilterMode::Off => "off",
+        tailscale::NetfilterMode::NoDivert => "nodivert",
+        tailscale::NetfilterMode::On => "on",
+    }
+}
+
+/// Go `AdvertisesExitNode` (`ipn/prefs.go:817-822`): offered by the flag, or as the two default
+/// routes among the advertised ones.
+pub fn offers_exit_node(flag: bool, routes: &[String]) -> bool {
+    flag || ["0.0.0.0/0", "::/0"]
+        .iter()
+        .all(|default| routes.iter().any(|r| r == default))
+}
+
+/// The Linux router settings that one `up` or `set` changes. `None` leaves a setting as it is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinuxNetfilterEdit {
+    /// New [`Prefs::snat_subnet_routes`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snat_subnet_routes: Option<bool>,
+    /// New [`Prefs::stateful_filtering`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stateful_filtering: Option<bool>,
+    /// New [`Prefs::netfilter_mode`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub netfilter_mode: Option<tailscale::NetfilterMode>,
+}
+
+impl LinuxNetfilterEdit {
+    /// Whether the edit names no setting.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Write the named settings to `prefs`.
+    pub fn apply(self, prefs: &mut Prefs) {
+        if let Some(v) = self.snat_subnet_routes {
+            prefs.snat_subnet_routes = v;
+        }
+        if let Some(v) = self.stateful_filtering {
+            prefs.stateful_filtering = v;
+        }
+        if let Some(v) = self.netfilter_mode {
+            prefs.netfilter_mode = v;
+        }
+    }
+}
+
 impl Prefs {
+    /// The firewall settings for the engine, which uses them on a Linux node in TUN mode and
+    /// ignores them elsewhere. Go never touches the firewall of a Synology
+    /// (`ipn/ipnlocal/local.go:6948-6951`).
+    pub fn linux_netfilter(&self) -> tailscale::LinuxNetfilter {
+        tailscale::LinuxNetfilter {
+            mode: if is_synology() {
+                tailscale::NetfilterMode::Off
+            } else {
+                self.netfilter_mode
+            },
+            snat_subnet_routes: self.snat_subnet_routes,
+            stateful_filtering: self.stateful_filtering,
+        }
+    }
+
     /// Return the effective `--exit-node` CLI value represented by these prefs: `"auto:<expr>"`
     /// when [`auto_exit_node`](Prefs::auto_exit_node) is set (taking precedence over
     /// [`exit_node`](Prefs::exit_node), matching Go `cmd/tailscale/cli/get.go:137-145`), else the
@@ -484,6 +590,9 @@ impl Prefs {
         // clear them (see the exemption list in `revert_guard`'s lockstep test).
         self.operator_user = d.operator_user;
         self.exit_node_allow_lan_access = d.exit_node_allow_lan_access;
+        self.snat_subnet_routes = d.snat_subnet_routes;
+        self.stateful_filtering = d.stateful_filtering;
+        self.netfilter_mode = d.netfilter_mode;
         self.advertise_app_connector = d.advertise_app_connector;
         self.posture_checking = d.posture_checking;
         self.tun_enabled = d.tun_enabled;

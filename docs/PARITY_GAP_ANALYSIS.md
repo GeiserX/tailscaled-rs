@@ -447,8 +447,7 @@ pie showData
 diagnostics (`ip`/`whois`/`ping`/`netcheck`/`dns`/`metrics`/`bugreport`), Taildrop send+receive,
 Tailscale SSH **server** *and* host-key-pinned SSH **client**, serve/funnel (TCP + web) in Go's v2 flag
 grammar, exit-node use/advertise + **suggest**, subnet routes, TUN data path (feature-gated), TLS cert
-provisioning, tailnet-lock (init/status/log/sign/disable/disablement-kdf) in Go's own `lock init`
-argument grammar, profiles/switch, syspolicy *enforcement* (an admin-supplied `--syspolicy-file`
+provisioning, Tailnet Lock (every command of Go's `tailscale lock`), profiles/switch, syspolicy *enforcement* (an admin-supplied `--syspolicy-file`
 source, resolved, reported **and applied to prefs** on every profile load and every prefs write, with
 an always-on gate that can refuse a `down`), a prefs-validation chain that now resolves a named
 `--exit-node` against the netmap and refuses an unhonourable auto-update opt-in or an
@@ -649,10 +648,10 @@ The consumed engine capabilities and shipped daemon features:
 - **SSH:** Tailscale SSH **server** (feature `ssh`, control-policy authz, privilege drop) + host-key-
   pinned SSH **client** (`tnet ssh`, which since `#305` leaves the destination bare when the target
   omits `user@`, so the caller's `ssh_config` `User` directive decides).
-- **Tailnet lock:** `init`/`status`/`log`/`sign`/`disable`/`disablement-kdf`. `init` now takes **Go's**
-  positional grammar (trusted `tlpub:` keys and/or `disablement:` values, `--gen-disablements`,
-  `--gen-disablement-for-support`, `--confirm`) and refuses by name what the engine cannot yet do
-  (ask #36).
+- **Tailnet Lock:** every command of Go's `tailscale lock`: `init`, `status`, `log`, `add`, `remove`,
+  `sign` (nodes and auth keys), `revoke-keys`, `disable`, `disablement-kdf` and `local-disable`.
+- **Linux firewall:** Go's chains and rules in TUN mode, with `--snat-subnet-routes`,
+  `--stateful-filtering` and `--netfilter-mode` on `up`, `login` and `set`.
 - **Profiles:** `switch` (+`--list`/`--json`, Go's usage refusals, `remove` incl. Go's current-profile
   and first-hit name matching; an unknown target is refused rather than created), profile
   create/delete.
@@ -685,14 +684,11 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 
 | Gap | Bead | Engine ask | Note |
 | --- | --- | --- | --- |
-| Linux subnet-router pref flags (`--snat-subnet-routes`, `--stateful-filtering`, `--netfilter-mode`, `--unattended`) | `tsd-1m9` (residual) | **#21** | These four ride the Linux OS-router layer (`tsd-m8s`); the engine has no netfilter/router knob to carry them. The other eight `up`/`set` pref flags **shipped** — the engine grew every `Config` field they need. |
+| `--unattended` | `tsd-1m9` (residual) | **#21** | A flag of the Windows client, and there is no Windows build of the daemon. The Linux router flags (`--snat-subnet-routes`, `--stateful-filtering`, `--netfilter-mode`) **shipped**. |
 | The behaviour behind `set --relay-server-port`/`--relay-server-static-endpoints`/`--remote-config`/`--sync` | *(previous pass)* | **#34** | The flags themselves shipped as by-name refusals, so a ported command line now says what is missing instead of dying at the parser. The behaviour needs a peer-relay listen port, static relay endpoints, control-delegated configuration and a config-sync kill switch on the engine's `Config`. `--remote-config` additionally needs a product decision: it hands the tailnet admin full control of prefs and LocalAPI. Correction (2026-10-14): `--remote-config` is no longer engine-gated. The engine has carried `remote_config` and the `c2n_local_api` hook since `1579fb5` (2026-08-30, engine `src/config.rs:386-412`). The daemon leaves it unset (`src/conffile.rs:793-794`). What is left is an HTTP-shaped LocalAPI shim (`tsd-euv`) and the product decision. |
 | `tailscale routecheck` + `exit-node suggest --force-probe` | *(previous pass)* | **#40** | New upstream command over LocalAPI `RouteCheck`/`RouteCheckProbe`, backed by `net/routecheck` peer reachability probing; `exit-node suggest --force-probe` re-ranks suggestions off a fresh probe. The ask is filed and the `--force-probe` flag already refuses by name (`#343`). |
 | `tailscale appc-routes` (app-connector route readback) | *(previous pass)* | **#39** | LocalAPI `appc-route-info` returns the learned domain→route map. The command ships and tells the operator plainly that this fork advertises a connector but never learns a route (`#341`); the learning half is the ask. |
 | `exit-node list --filter` + the COUNTRY/CITY columns, with live data | *(previous pass)* | **#37** | Go's grammar, columns, `--filter` and refusals all shipped (`#331`), but `PeerReport` still carries no `Location`, because `StatusNode` has none — so the country/city columns are empty and `--filter` matches nothing until the ask lands. |
-| `lock init`'s trusted-key set, multiple disablements, and this node's own lock key | *(previous pass)* | **#36** | Go's argument grammar shipped (`#329`). What is engine-gated is the substance: `Device::tka_init` accepts exactly one `disablement_secret` and no trusted-key list, so a multi-key or multi-disablement init is refused by name rather than reinterpreted. |
-| `lock add`/`remove`/`revoke-keys` (tailnet-lock key-set mutation) | `tsd-nee` | **#25** | Engine exposes `tka_{init,sign,disable,log}` but no key-set mutation: no `tka_add`/`tka_remove`, no AddKey/RemoveKey AUM builder, no public accessor for the live verified `Authority`. Go's `revoke-keys` (`--cosign`/`--finish`/`--fork-from`) is the recovery path on top of the same primitive. |
-| `lock local-disable` (disable lock for THIS node only) | — | **#27** | `disablement-kdf` already ships daemon-side; `local-disable` needs `Device::tka_local_disable()`. |
 | Full-strength captive-portal detection (the live DERP endpoint set) | `tsd-iqq.5` (residual) | **#33** | The prober and the health warnable **shipped** (`#290`, refined by `#411`/`#414`). Go builds most of its endpoint list from the live `DERPMap`'s `CanPort80` node IPv4s; the engine surfaces only region ids + latencies, so this fork probes the two endpoints Go always appends. |
 | LocalAPI peer-by-id | `tsd-iqq.15` | — | Needs a numeric NodeID on `StatusNode` (engine surfaces only the stable id). |
 | LocalAPI `set-expiry-sooner` + `reset-auth` | `tsd-iqq.12` | — | Engine-gated lifecycle verbs. |
@@ -801,14 +797,14 @@ and #47 at the wind-down. `docs/ENGINE_ASKS.md` carries the 2026-10-14 status.
 
 ```mermaid
 flowchart TB
-    subgraph SHIPPED["Shipped / consumed (18)"]
-        S["#1 TransportMode re-export · #2 new_with_secret · #3 zeroize ·<br/>#4 rebind hook · #6 macOS route bin · #9 live-set surface ·<br/>#10 shields-up · #11 dns_config · #12 netcheck · #14 accept_dns ·<br/>#15 query_dns · #16 cert_pair · #17 TKA init/sign/disable ·<br/>#19 TUN peer-route bug · #22 listen port · #23 SSH host keys ·<br/>#24 suggest_exit_node · #26 re_stun"]
+    subgraph SHIPPED["Shipped / consumed (22)"]
+        S["#1 TransportMode re-export · #2 new_with_secret · #3 zeroize ·<br/>#4 rebind hook · #6 macOS route bin · #9 live-set surface ·<br/>#10 shields-up · #11 dns_config · #12 netcheck · #14 accept_dns ·<br/>#15 query_dns · #16 cert_pair · #17 TKA init/sign/disable ·<br/>#19 TUN peer-route bug · #22 listen port · #23 SSH host keys ·<br/>#24 suggest_exit_node · #26 re_stun ·<br/>#21 Linux router flags · #25 TKA add/remove ·<br/>#27 tka_local_disable · #36 lock init trusted keys"]
     end
-    subgraph PARTIAL["Partial (2)"]
-        P["#7 SSH session-recording (enforcement shipped;<br/>HoldAndDelegate check-mode + recorder transport open) ·<br/>#21 pref-flag Config fields (8 of 12 shipped;<br/>the 4 Linux router knobs open)"]
+    subgraph PARTIAL["Partial (1)"]
+        P["#7 SSH session-recording (enforcement shipped;<br/>HoldAndDelegate check-mode + recorder transport open)"]
     end
-    subgraph OPEN["Open (23)"]
-        O["#5 macOS utun default name · #8 exit-node DNS advertise side ·<br/>#13 Funnel type re-export · #18 Windows host route/DNS ·<br/>#20 Taildrop file-arrival signal · #25 TKA add/remove ·<br/>#27 tka_local_disable · #28 incremental peer deltas ·<br/>#29 web-client session auth · #30 serve_path boundary bug ·<br/>#31 Taildrop send-path · #32 expose Hostinfo · #33 expose DERP map ·<br/>#34 peer-relay + config-sync · #35 proxied-flow whois ·<br/>#36 lock init trusted keys · #37 peer Location ·<br/>#38 ping types + size · #39 appc route learning ·<br/>#40 routecheck probing · #41 client audit log ·<br/>#42 self node's owning user · #43 c2n request hook"]
+    subgraph OPEN["Open (20)"]
+        O["#5 macOS utun default name · #8 exit-node DNS advertise side ·<br/>#13 Funnel type re-export · #18 Windows host route/DNS ·<br/>#20 Taildrop file-arrival signal ·<br/>#28 incremental peer deltas ·<br/>#29 web-client session auth · #30 serve_path boundary bug ·<br/>#31 Taildrop send-path · #32 expose Hostinfo · #33 expose DERP map ·<br/>#34 peer-relay + config-sync · #35 proxied-flow whois ·<br/>#37 peer Location ·<br/>#38 ping types + size · #39 appc route learning ·<br/>#40 routecheck probing · #41 client audit log ·<br/>#42 self node's owning user · #43 c2n request hook"]
     end
     SHIPPED --> PARTIAL --> OPEN
 ```

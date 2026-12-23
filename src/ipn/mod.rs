@@ -3568,6 +3568,8 @@ pub enum LiveSetOp {
     AdvertiseExitNode(bool),
     /// `set_exit_node_allow_lan_access` was issued with this value.
     ExitNodeAllowLanAccess(bool),
+    /// `set_linux_netfilter` was issued with these settings.
+    LinuxNetfilter(tailscale::LinuxNetfilter),
 }
 
 /// What [`Backend::begin_set`] decided a `set` must do to reconcile the live engine with the
@@ -3581,8 +3583,8 @@ pub enum SetAction {
     /// Every changed pref is live-applicable and a device is up — the corresponding engine setters
     /// were issued LIVE under the brief `begin_set` lock (`set_exit_node` / `set_hostname` /
     /// `set_accept_routes` / `set_accept_dns` / `set_advertise_routes` /
-    /// `set_advertise_exit_node` / `set_exit_node_allow_lan_access`). No rebuild, no
-    /// reconnect; nothing further for the caller to do. The `Vec` records what was issued (in apply
+    /// `set_advertise_exit_node` / `set_exit_node_allow_lan_access` /
+    /// `set_linux_netfilter`). No rebuild, no reconnect; nothing further for the caller to do. The `Vec` records what was issued (in apply
     /// order) — a `set --exit-node X` is the common single-op case, but a multi-pref all-live `set`
     /// (e.g. `--hostname h --accept-routes`) issues several. Mirrors Go's `set` = one live
     /// `EditPrefs` (no reconnect).
@@ -3683,6 +3685,9 @@ pub struct UpOptions {
     /// Exit-node-LAN-access override (Go `tailscale up --exit-node-allow-lan-access`). `None`
     /// unchanged; `Some(b)` sets it.
     pub exit_node_allow_lan_access: Option<bool>,
+    /// Linux router settings (Go `--snat-subnet-routes`, `--stateful-filtering` and
+    /// `--netfilter-mode`).
+    pub linux_netfilter: crate::prefs::LinuxNetfilterEdit,
     /// App-connector advertise override (Go `tailscale up --advertise-connector`). `None` unchanged;
     /// `Some(b)` sets it. Crosses the control wire (`Hostinfo.AppConnector`).
     pub advertise_connector: Option<bool>,
@@ -3841,6 +3846,7 @@ fn apply_up_options(prefs: &mut Prefs, opts: UpOptions) {
     if let Some(v) = opts.exit_node_allow_lan_access {
         prefs.exit_node_allow_lan_access = v;
     }
+    opts.linux_netfilter.apply(prefs);
     if let Some(v) = opts.advertise_connector {
         prefs.advertise_app_connector = v;
     }
@@ -3885,6 +3891,10 @@ pub(crate) const APP_CONNECTOR_REFUSAL: &str = "--advertise-connector: app conne
 pub(crate) const WARN_TAILSCALE_STOPPED: &str = "Tailscale is stopped.";
 
 /// Go `healthmsg.TailscaleSSHOnBut` (`health/healthmsg/healthmsg.go:12`).
+/// Go `warnNoSNATWithExitNode` (`ipn/ipnlocal/local.go:8655-8665`).
+const WARN_NO_SNAT_WITH_EXIT_NODE: &str = "snat-subnet-routes is disabled while advertising as an \
+     exit node; internet traffic through this exit node may not work as expected";
+
 const TAILSCALE_SSH_ON_BUT: &str = "Tailscale SSH enabled, but ";
 
 /// Go `nodecap.Admin` (`tailcfg/nodecap/nodecap.go:33`).
@@ -4107,6 +4117,7 @@ impl UpOptions {
             || self.ssh.is_some()
             || self.operator.is_some()
             || self.exit_node_allow_lan_access.is_some()
+            || !self.linux_netfilter.is_empty()
             || self.advertise_connector.is_some()
             || self.report_posture.is_some()
     }
@@ -4120,7 +4131,8 @@ impl UpOptions {
 ///
 /// On a running node, most of these apply **live** (no reconnect, matching Go's `set` = one
 /// `EditPrefs`) via the engine's runtime setters: `exit_node`, `hostname`, `accept_routes`,
-/// `accept_dns`, `advertise_routes`, `advertise_exit_node`, `exit_node_allow_lan_access`.
+/// `accept_dns`, `advertise_routes`, `advertise_exit_node`, `exit_node_allow_lan_access`,
+/// `linux_netfilter`.
 /// `shields_up` (the immutable `Config.block_incoming`),
 /// `ssh` (a device-lifecycle task), `advertise_tags` (registration-time `requested_tags`) and the two
 /// wire-advertised prefs `advertise_connector` / `auto_update` have no live setter and take the
@@ -4196,6 +4208,10 @@ pub struct SetOptions {
     /// [`tailscale::Device::set_exit_node_allow_lan_access`], for both values: since engine v0.68.0
     /// it changes the TUN exit-node routes (no reconnect).
     pub exit_node_allow_lan_access: Option<bool>,
+    /// Linux router settings (Go `--snat-subnet-routes`, `--stateful-filtering` and
+    /// `--netfilter-mode`). Applied LIVE via
+    /// [`tailscale::Device::set_linux_netfilter`] (no reconnect).
+    pub linux_netfilter: crate::prefs::LinuxNetfilterEdit,
     /// When set, [`Backend::begin_set`] refuses the request unless the active profile id matches
     /// this value under the lock that applies the settings, before anything is mutated or stored.
     pub expected_profile: Option<String>,
@@ -4221,6 +4237,7 @@ impl SetOptions {
             && self.report_posture.is_none()
             && self.webclient.is_none()
             && self.exit_node_allow_lan_access.is_none()
+            && self.linux_netfilter.is_empty()
     }
 
     /// Whether applying this `set` on a **running** node requires a device REBUILD (a brief
@@ -4234,7 +4251,7 @@ impl SetOptions {
     /// Three groups, and every `SetOptions` field is in exactly one:
     ///
     /// - **LIVE** — `exit_node`, `hostname`, `accept_routes`, `accept_dns`, `advertise_routes`,
-    ///   `advertise_exit_node`, `exit_node_allow_lan_access`: each has an in-place engine setter, so
+    ///   `advertise_exit_node`, `exit_node_allow_lan_access`, `linux_netfilter`: each has an in-place engine setter, so
     ///   naming only these applies with no reconnect.
     /// - **REBUILD** — the five listed above.
     /// - **CARRIED** — `update_check`, `operator`, `nickname`, `report_posture`, `webclient`: the
@@ -6198,7 +6215,7 @@ impl Backend {
     /// - **Device up AND every changed pref is live-applicable** (`!opts.needs_rebuild()`) → apply
     ///   each named change **live** here via the engine's runtime setters (`set_exit_node` /
     ///   `set_hostname` / `set_accept_routes` / `set_accept_dns` / `set_advertise_routes` /
-    ///   `set_advertise_exit_node` / `set_exit_node_allow_lan_access`),
+    ///   `set_advertise_exit_node` / `set_exit_node_allow_lan_access` / `set_linux_netfilter`),
     ///   then return [`SetAction::Live`] listing what was issued. No rebuild, no reconnect — the fast
     ///   path that is the whole point of `set`, matching Go's `set` = one live `EditPrefs`. The actor
     ///   messages are awaited under the lock; the device's `Arc` could in principle be cloned to hoist
@@ -6258,6 +6275,7 @@ impl Backend {
         let named_advertise_routes = opts.advertise_routes.is_some();
         let named_advertise_exit_node = opts.advertise_exit_node.is_some();
         let named_exit_node_allow_lan_access = opts.exit_node_allow_lan_access.is_some();
+        let named_linux_netfilter = !opts.linux_netfilter.is_empty();
         // The rebuild-only fields (no live setter), captured for the reconcile-decision log below —
         // these are what force the `SetAction::Rebuild` (brief-reconnect) path on a running node.
         let opts_shields_up_named = opts.shields_up.is_some();
@@ -6481,6 +6499,8 @@ impl Backend {
         if let Some(v) = opts.exit_node_allow_lan_access {
             self.prefs.exit_node_allow_lan_access = v;
         }
+        // LIVE (`set_linux_netfilter` below):
+        opts.linux_netfilter.apply(&mut self.prefs);
         // `set` is a policy-pref mutation, not a lifecycle change: deliberately do NOT touch
         // `want_running` / `logged_out` (that is `up`/`down`'s job). It still marks the node as
         // configured-at-least-once (a `set` on a never-touched node has now written prefs), matching
@@ -6607,7 +6627,7 @@ impl Backend {
             Some(dev) => {
                 let mut ops = Vec::new();
                 // Order: exit_node, hostname, accept_routes, accept_dns, advertise_routes,
-                // advertise_exit_node, exit_node_allow_lan_access.
+                // advertise_exit_node, exit_node_allow_lan_access, linux_netfilter.
                 // The advertise pair composes engine-side (each setter re-reads the other's stored
                 // contribution behind a shared lock), so the relative order of the two is immaterial.
                 if named_exit_node {
@@ -6734,6 +6754,13 @@ impl Backend {
                         .map_err(|e| anyhow!("set exit-node-allow-lan-access failed: {e:?}"))?;
                     ops.push(LiveSetOp::ExitNodeAllowLanAccess(allow));
                 }
+                if named_linux_netfilter {
+                    let netfilter = self.prefs.linux_netfilter();
+                    dev.set_linux_netfilter(netfilter)
+                        .await
+                        .map_err(|e| anyhow!("set netfilter settings failed: {e:?}"))?;
+                    ops.push(LiveSetOp::LinuxNetfilter(netfilter));
+                }
                 // Live path: every changed pref applied in place via engine setters — NO reconnect.
                 // Record what was issued so the operator can see the set took the seamless path.
                 tracing::info!(action = "live", ops = ?ops, "set: reconcile decided (applied live, no reconnect)");
@@ -6775,9 +6802,14 @@ impl Backend {
         // revert — warning about it would refuse a command that changes nothing and tell the
         // operator to re-mention a setting they are not permitted to change. See
         // `revert_guard::drop_policy_pinned`.
+        let mut pinned = syspolicy::pinned_prefs();
+        // Go guards only the flags of the platform (`cmd/tailscale/cli/up.go:126-134`).
+        if !cfg!(target_os = "linux") {
+            pinned.extend(["snat_subnet_routes", "netfilter_mode"]);
+        }
         revert_guard::drop_policy_pinned(
             revert_guard::check_accidental_reverts(&self.prefs, opts, self.is_enrolled()),
-            &syspolicy::pinned_prefs(),
+            &pinned,
         )
     }
 
@@ -7526,7 +7558,7 @@ impl Backend {
         Ok(None)
     }
 
-    /// Apply the accept-routes, accept-DNS and exit-node LAN-access prefs to a device built from
+    /// Apply the accept-routes, accept-DNS, exit-node LAN-access and firewall prefs to a device built from
     /// `built_with`, where they changed during the build (see [`finish_up`](Backend::finish_up)).
     async fn apply_peer_state_edits_made_during_bring_up(
         &self,
@@ -7551,6 +7583,12 @@ impl Backend {
                 .await
         {
             failed.push(("exit-node-allow-lan-access", e));
+        }
+        let netfilter = prefs.linux_netfilter();
+        if netfilter != built_with.linux_netfilter
+            && let Err(e) = device.set_linux_netfilter(netfilter).await
+        {
+            failed.push(("netfilter settings", e));
         }
         for (pref, e) in failed {
             tracing::warn!(
@@ -8479,6 +8517,15 @@ impl Backend {
         if self.captive_portal_detected {
             health.push(captive::WARNABLE_TEXT.to_string());
         }
+        // Go `updateNoSNATExitNodeWarning` (`ipn/ipnlocal/local.go:8683-8692`).
+        if !self.prefs.snat_subnet_routes
+            && crate::prefs::offers_exit_node(
+                self.prefs.advertise_exit_node,
+                &self.prefs.advertise_routes,
+            )
+        {
+            health.push(WARN_NO_SNAT_WITH_EXIT_NODE.to_string());
+        }
         if let Some(engine) = engine {
             health.extend(engine_health_texts(engine, want_running));
         }
@@ -8682,6 +8729,9 @@ impl Backend {
             report_posture: self.prefs.posture_checking,
             webclient: self.prefs.run_web_client,
             exit_node_allow_lan_access: self.prefs.exit_node_allow_lan_access,
+            snat_subnet_routes: self.prefs.snat_subnet_routes,
+            stateful_filtering: self.prefs.stateful_filtering,
+            netfilter_mode: self.prefs.netfilter_mode,
             // SSH *liveness*, distinct from the `ssh_enabled` pref above: the server task is spawned
             // in `finish_up` and can die at bind time (no tailnet IPv4, `listen_ssh` error). Report
             // it as running only when we hold a task handle that has not finished —
@@ -18639,6 +18689,7 @@ mod tests {
             advertise_exit_node: _,
             advertise_routes: _,
             exit_node_allow_lan_access: _,
+            linux_netfilter: _,
             // --- REBUILD (the engine ACTS on it with no live setter → MUST be in needs_rebuild()) ---
             shields_up: _,
             advertise_tags: _,
@@ -18679,6 +18730,9 @@ mod tests {
             }),
             ("exit_node_allow_lan_access", false, |o| {
                 o.exit_node_allow_lan_access = Some(true)
+            }),
+            ("linux_netfilter", false, |o| {
+                o.linux_netfilter.stateful_filtering = Some(true)
             }),
             ("shields_up", true, |o| o.shields_up = Some(true)),
             ("advertise_tags", true, |o| {
@@ -19508,6 +19562,103 @@ mod tests {
 
         be.stop_device().await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn set_linux_router_settings_reach_the_running_device() {
+        use tailscale::{LinuxNetfilter, NetfilterMode};
+        let (mut be, dir, _control) = backend_with_running_device("netfilter").await;
+        let device = std::sync::Arc::as_ptr(be.device.as_ref().unwrap());
+        let mut want = LinuxNetfilter {
+            mode: NetfilterMode::On,
+            snat_subnet_routes: true,
+            stateful_filtering: false,
+        };
+        assert_eq!(be.device.as_ref().unwrap().linux_netfilter(), want);
+
+        // One setting at a time: the other two keep their values.
+        type Step = (crate::prefs::LinuxNetfilterEdit, fn(&mut LinuxNetfilter));
+        let none = crate::prefs::LinuxNetfilterEdit::default();
+        let steps: [Step; 4] = [
+            (
+                crate::prefs::LinuxNetfilterEdit {
+                    snat_subnet_routes: Some(false),
+                    ..none
+                },
+                |n| n.snat_subnet_routes = false,
+            ),
+            (
+                crate::prefs::LinuxNetfilterEdit {
+                    stateful_filtering: Some(true),
+                    ..none
+                },
+                |n| n.stateful_filtering = true,
+            ),
+            (
+                crate::prefs::LinuxNetfilterEdit {
+                    netfilter_mode: Some(NetfilterMode::NoDivert),
+                    ..none
+                },
+                |n| n.mode = NetfilterMode::NoDivert,
+            ),
+            (
+                crate::prefs::LinuxNetfilterEdit {
+                    snat_subnet_routes: Some(true),
+                    netfilter_mode: Some(NetfilterMode::Off),
+                    ..none
+                },
+                |n| {
+                    n.snat_subnet_routes = true;
+                    n.mode = NetfilterMode::Off;
+                },
+            ),
+        ];
+        for (edit, change) in steps {
+            change(&mut want);
+            let outcome = be
+                .begin_set(SetOptions {
+                    linux_netfilter: edit,
+                    ..SetOptions::default()
+                })
+                .await
+                .expect("set router settings");
+            assert_eq!(
+                outcome.action,
+                SetAction::Live(vec![LiveSetOp::LinuxNetfilter(want)])
+            );
+            let dev = be.device.as_ref().expect("device kept");
+            assert_eq!(std::sync::Arc::as_ptr(dev), device, "no rebuild");
+            assert_eq!(dev.linux_netfilter(), want);
+            let saved = Prefs::load(&be.prefs_path).await.unwrap();
+            assert_eq!(saved.linux_netfilter(), want, "saved");
+        }
+
+        be.stop_device().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn an_exit_node_without_snat_is_a_health_warning() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-nosnat-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.prefs.want_running = true;
+        let both = ["0.0.0.0/0".to_string(), "::/0".to_string()];
+        for (snat, flag, routes, warns) in [
+            (false, true, &both[..0], true),
+            (false, false, &both[..], true),
+            (false, false, &both[..1], false),
+            (true, true, &both[..], false),
+        ] {
+            be.prefs.snat_subnet_routes = snat;
+            be.prefs.advertise_exit_node = flag;
+            be.prefs.advertise_routes = routes.to_vec();
+            assert_eq!(
+                be.health_warnings(None)
+                    .contains(&WARN_NO_SNAT_WITH_EXIT_NODE.to_string()),
+                warns,
+                "snat={snat} flag={flag} routes={routes:?}"
+            );
+        }
     }
 
     #[test]
@@ -24389,6 +24540,10 @@ mod tests {
                 accept_routes: Some(true),
                 accept_dns: Some(false),
                 exit_node_allow_lan_access: Some(true),
+                linux_netfilter: crate::prefs::LinuxNetfilterEdit {
+                    stateful_filtering: Some(true),
+                    ..Default::default()
+                },
                 ..SetOptions::default()
             })
             .await
@@ -24410,6 +24565,10 @@ mod tests {
         assert!(
             dev.exit_node_allow_lan_access(),
             "LAN-access edit reaches the device"
+        );
+        assert!(
+            dev.linux_netfilter().stateful_filtering,
+            "firewall edit reaches the device"
         );
         drop(dev);
         be.stop_device().await;

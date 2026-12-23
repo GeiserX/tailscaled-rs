@@ -20,6 +20,8 @@ v0.40.0 header below, each clippy+test-verified.
 > - These are still open at engine main: #5, #13, #18, #20, #21 (the three Linux router flags and
 >   `--unattended`), #25 (`tka_add` and `tka_remove`), #27, #28, #29 and #31 to #46. #7 stays open
 >   for check-mode, and #17 is open in part (no add, remove, local-disable or revoke).
+> - Closed since then, in the pin named above and used by the daemon: #17, #25, #27, #36, and the three
+>   Linux router flags of #21.
 > - #47 was new at the wind-down and is now closed: the pin bump to `cabfbb6b` (engine 0.57.5) carries
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
@@ -877,10 +879,10 @@ not forgotten; the drain itself is already faithful without it. — daemon lane
 > on them either yet, so `tnet set` only persists them (no reconnect). Each flag's `tnet` help and
 > `Prefs` doc says exactly what is and is not implemented.
 >
-> **Still open:** the Linux subnet-router knobs at the end of the ask list (`--snat-subnet-routes`,
-> `--stateful-filtering`, `--netfilter-mode`, `--unattended`), which need the engine's router/netfilter
-> layer and ride the Linux OS-router work (`tsd-m8s`). The original ask is kept below for that
-> residue and as the record of what was requested.
+> **Also shipped:** the Linux router flags at the end of the ask list. The engine has
+> `Config.linux_netfilter` and `Device::set_linux_netfilter`, and `up`, `login` and `set` have
+> `--snat-subnet-routes`, `--stateful-filtering` and `--netfilter-mode`. `--unattended` is a Windows
+> flag and stays out. The original ask is kept below as the record of what was requested.
 >
 > **Follow-ups the daemon still owes (each its own bead, none required for the flags to be faithful):**
 > consuming `operator_user` in the LocalAPI authorization matrix (today it is recorded, and the write
@@ -899,12 +901,7 @@ had **no field** to carry them, and the honest-omission rule forbids shipping a 
 silently does nothing (the historical `accept_dns` inert-flag trap). That was confirmed by reading the
 authoritative `Config` struct: its fields ended at `audience`, with nothing for any of the flags below.
 
-**Why it still stands, at pin `9d847a6` — for the Linux router knobs only.** The engine has since
-added a field for eight of the flags and the daemon wired them (banner above), so "no field to carry
-them" now describes `--snat-subnet-routes`, `--stateful-filtering`, `--netfilter-mode` and
-`--unattended` alone: for those four the reasoning above is unchanged and they stay unshipped rather
-than parse-and-do-nothing. The list below is marked per entry — ✅ SHIPPED at `9d847a6` (the daemon
-carries the pref today), ⬜ STILL OPEN (no engine field; this is the live ask).
+The list below is marked per entry: ✅ SHIPPED means that the daemon carries the setting today.
 
 **Ask — add the engine `Config` fields (Go pref name → suggested field), so the daemon can wire each
 faithfully (a wire `Up`/`Set` field + pref mapping + the revert-guard/`--reset` lockstep + a
@@ -927,10 +924,11 @@ faithfully (a wire `Up`/`Set` field + pref mapping + the revert-guard/`--reset` 
   not the app-connector role).
 - ✅ SHIPPED — `--webclient <bool>` → `run_web_client: bool` (Go `Prefs.RunWebClient`). *(Also a
   daemon NON-GOAL as a UI; same caveat as auto-update — pref-state only, no embedded server.)*
-- ⬜ STILL OPEN — Linux subnet-router knobs: `--snat-subnet-routes`, `--stateful-filtering`,
-  `--netfilter-mode`, `--unattended` → the engine's router/netfilter layer (Go `Prefs.NoSNAT` /
-  `NoStatefulFiltering` / `NetfilterMode` / `Unattended`). These ride on the Linux OS-router (daemon
-  bead tsd-m8s) and are lower priority.
+- ✅ SHIPPED — Linux router flags: `--snat-subnet-routes`, `--stateful-filtering`,
+  `--netfilter-mode` → `linux_netfilter` (Go `Prefs.NoSNAT` / `NoStatefulFiltering` /
+  `NetfilterMode`).
+- ⬜ STILL OPEN — `--unattended` (Go `Prefs.ForceDaemon`), a flag of the Windows client. It matters
+  only once there is a Windows build of the daemon.
 
 **Workload-identity flags** (`--client-id`/`--client-secret`/`--id-token`/`--audience`) are a SEPARATE
 case: the engine `Config` **already has** `client_id`/`client_secret`/`id_token`/`audience`, but they
@@ -2101,7 +2099,7 @@ feature it has. Each of those paths is therefore its own decision, with its own 
 paragraph, taken after the hook exists rather than bundled into it.
 
 The rest are declined for plainer reasons: `POST /logtail/flush` (no logtail client here),
-`POST /netfilter-kind` (no netfilter layer at all — ask #21, bead `tsd-m8s`),
+`POST /netfilter-kind` (the engine picks the backend itself and has no setting for it),
 `GET /appconnector/routes` (the c2n half of ask #39, and blocked on the route learning that ask
 asks for), `POST /wol`, `/ssh/usernames`, `GET /tls-cert-status`, and `GET /conn25/state` (the
 work-in-progress connectors datapath, which this fork does not have and which upstream itself

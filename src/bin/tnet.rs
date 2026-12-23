@@ -380,6 +380,183 @@ struct UpLoginFlags {
         value_name = "true"
     )]
     host_routes: Option<String>,
+    #[command(flatten)]
+    router: LinuxRouterFlags,
+}
+
+/// The Linux router flags of `up`, `login` and `set` (Go `cmd/tailscale/cli/up.go:126-131`,
+/// `set.go:115-119`). [`check_linux_router_flags`] refuses them on other platforms, as Go does.
+#[derive(Debug, Default, Clone, PartialEq, Eq, clap::Args)]
+struct LinuxRouterFlags {
+    /// Replace the source address of traffic to the routes advertised with `--advertise-routes`
+    /// with this node's own (Linux in TUN mode; default true). With `=false`, the machines on
+    /// those routes see the tailnet addresses and need a route back to them.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "snat_subnet_routes"
+    )]
+    snat_subnet_routes: Option<bool>,
+    /// Apply stateful filtering to forwarded packets (subnet routers, exit nodes, and so on): only
+    /// replies to connections from the tailnet are forwarded to it (Linux in TUN mode; default
+    /// false).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        value_parser = parse_go_bool,
+        overrides_with = "stateful_filtering"
+    )]
+    stateful_filtering: Option<bool>,
+    /// How to manage the firewall (Linux in TUN mode): `on` keeps the ts-* chains and calls them,
+    /// `nodivert` keeps the chains but leaves calling them to you, `off` leaves the firewall alone.
+    #[arg(long, value_name = "MODE", overrides_with = "netfilter_mode")]
+    netfilter_mode: Option<String>,
+}
+
+impl LinuxRouterFlags {
+    /// The edit for the daemon. The mode was checked by [`check_linux_router_flags`].
+    fn edit(&self) -> tailscaled_rs::prefs::LinuxNetfilterEdit {
+        tailscaled_rs::prefs::LinuxNetfilterEdit {
+            snat_subnet_routes: self.snat_subnet_routes,
+            stateful_filtering: self.stateful_filtering,
+            netfilter_mode: self
+                .netfilter_mode
+                .as_deref()
+                .and_then(tailscaled_rs::prefs::parse_netfilter_mode),
+        }
+    }
+}
+
+/// Why the router flags cannot be used, and the exit code that Go ends with.
+#[derive(Debug, PartialEq, Eq)]
+struct RouterFlagRefusal {
+    message: String,
+    exit_code: i32,
+}
+
+/// Check the router flags as Go does, and return its warning about the chosen mode
+/// (`netfilterModeFromFlag`, `cmd/tailscale/cli/up.go:391-413`).
+///
+/// Go registers the flags on Linux only, so elsewhere its flag parser refuses them. On a Synology
+/// `up` and `login` take no mode but `off` (`up.go:541-553`); `set` has no such check.
+fn check_linux_router_flags(
+    flags: &LinuxRouterFlags,
+    linux: bool,
+    synology: bool,
+    is_set: bool,
+) -> std::result::Result<Option<&'static str>, RouterFlagRefusal> {
+    if !linux {
+        let given = [
+            ("snat-subnet-routes", flags.snat_subnet_routes.is_some()),
+            ("stateful-filtering", flags.stateful_filtering.is_some()),
+            ("netfilter-mode", flags.netfilter_mode.is_some()),
+        ];
+        return match given.iter().find(|(_, given)| *given) {
+            Some((name, _)) => Err(RouterFlagRefusal {
+                message: format!("flag provided but not defined: -{name}"),
+                exit_code: 2,
+            }),
+            None => Ok(None),
+        };
+    }
+    let Some(mode) = flags.netfilter_mode.as_deref() else {
+        return Ok(None);
+    };
+    let refuse = |message| {
+        Err(RouterFlagRefusal {
+            message,
+            exit_code: 1,
+        })
+    };
+    if synology && !is_set && mode != "off" {
+        return refuse(
+            "--netfilter-mode values besides \"off\" not supported on Synology; see \
+             https://github.com/tailscale/tailscale/issues/1995"
+                .to_string(),
+        );
+    }
+    match mode {
+        "on" => Ok(None),
+        "nodivert" => Ok(Some(
+            "netfilter=nodivert; add iptables calls to ts-* chains manually.",
+        )),
+        "off" if synology => Ok(None),
+        "off" => Ok(Some("netfilter=off; configure iptables yourself.")),
+        _ => refuse(format!(
+            "invalid value --netfilter-mode={}",
+            go_quote_str(mode)
+        )),
+    }
+}
+
+/// Refuse router flags that cannot be used, and print Go's warnings about the ones that can.
+///
+/// Go looks at the settings that the command results in, so the daemon is asked for the ones that
+/// the command does not name, when the command names either half of the combination.
+async fn check_and_warn_router_flags(
+    socket: &std::path::Path,
+    flags: &LinuxRouterFlags,
+    advertise_exit_node: Option<bool>,
+    reset: bool,
+    is_set: bool,
+) {
+    let linux = cfg!(target_os = "linux");
+    let synology = tailscaled_rs::prefs::is_synology();
+    match check_linux_router_flags(flags, linux, synology, is_set) {
+        Ok(warning) => {
+            if snat_can_break_the_exit_node(flags, advertise_exit_node)
+                && let Ok(Response::Prefs(view)) = round_trip(socket, &Request::GetPrefs).await
+                && exit_node_without_snat(flags, advertise_exit_node, reset, &view)
+            {
+                eprintln!(
+                    "Warning: --snat-subnet-routes=false is set with --advertise-exit-node; \
+                     internet traffic through this exit node may not work as expected"
+                );
+            }
+            if let Some(warning) = warning {
+                eprintln!("Warning: {warning}");
+            }
+        }
+        Err(refusal) => {
+            eprintln!("{}", mask_cli_output(&refusal.message));
+            std::process::exit(refusal.exit_code);
+        }
+    }
+}
+
+/// Whether the command names a half of the combination that [`exit_node_without_snat`] looks for.
+fn snat_can_break_the_exit_node(
+    flags: &LinuxRouterFlags,
+    advertise_exit_node: Option<bool>,
+) -> bool {
+    (flags.snat_subnet_routes == Some(false) && advertise_exit_node != Some(false))
+        || (advertise_exit_node == Some(true) && flags.snat_subnet_routes != Some(true))
+}
+
+/// Go `prefs.NoSNAT && prefs.AdvertisesExitNode()` (`up.go:372`, `set.go:275`) on the settings that
+/// the command leaves behind. `up --reset` puts what it does not name back to the defaults.
+fn exit_node_without_snat(
+    flags: &LinuxRouterFlags,
+    advertise_exit_node: Option<bool>,
+    reset: bool,
+    current: &tailscaled_rs::localapi::PrefsView,
+) -> bool {
+    let snat = flags
+        .snat_subnet_routes
+        .unwrap_or(reset || current.snat_subnet_routes);
+    let offered = !reset
+        && tailscaled_rs::prefs::offers_exit_node(
+            current.advertise_exit_node,
+            &current.advertise_routes,
+        );
+    !snat && advertise_exit_node.unwrap_or(offered)
 }
 
 impl UpLoginFlags {
@@ -417,6 +594,7 @@ impl UpLoginFlags {
                 self.exit_node_allow_lan_access,
                 self.no_exit_node_allow_lan_access,
             ),
+            linux_netfilter: self.router.edit(),
             advertise_connector: resolve_go_bool_tristate(
                 self.advertise_connector,
                 self.no_advertise_connector,
@@ -828,6 +1006,8 @@ struct SetArgs {
     /// [`check_unmodelled_set_flags`] and engine ask #34.
     #[arg(long, value_name = "PORT")]
     relay_server_port: Option<String>,
+    #[command(flatten)]
+    router: LinuxRouterFlags,
     /// PARTLY SUPPORTED (Go `--relay-server-static-endpoints`): static `IP:port` endpoints to
     /// advertise as candidates for relay connections (comma-separated, e.g.
     /// `[2001:db8::1]:40000,192.0.2.1:40000`), or an EMPTY value to advertise none. As with
@@ -4182,6 +4362,7 @@ async fn main() -> Result<()> {
                 sync,
                 no_sync,
                 accept_risk,
+                router,
             } = *set;
             // Same grouping as the `up` arm above (see `SetPrefFlags`): resolve the eight newer pref
             // flags into wire sentinels by NAME here, rather than growing `run_set`'s positional list
@@ -4201,6 +4382,7 @@ async fn main() -> Result<()> {
                     exit_node_allow_lan_access,
                     no_exit_node_allow_lan_access,
                 ),
+                router,
             };
             // The four Go `set` flags this build parses but models no pref for (see
             // `UnmodelledSetFlags`); `run_set` gates them where Go's `runSet` does.
@@ -5029,6 +5211,14 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
         eprintln!("{message}");
         std::process::exit(1);
     }
+    check_and_warn_router_flags(
+        socket,
+        &shared.router,
+        resolve_go_bool_tristate(shared.advertise_exit_node, shared.no_advertise_exit_node),
+        reset,
+        false,
+    )
+    .await;
     // Risk gate (Go `--accept-risk`/`riskLoseSSH`): `--force-reauth` over a Tailscale SSH session.
     if force_reauth
         && is_ssh_over_tailscale()
@@ -5305,6 +5495,15 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
         eprintln!("{message}");
         std::process::exit(1);
     }
+    // `login` starts from an empty profile, so what it does not name has its default value.
+    check_and_warn_router_flags(
+        socket,
+        &shared.router,
+        resolve_go_bool_tristate(shared.advertise_exit_node, shared.no_advertise_exit_node),
+        true,
+        false,
+    )
+    .await;
     // Refuse a re-auth that could drop the very Tailscale-SSH session we're on.
     if is_ssh_over_tailscale() {
         eprintln!(
@@ -5448,6 +5647,7 @@ async fn run_set(
     // before `EditPrefs`, so the ordering — and the fact that a refusal here changes nothing on the
     // node — matches upstream.
     check_unmodelled_set_flags(&unmodelled)?;
+    check_and_warn_router_flags(socket, &set_prefs.router, advertise_exit_node, false, true).await;
     let request = Request::Set {
         hostname,
         accept_routes,
@@ -5469,6 +5669,7 @@ async fn run_set(
         report_posture: set_prefs.report_posture,
         webclient: set_prefs.webclient,
         exit_node_allow_lan_access: set_prefs.exit_node_allow_lan_access,
+        linux_netfilter: set_prefs.router.edit(),
         expected_profile: None,
     };
     let response = round_trip(socket, &request)
@@ -5802,8 +6003,8 @@ fn format_debug_prefs(view: &tailscaled_rs::localapi::PrefsView, pretty: bool) -
 /// `AdvertiseRoutes`.
 ///
 /// Fields Go prints that the daemon does not model are left out rather than guessed: `want=`,
-/// `loggedout=`, `sync=`, `server=`, `notepad=`, `remoteconfig=`, `snat=`,
-/// `statefulFiltering=`, `services=`, `nf=`, `url=`, `netfilterKind=`, `tailnet=`, the relay-server
+/// `loggedout=`, `sync=`, `server=`, `notepad=`, `remoteconfig=`,
+/// `services=`, `url=`, `netfilterKind=`, `tailnet=`, the relay-server
 /// items and the trailing `Persist{...}`. Go's line would end in `Persist...}`; without it the last
 /// item's trailing space is dropped so the line still ends in `}`.
 ///
@@ -5848,12 +6049,23 @@ fn format_prefs_pretty(p: &tailscaled_rs::localapi::PrefsView) -> String {
         // Go's `%v` of a prefix slice: `[a b]`.
         let _ = write!(sb, "routes=[{}] ", sanitize_for_terminal(&routes.join(" ")));
     }
+    if !routes.is_empty() || !p.snat_subnet_routes {
+        let _ = write!(sb, "snat={} ", p.snat_subnet_routes);
+    }
+    // Go prints this whenever filtering is off (`NoStatefulFiltering` is true).
+    if !routes.is_empty() || !p.stateful_filtering {
+        let _ = write!(sb, "statefulFiltering={} ", p.stateful_filtering);
+    }
     if !p.advertise_tags.is_empty() {
         let _ = write!(
             sb,
             "tags={} ",
             sanitize_for_terminal(&p.advertise_tags.join(","))
         );
+    }
+    if cfg!(target_os = "linux") {
+        let mode = tailscaled_rs::prefs::netfilter_mode_str(p.netfilter_mode);
+        let _ = write!(sb, "nf={mode} ");
     }
     if let Some(host) = p.hostname.as_deref().filter(|h| !h.is_empty()) {
         let _ = write!(sb, "host={} ", go_quote_str(host));
@@ -14384,8 +14596,7 @@ fn format_profiles_json(profiles: &[tailscaled_rs::localapi::ProfileEntry]) -> S
 /// [`get_value_display`]. One source so the table, the `--json` map, and single-setting lookup agree.
 ///
 /// This is a SUBSET of Go's `tailscale get` settings (Go derives its list from the full `set` flag
-/// set). Still absent: the Linux OS-router knobs — `snat-subnet-routes`, `stateful-filtering`,
-/// `netfilter-mode` — plus `unattended`, none of which this fork models yet; and the four
+/// set). Still absent: `unattended`, which this fork does not model; and the four
 /// `set`-only flags this fork parses but stores no pref for — `relay-server-port`,
 /// `relay-server-static-endpoints`, `remote-config` and `sync` (see [`UnmodelledSetFlags`]). Those
 /// four have no row here on purpose: there is no persisted value to report, and inventing a
@@ -14395,7 +14606,7 @@ fn get_settings(
     view: &tailscaled_rs::localapi::PrefsView,
 ) -> Vec<(&'static str, serde_json::Value)> {
     use serde_json::Value;
-    vec![
+    let mut settings = vec![
         // An unset hostname is JSON null (the OS hostname is used); the table renders it empty. Go's
         // `get` lists hostname, and the daemon holds it as a pref — surface it.
         (
@@ -14457,6 +14668,25 @@ fn get_settings(
         (
             "exit-node-allow-lan-access",
             Value::Bool(view.exit_node_allow_lan_access),
+        ),
+    ];
+    // Go lists the settings of its `set` flags, and has these flags on Linux only.
+    if cfg!(target_os = "linux") {
+        settings.extend(linux_router_settings(view));
+    }
+    settings
+}
+
+/// The `tnet get` rows of the Linux router flags.
+fn linux_router_settings(
+    view: &tailscaled_rs::localapi::PrefsView,
+) -> [(&'static str, serde_json::Value); 3] {
+    [
+        ("snat-subnet-routes", view.snat_subnet_routes.into()),
+        ("stateful-filtering", view.stateful_filtering.into()),
+        (
+            "netfilter-mode",
+            tailscaled_rs::prefs::netfilter_mode_str(view.netfilter_mode).into(),
         ),
     ]
 }
@@ -14869,6 +15099,19 @@ fn explicit_up_flags(up: &UpArgs) -> ExplicitUpFlags {
             "operator",
             fmt_flag_value_arg("operator", op.as_deref().unwrap_or("")),
         ));
+    }
+    push_bool(
+        &mut entries,
+        "snat-subnet-routes",
+        s.router.snat_subnet_routes,
+    );
+    push_bool(
+        &mut entries,
+        "stateful-filtering",
+        s.router.stateful_filtering,
+    );
+    if let Some(mode) = &s.router.netfilter_mode {
+        entries.push(("netfilter-mode", fmt_flag_value_arg("netfilter-mode", mode)));
     }
     push_bool(&mut entries, "qr", s.qr.qr);
     if let Some(qr_format) = &s.qr.qr_format {
@@ -16552,6 +16795,7 @@ fn login_nickname_request(nickname: Option<Option<String>>) -> Option<Request> {
         report_posture: None,
         webclient: None,
         exit_node_allow_lan_access: None,
+        linux_netfilter: Default::default(),
         expected_profile: None,
     })
 }
@@ -16578,6 +16822,8 @@ struct SetPrefFlags {
     webclient: Option<bool>,
     /// `--exit-node-allow-lan-access` / `--no-exit-node-allow-lan-access`.
     exit_node_allow_lan_access: Option<bool>,
+    /// `--snat-subnet-routes`, `--stateful-filtering` and `--netfilter-mode`.
+    router: LinuxRouterFlags,
 }
 
 /// The four Go `tailscale set` pref flags (`set.go` `newSetFlagSet`) this fork carries on the parser
@@ -17252,6 +17498,7 @@ async fn set_run_web_client(socket: &std::path::Path, on: bool) -> Result<()> {
         report_posture: None,
         webclient: Some(on),
         exit_node_allow_lan_access: None,
+        linux_netfilter: Default::default(),
         expected_profile: None,
     };
     match round_trip(socket, &request).await? {
@@ -21625,6 +21872,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: Default::default(),
             expected_profile: None,
         };
         match req {
@@ -21646,6 +21894,7 @@ mod tests {
                 report_posture: _,
                 webclient: _,
                 exit_node_allow_lan_access: _,
+                linux_netfilter: _,
                 expected_profile: _,
             } => {
                 assert_eq!(hostname, Some("laptop".to_string()));
@@ -21750,6 +21999,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: Default::default(),
             expected_profile: None,
         };
         match req {
@@ -21771,6 +22021,7 @@ mod tests {
                 report_posture: _,
                 webclient: _,
                 exit_node_allow_lan_access: _,
+                linux_netfilter: _,
                 expected_profile: _,
             } => {
                 assert_eq!(hostname, None);
@@ -23500,6 +23751,9 @@ mod tests {
             report_posture: true,
             webclient: false,
             exit_node_allow_lan_access: true,
+            snat_subnet_routes: true,
+            stateful_filtering: false,
+            netfilter_mode: tailscale::NetfilterMode::NoDivert,
         };
 
         // Default table: a `NAME  VALUE` header line (Go `getOutputTable`) then one line per setting.
@@ -23525,8 +23779,11 @@ mod tests {
         // 1 header + 18 settings (hostname, exit-node, advertise-exit-node, advertise-routes,
         // advertise-tags, accept-routes, accept-dns, shields-up, ssh, tun, advertise-connector,
         // auto-update, update-check, operator, nickname, report-posture, webclient,
-        // exit-node-allow-lan-access) → 19 lines.
-        assert_eq!(table.lines().count(), 19, "{table}");
+        // exit-node-allow-lan-access) → 19 lines. Linux adds its three router settings.
+        let router = if cfg!(target_os = "linux") { 3 } else { 0 };
+        assert_eq!(table.lines().count(), 19 + router, "{table}");
+        let mode = format_get(&view, Some("netfilter-mode"), false, false);
+        assert_eq!(mode.is_ok(), cfg!(target_os = "linux"));
         // The Go pref flags added alongside their engine `Config` fields are listed too, keyed by the
         // same `tnet set` flag name Go's `get` uses.
         for name in [
@@ -30197,6 +30454,7 @@ mod tests {
                 report_posture,
                 webclient,
                 exit_node_allow_lan_access,
+                linux_netfilter,
                 expected_profile: _,
             } => {
                 assert_eq!(nickname, Some(Some("work-laptop".to_string())));
@@ -30234,6 +30492,7 @@ mod tests {
                     exit_node_allow_lan_access.is_none(),
                     "exit_node_allow_lan_access must stay unchanged"
                 );
+                assert!(linux_netfilter.is_empty(), "must stay unchanged");
             }
             other => panic!("expected a `set` request, got {other:?}"),
         }
@@ -30398,6 +30657,10 @@ mod tests {
             report_posture: Some(true),
             webclient: Some(true),
             exit_node_allow_lan_access: Some(false),
+            router: LinuxRouterFlags {
+                netfilter_mode: Some("nodivert".to_string()),
+                ..Default::default()
+            },
         };
         let set = Request::Set {
             hostname: None,
@@ -30417,6 +30680,7 @@ mod tests {
             report_posture: set_prefs.report_posture,
             webclient: set_prefs.webclient,
             exit_node_allow_lan_access: set_prefs.exit_node_allow_lan_access,
+            linux_netfilter: set_prefs.router.edit(),
             expected_profile: None,
         };
         match set {
@@ -30429,6 +30693,7 @@ mod tests {
                 report_posture,
                 webclient,
                 exit_node_allow_lan_access,
+                linux_netfilter,
                 ..
             } => {
                 assert_eq!(advertise_connector, Some(true));
@@ -30443,6 +30708,10 @@ mod tests {
                 assert_eq!(report_posture, Some(true));
                 assert_eq!(webclient, Some(true));
                 assert_eq!(exit_node_allow_lan_access, Some(false));
+                assert_eq!(
+                    linux_netfilter.netfilter_mode,
+                    Some(tailscale::NetfilterMode::NoDivert)
+                );
             }
             other => panic!("expected Request::Set, got {other:?}"),
         }
@@ -33432,6 +33701,161 @@ users:
         );
     }
 
+    /// Go `netfilterModeFromFlag` and the Linux-only registration of the router flags
+    /// (`cmd/tailscale/cli/up.go:126-134,391-413,541-553`).
+    #[test]
+    fn router_flags_are_checked_as_go_does() {
+        let mode = |mode: &str| LinuxRouterFlags {
+            netfilter_mode: Some(mode.to_string()),
+            ..Default::default()
+        };
+        let refusal = |message: &str, exit_code| {
+            Err(RouterFlagRefusal {
+                message: message.to_string(),
+                exit_code,
+            })
+        };
+        let nodivert = Ok(Some(
+            "netfilter=nodivert; add iptables calls to ts-* chains manually.",
+        ));
+        let off = Ok(Some("netfilter=off; configure iptables yourself."));
+        for is_set in [false, true] {
+            let linux =
+                |flags: &LinuxRouterFlags| check_linux_router_flags(flags, true, false, is_set);
+            assert_eq!(linux(&LinuxRouterFlags::default()), Ok(None));
+            assert_eq!(linux(&mode("on")), Ok(None));
+            assert_eq!(linux(&mode("nodivert")), nodivert);
+            assert_eq!(linux(&mode("off")), off);
+            for bad in ["", "ON", "maybe"] {
+                assert_eq!(
+                    linux(&mode(bad)),
+                    refusal(&format!("invalid value --netfilter-mode=\"{bad}\""), 1)
+                );
+            }
+            assert_eq!(
+                check_linux_router_flags(&mode("off"), true, true, is_set),
+                Ok(None),
+                "`off` is the default of a Synology"
+            );
+        }
+        assert_eq!(
+            check_linux_router_flags(&mode("on"), true, true, false),
+            refusal(
+                "--netfilter-mode values besides \"off\" not supported on Synology; see \
+                 https://github.com/tailscale/tailscale/issues/1995",
+                1
+            )
+        );
+        assert_eq!(
+            check_linux_router_flags(&mode("on"), true, true, true),
+            Ok(None)
+        );
+
+        assert_eq!(
+            check_linux_router_flags(&LinuxRouterFlags::default(), false, false, false),
+            Ok(None)
+        );
+        for (flags, name) in [
+            (mode("on"), "netfilter-mode"),
+            (
+                LinuxRouterFlags {
+                    snat_subnet_routes: Some(true),
+                    ..Default::default()
+                },
+                "snat-subnet-routes",
+            ),
+            (
+                LinuxRouterFlags {
+                    stateful_filtering: Some(false),
+                    ..Default::default()
+                },
+                "stateful-filtering",
+            ),
+        ] {
+            assert_eq!(
+                check_linux_router_flags(&flags, false, false, true),
+                refusal(&format!("flag provided but not defined: -{name}"), 2)
+            );
+        }
+    }
+
+    /// Go warns about the settings that a command results in, not about what it names.
+    #[test]
+    fn the_snat_warning_looks_at_the_resulting_settings() {
+        use tailscaled_rs::localapi::PrefsView;
+        let snat = |v| LinuxRouterFlags {
+            snat_subnet_routes: v,
+            ..Default::default()
+        };
+        let node = |snat_subnet_routes, advertise_exit_node| PrefsView {
+            snat_subnet_routes,
+            advertise_exit_node,
+            ..PrefsView::default()
+        };
+        // (snat flag, exit-node flag, reset, stored snat, stored exit node) -> warns
+        for (flag, exit, reset, had_snat, had_exit, warns) in [
+            (Some(false), Some(true), false, true, false, true),
+            (Some(false), None, false, true, true, true),
+            (Some(false), None, false, true, false, false),
+            (Some(false), None, true, true, true, false),
+            (None, Some(true), false, false, false, true),
+            (None, Some(true), true, false, false, false),
+            (None, Some(true), false, true, false, false),
+            (Some(true), Some(true), false, false, true, false),
+            (Some(false), Some(false), false, true, true, false),
+            (Some(false), Some(true), true, true, false, true),
+        ] {
+            let flags = snat(flag);
+            assert_eq!(
+                snat_can_break_the_exit_node(&flags, exit)
+                    && exit_node_without_snat(&flags, exit, reset, &node(had_snat, had_exit)),
+                warns,
+                "{flag:?} {exit:?} reset={reset} snat={had_snat} exit={had_exit}"
+            );
+        }
+        // Go counts the two default routes as an exit node too.
+        let routes = PrefsView {
+            advertise_routes: vec!["0.0.0.0/0".into(), "::/0".into()],
+            ..node(true, false)
+        };
+        assert!(exit_node_without_snat(
+            &snat(Some(false)),
+            None,
+            false,
+            &routes
+        ));
+    }
+
+    #[test]
+    fn router_flags_take_gos_spellings_on_up_login_and_set() {
+        for cmd in ["up", "login", "set"] {
+            let cli = parse_cli_from([
+                "tnet",
+                cmd,
+                "-snat-subnet-routes=false",
+                "--stateful-filtering",
+                "--netfilter-mode",
+                "nodivert",
+            ])
+            .unwrap_or_else(|e| panic!("{cmd}: {}", e.message));
+            let router = match cli.command {
+                Command::Up(up) => up.shared.router,
+                Command::Login(login) => login.shared.router,
+                Command::Set(set) => set.router,
+                _ => panic!("{cmd}: other command"),
+            };
+            assert_eq!(
+                router.edit(),
+                tailscaled_rs::prefs::LinuxNetfilterEdit {
+                    snat_subnet_routes: Some(false),
+                    stateful_filtering: Some(true),
+                    netfilter_mode: Some(tailscale::NetfilterMode::NoDivert),
+                },
+                "{cmd}"
+            );
+        }
+    }
+
     #[test]
     fn up_refuses_exit_node_allow_lan_access_without_an_exit_node() {
         // Go's `prefsFromUpArgs` refuses this pair outright, before any LocalAPI call:
@@ -34582,6 +35006,7 @@ users:
             let view = tailscaled_rs::localapi::PrefsView::default();
             let modelled: Vec<&str> = get_settings(&view)
                 .into_iter()
+                .chain(linux_router_settings(&view))
                 .map(|(name, _)| name)
                 .collect();
 
@@ -35003,19 +35428,29 @@ mod debug_cli_parity_tests {
             report_posture: true,
             webclient: true,
             exit_node_allow_lan_access: true,
+            snat_subnet_routes: true,
+            stateful_filtering: true,
+            netfilter_mode: tailscale::NetfilterMode::NoDivert,
             ..PrefsView::default()
         };
+        // Go prints the netfilter mode on Linux only.
+        let linux = cfg!(target_os = "linux");
+        let nf = if linux { "nf=nodivert " } else { "" };
         assert_eq!(
             format_prefs_pretty(&p),
-            "Prefs{ra=true dns=true ssh=true webclient=true shields=true exit=100.64.0.9 lan=true \
-             routes=[10.0.0.0/24 0.0.0.0/0 ::/0] tags=tag:eng,tag:ci host=\"dev-box\" op=\"alice\" \
-             update=on appconnector=advertise posture=true}"
+            format!(
+                "Prefs{{ra=true dns=true ssh=true webclient=true shields=true exit=100.64.0.9 \
+             lan=true routes=[10.0.0.0/24 0.0.0.0/0 ::/0] snat=true statefulFiltering=true \
+             tags=tag:eng,tag:ci {nf}host=\"dev-box\" op=\"alice\" update=on \
+             appconnector=advertise posture=true}}"
+            )
         );
 
         // A plain node: only the always-printed items. Go prints `routes=[]` on Linux only.
         let plain = PrefsView {
             accept_dns: true,
             update_check: true,
+            snat_subnet_routes: true,
             ..PrefsView::default()
         };
         let routes = if cfg!(target_os = "linux") {
@@ -35025,7 +35460,10 @@ mod debug_cli_parity_tests {
         };
         assert_eq!(
             format_prefs_pretty(&plain),
-            format!("Prefs{{ra=false dns=true {routes}update=check}}")
+            format!(
+                "Prefs{{ra=false dns=true {routes}statefulFiltering=false {}update=check}}",
+                if linux { "nf=off " } else { "" }
+            )
         );
         // Go `AutoUpdatePrefs.Pretty`: apply=false with check off is `update=off`.
         let off = PrefsView {
