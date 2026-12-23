@@ -123,6 +123,11 @@ ts_capabilityversion = { package = "geiserx_ts_capabilityversion", git = "https:
 # with `tailscale`'s.
 ts_tka = { package = "geiserx_ts_tka", git = "https://github.com/GeiserX/tailscale-rs", rev = "b9f843c41f80a5d893362471fdab0211fda4f96b" }
 
+# The engine's netcheck. `Device::run_netcheck` replaces the report that the node itself goes by, so
+# `tnet netcheck` runs its own (Go's CLI does the same). The facade re-exports the types but not
+# `run_report`. Already an engine transitive dep. Keep this rev in lockstep with `tailscale`'s.
+ts_netcheck = { package = "geiserx_ts_netcheck", git = "https://github.com/GeiserX/tailscale-rs", rev = "b9f843c41f80a5d893362471fdab0211fda4f96b" }
+
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

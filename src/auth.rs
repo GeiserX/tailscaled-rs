@@ -522,8 +522,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         | Request::DebugStateDir
         | Request::DebugNetmap
         | Request::DebugPortmap { .. } => Some("debug access denied"),
-        // Go's CLI probes with its own rights and its own client. Here the daemon binds the socket,
-        // and the report becomes the one the node itself uses.
+        // Go's CLI probes with its own rights. Here the daemon binds the socket, with the daemon's.
         Request::Netcheck { .. } => Some("netcheck bind access denied"),
         // `ReloadConfig` re-reads the `--config` file and RECONFIGURES the running node. Go gates
         // `reloadConfig` on `PermitWrite` with a bare "access denied"

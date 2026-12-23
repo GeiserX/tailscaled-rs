@@ -4912,6 +4912,7 @@ dependencies = [
  "geiserx_ts_capabilityversion",
  "geiserx_ts_control",
  "geiserx_ts_control_noise",
+ "geiserx_ts_netcheck",
  "geiserx_ts_tka",
  "getrandom 0.3.4",
  "http-body-util",

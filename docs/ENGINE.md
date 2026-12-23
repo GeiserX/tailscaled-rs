@@ -23,14 +23,14 @@ This document covers three related maintainer responsibilities:
 
 ### Where the pin lives
 
-The pin is the same `rev` on five lines in [`Cargo.toml`](../Cargo.toml): the facade, the three
+The pin is the same `rev` on six lines in [`Cargo.toml`](../Cargo.toml): the facade, the four
 engine crates the daemon names directly, and one that only the tests use. The facade line is:
 
 ```toml
 tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "b9f843c41f80a5d893362471fdab0211fda4f96b" }
 ```
 
-and `ts_control`, `ts_capabilityversion` and `ts_tka` follow it with the same `rev`, as does
+and `ts_control`, `ts_capabilityversion`, `ts_tka` and `ts_netcheck` follow it with the same `rev`, as does
 `ts_control_noise` under `[dev-dependencies]`. Three things to note:
 
 - The crate is imported as `tailscale` but its published package name is `geiserx_tailscale` (each
@@ -61,8 +61,8 @@ Do these in order. Do not commit until the gate suite passes.
    anything touching `ts_control`, `ts_capabilityversion`, the Noise/control handshake, or
    `ts_runtime`'s config boundary.
 
-2. **Update `rev=` in `Cargo.toml`.** Replace the SHA on all five engine lines (`tailscale`,
-   `ts_control`, `ts_capabilityversion`, `ts_tka`, and `ts_control_noise` under
+2. **Update `rev=` in `Cargo.toml`.** Replace the SHA on all six engine lines (`tailscale`,
+   `ts_control`, `ts_capabilityversion`, `ts_tka`, `ts_netcheck`, and `ts_control_noise` under
    `[dev-dependencies]`) with the new one. They must always match. Change nothing else on those
    lines.
 
@@ -137,7 +137,7 @@ Do these in order. Do not commit until the gate suite passes.
 A maintainer can follow this on every bump:
 
 - [ ] New upstream `rev` chosen (a specific commit SHA), and its changelog/diff since the current pin reviewed.
-- [ ] `rev=` updated on all five engine lines in `Cargo.toml`.
+- [ ] `rev=` updated on all six engine lines in `Cargo.toml`.
 - [ ] `cargo update -p geiserx_tailscale` run; new SHA confirmed in `Cargo.lock`, old SHA gone.
 - [ ] `export TS_RS_EXPERIMENT=this_is_unstable_software`.
 - [ ] `cargo fmt --all --check` clean.
@@ -265,7 +265,7 @@ engine-bump time.**
 ### Why this matters
 
 `cargo publish` refuses a dependency that specifies **no version requirement** — not a `git`
-dependency as such. The daemon's four engine deps are `git` + `rev` with no version (see
+dependency as such. The daemon's six engine deps are `git` + `rev` with no version (see
 [`Cargo.toml`](../Cargo.toml)), which is exactly that case, so **`tailscaled-rs` cannot be
 published as the manifest stands.** The remedy is a version requirement on those deps, and that
 is not necessarily a source swap: Cargo accepts a `version` *alongside* `git` + `rev` (see

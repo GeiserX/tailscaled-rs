@@ -157,7 +157,7 @@ otherwise. The CLI audit rated severity as high, medium, low or none.
 | medium | absent verbs fail as clap errors | | | `serve drain/clear/advertise/get-config/set-config` and `lock add/remove/local-disable/revoke-keys` exit 2 at the parser instead of a by-name refusal. The engine-gated ping and serve flags, by contrast, parse and are refused by name (#337, `tsd-z40`). | none |
 | low | `down` / `logout` | | :573 / :605 | complete; `--reason` is recorded locally only | ask #41 |
 | low | `switch` (+`remove`) | | :707, :2126 | complete; the Tailnet and Account columns are empty | ask #42 |
-| low | `netcheck` | netcheck.go:44 | :1100 | `--every` takes integer seconds (:1114). (`--bind-address` and `--bind-port` are shipped.) | none |
+| low | `netcheck` | netcheck.go:44 | `run_netcheck` | **Shipped**: `--format`, `--every` as a Go duration, `--verbose`, `--bind-address` and `--bind-port`. | none |
 | low | `nc` | nc.go:20 | :1259 | the isRunningOrStarting gate and Go's two usage refusals (the port is a clap u16) | §4.5 |
 | low | `funnel` | serve_v2.go:204 | :1328 | complete grammar; the same foreground caveat as `serve` | `tsd-z40` |
 | low | `exit-node list` / `suggest` | | :1129, :2043-2079 | the country and city rows and `--filter` are shipped; `suggest --force-probe` is refused by name; `connect`/`disconnect` sit behind a work-in-progress envknob upstream (exitnode.go:55-72) | ask #40 |
@@ -834,9 +834,11 @@ latency ranking daemon-side.
 These are *documented, deliberate* reductions where the engine doesn't expose the data — not bugs, and
 not silently weaker than Go. They are surfaced to the user where relevant.
 
-- **`netcheck`** prints Go's report, but the running node measures it. Without a running node it says
-  `node is not up`, where Go falls back to the public DERP map. `--bind-address` and `--bind-port`
-  need write access, because the daemon opens the socket.
+- **`netcheck`** prints Go's report, but the daemon of a running node measures it, apart from the
+  node's own report. Without a running node it says `node is not up`, where Go falls back to the
+  public DERP map. `--bind-address` and `--bind-port` need write access, because the daemon opens the
+  socket. An address or port that cannot be bound is an error, where Go prints a warning and goes on.
+  `tnet` and the daemon must be of the same version: neither fills in fields the other does not know.
 - **`tnet debug portmap`** acquires a real NAT-PMP or PCP mapping and reports it, but the mapping is
   **diagnostic only** — the engine owns magicsock and takes no externally-learned endpoint (§4.1).
   UPnP-IGD is **discovery-only**: a UPnP router is detected and named, and acquiring a mapping over it
