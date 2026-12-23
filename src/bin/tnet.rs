@@ -14527,6 +14527,7 @@ fn unix_now() -> i64 {
 
 /// A city of the exit-node list, and the peers to show for it (Go `filteredCity`).
 struct ExitNodeCity<'a> {
+    code: &'a str,
     name: &'a str,
     peers: Vec<&'a tailscaled_rs::localapi::PeerReport>,
 }
@@ -14536,8 +14537,8 @@ struct ExitNodeCity<'a> {
 ///
 /// In a named country each city shows the node with the highest priority and the one in use, or
 /// every node when there is a `filter`. A country with more than one city starts with the city
-/// "Any", which shows the best node of the country. Nodes without a location have the empty country,
-/// and all of them are shown.
+/// "Any", which shows the best node of the country: of equals, one in the city of the country's first
+/// node by name. Nodes without a location have the empty country, and all of them are shown.
 ///
 /// One difference: Go looks a city up by its code alone, so of two countries with the same city code
 /// (or without one) the second loses its nodes to the first. Here a city belongs to its country.
@@ -14548,7 +14549,8 @@ fn group_exit_nodes<'a>(
 ) -> Vec<(&'a str, Vec<ExitNodeCity<'a>>)> {
     use std::collections::BTreeMap;
     peers.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut countries: BTreeMap<&str, (&str, BTreeMap<&str, ExitNodeCity>)> = BTreeMap::new();
+    // The cities stay in the order they are first seen in until "Any" is chosen.
+    let mut countries: BTreeMap<&str, (&str, Vec<ExitNodeCity>)> = BTreeMap::new();
     for peer in peers {
         let [country, country_code, city, city_code] = match &peer.location {
             Some(l) => [&l.country, &l.country_code, &l.city, &l.city_code].map(String::as_str),
@@ -14559,20 +14561,20 @@ fn group_exit_nodes<'a>(
         }
         let (_, cities) = countries
             .entry(country_code)
-            .or_insert((country, BTreeMap::new()));
-        let city = cities.entry(city_code).or_insert(ExitNodeCity {
-            name: city,
-            peers: Vec::new(),
-        });
-        city.peers.push(peer);
+            .or_insert((country, Vec::new()));
+        match cities.iter_mut().find(|known| known.code == city_code) {
+            Some(known) => known.peers.push(peer),
+            None => cities.push(ExitNodeCity {
+                code: city_code,
+                name: city,
+                peers: vec![peer],
+            }),
+        }
     }
     let best_first = |peers: &mut Vec<&tailscaled_rs::localapi::PeerReport>| {
         peers.sort_by_key(|p| std::cmp::Reverse(p.location.as_ref().map_or(0, |l| l.priority)));
     };
-    let mut countries: Vec<_> = countries
-        .into_values()
-        .map(|(country, cities)| (country, cities.into_values().collect::<Vec<_>>()))
-        .collect();
+    let mut countries: Vec<_> = countries.into_values().collect();
     for (country, cities) in &mut countries {
         if country.is_empty() {
             continue;
@@ -14596,6 +14598,7 @@ fn group_exit_nodes<'a>(
             cities.insert(
                 0,
                 ExitNodeCity {
+                    code: "",
                     name: "Any",
                     peers: all,
                 },
@@ -25957,6 +25960,15 @@ mod tests {
                 "100.64.0.1 exit1 Sweden Stockholm -",
             ]
         );
+        // Two cities with equal nodes, whose codes sort the other way round than the nodes.
+        let equal = [
+            node(4, canada, ["Vancouver", "YVR"], 9),
+            node(5, canada, ["Montreal", "YUL"], 9),
+        ];
+        let out = format_exit_node_list(&equal, None, "", list_now()).unwrap();
+        let any = out.lines().find(|l| l.contains(" Any ")).unwrap();
+        assert!(any.contains("exit4.example.ts.net"), "{out}");
+
         let err = format_exit_node_list(&peers, None, "Norway", list_now()).unwrap_err();
         assert_eq!(err.to_string(), r#"no exit nodes found for "Norway""#);
         let hint = "# To have Tailscale suggest an exit node, use `tnet exit-node suggest`.\n";
