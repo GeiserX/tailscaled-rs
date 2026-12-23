@@ -13,12 +13,12 @@
 //!
 //! ## Where the audit record goes, and what is deliberately missing
 //!
-//! Go hands the record to an audit logger that ships it to the control plane. This daemon has no
-//! such transport (the engine exposes none — that is engine ask #41 in `docs/ENGINE_ASKS.md`), so
-//! the record is written to the **daemon's own log** by [`Backend::down`]/[`Backend::logout`], in
-//! Go's `details` wording, with Go's action name beside it. The refusals themselves need nothing
-//! from the engine and are what actually stops the disconnect; only the *delivery* of the record to
-//! control is deferred.
+//! Go hands the record to an audit logger that ships it to the control plane. This daemon does not
+//! do that yet: the engine has `Device::send_audit_log` (ask #41 in `docs/ENGINE_ASKS.md`), but the
+//! queue that keeps a record until control has it is not built here. So the record is written to the
+//! **daemon's own log** by [`Backend::down`]/[`Backend::logout`], in Go's `details` wording, with
+//! Go's action name beside it. The refusals themselves need nothing from the engine and are what
+//! actually stops the disconnect; only the *delivery* of the record to control is deferred.
 //!
 //! The *re-connect* half of always-on mode is the other side of this gate, and it is split the way
 //! Go splits it: `applySysPolicyLocked` forcing `WantRunning` back to true lives in

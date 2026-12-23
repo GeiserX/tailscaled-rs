@@ -12,10 +12,8 @@
 //! accepts the flag at all, and *where* an unusable invocation fails. Those are checked here by
 //! running the built `tnet`, the way `tests/whois_flow_arguments.rs` runs it for `whois`.
 //!
-//! HONEST SCOPE: `--filter` is accepted and applied, but on this build it can only ever reach Go's
-//! `no exit nodes found for %q`. Go matches it against each peer's `Location.Country`, and the pinned
-//! engine surfaces no per-peer `Location` (engine ask #37) — so every peer has an empty country, which
-//! is the same state Go is in for exit nodes that declare no location.
+//! No daemon runs here, so these tests never see a node with a location. The country and city rows are
+//! tested next to the formatter.
 //!
 //! Upstream: `cmd/tailscale/cli/exitnode.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`.
 

@@ -16,14 +16,11 @@
 //! ```
 //!
 //! The reported [`State`] is *derived* from `(device present?, netmap received?, prefs)` rather
-//! than stored, so it can never drift from reality. The [`State::NeedsMachineAuth`] and
-//! [`State::InUseOtherUser`] variants exist for parity with Go's `ipn.State`, but the MVP cannot
-//! actually *reach* either today — the engine does not surface a "machine authorized / awaiting
-//! admin approval" signal (see the `// LIMITATION:` note on [`Backend::derive_state`]), and
-//! `Backend::up` maps every engine error to a string `Response::Error` rather than to a typed
-//! state, so no path produces `NeedsMachineAuth`. `InUseOtherUser` is likewise unreachable in this
-//! single-user daemon (auth-key registration only, no interactive multi-profile login). Honest gaps
-//! over fabricated states.
+//! than stored, so it can never drift from reality. While a device is up, the engine's own
+//! `DeviceState` decides it, and that includes [`State::NeedsMachineAuth`]: registered, but waiting
+//! for an admin to approve the machine. [`Backend::derive_state`] is only the fallback without a
+//! live device state. [`State::InUseOtherUser`] exists for parity with Go's `ipn.State` and is
+//! never reported: Go uses it on Windows, where several users share one daemon.
 //!
 //! ## Tailscale SSH server (Phase 4, tsd-46c)
 //!
@@ -7983,7 +7980,7 @@ impl Backend {
     /// reconcile point, where a second `down` is genuinely a no-op.
     ///
     /// A permitted disconnect that the policy *required a reason for* leaves Go's audit record. This
-    /// daemon has no transport to ship it to control (engine ask #41), so it goes to the daemon log
+    /// daemon does not send it to control yet (engine ask #41), so it goes to the daemon log
     /// under Go's action name — written before the teardown, so a disconnect that then fails is
     /// still explained.
     async fn check_disconnect_policy(&self, actor: alwayson::Actor<'_>) -> Result<()> {
@@ -10036,21 +10033,10 @@ impl Backend {
     /// The decision is delegated to the pure [`derive_state_from`] helper so it can be unit-tested
     /// without a live `Backend`/engine (see the test module).
     ///
-    // LIMITATION (tsd-dcf): this never returns [`State::NeedsMachineAuth`]. That state means
-    // "registered, but a tailnet admin has not yet approved this machine" — and the engine's
-    // `Status`/`StatusNode` carry no "machine authorized" / "needs approval" signal to derive it
-    // from (the engine's `ts_runtime::status` docs themselves note several wire fields the domain
-    // node model drops; node *online*/user/cap are likewise always absent). Worse, the engine's
-    // control runner handles `MachineNotAuthorized` by silently retrying every 5s inside a
-    // fire-and-forget actor (see `ts_runtime::control_runner`, with its own `TODO(tsr-kqj)`), so a
-    // machine awaiting approval simply presents as `Starting` here (device up, no self-node yet) —
-    // indistinguishable from a node that is merely still converging. Rather than fabricate the
-    // distinction, we surface `Starting` honestly. `NeedsMachineAuth` would become reachable only if
-    // [`Backend::up`] is reworked to call the engine's typed registration error and branch on it
-    // (if/when the engine grows one, per its `tsr-kqj` TODO); today `up` maps every engine error to a
-    // string `Response::Error`, so no code path produces `NeedsMachineAuth` — nor
-    // [`State::InUseOtherUser`], unreachable in this single-user, auth-key-only daemon. Both exist
-    // purely for `ipn.State` parity.
+    // LIMITATION (tsd-dcf): this never returns [`State::NeedsMachineAuth`], because it does not see
+    // the device's own state. A node that waits for admin approval looks like `Starting` here:
+    // device up, no self node yet. Paths with a live device read `DeviceState` through
+    // [`state_from_device`], which does tell the two apart.
     fn derive_state(&self, have_self_node: bool) -> State {
         derive_state_from(
             self.device.is_some(),

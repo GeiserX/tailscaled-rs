@@ -76,13 +76,10 @@ stateDiagram-v2
 All seven Go `ipn.State` variants now exist as `ipn::State` for wire/API parity:
 `NoState`, `NeedsLogin`, `NeedsMachineAuth`, `InUseOtherUser`, `Starting`, `Running`, `Stopped`
 (`ipn::State::as_str` is the authoritative list). `NeedsLogin` IS produced — interactive/browser
-login works (see below). Two variants are **parity-only and not yet reachable** because the engine
-emits no typed signal for them: `NeedsMachineAuth` (node registered, awaiting admin approval) and
-`InUseOtherUser` (node key already bound to another user/profile). A node awaiting admin approval
-currently presents as `Starting` (indistinguishable from one still converging); a multi-user daemon
-contention as an error. They are kept so the state name set never has to change once the engine
-surfaces those conditions (tracked as a bead). `InUseOtherUser` is largely moot for this fork's
-single-user model.
+login works (see below). `NeedsMachineAuth` (node registered, waiting for an admin to approve it) IS
+produced too, from the engine's `DeviceState::NeedsMachineAuth`. Only `InUseOtherUser` is
+**parity-only and never reported**: Go uses it where several users share one daemon, and this fork
+has a single-user model.
 
 ## Minimal Viable Daemon — in / out
 

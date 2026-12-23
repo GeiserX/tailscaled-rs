@@ -1474,13 +1474,9 @@ enum Command {
         /// Protocol of the flow to look up: `tcp` or `udp`; omitted means both (Go
         /// `tailscale whois --proto`).
         ///
-        /// HONEST SCOPE: accepted and carried to the daemon, but it cannot change the answer on this
-        /// build. Go consults `--proto` (and the port) only for flows tailscaled itself proxies —
-        /// its `ProxyMapper` fallback, reached when the address matches no node in the netmap — and
-        /// for a tailnet address, the only kind this fork resolves, Go answers by IP and ignores the
-        /// protocol too. The pinned engine keeps no proxied-flow table (engine ask #35), so a
-        /// proxied `127.0.0.1:port` flow that Go would attribute to a peer is reported here as
-        /// owned by no node, with or without this flag.
+        /// As in Go, a tailnet address is answered by IP and the protocol is ignored. For another
+        /// address, such as `127.0.0.1:port`, the daemon looks for a connection it forwarded to this
+        /// host, and there the port and the protocol both select the peer.
         #[arg(long, value_name = "PROTO")]
         proto: Option<String>,
         /// Emit the result as JSON (Go `tailscale whois --json`) — the raw `WhoisReport` object, for

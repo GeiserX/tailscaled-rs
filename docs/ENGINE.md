@@ -265,7 +265,7 @@ engine-bump time.**
 ### Why this matters
 
 `cargo publish` refuses a dependency that specifies **no version requirement** — not a `git`
-dependency as such. The daemon's three engine deps are `git` + `rev` with no version (see
+dependency as such. The daemon's four engine deps are `git` + `rev` with no version (see
 [`Cargo.toml`](../Cargo.toml)), which is exactly that case, so **`tailscaled-rs` cannot be
 published as the manifest stands.** The remedy is a version requirement on those deps, and that
 is not necessarily a source swap: Cargo accepts a `version` *alongside* `git` + `rev` (see
@@ -293,7 +293,7 @@ bump re-opens it. Check it against the lockfile:
 scripts/check-engine-on-crates-io.sh
 ```
 
-The script reads `Cargo.lock` (so it sees the full resolved graph, not just the three deps named
+The script reads `Cargo.lock` (so it sees the full resolved graph, not just the engine deps named
 in `Cargo.toml`), asks the crates.io sparse index whether each engine crate is published and
 unyanked at exactly the locked version, and exits non-zero if any is not.
 

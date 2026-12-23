@@ -639,8 +639,9 @@ already wirable via the existing Config; this is only the status/diagnostics rea
 
 ## 12. Surface a netcheck / net-report on `Device` (engine bead — to file)
 
-> ✅ **SHIPPED in engine v0.21.2** (`Device::netcheck()`, pin bumped 2026-06-11). `tnet netcheck` is
-> now a future in-repo batch.
+> ✅ **SHIPPED in engine v0.21.2** (`Device::netcheck()`, pin bumped 2026-06-11). Since 2026-12-23
+> `tnet netcheck` prints Go's whole report: UDP, addresses, NAT mapping, port mapping and the
+> latency per region, and it can probe from a chosen address (`--bind-address`, `--bind-port`).
 
 For `tnet netcheck` (Go `tailscale netcheck`) the daemon needs the node's network conditions — DERP
 latencies, preferred DERP region, NAT/port-mapping detection (UPnP/PMP/PCP), UDP/IPv4/IPv6
@@ -1118,7 +1119,11 @@ honest reduction, not a fake. Tracked in daemon bead tsd-iqq.11 (Phase 3). — d
 
 ---
 
-## 29. Web-client session auth + owner identity — for the over-Tailscale management web UI (Go `ManageServerMode`)
+## 29. ✅ PARTLY SHIPPED — Web-client session auth + owner identity — for the over-Tailscale management web UI (Go `ManageServerMode`)
+
+> **Status 2026-12-23:** the engine half shipped after v0.68.0 (`Device::web_client_init` and
+> `Device::web_client_wait`). The daemon does not use it yet: it still needs the management web server
+> itself. The text below is the ask as filed.
 
 **Why:** Go's `tailscale web` has two faces. The loopback CLI server (`LoginServerMode`) is read-only + a
 login link — the daemon ships that faithfully (`tnet web` / `status --web`, incl. the login affordance, bead
@@ -1189,7 +1194,11 @@ handler map (`src/ipn/serve.rs` `build_web_serve_state`, which hands the engine 
 entirely engine-owned, so this fix is transparent to the daemon (no wiring change). Tracked in daemon bead
 tsd-k4q. — daemon lane
 
-## 31. Taildrop **send-path** parity — unknown-length bodies, a byte-progress signal, and a target-eligibility reason (for a Go-faithful `tnet file cp`)
+## 31. ✅ SHIPPED — Taildrop **send-path** parity — unknown-length bodies, a byte-progress signal, and a target-eligibility reason (for a Go-faithful `tnet file cp`)
+
+> **Shipped after v0.68.0, used since 2026-12-22:** the engine sends a body of unknown length,
+> reports progress and says why a peer is not a Taildrop target. `tnet file cp` uses all three
+> ([`FILE_CP_PARITY.md`](FILE_CP_PARITY.md)). The text below is the ask as filed.
 
 **Why:** Go's `tailscale file cp` (v1.100.0 `cmd/tailscale/cli/file.go`) does three things on the send
 path that this fork cannot express against the pinned engine (`9d847a6e` / v0.43.0). The daemon-side
@@ -1255,7 +1264,10 @@ a pin bump.
 
 ---
 
-## 32. Expose the detected `Hostinfo` — `Device::host_info()` (for `tnet debug hostinfo`)
+## 32. ✅ SHIPPED — Expose the detected `Hostinfo` — `Device::host_info()` (for `tnet debug hostinfo`)
+
+> **Shipped after v0.68.0, used since 2026-12-23:** `tnet debug hostinfo` prints what
+> `tailscale::HostInfoData::detect()` finds. The text below is the ask as filed.
 
 **Why:** Go's `tailscale debug hostinfo` prints the `Hostinfo` the client advertises to control
 (`hostinfo.New()`, marshalled to JSON). It is one of the first things asked for in a support thread,
@@ -1489,7 +1501,11 @@ support-disablement note the command prints today. Until then the fork initializ
 engine has — this node as the sole trusted key, one disablement secret — and says so where the
 operator hits it. Tracked in daemon bead tsd-reb2dfc1. — daemon lane
 
-## 37. Per-peer `Location` (and `Active`) on `StatusNode` — for `exit-node list`'s country/city columns and `--filter`
+## 37. ✅ SHIPPED — Per-peer `Location` (and `Active`) on `StatusNode` — for `exit-node list`'s country/city columns and `--filter`
+
+> **Shipped after v0.68.0, used since 2026-12-23:** `tnet exit-node list` groups by country and
+> city, `--filter` matches the country, and `tnet status --json` carries `Location` and `Active`. The
+> text below is the ask as filed.
 
 **Why:** Go's `exit-node list` is a *location* browser. `cmd/tailscale/cli/exitnode.go` @
 `53a0d659afa51835dd7a9283873cca44261454f8` runs the exit-node peers through
@@ -1537,7 +1553,12 @@ row, the two name sorts) and match `--filter` against the real country. (3) remo
 in the STATUS column, where an idle-but-online selected exit node currently reads `selected` and Go
 says `selected but offline`. Tracked in daemon bead tsd-red57f03. — daemon lane
 
-## 38. Selectable ping types and a ping size — `Device::ping_typed` (for Go `ping --tsmp` / `--peerapi` / `--size`)
+## 38. ✅ PARTLY SHIPPED — Selectable ping types and a ping size — `Device::ping_typed` (for Go `ping --tsmp` / `--peerapi` / `--size`)
+
+> **Status 2026-12-23:** the ping types shipped after v0.68.0 (`Device::ping_typed`), and
+> `tnet ping --tsmp`, `--icmp` and `--peerapi` use them. Two parts are open. `ping_typed` takes no
+> size, so `--size` is still refused. `PingResult` has no peerAPI URL. The text below is the ask as
+> filed.
 
 **Why:** Go's `tailscale ping` (`cmd/tailscale/cli/ping.go` @
 `53a0d659afa51835dd7a9283873cca44261454f8`) does not have one probe, it has four, and the operator
@@ -1681,7 +1702,11 @@ return `appc_routes_refusal` — replace that arm with the three renderers porte
 
 ---
 
-## 40. Peer route-reachability probing — `Device::route_check{,_probe}()` + a probe hint on `suggest_exit_node()` (for `tailscale routecheck` and `exit-node suggest --force-probe`)
+## 40. ✅ PARTLY SHIPPED — Peer route-reachability probing — `Device::route_check{,_probe}()` + a probe hint on `suggest_exit_node()` (for `tailscale routecheck` and `exit-node suggest --force-probe`)
+
+> **Status 2026-12-23:** the report shipped after v0.68.0, and `tnet routecheck` with `--probe`
+> uses it. One part is open at the pin: `Device::suggest_exit_node` does not read the report, so
+> `tnet exit-node suggest --force-probe` is still refused. The text below is the ask as filed.
 
 **Why:** Upstream v1.102.3 added `tailscale routecheck`
 (`cmd/tailscale/cli/routecheck.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`), which prints — for
@@ -1773,7 +1798,10 @@ flag already parses today and is refused at runtime with a message naming this g
 (`check_exit_node_suggest_flags` in `src/bin/tnet.rs`), so the same command line keeps working the day
 this lands. Consumed via a pin bump. Tracked in daemon bead tsd-reb30066. — daemon lane
 
-## 41. A client audit-log submission to control — so `logout --reason` / `down --reason` reach the tailnet
+## 41. ✅ SHIPPED IN THE ENGINE, not used yet — A client audit-log submission to control — so `logout --reason` / `down --reason` reach the tailnet
+
+> **Status 2026-12-23:** shipped after v0.68.0 (`Device::send_audit_log`). The daemon does not use it yet, so
+> `--reason` still reaches only the daemon's log. The text below is the ask as filed.
 
 **Why:** Upstream's `--reason` exists to satisfy a tailnet policy that requires a justification, and
 that policy is enforced on the **control plane**, not on the node. `runLogout`
@@ -2409,7 +2437,11 @@ suppressing the selector in `src/ipn/config.rs:684-695`). The netstack is unaffe
 selector resolves to no peer or to a peer without a default route, and keep dropping that traffic
 in the overlay router. When it ships, drop the daemon refusal and its tests in the pin bump.
 
-## 49. Sources for the four watch feeds the daemon still refuses
+## 49. ✅ PARTLY SHIPPED — Sources for the four watch feeds the daemon still refuses
+
+> **Status 2026-12-23:** three of the four shipped after v0.68.0, and the daemon sends them to a
+> watcher: the client version, the engine updates and the WireGuard state of peers. Only the Taildrive
+> shares are open. The text below is the ask as filed.
 
 **Why:** Go's IPN bus lets a watcher subscribe to engine updates, the client version, the WireGuard
 state of peers and the Taildrive shares (`ipn/backend.go:86,103,121,212` at v1.106.0). The daemon

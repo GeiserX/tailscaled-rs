@@ -768,7 +768,7 @@ mod tests {
                 bind_address: None,
                 bind_port: None
             }),
-            "netcheck only reads the net-report (DERP-region latency) — a read, gated like status"
+            "netcheck without a bind address only reads the net report — a read, gated like status"
         );
         assert!(
             !requires_write(&Request::Services),
