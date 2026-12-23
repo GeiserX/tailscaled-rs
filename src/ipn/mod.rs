@@ -9883,7 +9883,7 @@ impl Backend {
     ) -> impl std::future::Future<Output = crate::localapi::Response> + Send + use<> {
         let started = diag::validate_ping_params(ip, ping_type, size).and_then(|probe| {
             let dev = self.device.as_ref().ok_or("node is not up")?;
-            diag::ping(&mut self.ping_legs, dev, probe, ip, timeout_ms, privileged)
+            diag::ping(&mut self.ping_legs, dev, probe, timeout_ms, privileged)
         });
         async move {
             match started {
@@ -10971,36 +10971,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn down_ends_a_losing_ping_leg_and_shuts_the_engine_down() {
+    async fn down_ends_an_abandoned_ping_and_shuts_the_engine_down() {
         let (mut be, dir) = backend_with_unregistered_device("ping-loser-down").await;
-        let pong = crate::localapi::Response::Ping {
-            rtt_ms: 1.0,
-            ip: "100.64.0.2".to_string(),
-            endpoint: None,
-            peer_relay: None,
-            probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
-        };
-        let disco = diag::spawn_leg(&mut be.ping_legs, async { Ok::<_, String>(Some(pong)) });
-        // The losing leg: it holds the device far longer than any teardown waits.
+        // Its client is gone, and it holds the device far longer than any teardown waits.
         let held = be.device_handle().unwrap();
-        let icmp = diag::spawn_leg(&mut be.ping_legs, async move {
+        drop(diag::spawn_leg(&mut be.ping_legs, async move {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             drop(held);
-            crate::localapi::Response::Error {
-                message: "Timeout".to_string(),
-            }
-        });
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            diag::first_pong(disco, icmp),
-        )
-        .await
-        .expect("the winning leg answers at once");
-        assert!(matches!(reply, crate::localapi::Response::Ping { .. }));
+        }));
+        tokio::task::yield_now().await;
         assert_eq!(
             std::sync::Arc::strong_count(be.device.as_ref().unwrap()),
             2,
-            "the losing leg must still be running"
+            "the probe must still be running"
         );
         assert_down_shuts_the_engine_down(&mut be).await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -11009,16 +10992,12 @@ mod tests {
     #[tokio::test]
     async fn down_ends_an_unanswered_ping_and_shuts_the_engine_down() {
         let (mut be, dir) = backend_with_unregistered_device("ping-pending-down").await;
-        let (disco_dev, icmp_dev) = (be.device_handle().unwrap(), be.device_handle().unwrap());
-        let disco = diag::spawn_leg(&mut be.ping_legs, async move {
-            let _held = disco_dev;
-            std::future::pending::<Result<Option<_>, String>>().await
-        });
-        let icmp = diag::spawn_leg(&mut be.ping_legs, async move {
-            let _held = icmp_dev;
+        let held = be.device_handle().unwrap();
+        let leg = diag::spawn_leg(&mut be.ping_legs, async move {
+            let _held = held;
             std::future::pending().await
         });
-        let reply = tokio::spawn(diag::first_pong(disco, icmp));
+        let reply = tokio::spawn(diag::ping_answer(leg));
         tokio::task::yield_now().await;
         assert!(!reply.is_finished(), "the ping must still be waiting");
         assert_down_shuts_the_engine_down(&mut be).await;
@@ -11174,7 +11153,7 @@ mod tests {
     #[tokio::test]
     async fn start_ping_leaves_no_device_handle_behind_when_it_is_done() {
         let (mut be, dir) = backend_with_unregistered_device("ping-done").await;
-        // A node with no netmap cannot answer, so both probes fail at once.
+        // A node with no netmap cannot ping, so the probe fails at once.
         let reply = be
             .start_ping("100.64.0.2", Some(5_000), None, 0, true)
             .await;
@@ -11188,7 +11167,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Losing probes outlive their request, so only a limit on the running ones bounds them.
+    /// A probe outlives a client that hangs up, so only a limit on the running ones bounds them.
     #[tokio::test]
     async fn start_ping_refuses_more_than_the_limit_of_running_probes() {
         let refused = |r: &crate::localapi::Response| {
@@ -11196,22 +11175,18 @@ mod tests {
                 if message.contains("too many pings"))
         };
         let (mut be, dir) = backend_with_unregistered_device("ping-limit").await;
-        // One place is left: enough for an ICMP ping, not for the two probes of a disco ping.
         let mut losers = Vec::new();
         for _ in 1..diag::MAX_PING_LEGS {
             let (end, ended) = tokio::sync::oneshot::channel::<()>();
             drop(diag::spawn_leg(&mut be.ping_legs, ended));
             losers.push(end);
         }
-        let reply = be
-            .start_ping("100.64.0.2", Some(5_000), None, 0, true)
-            .await;
-        assert!(refused(&reply), "{reply:?}");
-        assert_eq!(be.ping_legs.len(), diag::MAX_PING_LEGS - 1);
-        let reply = be
-            .start_ping("100.64.0.2", Some(5_000), Some("ICMP"), 0, true)
-            .await;
-        assert!(!refused(&reply), "{reply:?}");
+        // One place is left, and the first ping takes it before its future is awaited.
+        let last = be.start_ping("100.64.0.2", Some(5_000), None, 0, true);
+        let over = be.start_ping("100.64.0.2", Some(5_000), None, 0, true);
+        let (last, over) = tokio::join!(last, over);
+        assert!(!refused(&last), "{last:?}");
+        assert!(refused(&over), "{over:?}");
 
         be.ping_legs.shutdown().await;
         // Callers without write access cannot take the places kept for those who have it.

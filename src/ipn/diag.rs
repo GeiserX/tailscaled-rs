@@ -813,33 +813,6 @@ pub(super) async fn whois(
     }
 }
 
-/// Ping a tailnet peer over the overlay and report the round-trip time (the `tnet ping` / Go
-/// `tailscale ping` path).
-///
-/// Read-only in the prefs/lifecycle sense: it sends overlay echo traffic but mutates no state and
-/// never bumps the generation. Takes the engine handle as `dev` so the LocalAPI server can run it
-/// off-lock — important here because the caller-supplied per-attempt timeout (defaulting to 5s when
-/// `timeout_ms` is `None`) would otherwise hold the backend lock for its whole duration. The
-/// device-absent "node is not up" branch now lives at the caller. Still fail-closed on a bad `ip`
-/// (naming the value).
-///
-/// `Ok(rtt)` → [`Response::Ping`] with the RTT in milliseconds (and the IP echoed for the CLI), plus
-/// the direct underlay `endpoint` when one exists (so the CLI can render `via <endpoint>` for a
-/// direct path vs `via DERP` for a relayed one, and `--until-direct` knows when to stop);
-/// `Err(e)` → a [`Response::Error`] with the engine's reason (e.g. no matching peer, no path to it, or
-/// an IPv6 destination while this node has no IPv6 address).
-/// Validated ping probe kind parsed from the LocalAPI `type` parameter
-/// (`ipn/localapi/localapi.go:1292-1314`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PingKind {
-    /// Disco underlay probe (`"disco"`, default when omitted). Uses `Device::ping_disco` for a
-    /// fresh direct-path RTT and falls back to ICMP when the peer is relay-only so DERP/peer-relay
-    /// peers still succeed.
-    Disco,
-    /// Overlay ICMP echo (`"ICMP"`, Go `tailcfg.PingICMP`).
-    Icmp,
-}
-
 /// Validate LocalAPI `ping` parameters with Go's exact checks and error text
 /// (`ipn/localapi/localapi.go:1282-1313`). Pure so it can be unit-tested and run before touching
 /// the device.
@@ -847,7 +820,7 @@ pub(crate) fn validate_ping_params(
     ip: &str,
     ping_type: Option<&str>,
     size: u32,
-) -> Result<(std::net::IpAddr, PingKind), String> {
+) -> Result<(std::net::IpAddr, tailscale::PingType), String> {
     if ip.is_empty() {
         return Err("missing 'ip' parameter".to_string());
     }
@@ -871,18 +844,18 @@ pub(crate) fn validate_ping_params(
         ));
     }
 
+    use tailscale::PingType;
     match ty {
         "disco" => {
             if size > 0 {
                 return Err("disco ping 'size' > 0 is not yet supported by the engine".to_string());
             }
-            Ok((dst, PingKind::Disco))
+            Ok((dst, PingType::Disco))
         }
-        // Go's `tailcfg.PingICMP` is the upper-case `"ICMP"` (`tailcfg/tailcfg.go:1909`).
-        "ICMP" => Ok((dst, PingKind::Icmp)),
-        "TSMP" | "peerapi" => Err(format!(
-            "ping type {ty:?} is not yet supported by the engine"
-        )),
+        // The names are Go's `tailcfg.PingType` values (`tailcfg/tailcfg.go:1899-1916`).
+        "ICMP" => Ok((dst, PingType::Icmp)),
+        "TSMP" => Ok((dst, PingType::Tsmp)),
+        "peerapi" => Ok((dst, PingType::PeerApi)),
         // Go's engine switch has no default arm (`wgengine/userspace.go:1300-1307`), so an unknown
         // type there never answers and the request hangs until its context ends. Refusing it at once
         // is the honest form of that.
@@ -893,78 +866,112 @@ pub(crate) fn validate_ping_params(
 /// Ping a tailnet peer and report the round-trip time and path (Go `servePing` → `LocalBackend.Ping`,
 /// `ipn/localapi/localapi.go:1276-1321`, `ipn/ipnlocal/local.go:5046-5080`).
 ///
-/// **`ICMP`** sends one overlay ICMP echo ([`icmp_ping`]).
+/// Read-only: it sends overlay traffic and changes no state.
 ///
-/// **`disco`** (the default) races a fresh disco ping against an overlay ICMP echo and returns the
-/// first answer. That is how Go behaves: its disco ping goes out on the direct candidates and over
-/// DERP at once, and the first pong wins (`local.go:5068-5079` keeps only the first result). The
-/// engine's `ping_disco` only covers the direct candidates, so the ICMP echo stands in for Go's DERP
-/// leg: a relay-only peer still answers, and the whole attempt stays within one `timeout` instead of
-/// waiting out the disco timeout before trying anything else. The reply's `probe` field says which
-/// probe produced `rtt_ms`. A disco failure is not hidden behind a later ICMP failure: when both
-/// legs fail, the error names both.
-///
-/// At most [`MAX_PING_LEGS`] probes run at once; a ping that would start more is refused. The last
+/// At most [`MAX_PING_LEGS`] probes run at once; a ping past that is refused. The last
 /// [`RESERVED_PING_LEGS`] are for a `privileged` caller.
 ///
-/// Every probe runs as a task in `legs` ([`spawn_leg`]), and the returned future only waits for the
-/// answer. The caller therefore holds no device handle, and the losing leg of a race stays owned by
-/// the backend, which ends it when it stops the device. The probes take at most [`DISCO_PING_TIMEOUT`]
-/// and [`ICMP_PING_TIMEOUT`], whatever `timeout_ms` asks for.
+/// The probe runs as a task in `legs` ([`spawn_leg`]), and the returned future only waits for the
+/// answer. The caller therefore holds no device handle, and the backend ends the probe when it stops
+/// the device. A probe takes at most [`DISCO_PING_TIMEOUT`] or [`OTHER_PING_TIMEOUT`], whatever
+/// `timeout_ms` asks for.
 pub(super) fn ping(
     legs: &mut tokio::task::JoinSet<()>,
     dev: &std::sync::Arc<tailscale::Device>,
-    (dst, kind): (std::net::IpAddr, PingKind),
-    ip: &str,
+    (dst, kind): (std::net::IpAddr, tailscale::PingType),
     timeout_ms: Option<u64>,
     privileged: bool,
 ) -> Result<impl std::future::Future<Output = Response> + Send + use<>, String> {
     reap_finished_legs(legs);
-    let wanted = if kind == PingKind::Disco { 2 } else { 1 };
     let limit = if privileged {
         MAX_PING_LEGS
     } else {
         MAX_PING_LEGS - RESERVED_PING_LEGS
     };
-    if legs.len() + wanted > limit {
+    if legs.len() >= limit {
         return Err("too many pings are running; try again in a few seconds".to_string());
     }
-    let (disco_timeout, icmp_timeout) = probe_timeouts(timeout_ms);
-    let icmp = {
-        let dev = std::sync::Arc::clone(dev);
-        let ip = ip.to_string();
-        async move { icmp_ping(&dev, dst, &ip, icmp_timeout).await }
-    };
-    let disco = (kind == PingKind::Disco).then(|| {
-        let dev = std::sync::Arc::clone(dev);
-        let ip = ip.to_string();
-        async move {
-            let pong = dev.ping_disco(dst, disco_timeout).await;
-            pong.map(|r| {
-                r.map(|(addr, rtt)| Response::Ping {
-                    rtt_ms: rtt.as_secs_f64() * 1000.0,
-                    ip,
-                    endpoint: Some(addr.to_string()),
-                    peer_relay: None,
-                    probe: Some(crate::localapi::PING_PROBE_DISCO.to_string()),
-                })
-            })
-        }
-    });
+    let timeout = probe_timeout(kind, timeout_ms);
+    let dev = std::sync::Arc::clone(dev);
     // Started here, not in the returned future, because only the caller can reach `legs`.
-    let icmp = spawn_leg(legs, icmp);
-    let disco = disco.map(|leg| spawn_leg(legs, leg));
-    Ok(async move {
-        match disco {
-            Some(disco) => first_pong(disco, icmp).await,
-            None => icmp_answer(icmp.await),
-        }
+    let leg = spawn_leg(legs, async move {
+        let result = dev.ping_typed(dst, kind, timeout).await;
+        let peerapi_url = match &result {
+            Ok(res) if kind == tailscale::PingType::PeerApi && res.err.is_empty() => dev
+                .status()
+                .await
+                .ok()
+                .and_then(|status| ping_peerapi_url(&status.peers, dst)),
+            _ => None,
+        };
+        ping_response(dst, result, peerapi_url)
+    });
+    Ok(ping_answer(leg))
+}
+
+/// The reply of a leg, or an error when the leg ended without one.
+pub(super) async fn ping_answer(leg: tokio::sync::oneshot::Receiver<Response>) -> Response {
+    leg.await.unwrap_or_else(|_| Response::Error {
+        message: PING_LEG_ENDED.to_string(),
     })
 }
 
-/// Most ping probes that may run at once. A probe that lost its race outlives its request, so the
-/// connection limit does not bound them, and each one holds a socket or a waiter in the engine. One
-/// `tnet ping` with an answer every second leaves about ten running.
+/// The reply for the engine's answer to a ping of `dst` (Go encodes `ipnstate.PingResult`, and its
+/// CLI turns the `Err` field into an error unless the address is this node's own,
+/// `cmd/tailscale/cli/ping.go:138-144`).
+fn ping_response(
+    dst: std::net::IpAddr,
+    result: Result<tailscale::PingResult, tailscale::PingError>,
+    peerapi_url: Option<String>,
+) -> Response {
+    use crate::localapi::{PingReport, PingUnanswered, PingUnansweredReason as Reason};
+    let some = |s: String| (!s.is_empty()).then_some(s);
+    let unanswered = |reason, message| {
+        Response::PingUnanswered(PingUnanswered {
+            ip: dst.to_string(),
+            reason,
+            message,
+        })
+    };
+    match result {
+        Ok(res) if res.is_local_ip => unanswered(Reason::LocalIp, res.err),
+        Ok(res) if !res.err.is_empty() => Response::Error { message: res.err },
+        Ok(res) => Response::Ping(Box::new(PingReport {
+            rtt_ms: res.latency_seconds * 1000.0,
+            ip: res.ip,
+            node_ip: res.node_ip,
+            node_name: res.node_name,
+            endpoint: some(res.endpoint),
+            peer_relay: some(res.peer_relay),
+            derp_region_id: res.derp_region_id,
+            derp_region_code: res.derp_region_code,
+            peerapi_port: res.peer_api_port,
+            peerapi_url,
+        })),
+        Err(e @ tailscale::PingError::Timeout) => unanswered(Reason::TimedOut, e.to_string()),
+        Err(e @ tailscale::PingError::NoPath) => unanswered(Reason::NoPath, e.to_string()),
+        // A bare cause: the CLI adds its own words.
+        Err(e) => Response::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
+/// The PeerAPI address of the peer that owns `dst` (Go `PingResult.PeerAPIURL`). The engine reaches
+/// a PeerAPI over IPv4 first, as Go's `peerAPIBase` does, so that address is the one that answered.
+fn ping_peerapi_url(peers: &[tailscale::StatusNode], dst: std::net::IpAddr) -> Option<String> {
+    let urls = &peers
+        .iter()
+        .find(|p| p.tailscale_ips.contains(&dst))?
+        .peerapi_urls;
+    urls.iter()
+        .find(|url| !url.contains("://["))
+        .or(urls.first())
+        .cloned()
+}
+
+/// Most ping probes that may run at once. A probe outlives a client that hangs up, so the connection
+/// limit does not bound them, and each one holds a socket or a waiter in the engine.
 pub(super) const MAX_PING_LEGS: usize = 256;
 
 /// The part of [`MAX_PING_LEGS`] that only callers with write access may use. Every local user may
@@ -979,17 +986,20 @@ fn reap_finished_legs(legs: &mut tokio::task::JoinSet<()>) {
 /// Longest a disco probe waits for its pong. Go drops a sent disco ping after
 /// `tsconst.DefaultPingTimeout` whatever the caller's own deadline is
 /// (`wgengine/magicsock/endpoint.go:1414`), so a later pong never counts there either. The cap also
-/// bounds how long a losing leg outlives the request, and its connection permit.
+/// bounds how long a leg outlives a client that hangs up.
 const DISCO_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Longest an ICMP probe waits for its reply, as in Go (`wgengine/userspace.go:1361`). See
-/// [`DISCO_PING_TIMEOUT`].
-const ICMP_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest a TSMP, ICMP or PeerAPI probe waits for its reply, as in Go
+/// (`wgengine/userspace.go:1361`, `ipn/ipnlocal/local.go:5088`). See [`DISCO_PING_TIMEOUT`].
+const OTHER_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The disco and ICMP probe timeouts for a request's `timeout_ms` (default 5 s), capped as above.
-fn probe_timeouts(timeout_ms: Option<u64>) -> (std::time::Duration, std::time::Duration) {
+/// How long a `kind` probe waits for a request's `timeout_ms` (default 5 s), capped as above.
+fn probe_timeout(kind: tailscale::PingType, timeout_ms: Option<u64>) -> std::time::Duration {
     let asked = std::time::Duration::from_millis(timeout_ms.unwrap_or(5000));
-    (asked.min(DISCO_PING_TIMEOUT), asked.min(ICMP_PING_TIMEOUT))
+    asked.min(match kind {
+        tailscale::PingType::Disco => DISCO_PING_TIMEOUT,
+        _ => OTHER_PING_TIMEOUT,
+    })
 }
 
 /// What a ping reports for a leg that ended without a result: the device was stopped, or the leg's
@@ -998,14 +1008,9 @@ const PING_LEG_ENDED: &str = "stopped before an answer arrived";
 
 /// Run one ping leg as a task in `legs` and return the receiver of its result.
 ///
-/// Dropping the receiver does not cancel the leg, because dropping a probe mid-flight is not
-/// cancellation-safe in the engine:
-/// - dropping `Device::ping` while its raw socket is being opened can leave that socket open;
-/// - dropping `Device::ping_disco` skips its timeout cleanup and leaves its waiter registered until
-///   a matching pong arrives.
-///
-/// Only stopping the device cancels a leg. The leftovers above belong to the engine that is being
-/// shut down right after, so they go with it.
+/// Dropping the receiver does not cancel the leg, because a probe dropped mid-flight can leave its
+/// socket open or its waiter registered in the engine. Only stopping the device cancels a leg. What
+/// it leaves behind belongs to the engine that is shut down right after, so it goes with it.
 pub(super) fn spawn_leg<T: Send + 'static>(
     legs: &mut tokio::task::JoinSet<()>,
     leg: impl std::future::Future<Output = T> + Send + 'static,
@@ -1017,108 +1022,6 @@ pub(super) fn spawn_leg<T: Send + 'static>(
         let _ = tx.send(leg.await);
     });
     rx
-}
-
-/// The reply of an ICMP leg, or an error when the leg ended without one.
-fn icmp_answer(r: Result<Response, tokio::sync::oneshot::error::RecvError>) -> Response {
-    r.unwrap_or_else(|_| Response::Error {
-        message: PING_LEG_ENDED.to_string(),
-    })
-}
-
-/// The disco/ICMP race behind a `disco` ping, generic over the two legs so it is unit-testable
-/// without an engine. Each argument is the receiver of a leg started by [`spawn_leg`]. The disco leg
-/// yields `Ok(Some(pong))`, `Ok(None)` (no direct answer in time) or `Err`; the ICMP leg yields a
-/// [`Response::Ping`] or a [`Response::Error`]. The first pong wins, and the losing leg keeps
-/// running. With no pong at all, the ICMP error is returned, prefixed with the disco error when
-/// there was one.
-pub(super) async fn first_pong<E: std::fmt::Display>(
-    mut disco: tokio::sync::oneshot::Receiver<Result<Option<Response>, E>>,
-    mut icmp: tokio::sync::oneshot::Receiver<Response>,
-) -> Response {
-    let mut disco_done = false;
-    let mut disco_err: Option<String> = None;
-    let mut icmp_res: Option<Response> = None;
-    loop {
-        tokio::select! {
-            r = &mut disco, if !disco_done => {
-                disco_done = true;
-                match r {
-                    Ok(Ok(Some(pong))) => return pong,
-                    Ok(Ok(None)) => {}
-                    Ok(Err(e)) => disco_err = Some(e.to_string()),
-                    Err(_) => disco_err = Some(PING_LEG_ENDED.to_string()),
-                }
-            }
-            r = &mut icmp, if icmp_res.is_none() => {
-                let r = icmp_answer(r);
-                if matches!(r, Response::Ping { .. }) {
-                    return r;
-                }
-                icmp_res = Some(r);
-            }
-        }
-        if disco_done && let Some(r) = icmp_res.take() {
-            return match (r, disco_err) {
-                (Response::Error { message }, Some(d)) => Response::Error {
-                    message: format!("disco ping failed: {d}; ICMP ping failed: {message}"),
-                },
-                (r, _) => r,
-            };
-        }
-    }
-}
-
-/// One overlay ICMP echo (Go `PingICMP`), with the path read after the pong.
-///
-/// The path is classified WITHOUT a second network round-trip: `direct_path` is the engine's cached
-/// snapshot of the last disco probe (up to one probe interval stale). `Some` ⇒ direct (`via
-/// endpoint`); otherwise the confirmed peer relay from the status snapshot, else DERP. A
-/// classification failure degrades to "relayed" rather than turning a good pong into an error. The
-/// RTT and the endpoint therefore come from two measurements; `probe: "ICMP"` says so.
-async fn icmp_ping(
-    dev: &tailscale::Device,
-    dst: std::net::IpAddr,
-    ip: &str,
-    timeout: std::time::Duration,
-) -> Response {
-    match dev.ping(dst, timeout).await {
-        Ok(rtt) => {
-            let endpoint = match dev.direct_path(dst).await {
-                Ok(Some((addr, _rtt))) => Some(addr.to_string()),
-                Ok(None) | Err(_) => None,
-            };
-            let peer_relay = match endpoint {
-                Some(_) => None,
-                None => match dev.status().await {
-                    Ok(status) => ping_peer_relay(&status.peers, dst),
-                    Err(_) => None,
-                },
-            };
-            Response::Ping {
-                rtt_ms: rtt.as_secs_f64() * 1000.0,
-                ip: ip.to_string(),
-                endpoint,
-                peer_relay,
-                probe: Some(crate::localapi::PING_PROBE_ICMP.to_string()),
-            }
-        }
-        // Bare cause only (no `ping <ip> failed:` prefix): the `tnet ping` CLI wraps this with its
-        // own per-attempt label, so prefixing here too would double it.
-        Err(e) => Response::Error {
-            message: e.to_string(),
-        },
-    }
-}
-
-/// The confirmed peer-relay path of the peer that owns tailnet address `dst`, from an engine
-/// status snapshot (Go `PingResult.PeerRelay`). `None` when no peer owns `dst` or its traffic does
-/// not go over a peer relay. Pure → unit-testable.
-fn ping_peer_relay(peers: &[tailscale::StatusNode], dst: std::net::IpAddr) -> Option<String> {
-    peers
-        .iter()
-        .find(|p| p.tailscale_ips.contains(&dst))
-        .and_then(|p| p.peer_relay.clone())
 }
 
 /// Refuse daemon-side filesystem IO on a caller-supplied path when the peer's uid is neither root
@@ -3045,45 +2948,6 @@ mod tests {
         );
     }
 
-    /// `tnet ping` names the peer-relay path of the peer that owns the pinged address, read from
-    /// the same status snapshot as `tnet status`.
-    #[test]
-    fn ping_peer_relay_reads_the_owning_peer() {
-        let node = |ip: &str, peer_relay: Option<&str>| tailscale::StatusNode {
-            stable_id: tailscale::StableNodeId("nPEER".to_string()),
-            display_name: "peer".to_string(),
-            ipv4: ip.parse().unwrap(),
-            ipv6: "fd7a:115c:a1e0::9".parse().unwrap(),
-            tailscale_ips: vec![ip.parse().unwrap()],
-            online: Some(true),
-            last_seen: None,
-            allowed_routes: Vec::new(),
-            is_exit_node: false,
-            cur_addr: None,
-            peer_relay: peer_relay.map(str::to_string),
-            relay: Some("nyc".to_string()),
-            ssh_host_keys: Vec::new(),
-            expired: false,
-            ..crate::ipn::test_status_node()
-        };
-        let peers = vec![
-            node("100.64.0.2", None),
-            node("100.64.0.3", Some("192.0.2.9:7777:vni:42")),
-        ];
-        assert_eq!(
-            super::ping_peer_relay(&peers, "100.64.0.3".parse().unwrap()).as_deref(),
-            Some("192.0.2.9:7777:vni:42")
-        );
-        assert_eq!(
-            super::ping_peer_relay(&peers, "100.64.0.2".parse().unwrap()),
-            None
-        );
-        assert_eq!(
-            super::ping_peer_relay(&peers, "100.64.0.4".parse().unwrap()),
-            None
-        );
-    }
-
     // After the lock-across-await fix (tsd), `ip_report`/`whois`/`ping`/`file_cp`/`file_list`/
     // `file_get` are free fns taking `&tailscale::Device` and the LocalAPI server runs them OFF
     // the backend lock: it clones the engine handle via `device_handle()` under a brief lock, drops
@@ -4188,194 +4052,119 @@ mod tests {
         ));
     }
 
+    fn answer(res: tailscale::PingResult) -> Response {
+        super::ping_response(
+            "100.64.0.2".parse().unwrap(),
+            Ok(res),
+            Some("http://100.64.0.2:4242".into()),
+        )
+    }
+
+    /// Every field of the engine's answer reaches the reply, and an empty one is left out of it.
     #[test]
-    fn probe_timeouts_follow_the_request_up_to_gos_limits() {
-        let ms = std::time::Duration::from_millis;
-        assert_eq!(super::probe_timeouts(None), (ms(5000), ms(5000)));
-        assert_eq!(super::probe_timeouts(Some(300)), (ms(300), ms(300)));
-        assert_eq!(super::probe_timeouts(Some(8000)), (ms(5000), ms(8000)));
+    fn ping_response_carries_what_the_engine_measured() {
+        let Response::Ping(report) = answer(tailscale::PingResult {
+            ip: "10.0.0.7".into(),
+            node_ip: "100.64.0.2".into(),
+            node_name: "router".into(),
+            latency_seconds: 0.0125,
+            derp_region_id: 1,
+            derp_region_code: "nyc".into(),
+            peer_api_port: 4242,
+            ..Default::default()
+        }) else {
+            panic!("an answer must be a ping reply");
+        };
         assert_eq!(
-            super::probe_timeouts(Some(u64::MAX)),
-            (ms(5000), ms(10_000))
+            *report,
+            crate::localapi::PingReport {
+                rtt_ms: 12.5,
+                ip: "10.0.0.7".into(),
+                node_ip: "100.64.0.2".into(),
+                node_name: "router".into(),
+                endpoint: None,
+                peer_relay: None,
+                derp_region_id: 1,
+                derp_region_code: "nyc".into(),
+                peerapi_port: 4242,
+                peerapi_url: Some("http://100.64.0.2:4242".into()),
+            }
         );
     }
 
-    /// Race two legs the way `ping` does. Dropping the set with the losing leg still in it
-    /// aborts that leg, so a test that looks at the loser passes its own set.
-    async fn first_pong<E: std::fmt::Display + Send + 'static>(
-        disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
-        icmp: impl std::future::Future<Output = Response> + Send + 'static,
-    ) -> Response {
-        race(&mut tokio::task::JoinSet::new(), disco, icmp).await
-    }
-
-    async fn race<E: std::fmt::Display + Send + 'static>(
-        legs: &mut tokio::task::JoinSet<()>,
-        disco: impl std::future::Future<Output = Result<Option<Response>, E>> + Send + 'static,
-        icmp: impl std::future::Future<Output = Response> + Send + 'static,
-    ) -> Response {
-        let disco = super::spawn_leg(legs, disco);
-        let icmp = super::spawn_leg(legs, icmp);
-        super::first_pong(disco, icmp).await
-    }
-
-    fn pong(probe: &str, rtt_ms: f64) -> Response {
-        Response::Ping {
-            rtt_ms,
-            ip: "100.64.0.2".into(),
-            endpoint: (probe == "disco").then(|| "192.0.2.1:41641".to_string()),
-            peer_relay: None,
-            probe: Some(probe.to_string()),
+    /// Go's CLI goes on after a timeout, prints the text for this node's own address, and stops at
+    /// every other reason (`cmd/tailscale/cli/ping.go:125-144`), so the reply keeps the three apart.
+    #[test]
+    fn ping_response_keeps_a_timeout_apart_from_a_failure() {
+        use crate::localapi::PingUnansweredReason as Reason;
+        let own = answer(tailscale::PingResult {
+            err: "100.64.0.2 is local Tailscale IP".into(),
+            is_local_ip: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(&own, Response::PingUnanswered(u) if u.reason == Reason::LocalIp
+                && u.message == "100.64.0.2 is local Tailscale IP"),
+            "{own:?}"
+        );
+        let refused = answer(tailscale::PingResult {
+            err: "no matching peer".into(),
+            ..Default::default()
+        });
+        assert!(
+            matches!(&refused, Response::Error { message } if message == "no matching peer"),
+            "{refused:?}"
+        );
+        let failed = |e| super::ping_response("100.64.0.2".parse().unwrap(), Err(e), None);
+        for (e, reason) in [
+            (tailscale::PingError::Timeout, Reason::TimedOut),
+            (tailscale::PingError::NoPath, Reason::NoPath),
+        ] {
+            let r = failed(e);
+            assert!(
+                matches!(&r, Response::PingUnanswered(u) if u.reason == reason
+                    && u.ip == "100.64.0.2"),
+                "{r:?}"
+            );
         }
+        let stopped = failed(tailscale::PingError::NotRunning);
+        assert!(matches!(stopped, Response::Error { .. }), "{stopped:?}");
     }
 
-    fn probe_of(r: &Response) -> Option<&str> {
-        match r {
-            Response::Ping { probe, .. } => probe.as_deref(),
-            _ => None,
+    #[test]
+    fn ping_peerapi_url_is_the_ipv4_one_of_the_owning_peer() {
+        let node = |ip: &str, urls: &[&str]| tailscale::StatusNode {
+            tailscale_ips: vec![ip.parse().unwrap()],
+            peerapi_urls: urls.iter().map(|u| u.to_string()).collect(),
+            ..crate::ipn::test_status_node()
+        };
+        let peers = [
+            node("100.64.0.2", &["http://100.64.0.2:1"]),
+            node("100.64.0.3", &["http://[fd7a::3]:2", "http://100.64.0.3:2"]),
+            node("fd7a::4", &["http://[fd7a::4]:3"]),
+        ];
+        let url = |ip: &str| super::ping_peerapi_url(&peers, ip.parse().unwrap());
+        assert_eq!(url("100.64.0.3").as_deref(), Some("http://100.64.0.3:2"));
+        assert_eq!(url("fd7a::4").as_deref(), Some("http://[fd7a::4]:3"));
+        assert_eq!(url("100.64.0.9"), None);
+    }
+
+    #[test]
+    fn probe_timeout_is_capped_per_type() {
+        use tailscale::PingType;
+        let secs = |kind, ms| super::probe_timeout(kind, ms).as_secs_f64();
+        assert_eq!(secs(PingType::Disco, None), 5.0);
+        assert_eq!(secs(PingType::Disco, Some(u64::MAX)), 5.0);
+        assert_eq!(secs(PingType::Disco, Some(300)), 0.3);
+        for kind in [PingType::Tsmp, PingType::Icmp, PingType::PeerApi] {
+            assert_eq!(secs(kind, None), 5.0);
+            assert_eq!(secs(kind, Some(u64::MAX)), 10.0);
         }
-    }
-
-    /// A direct disco pong wins over an ICMP echo still in flight (Go keeps the first result).
-    #[tokio::test]
-    async fn first_pong_takes_a_disco_answer_before_a_pending_icmp() {
-        let r = first_pong::<String>(
-            async { Ok(Some(pong("disco", 1.0))) },
-            std::future::pending(),
-        )
-        .await;
-        assert_eq!(probe_of(&r), Some("disco"));
-    }
-
-    /// A relay-only peer: the ICMP pong answers while the disco leg has not, and the attempt returns
-    /// at once instead of first waiting out the disco timeout.
-    #[tokio::test]
-    async fn first_pong_returns_an_icmp_answer_without_waiting_for_disco() {
-        let r = first_pong::<String>(std::future::pending(), async { pong("ICMP", 30.0) }).await;
-        assert_eq!(probe_of(&r), Some("ICMP"));
-    }
-
-    /// No direct answer (`Ok(None)`) and a slower ICMP pong: the ICMP pong is the result.
-    #[tokio::test]
-    async fn first_pong_falls_through_a_disco_miss_to_icmp() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let r = first_pong::<String>(
-            async move {
-                let _ = tx.send(());
-                Ok(None)
-            },
-            async move {
-                let _ = rx.await;
-                pong("ICMP", 30.0)
-            },
-        )
-        .await;
-        assert_eq!(probe_of(&r), Some("ICMP"));
-    }
-
-    /// An ICMP failure does not end the attempt while disco can still answer.
-    #[tokio::test]
-    async fn first_pong_waits_for_disco_after_an_icmp_failure() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let r = first_pong::<String>(
-            async move {
-                let _ = rx.await;
-                Ok(Some(pong("disco", 2.0)))
-            },
-            async move {
-                let _ = tx.send(());
-                Response::Error {
-                    message: "Timeout".into(),
-                }
-            },
-        )
-        .await;
-        assert_eq!(probe_of(&r), Some("disco"));
-    }
-
-    /// Both legs fail: the disco error is reported, not swallowed by the ICMP one.
-    #[tokio::test]
-    async fn first_pong_names_both_failures() {
-        let r = first_pong(async { Err::<Option<Response>, _>("ReplyErr") }, async {
-            Response::Error {
-                message: "Timeout".into(),
-            }
-        })
-        .await;
-        match r {
-            Response::Error { message } => assert_eq!(
-                message,
-                "disco ping failed: ReplyErr; ICMP ping failed: Timeout"
-            ),
-            other => panic!("expected an error, got {other:?}"),
-        }
-        // A plain disco miss is not a failure: only the ICMP error is reported.
-        let r = first_pong::<String>(async { Ok(None) }, async {
-            Response::Error {
-                message: "Timeout".into(),
-            }
-        })
-        .await;
-        assert!(matches!(r, Response::Error { message } if message == "Timeout"));
-    }
-
-    /// When disco wins while the ICMP leg is still mid-`raw_open`, the ICMP task must not be
-    /// dropped mid-flight: it continues running in the background so its raw socket is closed.
-    #[tokio::test]
-    async fn first_pong_lets_pending_icmp_finish_cleanup_after_disco_wins() {
-        let mut legs = tokio::task::JoinSet::new();
-        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
-        let r = race::<String>(
-            &mut legs,
-            async { Ok(Some(pong("disco", 1.0))) },
-            async move {
-                let _ = gate_rx.await;
-                let _ = cleanup_tx.send(());
-                Response::Error {
-                    message: "Timeout".into(),
-                }
-            },
-        )
-        .await;
-        assert_eq!(probe_of(&r), Some("disco"));
-        // Unblock the losing ICMP leg and verify it reaches its cleanup path instead of being
-        // cancelled when `first_pong` returned.
-        let _ = gate_tx.send(());
-        tokio::time::timeout(std::time::Duration::from_secs(1), cleanup_rx)
-            .await
-            .expect("losing ICMP task must reach cleanup")
-            .expect("cleanup channel must not be dropped");
-    }
-
-    /// When ICMP wins while the disco leg is still awaiting a pong/timeout, the disco task must
-    /// keep running to its timeout so the engine's timeout cleanup removes its disco waiter.
-    #[tokio::test]
-    async fn first_pong_lets_pending_disco_finish_cleanup_after_icmp_wins() {
-        let mut legs = tokio::task::JoinSet::new();
-        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
-        let r = race::<String>(
-            &mut legs,
-            async move {
-                let _ = gate_rx.await;
-                let _ = cleanup_tx.send(());
-                Ok(None)
-            },
-            async { pong("ICMP", 25.0) },
-        )
-        .await;
-        assert_eq!(probe_of(&r), Some("ICMP"));
-        let _ = gate_tx.send(());
-        tokio::time::timeout(std::time::Duration::from_secs(1), cleanup_rx)
-            .await
-            .expect("losing disco task must reach cleanup")
-            .expect("cleanup channel must not be dropped");
     }
 
     #[test]
     fn validate_ping_params_matches_go_serve_ping() {
-        use crate::ipn::diag::{PingKind, validate_ping_params};
+        use crate::ipn::diag::validate_ping_params;
         // Missing/invalid IP (Go ipn/localapi/localapi.go:1283-1291).
         assert_eq!(
             validate_ping_params("", Some("disco"), 0).unwrap_err(),
@@ -4397,23 +4186,20 @@ mod tests {
                 .contains("unknown ping type")
         );
 
-        // Default (omitted) type is disco; explicit disco and icmp succeed.
-        assert_eq!(
-            validate_ping_params("100.64.0.1", None, 0).unwrap().1,
-            PingKind::Disco
-        );
-        assert_eq!(
-            validate_ping_params("100.64.0.1", Some("disco"), 0)
-                .unwrap()
-                .1,
-            PingKind::Disco
-        );
-        assert_eq!(
-            validate_ping_params("100.64.0.1", Some("ICMP"), 0)
-                .unwrap()
-                .1,
-            PingKind::Icmp
-        );
+        // Default (omitted) type is disco; the names are Go's, in Go's case.
+        use tailscale::PingType;
+        for (name, kind) in [
+            (None, PingType::Disco),
+            (Some("disco"), PingType::Disco),
+            (Some("ICMP"), PingType::Icmp),
+            (Some("TSMP"), PingType::Tsmp),
+            (Some("peerapi"), PingType::PeerApi),
+        ] {
+            assert_eq!(validate_ping_params("100.64.0.1", name, 0).unwrap().1, kind);
+        }
+        for name in ["icmp", "tsmp", "PeerAPI", "c2n"] {
+            assert!(validate_ping_params("100.64.0.1", Some(name), 0).is_err());
+        }
 
         // Size validation (Go ipn/localapi/localapi.go:1305-1312).
         assert_eq!(
@@ -4437,16 +4223,6 @@ mod tests {
                 .unwrap_err()
                 .contains("not yet supported by the engine")
         );
-
-        // Engine-gated probe types are refused explicitly.
-        for ty in ["TSMP", "peerapi"] {
-            assert!(
-                validate_ping_params("100.64.0.1", Some(ty), 0)
-                    .unwrap_err()
-                    .contains("not yet supported by the engine"),
-                "expected engine-gated error for {ty}"
-            );
-        }
     }
 }
 

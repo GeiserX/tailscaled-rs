@@ -24,14 +24,10 @@ fn is_true(v: &bool) -> bool {
 /// `tstun.MaxPacketSize = device.MaxContentSize = 65535 - 32 - 8 = 65495`).
 pub const MAX_DISCO_PING_SIZE: u32 = 65_467;
 
-/// [`Response::Ping`]`.probe` when a fresh disco pong produced the RTT.
-pub const PING_PROBE_DISCO: &str = "disco";
-/// [`Response::Ping`]`.probe` when an overlay ICMP echo produced the RTT.
-pub const PING_PROBE_ICMP: &str = "ICMP";
-
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
+
 /// What [`Request::FileGetDir`] does when a same-named file already exists in the target directory —
 /// the faithful analogue of Go's `--conflict=(skip|overwrite|rename)` (`onConflict` in
 /// `cmd/tailscale/cli/file.go`). The default is [`Skip`](ConflictPolicy::Skip), matching Go: never
@@ -1038,8 +1034,9 @@ pub enum Request {
         /// The OIDC audience (`aud` claim) the token is minted for.
         audience: String,
     },
-    /// Ping a peer over the tailnet overlay and report the round-trip time (Go `tailscale ping`,
-    /// `ipn/localapi/localapi.go:1276-1321`). Read-only (it sends overlay traffic but changes no
+    /// Ping a peer over the tailnet overlay (Go `tailscale ping`,
+    /// `ipn/localapi/localapi.go:1276-1321`); replies with [`Response::Ping`],
+    /// [`Response::PingUnanswered`] or an error. Read-only (it sends overlay traffic but changes no
     /// state) — gated like [`Status`](Request::Status).
     Ping {
         /// The tailnet IP to ping.
@@ -1470,6 +1467,68 @@ pub fn watch_usage_refusal(req: &Request) -> Option<String> {
 /// accepting a subscription that would never carry the feed. The engine has no Taildrive.
 pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 1] = [(1 << 5, "NotifyInitialDriveShares")];
 
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+/// What one ping measured (Go `ipnstate.PingResult`, `ipn/ipnstate/ipnstate.go`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PingReport {
+    /// Round-trip time in milliseconds.
+    pub rtt_ms: f64,
+    /// The pinged address.
+    pub ip: String,
+    /// The tailnet address of the node that answered. It differs from `ip` for an address behind a
+    /// subnet router.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_ip: String,
+    /// The name of the node that answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_name: String,
+    /// The `ip:port` that answered over a **direct** path. `None` for a relayed answer, and for a
+    /// ping type that does not report its path. `tnet ping --until-direct` waits for this.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// The peer-relay path that answered, in Go's `"{ip}:{port}:vni:{vni}"` form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay: Option<String>,
+    /// The DERP region that carried the answer, or zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub derp_region_id: u32,
+    /// The short code of `derp_region_id`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub derp_region_code: String,
+    /// The peer's PeerAPI port, when a TSMP answer names it, or zero.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub peerapi_port: u16,
+    /// The PeerAPI address that answered a `peerapi` ping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peerapi_url: Option<String>,
+}
+
+/// A ping that ended without a measurement (see [`Response::PingUnanswered`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingUnanswered {
+    /// The pinged address.
+    pub ip: String,
+    /// Why there is no measurement.
+    pub reason: PingUnansweredReason,
+    /// The reason in words.
+    pub message: String,
+}
+
+/// Why a ping has no measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PingUnansweredReason {
+    /// No reply came in time.
+    TimedOut,
+    /// No reply came in time, and there was no path to send the ping on.
+    NoPath,
+    /// The address is this node's own (Go `PingResult.IsLocalIP`).
+    LocalIp,
+}
+
 /// The daemon's reply to a [`Request`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1493,38 +1552,12 @@ pub enum Response {
     /// The result of a [`Request::Whois`]: the owning peer's identity, or `found: false` if the IP
     /// matched no known tailnet node.
     Whois(WhoisReport),
-    /// The result of a [`Request::Ping`]: the measured round-trip time and the path it took.
-    Ping {
-        /// Round-trip time in milliseconds.
-        rtt_ms: f64,
-        /// The pinged tailnet IP (echoed for the CLI).
-        ip: String,
-        /// The direct underlay endpoint the peer answered on — the analogue of Go's
-        /// `ipnstate.PingResult.Endpoint`. `Some(addr)` ⇒ a **direct** path is established (the
-        /// `ip:port` the data plane reaches the peer at); `None` ⇒ no direct path, so the overlay is
-        /// relayed through DERP (Go prints `via DERP`). This is what `tnet ping --until-direct` waits
-        /// on: it keeps pinging until this becomes `Some`. Backfilled from the engine's
-        /// When `probe` is `"disco"`, the endpoint is the address that answered the fresh disco ping,
-        /// the same measurement as `rtt_ms`. When `probe` is `"ICMP"`, it is the engine's cached
-        /// direct-path snapshot (`Device::direct_path`, up to one probe interval stale), so on a peer
-        /// mid-upgrade it can lag the RTT by a ping or two.
-        #[serde(default)]
-        endpoint: Option<String>,
-        /// The confirmed peer-relay path the peer's traffic goes over when there is no direct path,
-        /// in Go's `"{ip}:{port}:vni:{vni}"` form (Go `ipnstate.PingResult.PeerRelay`; the CLI prints
-        /// `via peer-relay(<path>)`). Taken from the same engine status snapshot as `tnet status`.
-        /// A peer-relay path is not direct, so `--until-direct` keeps waiting. Left out of the JSON
-        /// when `None`, so an older CLI reads the reply unchanged.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        peer_relay: Option<String>,
-        /// Which probe produced `rtt_ms`: [`PING_PROBE_DISCO`] (a fresh disco pong on a direct path;
-        /// `endpoint` is the address that answered) or [`PING_PROBE_ICMP`] (an overlay ICMP echo;
-        /// `endpoint` is then the cached direct-path snapshot, a separate measurement). A `disco`
-        /// request can be answered by either, because the daemon races the two the way Go races its
-        /// direct and DERP disco legs. Left out of the JSON when `None` (an older daemon).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        probe: Option<String>,
-    },
+    /// The answer to a [`Request::Ping`]: how long it took and the path it came by.
+    Ping(Box<PingReport>),
+    /// A [`Request::Ping`] that ended without a measurement, for a reason that is not a failure of
+    /// the request. A failure (no matching peer, a refused parameter) is an
+    /// [`Error`](Response::Error) with the reason in Go's words.
+    PingUnanswered(PingUnanswered),
     /// The waiting Taildrop files (reply to [`Request::FileList`]).
     Files {
         /// Files in the receive directory, each `(name, size_bytes)`.
@@ -6785,6 +6818,28 @@ mod tests {
                 size: 128,
             } if ip == "100.64.0.2" && ty == "disco"
         ));
+    }
+
+    /// A reply of an earlier daemon has only the first fields, and a timeout is no `ping` reply, so
+    /// an earlier CLI cannot read it as an answer after zero milliseconds.
+    #[test]
+    fn ping_replies_keep_their_wire_shape() {
+        let old = r#"{"kind":"ping","rtt_ms":12.5,"ip":"100.64.0.2","endpoint":"192.0.2.9:41641"}"#;
+        let Response::Ping(report) = serde_json::from_str(old).unwrap() else {
+            panic!("not a ping reply");
+        };
+        assert_eq!(report.endpoint.as_deref(), Some("192.0.2.9:41641"));
+        assert_eq!(serde_json::to_string(&Response::Ping(report)).unwrap(), old);
+
+        let missed = Response::PingUnanswered(PingUnanswered {
+            ip: "100.64.0.2".into(),
+            reason: PingUnansweredReason::TimedOut,
+            message: "ping timed out".into(),
+        });
+        assert_eq!(
+            serde_json::to_string(&missed).unwrap(),
+            r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"timed_out","message":"ping timed out"}"#
+        );
     }
 
     #[test]
