@@ -113,6 +113,115 @@ fn route_check_view(report: &tailscale::RouteCheckReport) -> RouteCheckView {
     }
 }
 
+/// `debug control-knobs` (Go `control-knobs`, `ipn/localapi/debug.go:210-218`): the attributes of the
+/// self node that Go keeps in its `controlknobs.Knobs`. All are off before the first network map.
+pub(super) async fn control_knobs(dev: Option<&tailscale::Device>) -> Response {
+    let read = async {
+        let Some(dev) = dev else {
+            return Ok(Default::default());
+        };
+        // `self_node` waits for the first network map, so do not ask without one.
+        if dev.status().await?.self_node.is_none() {
+            return Ok(Default::default());
+        }
+        let node = dev.self_node().await?;
+        Ok::<_, tailscale::Error>(ts_control::ControlKnobs::from_cap_map(&node.cap_map))
+    };
+    match tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, read).await {
+        Ok(Ok(knobs)) => Response::ControlKnobs {
+            knobs: control_knobs_view(knobs),
+        },
+        Ok(Err(e)) => Response::Error {
+            message: format!("reading the control knobs: {e}"),
+        },
+        Err(_) => Response::Error {
+            message: "reading the control knobs took too long".to_string(),
+        },
+    }
+}
+
+/// Go `Knobs.AsDebugJSON` (`control/controlknobs/controlknobs.go:227-244`): each knob by its name.
+fn control_knobs_view(knobs: ts_control::ControlKnobs) -> BTreeMap<String, Option<bool>> {
+    // Every field is named, so a knob that the engine gains cannot be left out here.
+    let ts_control::ControlKnobs {
+        disable_upnp,
+        randomize_client_port,
+        one_cgnat,
+        force_background_stun,
+        disable_delta_updates,
+        peer_mtu_enable,
+        disable_dns_forwarder_tcp_retries,
+        silent_disco,
+        linux_force_iptables,
+        linux_force_nftables,
+        probe_udp_lifetime,
+        appc_store_routes,
+        user_dial_use_routes,
+        disable_split_dns_when_no_custom_resolvers,
+        disable_local_dns_override_via_nrpt,
+        disable_captive_portal_detection,
+        disable_skip_status_queue,
+        disable_hosts_file_updates,
+        force_register_magicdns_ipv4_only,
+        emit_runtime_metrics,
+        disable_udp_gro,
+        disable_udp_gso,
+        disable_tun_udp_gro,
+        disable_tun_tcp_gro,
+        never_gso_equal_tail,
+        cache_network_maps,
+        scope_quad100_on_macos,
+    } = knobs;
+    [
+        ("DisableUPnP", disable_upnp),
+        ("RandomizeClientPort", randomize_client_port),
+        ("ForceBackgroundSTUN", force_background_stun),
+        ("DisableDeltaUpdates", disable_delta_updates),
+        ("PeerMTUEnable", peer_mtu_enable),
+        (
+            "DisableDNSForwarderTCPRetries",
+            disable_dns_forwarder_tcp_retries,
+        ),
+        ("SilentDisco", silent_disco),
+        ("LinuxForceIPTables", linux_force_iptables),
+        ("LinuxForceNfTables", linux_force_nftables),
+        ("ProbeUDPLifetime", probe_udp_lifetime),
+        ("AppCStoreRoutes", appc_store_routes),
+        ("UserDialUseRoutes", user_dial_use_routes),
+        (
+            "DisableSplitDNSWhenNoCustomResolvers",
+            disable_split_dns_when_no_custom_resolvers,
+        ),
+        (
+            "DisableLocalDNSOverrideViaNRPT",
+            disable_local_dns_override_via_nrpt,
+        ),
+        (
+            "DisableCaptivePortalDetection",
+            disable_captive_portal_detection,
+        ),
+        ("DisableSkipStatusQueue", disable_skip_status_queue),
+        ("DisableHostsFileUpdates", disable_hosts_file_updates),
+        (
+            "ForceRegisterMagicDNSIPv4Only",
+            force_register_magicdns_ipv4_only,
+        ),
+        ("EmitRuntimeMetrics", emit_runtime_metrics),
+        ("DisableUDPGRO", disable_udp_gro),
+        ("DisableUDPGSO", disable_udp_gso),
+        ("DisableTUNUDPGRO", disable_tun_udp_gro),
+        ("DisableTUNTCPGRO", disable_tun_tcp_gro),
+        ("NeverGSOEqualTail", never_gso_equal_tail),
+        ("CacheNetworkMaps", cache_network_maps),
+        ("ScopeQuad100OnMacOS", scope_quad100_on_macos),
+    ]
+    .into_iter()
+    .map(|(name, on)| (name, Some(on)))
+    .chain([("OneCGNAT", one_cgnat)])
+    .map(|(name, on)| (name.to_string(), on))
+    .collect()
+}
+
 /// `debug netmap` (Go `current-netmap`, `ipn/localapi/debug.go:252-264`): the parts of Go's
 /// `netmap.NetworkMap` that the engine has, under Go's names.
 pub(super) async fn netmap(dev: &tailscale::Device) -> Response {

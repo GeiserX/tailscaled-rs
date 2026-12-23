@@ -86,7 +86,8 @@ pub(crate) async fn control(answer: watch::Receiver<Answer>) -> String {
     control_for(answer, watch::Sender::default()).await
 }
 
-/// The same, with the fields of `map` in place of those of the network map.
+/// The same, with the fields of `map` in place of those of the network map, and the fields of its
+/// objects, such as `Node`, in place of those of the same object.
 pub(crate) async fn control_with_map(answer: watch::Receiver<Answer>, map: Value) -> String {
     let tailnet = Tailnet {
         map,
@@ -257,7 +258,10 @@ fn network_map(tailnet: &Tailnet, key: &Value, locked: bool) -> Value {
         }],
     });
     for (name, value) in tailnet.map.as_object().into_iter().flatten() {
-        map[name] = value.clone();
+        match (map[name].as_object_mut(), value.as_object()) {
+            (Some(known), Some(more)) => known.extend(more.clone()),
+            _ => map[name] = value.clone(),
+        }
     }
     map
 }
