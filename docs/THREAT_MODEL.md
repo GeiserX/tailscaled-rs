@@ -68,8 +68,8 @@ flowchart TB
 | # | Boundary | Transport | Who is trusted on the far side |
 |---|---|---|---|
 | ① | **LocalAPI socket** | Local IPC (Unix domain socket, newline-delimited JSON) | **Reads:** anyone who can reach the socket. **Writes:** only root or the daemon's own UID. Enforced by `SO_PEERCRED` (`src/auth.rs`) behind a `0700` directory (`src/lib.rs`, `src/server.rs`). |
-| ② | **Control-plane connection** | Noise control protocol (engine) | The control plane is **operator-trusted but not blindly trusted**: the engine talks Noise to it, but Tailnet Lock is **inert** (§5), so a compromised control plane *can* inject peer keys. The control URL is operator-chosen (scheme-validated at `src/ipn/config.rs:110`, change-gated at `src/ipn/control_url.rs:64`). |
-| ③ | **Data plane** | WireGuard over direct UDP or DERP relay (engine) | Peers are authenticated by WireGuard keys distributed via the netmap. Trust here is only as strong as the (unaudited) handshake and the (un-enforced) Tailnet Lock. |
+| ② | **Control-plane connection** | Noise control protocol (engine) | The control plane is **operator-trusted but not blindly trusted**: the engine talks Noise to it, but Tailnet Lock is **optional** (§5), so a compromised control plane *can* inject peer keys. The control URL is operator-chosen (scheme-validated at `src/ipn/config.rs:110`, change-gated at `src/ipn/control_url.rs:64`). |
+| ③ | **Data plane** | WireGuard over direct UDP or DERP relay (engine) | Peers are authenticated by WireGuard keys distributed via the netmap. Trust here is only as strong as the (unaudited) handshake and the (optional) Tailnet Lock. |
 | ④ | **On-disk state dir** | Filesystem | Trusted to the owning UID only — enforced by `0700` (`src/lib.rs:60`). **Not** trusted against root or anyone who can read the raw disk; keys are stored **without at-rest encryption** — a recorded decision, see §5.8. |
 
 The hard trust line is **boundary ①**: it is the only one this daemon fully owns and enforces in
@@ -85,7 +85,7 @@ a cryptographic one.
 | **(a) Different unprivileged local user** | A separate UID on the same host, no root. | §4 — largely mitigated. |
 | **(b) Root / privileged process on the same host** | UID 0, `ptrace`, `/proc/<pid>/mem`, raw disk read. | §5 — **not** mitigated. |
 | **(c) Network attacker on the wire** | Can observe / modify packets between the node and the control plane / peers / DERP. | Engine's domain; relies on (unaudited) Noise + WireGuard. |
-| **(d) Malicious / compromised control plane** | The control server the node registers with is hostile, or is taken over. | §5 — **not** mitigated (Tailnet Lock inert). |
+| **(d) Malicious / compromised control plane** | The control server the node registers with is hostile, or is taken over. | §5 — mitigated for peer keys only, and only with Tailnet Lock on. |
 | **(e) Memory capture: swap / hibernation / coredump / cold-boot** | Can read process memory after the fact, from disk or RAM. | §4.7 — **best-effort mitigated** (`mlockall` + coredump suppression when `harden_process()` succeeds); cold-boot still uncovered. |
 
 The design point: this daemon meaningfully raises the bar against **(a)**, and applies
@@ -377,12 +377,14 @@ The engine refuses to run without `TS_RS_EXPERIMENT=this_is_unstable_software` p
 acknowledgement of this (see [`../SECURITY.md`](../SECURITY.md)). A flaw in those handshakes is
 outside this daemon's reach to mitigate.
 
-### 5.4 Tailnet Lock is INERT — adversary (d)
+### 5.4 Tailnet Lock is optional — adversary (d)
 
-The engine does **not enforce Tailnet Lock**. A malicious or compromised control plane can therefore
-**inject peer node-keys** into this node's netmap — i.e. add an attacker-controlled "peer" the node
-will trust and route to — and the node has no key-pinning signature check to reject it. The control
-URL is operator-chosen and validated only for scheme (`http`/`https`) before being handed to the
+The engine enforces Tailnet Lock once it holds a verified copy of the lock: a peer that no trusted key
+signed is not admitted, and only a valid disablement secret turns the lock off. Control is trusted to
+turn it **on**. On a tailnet without the lock, or on a node that has not synced it yet, a malicious or
+compromised control plane can **inject peer node-keys** into this node's netmap — i.e. add an
+attacker-controlled "peer" the node will trust and route to. `tnet lock local-disable` puts a node in
+the same position. The control URL is operator-chosen and validated only for scheme (`http`/`https`) before being handed to the
 engine (`src/ipn/config.rs:110-114`); there is no cryptographic attestation that the control plane is the
 expected one beyond the Noise handshake itself.
 
@@ -532,7 +534,7 @@ the language; and the privileged-attacker and cold-boot leaks remain unaddressed
 | Live key read by root / ptrace / `/proc/mem` | (b) | **No** | Full key disclosure to a privileged local attacker | Out of scope — OS-level threat |
 | Keys in swap / hibernation / coredump | (e) | **Best-effort** — `mlockall` + `PR_SET_DUMPABLE=0` + `RLIMIT_CORE=0` when `harden_process()` succeeds | Swap still exposed if `mlockall` is skipped or denied (no `CAP_IPC_LOCK` and a finite `RLIMIT_MEMLOCK`); macOS coredump is rlimit-only; opt-out via `TAILNETD_NO_HARDEN=1`; cold-boot RAM remanence uncovered; root unaffected | §4.7, §5.2; `src/hardening.rs` |
 | Broken handshake / traffic disclosure | (c) | **No** — engine is unaudited | Confidentiality unproven until audited | Engine; `SECURITY.md` |
-| Rogue peer-key injection | (d) | **No** — Tailnet Lock inert | Compromised control plane can add trusted peers | Engine; §5.4, `SECURITY.md` |
+| Rogue peer-key injection | (d) | **Only with Tailnet Lock on** | Compromised control plane can add trusted peers | Engine; §5.4, `SECURITY.md` |
 | Operator repoints control plane | (b)/operator | **N/A** — by design | A write-authed caller can move the root of trust (authz-gated) | §5.6; `src/ipn/config.rs:118` |
 | Root daemon writes to a caller-named path (`file get`, `debug capture`) | (a)/operator | **Partial** — parent directory resolved + validated, leaf must be absent-or-regular, `O_NOFOLLOW`/`O_EXCL` opens | A write-authed caller still picks the directory, and a symlinked ancestor is followed (its own namespace) — Go's residual too; bounded by the peercred write gate | §4.9, §5.7; `src/ipn/diag.rs` `taildrop_dest_resolved`/`taildrop_dir_resolved` |
 | Keys on disk readable from the raw disk / a backup / an image | (b) | **No** — `0700` dir only, no at-rest encryption | Go's `--encrypt-state` (TPM) and `--hardware-attestation` are declared and refused, not implemented; host-level disk encryption is the operator's to supply | §5.8; `src/bin/tailnetd.rs` `explicit_tpm_flag_refusal` |

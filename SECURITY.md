@@ -12,8 +12,9 @@ independent audit has been completed.
 Known limitations relevant to security:
 
 - **Unaudited crypto** in the engine's handshake paths.
-- **Tailnet Lock is not enforced** in the engine — a malicious or compromised control plane could
-  inject peer node-keys.
+- **Tailnet Lock protects only a tailnet that uses it.** With the lock on, the engine refuses peers
+  that no trusted key signed. Without it, or before this node first sees it, a malicious or
+  compromised control plane could inject peer node-keys.
 - **Key material at rest** (node/machine keys, pre-auth keys) is persisted by the engine without
   at-rest encryption. The daemon creates its state directory and enforces `0700` on it itself (it
   tightens the mode at startup if it finds the dir group/world-accessible), so the on-disk keys are
