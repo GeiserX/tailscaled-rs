@@ -2263,7 +2263,10 @@ async fn stream_watch(
 /// `NotifyInitialNetMap`). So each new epoch re-subscribes WITH the mask and the engine re-delivers a
 /// fresh initial snapshot for the replacement device — no manual snapshot needed here.
 ///
-/// The DAEMON-built feeds do need a manual front-load. Two get one before the first epoch: prefs
+/// All that a watch asked for at the start goes out on ONE frame, as Go builds one initial notify:
+/// a client that reads a single frame has everything. So does a resumed watch.
+///
+/// The DAEMON-built feeds do need a manual front-load. Two do not depend on a device: prefs
 /// (Go `NotifyInitialPrefs`) and the effective system policy (Go `NotifySysPolicyChanges`, whose
 /// documented contract is that the first notify — sent immediately — carries the current snapshot).
 /// Neither is tied to a device epoch: prefs change on a down node, and policy is resolved from the
@@ -2279,12 +2282,9 @@ async fn stream_watch(
 ///
 /// A fourth daemon-built front-load, the `initial_status` snapshot (Go `NotifyInitialStatus`), is
 /// ordered against the engine's bus rather than ahead of it, and is never repeated, not even for a
-/// replacement device. While it is owed, the first epoch subscribes the bus widened to
+/// replacement device. While the first frame needs the engine, the first epoch subscribes the bus widened to
 /// `INITIAL_STATE | INITIAL_NETMAP`, waits for that subscription's initial frame (the point at which
-/// the bus task has read the engine's cells), and only then takes the snapshot. It goes out on the
-/// same frame as the requested part of that engine front-load, as the session's first frame, so it
-/// carries the owed session id. The prefs, policy and exit-node-suggestion front-loads are held
-/// back until after it. With no device, or when the bus subscribe fails, there is no bus to order
+/// the bus task has read the engine's cells), and only then takes the snapshot. With no device, or when the bus subscribe fails, there is no bus to order
 /// against and the snapshot goes out at once. What that order guarantees, and the one window it
 /// leaves, is documented on
 /// [`NotifyView::initial_status`](crate::localapi::NotifyView::initial_status).
@@ -2358,17 +2358,20 @@ async fn stream_notify(
     // (`subscribe()` starts synced) — the same ordering `stream_watch` relies on. Both daemon-built
     // watchers are independent of the device epoch (prefs change whether or not the node is up, and a
     // suggestion published by another connection outlives this epoch), so they live across the outer
-    // loop and are selected in BOTH the device-present and device-absent arms. Prefs ticks are only
-    // served when the `prefs` bit is set; suggestion pushes are served to every masked watcher,
+    // loop and are selected in BOTH the device-present and device-absent arms. A prefs tick sends the
+    // prefs only when the `prefs` bit is set; suggestion pushes are served to every masked watcher,
     // because Go sends a changed suggestion to `allClients` whatever their mask.
     // So is the list of outgoing files.
-    let (mut life, mut prefs_rx, mut suggested_rx, mut outgoing_rx) = {
+    // `checks_on` is whether update checks were on when this watch last looked: turning them on sends
+    // the known version again.
+    let (mut life, mut prefs_rx, mut suggested_rx, mut outgoing_rx, mut checks_on) = {
         let be = backend.lock().await;
         (
             be.watch_lifecycle(),
             be.watch_prefs(),
             be.watch_suggested_exit_node(),
             be.outgoing_files().subscribe(),
+            be.prefs_view().update_check,
         )
     };
     // The policy registry is process-global (like Go's `rsop` store list), so its tick channel is
@@ -2379,9 +2382,25 @@ async fn stream_notify(
     // `session` is one identity per connection, minted by the caller before the first frame and kept
     // across device epochs: the session id goes out once, on whichever frame is written first.
 
+    // Everything the watch asked for at the start goes out on one frame, as Go builds one initial
+    // notify (`ipn/ipnlocal/local.go:4099-4152`). Until [`send_front_load`] writes it, the session
+    // collects what the feeds emit.
+    session.collect_front_load();
+    // The mask bits that make Go send an initial notify even when it has nothing to say but the
+    // version (`initialBits` there).
+    let initial = initial_state
+        || prefs
+        || initial_status
+        || suggested_exit_node
+        || policy
+        || engine_feeds.initial_client_version
+        || engine_feeds.peer_wireguard_state;
+    // Whether part of that frame comes from the engine's bus.
+    let engine_initial_wanted =
+        initial_status || initial_state || initial_netmap || engine_feeds.peer_wireguard_state;
+
     // `initial_status` front-load (Go `NotifyInitialStatus`): owed until the first epoch sends it,
-    // then never again (Go carries it in the first `Notify` only). While it is owed, the prefs and
-    // policy front-loads below wait for it, so the snapshot stays the session's first frame.
+    // then never again (Go carries it in the first `Notify` only).
     let mut status_pending = initial_status;
     // `suggested_exit_node` front-load (Go `NotifyInitialSuggestedExitNode`): owed until the first
     // epoch settles it, then never again. Go builds its initial notify once per subscription.
@@ -2403,23 +2422,6 @@ async fn stream_notify(
     // The device of the last epoch, to tell its successor from the same device attached again.
     let mut last_dev: std::sync::Weak<tailscale::Device> = std::sync::Weak::new();
 
-    // `prefs` front-load: emit the current prefs (Go `NotifyInitialPrefs`) as the first frame. Done
-    // once up front (daemon-built, not tied to a device epoch). A write error = client gone.
-    if prefs
-        && !status_pending
-        && emit_prefs_frame(write_half, &mut session, backend)
-            .await
-            .is_err()
-    {
-        return Ok(());
-    }
-    // `policy` front-load: Go's `NotifySysPolicyChanges` explicitly makes the FIRST notify — sent
-    // immediately — carry the current effective snapshot, so this is part of the bit's contract, not
-    // an optimisation. Also daemon-built and epoch-independent.
-    if policy && !status_pending && emit_policy_frame(write_half, &mut session).await.is_err() {
-        return Ok(());
-    }
-
     // Go `ResumeWatchNotifications` (`ipn/ipnlocal/local.go:4199-4208`): the client starts over
     // from the initial notification, session id included, and new notifications follow. The owed
     // front-loads are re-armed; the engine's own (state) comes with the next epoch's watcher, which
@@ -2427,6 +2429,7 @@ async fn stream_notify(
     macro_rules! replay_initial {
         () => {
             session.replay();
+            session.collect_front_load();
             life.borrow_and_update();
             prefs_rx.borrow_and_update();
             policy_rx.borrow_and_update();
@@ -2438,20 +2441,7 @@ async fn stream_notify(
             outgoing_rx.borrow_and_update();
             outgoing_pending = initial_outgoing_files;
             version_pending = engine_feeds.initial_client_version;
-            if prefs
-                && !status_pending
-                && emit_prefs_frame(write_half, &mut session, backend)
-                    .await
-                    .is_err()
-            {
-                return Ok(());
-            }
-            if policy
-                && !status_pending
-                && emit_policy_frame(write_half, &mut session).await.is_err()
-            {
-                return Ok(());
-            }
+            checks_on = backend.lock().await.prefs_view().update_check;
         };
     }
 
@@ -2483,17 +2473,9 @@ async fn stream_notify(
             // No bus to order an owed status snapshot against, so it goes out now. An `up` landing
             // after it still wakes `life`, which was subscribed before the snapshot was taken.
             if std::mem::take(&mut status_pending)
-                && emit_status_front_loads(
-                    write_half,
-                    &mut session,
-                    backend,
-                    None,
-                    prefs,
-                    policy,
-                    want_initial_peers,
-                )
-                .await
-                .is_err()
+                && emit_initial_status(write_half, &mut session, backend, None, want_initial_peers)
+                    .await
+                    .is_err()
             {
                 return Ok(()); // client hung up
             }
@@ -2521,17 +2503,21 @@ async fn stream_notify(
             {
                 return Ok(()); // client hung up
             }
-            // No engine frame is coming, so a still-unsent session id goes out on its own now. A
-            // no-op when the snapshot above already carried it.
-            if flush_session_id(write_half, &mut session).await.is_err() {
+            // No engine frame is coming, so the first frame goes out with what there is: a client
+            // that reads one frame for its session id, as a foreground `serve` does, is not left
+            // waiting for an `up`.
+            if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
+                .await
+                .is_err()
+            {
                 return Ok(()); // client hung up
             }
             // No device, so no netmap: Go's `suggestExitNodeLocked` fails with `ErrNoPreferredDERP`
             // and its initial notify carries no suggestion. The front-load is settled as absent.
             suggestion_pending = false;
             // No device this epoch: nothing to stream from the bus. Wait for the next lifecycle change
-            // — but ALSO keep serving prefs ticks if the `prefs` bit is set (prefs can change while the
-            // node is down, e.g. a `set` on a down node), so a prefs watcher isn't deaf between epochs.
+            // — but ALSO keep serving prefs ticks (prefs can change while the node is down, e.g. a
+            // `set` on a down node), so a watcher isn't deaf between epochs.
             tokio::select! {
                 res = life.changed() => {
                     if res.is_err() {
@@ -2539,11 +2525,22 @@ async fn stream_notify(
                     }
                     continue; // re-derive at the top (an `up` may now have installed a device)
                 }
-                res = prefs_rx.changed(), if prefs => {
+                res = prefs_rx.changed() => {
                     if res.is_err() {
                         return Ok(()); // prefs sender dropped (daemon gone)
                     }
-                    if emit_prefs_frame(write_half, &mut session, backend).await.is_err() {
+                    let version = seen_version.clone().flatten();
+                    if serve_prefs_tick(
+                        write_half,
+                        &mut session,
+                        backend,
+                        prefs,
+                        &mut checks_on,
+                        version,
+                    )
+                    .await
+                    .is_err()
+                    {
                         return Ok(()); // client hung up
                     }
                     continue; // still no device — loop back to the device-derive/wait
@@ -2617,8 +2614,7 @@ async fn stream_notify(
         // below is attached: a `NeedsLogin` engine would otherwise hold back the state frame and the
         // login URL until the node was authorised (see `Backend::front_load_suggested_exit_node`).
         //
-        // While the status snapshot is owed it runs after the snapshot instead (below), so that the
-        // snapshot is the session's first frame.
+        // While the status snapshot is owed it runs after the snapshot instead (below).
         let dev = if suggestion_pending && !status_pending {
             suggestion_pending = false;
             let (weak, response) = released_after(dev, async |d| {
@@ -2650,12 +2646,14 @@ async fn stream_notify(
         // state/peer set as the first `Notify` (so a replacement device re-snapshots). On failure the
         // device is already gone/closing — fall through to wait on the next lifecycle change.
         //
-        // While the status snapshot is owed, the engine is also asked for its initial state and
-        // netmap. The engine always sends that frame, because the state is always set, and it sends
-        // it once its bus task has read the engine's cells: every change after that point is queued
-        // on this watcher. `watch_ipn_bus` returning means only that the task was spawned, so this
-        // frame is the one signal that a snapshot taken now cannot lose a later transition.
-        let bus_mask = if status_pending {
+        // While the first frame is owed something from the engine, the engine is also asked for its
+        // initial state and netmap. The engine always sends that frame, because the state is always
+        // set, and it sends it once its bus task has read the engine's cells: every change after that
+        // point is queued on this watcher. `watch_ipn_bus` returning means only that the task was
+        // spawned, so this frame is the one signal that a snapshot taken now cannot lose a later
+        // transition.
+        let await_engine = session.is_collecting() && engine_initial_wanted;
+        let bus_mask = if await_engine {
             mask | NotifyWatchOpt::INITIAL_STATE | NotifyWatchOpt::INITIAL_NETMAP
         } else {
             mask
@@ -2670,13 +2668,11 @@ async fn stream_notify(
                 drop(dev);
                 // No bus to order against: an owed snapshot does not wait for the next change.
                 if std::mem::take(&mut status_pending) {
-                    if emit_status_front_loads(
+                    if emit_initial_status(
                         write_half,
                         &mut session,
                         backend,
                         None,
-                        prefs,
-                        policy,
                         want_initial_peers,
                     )
                     .await
@@ -2712,8 +2708,11 @@ async fn stream_notify(
                 {
                     return Ok(()); // client hung up
                 }
-                // No engine frame is coming either. A no-op when the snapshot carried the id.
-                if flush_session_id(write_half, &mut session).await.is_err() {
+                // No engine frame is coming either.
+                if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
+                    .await
+                    .is_err()
+                {
                     return Ok(()); // client hung up
                 }
                 tokio::select! {
@@ -2762,7 +2761,7 @@ async fn stream_notify(
         let mut had_self = false;
         let mut versions = dev.watch_client_version();
 
-        let watcher = if std::mem::take(&mut status_pending) {
+        let watcher = if await_engine {
             // Prompt by construction: the bus task pushes its initial frame into a fresh channel as
             // soon as it runs, or ends (closing the channel) if the runtime is already shutting down.
             // If the watcher already lagged before the baseline could be read, either suspend (when
@@ -2802,18 +2801,21 @@ async fn stream_notify(
             // The status frames and the publish below wait for the backend lock, which a teardown
             // holds while it stops the device: the handle goes back first.
             drop(dev);
-            if emit_status_front_loads(
-                write_half,
-                &mut session,
-                backend,
-                engine_initial,
-                prefs,
-                policy,
-                want_initial_peers,
-            )
-            .await
-            .is_err()
-            {
+            let sent = if std::mem::take(&mut status_pending) {
+                emit_initial_status(
+                    write_half,
+                    &mut session,
+                    backend,
+                    engine_initial,
+                    want_initial_peers,
+                )
+                .await
+            } else if let Some(view) = engine_initial {
+                write_notify(write_half, &mut session, view).await
+            } else {
+                Ok(())
+            };
+            if sent.is_err() {
                 return Ok(()); // client hung up
             }
             // A suggestion still owed is computed on a brief upgrade of the weak handle.
@@ -2841,6 +2843,12 @@ async fn stream_notify(
                 return Ok(()); // client hung up
             }
             if bus_closed {
+                if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
+                    .await
+                    .is_err()
+                {
+                    return Ok(()); // client hung up
+                }
                 continue; // re-derive at the top, exactly as the epoch loop does on a closed bus
             }
             watcher
@@ -2890,6 +2898,13 @@ async fn stream_notify(
             }
         }
 
+        if send_front_load(write_half, &mut session, backend, prefs, policy, initial)
+            .await
+            .is_err()
+        {
+            return Ok(()); // client hung up
+        }
+
         // Stream this epoch's notifications until the bus closes or a lifecycle change supersedes
         // it (re-derive at the top), the watcher suspends, or the watch is over.
         let end = stream_epoch(
@@ -2912,6 +2927,7 @@ async fn stream_notify(
                 last_health: &mut last_health,
                 versions: Some(versions),
                 seen_version: &mut seen_version,
+                checks_on: &mut checks_on,
                 engine_tick: engine_tick.as_mut(),
                 resume: resume_notify.as_ref(),
             },
@@ -3016,6 +3032,8 @@ struct EpochFeeds<'a> {
     versions: Option<tokio::sync::watch::Receiver<Option<tailscale::ClientVersion>>>,
     /// The last version this watch knows of.
     seen_version: &'a mut Option<Option<tailscale::ClientVersion>>,
+    /// Whether update checks were on when this watch last looked.
+    checks_on: &'a mut bool,
     /// The 2-second tick of `engine_updates`, when the watch asked for it.
     engine_tick: Option<&'a mut tokio::time::Interval>,
     /// This session's `resume_ipn_bus` signal, when it has a session id.
@@ -3084,6 +3102,7 @@ async fn stream_epoch<W: BusWatcher>(
         last_health,
         mut versions,
         seen_version,
+        checks_on,
         mut engine_tick,
         resume,
     } = feeds;
@@ -3101,7 +3120,6 @@ async fn stream_epoch<W: BusWatcher>(
                 prefs_rx,
                 policy_rx,
                 suggested_rx,
-                prefs,
                 policy,
             ) => event,
             () = resumed => NotifyLoopEvent::Resumed,
@@ -3200,10 +3218,10 @@ async fn stream_epoch<W: BusWatcher>(
                     }
                 }
             }
-            // Prefs ticks (only armed when the `prefs` bit is set): emit a fresh prefs frame in
-            // place, without disturbing this device epoch's bus stream.
+            // A prefs tick is served in place, without disturbing this device epoch's bus stream.
             NotifyLoopEvent::Prefs => {
-                if emit_prefs_frame(write_half, session, backend)
+                let version = seen_version.clone().flatten();
+                if serve_prefs_tick(write_half, session, backend, prefs, checks_on, version)
                     .await
                     .is_err()
                 {
@@ -3281,6 +3299,9 @@ struct NotifySession {
     id: Option<String>,
     /// The peers whose last WireGuard session state on this watch was not `none`.
     peer_states: std::collections::BTreeSet<String>,
+    /// The watch's first frame while it is being put together. [`write_notify`] adds to it instead of
+    /// writing, until [`send_front_load`] sends it.
+    front_load: Option<Box<crate::localapi::NotifyView>>,
 }
 
 impl NotifySession {
@@ -3295,6 +3316,7 @@ impl NotifySession {
             id: pending_id.clone(),
             pending_id,
             peer_states: std::collections::BTreeSet::new(),
+            front_load: None,
         })
     }
 
@@ -3305,6 +3327,16 @@ impl NotifySession {
         self.pending_id = self.id.clone();
         // The replayed states replace all that went out before.
         self.peer_states.clear();
+    }
+
+    /// Hold back what is emitted from now on, for one first frame.
+    fn collect_front_load(&mut self) {
+        self.front_load = Some(Box::default());
+    }
+
+    /// Whether the first frame is still being put together.
+    fn is_collecting(&self) -> bool {
+        self.front_load.is_some()
     }
 
     /// The frame that ends every WireGuard session state this watch still holds, for a device that
@@ -3331,11 +3363,6 @@ impl NotifySession {
     /// The session id, while it has yet to go out; `None` once sent or if never asked for.
     fn pending_id(&self) -> Option<String> {
         self.pending_id.clone()
-    }
-
-    /// Whether the session id has yet to go out.
-    fn is_pending(&self) -> bool {
-        self.pending_id.is_some()
     }
 
     /// Fill the identity fields on a frame about to be written. A version already on the frame is
@@ -3446,7 +3473,6 @@ async fn next_notify_loop_event<W: BusWatcher>(
     prefs_rx: &mut tokio::sync::watch::Receiver<()>,
     policy_rx: &mut tokio::sync::watch::Receiver<()>,
     suggested_rx: &mut tokio::sync::watch::Receiver<String>,
-    prefs: bool,
     policy: bool,
 ) -> NotifyLoopEvent {
     tokio::select! {
@@ -3466,7 +3492,8 @@ async fn next_notify_loop_event<W: BusWatcher>(
             }
             NotifyLoopEvent::Reattach
         }
-        res = prefs_rx.changed(), if prefs => {
+        // Armed for every masked watcher: turning update checks on sends the version to all clients.
+        res = prefs_rx.changed() => {
             if res.is_err() {
                 NotifyLoopEvent::Shutdown
             } else {
@@ -3510,6 +3537,7 @@ async fn finish_lagged(
     message: String,
 ) -> Result<()> {
     session.pending_id = None;
+    session.front_load = None;
     let _ = write_notify(
         write_half,
         session,
@@ -3528,6 +3556,8 @@ async fn finish_suspended(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
 ) -> Result<()> {
+    // The resumed session starts over with a new first frame.
+    session.front_load = None;
     write_notify(
         write_half,
         session,
@@ -3539,28 +3569,67 @@ async fn finish_suspended(
     .await
 }
 
-/// Write one notify frame, stamped with the session's identity fields. Returns `Err` if the client
-/// hung up.
+/// Write one notify frame, stamped with the session's identity fields, or add it to the first frame
+/// while that is being put together. Returns `Err` if the client hung up.
 async fn write_notify(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
     view: crate::localapi::NotifyView,
 ) -> Result<()> {
+    if let Some(front_load) = session.front_load.as_mut() {
+        front_load.merge(view);
+        return Ok(());
+    }
     write_response(write_half, &Response::Notify(session.stamp(view))).await
 }
 
-/// If the session id has not gone out yet, send it now on a frame carrying only the identity fields.
-/// Called before parking where no engine frame is coming (no device, or the bus subscribe failed), so
-/// a client that reads one frame for its id — as Go's foreground `serve` does — is not left waiting
-/// for an `up`. Returns `Err` if the client hung up.
-async fn flush_session_id(
+/// Send the first frame of a watch, with the prefs and the policy when it asked for them. A no-op
+/// once it went out. A frame with nothing on it but the version goes out only for a watch with one of
+/// Go's `initialBits` (`initial`). Returns `Err` if the client hung up.
+async fn send_front_load(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
+    backend: &Arc<Mutex<Backend>>,
+    prefs: bool,
+    policy: bool,
+    initial: bool,
 ) -> Result<()> {
-    if !session.is_pending() {
+    if !session.is_collecting() {
         return Ok(());
     }
-    write_notify(write_half, session, crate::localapi::NotifyView::default()).await
+    if prefs {
+        emit_prefs_frame(write_half, session, backend).await?;
+    }
+    if policy {
+        emit_policy_frame(write_half, session).await?;
+    }
+    let view = *session.front_load.take().unwrap_or_default();
+    if !initial && view == crate::localapi::NotifyView::default() {
+        return Ok(());
+    }
+    write_notify(write_half, session, view).await
+}
+
+/// Serve a change of the prefs: the known client version when update checks were turned on, to every
+/// client, then the prefs to a watch that asked for them (Go `ipn/ipnlocal/local.go:5956-5962`).
+/// Returns `Err` if the client hung up.
+async fn serve_prefs_tick(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    session: &mut NotifySession,
+    backend: &Arc<Mutex<Backend>>,
+    prefs: bool,
+    checks_on: &mut bool,
+    version: Option<tailscale::ClientVersion>,
+) -> Result<()> {
+    let checks = backend.lock().await.prefs_view().update_check;
+    let were_on = std::mem::replace(checks_on, checks);
+    if checks && !were_on {
+        emit_client_version_frame(write_half, session, backend, version).await?;
+    }
+    if prefs {
+        emit_prefs_frame(write_half, session, backend).await?;
+    }
+    Ok(())
 }
 
 /// Apply Go's `NotifyHealthActions` rule (`ipn/ipnlocal/local.go:3974-3978,4217-4237`):
@@ -3868,22 +3937,19 @@ async fn emit_suggestion_front_load(
     Ok(())
 }
 
-/// Send the session's opening frames for a watch that set `initial_status`: the status snapshot,
-/// then the prefs and policy front-loads the watch asked for.
+/// Emit the status snapshot for a watch that set `initial_status`.
 ///
 /// The snapshot is taken HERE, after the caller has received `engine_initial` from the bus, never
 /// before it: that is what makes a transition landing after it streamed rather than lost. It goes out
-/// on the same frame as `engine_initial` (the requested part of the engine's own front-load, if any),
-/// so the session's first frame carries both, and the session id when one is owed. `status()` bounds
+/// on the same frame as `engine_initial` (the requested part of the engine's own front-load, if any).
+/// `status()` bounds
 /// its engine query, so the backend lock is held briefly, as for a one-shot `status`. Returns `Err`
 /// if the client hung up.
-async fn emit_status_front_loads(
+async fn emit_initial_status(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     session: &mut NotifySession,
     backend: &Arc<Mutex<Backend>>,
     engine_initial: Option<crate::localapi::NotifyView>,
-    prefs: bool,
-    policy: bool,
     include_peers: bool,
 ) -> Result<()> {
     let report = { backend.lock().await.status_with_peers(include_peers).await };
@@ -3892,14 +3958,7 @@ async fn emit_status_front_loads(
         session,
         with_initial_status(engine_initial, report),
     )
-    .await?;
-    if prefs {
-        emit_prefs_frame(write_half, session, backend).await?;
-    }
-    if policy {
-        emit_policy_frame(write_half, session).await?;
-    }
-    Ok(())
+    .await
 }
 
 /// The session's first frame for an `initial_status` watch: the requested part of the engine's
@@ -3916,7 +3975,7 @@ fn with_initial_status(
 
 /// Strip from the engine's initial frame the front-loads this client did not ask for.
 ///
-/// While a status snapshot is owed, `stream_notify` widens the engine mask to
+/// While its first frame is owed something from the engine, `stream_notify` widens the engine mask to
 /// `INITIAL_STATE | INITIAL_NETMAP` so it can tell when the bus has read the engine. A watcher that
 /// did not set those bits must still not be sent those snapshots. `browse_to_url` goes with `state`:
 /// in the initial frame the engine derives it from `NeedsLogin`, and only under `INITIAL_STATE`.
@@ -5582,7 +5641,7 @@ mod tests {
         );
     }
 
-    /// While a status snapshot is owed, `stream_notify` widens the engine mask to
+    /// While its first frame is owed something from the engine, `stream_notify` widens the engine mask to
     /// `INITIAL_STATE | INITIAL_NETMAP` so it can tell when the bus has read the engine. The widened
     /// frame must still reach the client carrying only the front-loads the client asked for.
     #[test]
@@ -5683,7 +5742,7 @@ mod tests {
     #[test]
     fn the_session_id_rides_only_the_first_frame_and_the_version_rides_all() {
         let mut session = NotifySession::new(true).unwrap();
-        assert!(session.is_pending());
+        assert!(session.pending_id().is_some());
 
         let first = session.stamp(crate::localapi::NotifyView {
             state: Some("Running".into()),
@@ -5700,7 +5759,7 @@ mod tests {
             Some("Running"),
             "stamping keeps the payload"
         );
-        assert!(!session.is_pending());
+        assert_eq!(session.pending_id(), None);
 
         let second = session.stamp(crate::localapi::NotifyView::default());
         assert_eq!(second.session_id, None, "no later frame repeats the id");
@@ -5712,7 +5771,7 @@ mod tests {
     #[test]
     fn a_watch_without_initial_state_gets_a_version_but_no_session_id() {
         let mut session = NotifySession::new(false).unwrap();
-        assert!(!session.is_pending());
+        assert_eq!(session.pending_id(), None);
         for _ in 0..2 {
             let frame = session.stamp(crate::localapi::NotifyView::default());
             assert_eq!(frame.session_id, None);
@@ -5839,12 +5898,9 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
         let permits = Arc::new(ConnPool::new(1, 0));
-        for (request, frames) in [
-            (
-                r#"{"cmd":"watch","initial_status":true,"prefs":true,"policy":true}"#,
-                3,
-            ),
-            (r#"{"cmd":"watch"}"#, 1),
+        for request in [
+            r#"{"cmd":"watch","initial_status":true,"prefs":true,"policy":true}"#,
+            r#"{"cmd":"watch"}"#,
         ] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let task = tokio::spawn(handle_conn(
@@ -5860,18 +5916,16 @@ mod tests {
                 .await
                 .unwrap();
             let mut reader = BufReader::new(client);
-            for _ in 0..frames {
-                let mut line = String::new();
-                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let response = serde_json::from_str::<Response>(&line).unwrap();
-                assert!(matches!(
-                    response,
-                    Response::Notify(_) | Response::Status(_)
-                ));
-            }
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let response = serde_json::from_str::<Response>(&line).unwrap();
+            assert!(matches!(
+                response,
+                Response::Notify(_) | Response::Status(_)
+            ));
             assert_eq!(permits.available_permits(), 0);
             drop(reader);
             tokio::time::timeout(Duration::from_secs(2), task)
@@ -9314,6 +9368,7 @@ mod tests {
         last_health: Option<tailscale::HealthState>,
         versions_tx: tokio::sync::watch::Sender<Option<tailscale::ClientVersion>>,
         seen_version: Option<Option<tailscale::ClientVersion>>,
+        checks_on: bool,
     }
 
     impl QuietFeeds {
@@ -9337,6 +9392,7 @@ mod tests {
                 last_health: None,
                 versions_tx: tokio::sync::watch::channel(None).0,
                 seen_version: None,
+                checks_on: false,
             }
         }
 
@@ -9354,6 +9410,7 @@ mod tests {
                 last_health: &mut self.last_health,
                 versions: Some(self.versions_tx.subscribe()),
                 seen_version: &mut self.seen_version,
+                checks_on: &mut self.checks_on,
                 engine_tick: None,
                 resume: None,
             }
@@ -9570,6 +9627,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Received bytes stay received bytes, in the totals and for each peer.
+    #[test]
+    fn engine_counters_keep_their_direction() {
+        let key: tailscale::keys::NodePublicKey =
+            format!("nodekey:{}", "11".repeat(32)).parse().unwrap();
+        let mut peer = tailscale::PeerTraffic::default();
+        (peer.rx_bytes, peer.tx_bytes) = (1, 2);
+        let mut status = tailscale::EngineStatus::default();
+        (status.rx_bytes, status.tx_bytes, status.live_derps) = (3, 4, 5);
+        status.live_peers.insert(key, peer);
+        let view = engine_status_view(status);
+        assert_eq!((view.r_bytes, view.w_bytes), (3, 4));
+        assert_eq!((view.num_live, view.live_derps), (1, 5));
+        let peer = &view.live_peers[&key.to_string()];
+        assert_eq!((peer.rx_bytes, peer.tx_bytes), (1, 2));
+    }
+
     /// A watch that did not ask for engine updates gets none.
     #[tokio::test]
     async fn a_watch_without_the_engine_bit_gets_no_engine_frame() {
@@ -9643,6 +9717,212 @@ mod tests {
             watch.abort();
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    async fn send_line(backend: &Arc<Mutex<Backend>>, line: &str) -> FgConn {
+        let mut conn = fg_connect(backend);
+        conn.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        conn
+    }
+
+    /// Go builds one initial notify (`ipn/ipnlocal/local.go:4099-4152`), so a client that reads a
+    /// single frame has all that it asked for. A resumed session starts over with the same.
+    /// Turning update checks on sends the known version to every watch (`:5956-5962`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_frame_has_all_that_a_watch_asked_for() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        let (dir, backend) = fg_backend("first-frame").await;
+        let version = client_version("1.110.0");
+        let answer = tokio::sync::watch::Sender::new(Answer::Accept);
+        let map = serde_json::json!({
+            "ClientVersion": version,
+            "Peers": [{
+                "ID": 2, "StableID": "nPEER", "Name": "peer.tail.ts.net.",
+                "Key": format!("nodekey:{}", "11".repeat(32)),
+                "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32"],
+                "MachineAuthorized": true, "HomeDERP": 900,
+                "DiscoKey": format!("discokey:{}", "22".repeat(32)),
+            }],
+            "DERPMap": {"Regions": {"900": {
+                "RegionID": 900, "RegionCode": "tst", "RegionName": "Test",
+                "Nodes": [{
+                    "Name": "900a", "RegionID": 900, "HostName": "derp.invalid",
+                    "IPv4": "127.0.0.1", "IPv6": "none", "STUNPort": -1, "DERPPort": 1,
+                }],
+            }}},
+        });
+        let url = control_with_map(answer.subscribe(), map).await;
+        let dev = {
+            let mut be = backend.lock().await;
+            be.set_update_check_for_test(true);
+            be.install_device_for_test(url).await
+        };
+        let mut versions = dev.watch_client_version();
+        let known = tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            versions.wait_for(Option::is_some),
+        );
+        known.await.expect("a version in time").unwrap();
+        drop(versions);
+        let version = Some(Box::new(version));
+
+        // Traffic to the peer, which never answers, starts a handshake.
+        let line = r#"{"cmd":"watch","peer_wireguard_state":true}"#;
+        let mut states = send_line(&backend, line).await;
+        assert_eq!(next_notify_frame(&mut states.reader).await.peer_state, None);
+        let dial = tokio::spawn(async move {
+            dev.tcp_connect("100.64.0.2:80".parse().unwrap()).await.ok();
+        });
+        let in_handshake = |frame: &crate::localapi::NotifyView| {
+            let states = frame.peer_state.as_ref();
+            states.is_some_and(|states| states["nPEER"].peer_wireguard_state == "handshake")
+        };
+        // Health frames of the device may come in between.
+        while !in_handshake(&next_notify_frame(&mut states.reader).await) {}
+
+        // `tnet debug watch-ipn --initial-client-version --count=1`.
+        let line = r#"{"cmd":"watch","policy":true,"peer_changes":true,"peer_patches":true,"initial_client_version":true}"#;
+        let first = next_notify_frame(&mut send_line(&backend, line).await.reader).await;
+        assert!(first.policy.is_some());
+        assert_eq!(first.client_version, version);
+        assert_eq!((first.state, first.net_map), (None, None));
+
+        let line = r#"{"cmd":"watch","peer_wireguard_state":true}"#;
+        let first = next_notify_frame(&mut send_line(&backend, line).await.reader).await;
+        assert!(in_handshake(&first), "{first:?}");
+        assert_eq!((first.state, first.net_map), (None, None));
+
+        let line = r#"{"cmd":"watch","initial_state":true,"prefs":true,"policy":true,"initial_status":true,"initial_health":true,"initial_outgoing_files":true,"initial_client_version":true,"peer_wireguard_state":true}"#;
+        let mut all = send_line(&backend, line).await;
+        let mut id = None;
+        for round in ["start", "resume"] {
+            let first = loop {
+                let frame = next_notify_frame(&mut all.reader).await;
+                if frame.session_id.is_some() {
+                    break frame;
+                }
+                assert_eq!(round, "resume", "{frame:?}");
+            };
+            assert!(first.state.is_some(), "{round}");
+            assert!(first.prefs.is_some(), "{round}");
+            assert!(first.policy.is_some(), "{round}");
+            assert!(first.initial_status.is_some(), "{round}");
+            assert!(first.health.is_some(), "{round}");
+            assert!(first.outgoing_files.is_some(), "{round}");
+            assert_eq!(first.client_version, version, "{round}");
+            assert!(in_handshake(&first), "{round}");
+            assert!(id.is_none() || id == first.session_id);
+            id = first.session_id;
+            let session = id.clone().unwrap();
+            let resumed = fg_connect(&backend)
+                .send(&Request::ResumeIpnBus { session })
+                .await;
+            assert!(matches!(resumed, Response::Ok { .. }), "{resumed:?}");
+        }
+
+        dial.abort();
+
+        // A watch that asked for neither the prefs nor the version, with a node and without one.
+        let line = r#"{"cmd":"watch","initial_outgoing_files":true}"#;
+        let mut quiet = send_line(&backend, line).await;
+        let first = next_notify_frame(&mut quiet.reader).await;
+        assert!(first.outgoing_files.is_some(), "{first:?}");
+        for node in [true, false] {
+            if !node {
+                let down = fg_connect(&backend)
+                    .send(&Request::Down { reason: None })
+                    .await;
+                assert!(matches!(down, Response::Ok { .. }), "{down:?}");
+            }
+            for check in [false, true] {
+                let set = format!(r#"{{"cmd":"set","update_check":{check}}}"#);
+                let set = serde_json::from_str(&set).unwrap();
+                let set = fg_connect(&backend).send(&set).await;
+                assert!(matches!(set, Response::Ok { .. }), "{set:?}");
+                // Let the watch see each change: it only looks at the last one.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            loop {
+                let frame = next_notify_frame(&mut quiet.reader).await;
+                assert_eq!(frame.prefs, None);
+                if frame.client_version.is_some() {
+                    assert_eq!(frame.client_version, version);
+                    break;
+                }
+            }
+            // Another pref is no reason to send it again.
+            let nickname = Some(Some(format!("node-{node}")));
+            let set = serde_json::json!({ "cmd": "set", "nickname": nickname });
+            let set = serde_json::from_value(set).unwrap();
+            let set = fg_connect(&backend).send(&set).await;
+            assert!(matches!(set, Response::Ok { .. }), "{set:?}");
+            let more = async {
+                while next_notify_frame(&mut quiet.reader)
+                    .await
+                    .client_version
+                    .is_none()
+                {}
+            };
+            let more = tokio::time::timeout(std::time::Duration::from_millis(300), more).await;
+            assert!(more.is_err(), "the version came again");
+        }
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A watch that asked for something there is none of still gets a first frame, with the version
+    /// alone, when Go's `initialBits` has its bit (`ipn/ipnlocal/local.go:4101-4107`).
+    #[tokio::test]
+    async fn a_first_frame_can_have_nothing_but_the_version() {
+        let (dir, backend) = fg_backend("version-only").await;
+        for (bit, sent) in [
+            ("initial_client_version", true),
+            ("peer_wireguard_state", true),
+            ("suggested_exit_node", true),
+            ("peer_changes", false),
+            ("engine_updates", false),
+        ] {
+            let mut conn = send_line(&backend, &format!(r#"{{"cmd":"watch","{bit}":true}}"#)).await;
+            let early = std::time::Duration::from_millis(if sent { 5000 } else { 200 });
+            let mut line = String::new();
+            let read = tokio::time::timeout(early, conn.reader.read_line(&mut line)).await;
+            assert_eq!(read.is_ok(), sent, "{bit}: {line}");
+            if sent {
+                let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let only = serde_json::json!({ "kind": "notify", "version": NOTIFY_VERSION });
+                assert_eq!(line, only, "{bit}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What was collected for the first frame does not go out on the frame that ends or suspends the
+    /// watch.
+    #[tokio::test]
+    async fn a_watch_that_falls_behind_at_the_start_drops_its_first_frame() {
+        let (dir, backend) = fg_backend("behind-at-start").await;
+        for suspend in [true, false] {
+            let (mut write_half, mut reader, _peer) = probed_socket_pair();
+            let mut session = NotifySession::new(true).unwrap();
+            session.collect_front_load();
+            emit_prefs_frame(&mut write_half, &mut session, &backend)
+                .await
+                .unwrap();
+            let end = if suspend {
+                finish_suspended(&mut write_half, &mut session).await
+            } else {
+                finish_lagged(&mut write_half, &mut session, "behind".into()).await
+            };
+            end.unwrap();
+            let frame = next_notify_frame(&mut reader).await;
+            assert_eq!(frame.prefs, None);
+            assert_eq!(frame.suspended, suspend);
+            assert_eq!(frame.session_id.is_some(), suspend);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The end of a device's versions is not the end of the watch, and does not keep it busy.
@@ -9754,11 +10034,9 @@ mod tests {
                     .await
                 }
             });
-            assert!(next_notify_frame(&mut reader).await.prefs.is_some());
-            if front_load {
-                let first = next_notify_frame(&mut reader).await;
-                assert_eq!(first.outgoing_files, Some(Vec::new()));
-            }
+            let first = next_notify_frame(&mut reader).await;
+            assert!(first.prefs.is_some());
+            assert_eq!(first.outgoing_files, front_load.then(Vec::new));
 
             let sending = outgoing.start("nPeer", "a.txt", 3).unwrap();
             let files = next_notify_frame(&mut reader).await.outgoing_files.unwrap();
@@ -9768,11 +10046,9 @@ mod tests {
             assert!(files[0].succeeded, "{files:?}");
 
             resume.notify_one();
-            assert!(next_notify_frame(&mut reader).await.prefs.is_some());
-            if front_load {
-                let again = next_notify_frame(&mut reader).await;
-                assert_eq!(again.outgoing_files, Some(files));
-            }
+            let again = next_notify_frame(&mut reader).await;
+            assert!(again.prefs.is_some());
+            assert_eq!(again.outgoing_files, front_load.then_some(files));
             watch.abort();
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -10201,7 +10477,6 @@ mod tests {
                 &mut policy,
                 &mut sugg,
                 false,
-                false,
             )
             .await;
             match ev {
@@ -10252,16 +10527,9 @@ mod tests {
         let (_policy_tx, mut policy) = tokio::sync::watch::channel(());
         let (_sugg_tx, mut sugg) = tokio::sync::watch::channel(String::new());
         drop(life_tx);
-        let ev = next_notify_loop_event(
-            &mut w,
-            &mut life,
-            &mut prefs,
-            &mut policy,
-            &mut sugg,
-            false,
-            false,
-        )
-        .await;
+        let ev =
+            next_notify_loop_event(&mut w, &mut life, &mut prefs, &mut policy, &mut sugg, false)
+                .await;
         assert!(matches!(ev, NotifyLoopEvent::Shutdown));
     }
 
@@ -10297,8 +10565,9 @@ mod tests {
             matches!(first, FirstFrameOutcome::Done),
             "a lagged first frame ends the watch"
         );
-        assert!(
-            !session.is_pending(),
+        assert_eq!(
+            session.pending_id(),
+            None,
             "the unsent id is never handed out later"
         );
         drop(write_half);

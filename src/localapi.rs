@@ -3382,8 +3382,7 @@ pub struct NotifyView {
     ///   point: it only means the task was spawned.
     /// - Only then is the snapshot taken. It goes out on the session's first frame, together with
     ///   the part of the engine's initial frame the client asked for (`state` for `initial_state`,
-    ///   `net_map` for `initial_netmap`, nothing otherwise). The prefs, policy and suggestion
-    ///   front-loads follow it.
+    ///   `net_map` for `initial_netmap`, nothing otherwise), the prefs, the policy and the suggestion.
     ///
     /// So a connection-state or peer-set change landing after the snapshot is streamed as its own
     /// frame. One landing between the engine's baseline and the snapshot can show up twice: in the
@@ -3477,6 +3476,60 @@ pub struct NotifyView {
     /// state that is not `none`; a later one has what changed, `none` included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_state: Option<std::collections::BTreeMap<String, PeerStateView>>,
+}
+
+impl NotifyView {
+    /// Put what `newer` says on this frame, over what it already says.
+    pub(crate) fn merge(&mut self, newer: Self) {
+        // Every field is named, so a new one cannot be left out here.
+        let Self {
+            version,
+            session_id,
+            state,
+            suspended,
+            error,
+            browse_to_url,
+            net_map,
+            self_change,
+            prefs,
+            policy,
+            suggested_exit_node,
+            initial_status,
+            peers_changed,
+            peers_removed,
+            peer_changed_patch,
+            health,
+            outgoing_files,
+            engine,
+            client_version,
+            peer_state,
+        } = newer;
+        fn put<T>(field: &mut Option<T>, newer: Option<T>) {
+            if newer.is_some() {
+                *field = newer;
+            }
+        }
+        put(&mut self.version, version);
+        put(&mut self.session_id, session_id);
+        put(&mut self.state, state);
+        put(&mut self.error, error);
+        put(&mut self.browse_to_url, browse_to_url);
+        put(&mut self.net_map, net_map);
+        put(&mut self.self_change, self_change);
+        put(&mut self.prefs, prefs);
+        put(&mut self.policy, policy);
+        put(&mut self.suggested_exit_node, suggested_exit_node);
+        put(&mut self.initial_status, initial_status);
+        put(&mut self.peers_changed, peers_changed);
+        put(&mut self.peers_removed, peers_removed);
+        put(&mut self.peer_changed_patch, peer_changed_patch);
+        put(&mut self.health, health);
+        put(&mut self.outgoing_files, outgoing_files);
+        put(&mut self.engine, engine);
+        put(&mut self.client_version, client_version);
+        put(&mut self.peer_state, peer_state);
+        self.suspended |= suspended;
+    }
 }
 
 /// What the WireGuard engine counts (Go `ipn.EngineStatus`, `ipn/backend.go:64-70`).
