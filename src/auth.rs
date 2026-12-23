@@ -460,6 +460,8 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         | Request::DerpMap
         | Request::UserProfile { .. }
         | Request::CertStatus { .. }
+        // `routecheck` has no check (feature/routecheck/localapi.go:29-68).
+        | Request::RouteCheck { .. }
         // `debug-optional-features` reports compiled-in and env-disabled features. Go's
         // `serveDebugOptionalFeatures` has no write check (`ipn/localapi/debug.go:565-572`).
         | Request::DebugOptionalFeatures => None,
@@ -1349,6 +1351,14 @@ mod tests {
                 None,
             ),
             (Request::DebugNetmap, Some("debug access denied")),
+            // feature/routecheck/localapi.go:29-68.
+            (
+                Request::RouteCheck {
+                    probe: true,
+                    timeout_ms: None,
+                },
+                None,
+            ),
         ]
     }
 

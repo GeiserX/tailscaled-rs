@@ -1,12 +1,13 @@
 //! The network map as Go's LocalAPI shows it: `derpmap`, `user-profile`, `cert-status` and
-//! `debug?action=current-netmap`.
+//! `debug?action=current-netmap`, and `routecheck` for the routes in it.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
 use crate::localapi::{
-    DerpHomeParamsView, DerpMapView, DerpNodeView, DerpRegionView, Response, UserProfileView,
+    DerpHomeParamsView, DerpMapView, DerpNodeView, DerpRegionView, ReachableRouterView, Response,
+    RouteCheckView, UserProfileView,
 };
 
 /// The node attribute that holds this node's bearer token for log uploads. Go removes it from the
@@ -74,6 +75,41 @@ pub(super) fn cert_status(dev: Option<&tailscale::Device>, domain: &str) -> Resp
 pub(super) fn cert_status(_dev: Option<&tailscale::Device>, _domain: &str) -> Response {
     Response::Error {
         message: "feature not included in this build".to_string(),
+    }
+}
+
+/// `routecheck` (Go `serveRouteCheck`, `feature/routecheck/localapi.go:29-68`): the last report, or
+/// with `probe` a new one. Without a node there is no report.
+pub(super) async fn route_check(
+    dev: Option<&tailscale::Device>,
+    probe: bool,
+    timeout: Option<std::time::Duration>,
+) -> Response {
+    let report = match dev {
+        Some(dev) if probe => dev.route_check_probe(timeout).await,
+        Some(dev) => Ok(dev.route_check()),
+        None => Ok(None),
+    };
+    match report {
+        Ok(report) => Response::RouteCheck {
+            report: report.map(|report| route_check_view(&report)),
+        },
+        Err(e) => Response::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
+fn route_check_view(report: &tailscale::RouteCheckReport) -> RouteCheckView {
+    let router = |r: &tailscale::ReachableRouter| ReachableRouterView {
+        id: r.node_id,
+        name: r.name.clone(),
+        addr: r.addr,
+        routes: r.routes.clone(),
+    };
+    RouteCheckView {
+        done: report.done,
+        reachable: report.reachable.iter().map(router).collect(),
     }
 }
 
@@ -301,6 +337,31 @@ mod tests {
     use super::*;
 
     /// Control's bearer token for log uploads must not reach a caller.
+    #[test]
+    fn the_route_check_report_has_gos_field_names() {
+        let report = tailscale::RouteCheckReport {
+            done: "2026-12-01T10:00:00.5Z".parse().unwrap(),
+            reachable: vec![tailscale::ReachableRouter {
+                node_id: 7,
+                stable_id: tailscale::StableNodeId("nR".into()),
+                name: "r.tail.ts.net.".into(),
+                addr: "100.64.0.7".parse().unwrap(),
+                routes: vec!["10.0.0.0/8".parse().unwrap()],
+            }],
+        };
+        let view = serde_json::to_value(super::route_check_view(&report)).unwrap();
+        let router = serde_json::json!({
+            "id": 7, "name": "r.tail.ts.net.", "addr": "100.64.0.7", "routes": ["10.0.0.0/8"],
+        });
+        assert_eq!(view["reachable"], serde_json::json!([router]));
+        assert!(
+            view["done"]
+                .as_str()
+                .unwrap()
+                .starts_with("2026-12-01T10:00:00.5")
+        );
+    }
+
     #[test]
     fn the_log_upload_token_is_not_shown() {
         let caps = BTreeMap::from([

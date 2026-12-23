@@ -9492,6 +9492,15 @@ impl Backend {
         netmap_view::netmap(dev).await
     }
 
+    /// Which routers of shared routes answer. See [`netmap_view::route_check`].
+    pub async fn route_check(
+        dev: Option<&tailscale::Device>,
+        probe: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> crate::localapi::Response {
+        netmap_view::route_check(dev, probe, timeout).await
+    }
+
     /// Provision a TLS cert+key for `domain` via the tailnet ACME flow (the `tnet cert` path). Thin
     /// `pub` shim over [`diag::cert_pair`], kept on `Backend` so the `server.rs` dispatch call site is
     /// uniform with the other off-lock device operations. Fail-closed: a non-`acme` build, or any ACME
