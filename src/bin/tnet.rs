@@ -357,10 +357,16 @@ struct UpLoginFlags {
     /// pref. Requires the `identity-federation` daemon feature.
     #[arg(long, value_name = "AUDIENCE")]
     audience: Option<String>,
-    /// Max number of attempts to acquire an OAuth or workload identity federation token; more than 1
-    /// retries the token exchange on transient errors, with longer and longer waits. Values of 1 or
-    /// less make a single attempt.
-    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    /// Max number of attempts to acquire an OAuth or workload identity federation token (default 1);
+    /// more than 1 retries the token exchange on transient errors, using exponential backoff. Values
+    /// of 1 or less make a single attempt, and values above 4294967295 count as that.
+    #[arg(
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        overrides_with = "auth_exchange_attempts",
+        value_parser = |s: &str| parse_go_base0_int(s).ok_or("parse error")
+    )]
     auth_exchange_attempts: Option<i64>,
     #[command(flatten)]
     qr: QrFlags,
@@ -36721,6 +36727,14 @@ mod file_cp_tests {
             (&["-auth-exchange-attempts", "1"], Some(1)),
             (&["--auth-exchange-attempts=0"], Some(1)),
             (&["--auth-exchange-attempts=-3"], Some(1)),
+            // Go's `IntVar` takes the base from the prefix, and the last of a repeated flag wins.
+            (&["--auth-exchange-attempts=010"], Some(8)),
+            (&["--auth-exchange-attempts=0x3"], Some(3)),
+            (
+                &["--auth-exchange-attempts=5", "--auth-exchange-attempts=2"],
+                Some(2),
+            ),
+            (&["--auth-exchange-attempts=4294967296"], Some(u32::MAX)),
         ] {
             for command in ["up", "login"] {
                 let argv = [&["tnet", command], args].concat();
@@ -36739,6 +36753,10 @@ mod file_cp_tests {
                 };
                 assert_eq!(auth_exchange_attempts, wire, "{command} {args:?}");
             }
+        }
+        for bad in ["", "x", "08", "1.5"] {
+            let flag = format!("--auth-exchange-attempts={bad}");
+            assert!(parse_cli_from(["tnet", "up", &flag]).is_err(), "{bad:?}");
         }
     }
 
