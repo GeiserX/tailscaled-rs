@@ -1076,7 +1076,7 @@ tsd-rst. — daemon lane
 
 ## 27. ✅ SHIPPED — `Device::tka_local_disable()` — disable tailnet lock for THIS node only (for `tnet lock local-disable`)
 
-> **Closed.** The engine has `Device::tka_local_disable` and `tnet lock local-disable` uses it. The text
+> **Closed.** The engine has `Device::tka_force_local_disable` and `tnet lock local-disable` uses it. The text
 > below is the ask as filed.
 
 > ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock local-disable`. The text below is the
