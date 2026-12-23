@@ -328,6 +328,7 @@ const RUNNING: &str = r#"{"kind":"status","state":"Running"}"#;
 const DIRECT: &str = r#"{"kind":"ping","rtt_ms":12.4,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop","endpoint":"192.0.2.9:41641"}"#;
 const RELAYED: &str = r#"{"kind":"ping","rtt_ms":80.0,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop","derp_region_id":1,"derp_region_code":"nyc"}"#;
 const BARE: &str = r#"{"kind":"ping","rtt_ms":12.4,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop","peerapi_url":"http://100.64.0.2:4242"}"#;
+const NO_URL: &str = r#"{"kind":"ping","rtt_ms":12.4,"ip":"100.64.0.2","node_ip":"100.64.0.2","node_name":"laptop"}"#;
 const TIMED_OUT: &str = r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"timed_out","message":"ping timed out"}"#;
 const NO_PATH: &str = r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"no_path","message":"no path to the peer"}"#;
 const LOCAL: &str = r#"{"kind":"ping_unanswered","ip":"100.64.0.2","reason":"local_ip","message":"100.64.0.2 is local Tailscale IP"}"#;
@@ -378,7 +379,7 @@ fn a_run_ends_as_gos_does() {
             name: "none",
             args: &["-c", "2"],
             replies: &[TIMED_OUT, NO_PATH],
-            out: format!("{MISS}{} (no path to the peer)\n", MISS.trim_end()),
+            out: MISS.repeat(2),
             err: "no reply\n",
             code: 1,
         },
@@ -432,6 +433,14 @@ fn a_run_ends_as_gos_does() {
             err: "",
             code: 0,
         },
+        Case {
+            name: "tsmp-peerapi",
+            args: &["--tsmp", "--peerapi"],
+            replies: &[NO_URL],
+            out: "hit peerapi of 100.64.0.2 (laptop) at  in 12ms\n".to_string(),
+            err: "",
+            code: 0,
+        },
     ] {
         let name = case.name;
         let mut replies = vec![RUNNING];
@@ -448,7 +457,7 @@ fn a_run_ends_as_gos_does() {
         assert_eq!(out.status.code(), Some(case.code), "{name}");
         assert_eq!(served.len(), replies.len(), "{name}: {served:?}");
         let ty = match name {
-            "tsmp" => "TSMP",
+            "tsmp" | "tsmp-peerapi" => "TSMP",
             "icmp" => "ICMP",
             "peerapi" => "peerapi",
             _ => "disco",
