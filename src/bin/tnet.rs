@@ -49,8 +49,7 @@ struct Cli {
 // of overflowing the 2 MiB debug test-thread stack.
 //
 // `UpLoginFlags` is the shared flag set Go registers in `newUpFlagSet` for both `up` and `login`
-// (`cmd/tailscale/cli/up.go:90-138`, `cmd/tailscale/cli/login.go:21-23`). `--auth-exchange-attempts`
-// is left out for now until the engine exposes retry hooks.
+// (`cmd/tailscale/cli/up.go:90-138`, `cmd/tailscale/cli/login.go:21-23`).
 #[derive(Args)]
 struct UpLoginFlags {
     /// Pre-auth key for non-interactive registration, or `file:<path>` to read the key from a
@@ -358,6 +357,11 @@ struct UpLoginFlags {
     /// pref. Requires the `identity-federation` daemon feature.
     #[arg(long, value_name = "AUDIENCE")]
     audience: Option<String>,
+    /// Max number of attempts to acquire an OAuth or workload identity federation token; more than 1
+    /// retries the token exchange on transient errors, with longer and longer waits. Values of 1 or
+    /// less make a single attempt.
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    auth_exchange_attempts: Option<i64>,
     #[command(flatten)]
     qr: QrFlags,
     /// Install host routes to other Tailscale nodes (Go `up --host-routes`, hidden there too).
@@ -610,6 +614,9 @@ impl UpLoginFlags {
                 .map(|s| s.expose_secret().to_owned()),
             id_token: wif.id_token.as_ref().map(|s| s.expose_secret().to_owned()),
             audience: wif.audience,
+            auth_exchange_attempts: self
+                .auth_exchange_attempts
+                .map(|n| u32::try_from(n.max(1)).unwrap_or(u32::MAX)),
             expected_profile: None,
         }
     }
@@ -15199,6 +15206,12 @@ fn explicit_up_flags(up: &UpArgs) -> ExplicitUpFlags {
     }
     if let Some(audience) = &s.audience {
         entries.push(("audience", fmt_flag_value_arg("audience", audience)));
+    }
+    if let Some(attempts) = s.auth_exchange_attempts {
+        entries.push((
+            "auth-exchange-attempts",
+            fmt_flag_value_arg("auth-exchange-attempts", &attempts.to_string()),
+        ));
     }
     if let Some(client_id) = &s.client_id {
         entries.push(("client-id", fmt_flag_value_arg("client-id", client_id)));
@@ -31407,6 +31420,7 @@ mod tests {
             "--qr=false",
             "--qr-format=ascii",
             "--audience=aud 1",
+            "--auth-exchange-attempts=3",
             "--client-id=cid;1",
             "--force-reauth=false",
             "--exit-node-allow-lan-access",
@@ -31422,6 +31436,7 @@ mod tests {
             explicit.flags,
             vec![
                 "--audience=\"aud 1\"",
+                "--auth-exchange-attempts=3",
                 "--client-id=\"cid;1\"",
                 "--exit-node=100.64.0.9",
                 "--exit-node-allow-lan-access",
@@ -36671,6 +36686,36 @@ mod file_cp_tests {
                 parse_cli_from(["tnet", "login", up_only]).is_err(),
                 "{up_only} must remain `up`-only"
             );
+        }
+    }
+
+    /// Go reads one attempt out of every number below 2 (`cmd/tailscale/cli/up.go:107`).
+    #[test]
+    fn auth_exchange_attempts_reach_the_request() {
+        for (args, wire) in [
+            (&[][..], None),
+            (&["--auth-exchange-attempts=5"], Some(5)),
+            (&["-auth-exchange-attempts", "1"], Some(1)),
+            (&["--auth-exchange-attempts=0"], Some(1)),
+            (&["--auth-exchange-attempts=-3"], Some(1)),
+        ] {
+            for command in ["up", "login"] {
+                let argv = [&["tnet", command], args].concat();
+                let shared = match parse_cli_from(argv).unwrap().command {
+                    Command::Up(up) => up.shared,
+                    Command::Login(login) => login.shared,
+                    _ => panic!("expected up or login"),
+                };
+                let request = shared.into_up_request(None, WifFlags::default(), false, false);
+                let Request::Up {
+                    auth_exchange_attempts,
+                    ..
+                } = request
+                else {
+                    panic!("expected Request::Up");
+                };
+                assert_eq!(auth_exchange_attempts, wire, "{command} {args:?}");
+            }
         }
     }
 

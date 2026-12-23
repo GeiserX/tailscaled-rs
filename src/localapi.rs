@@ -473,6 +473,10 @@ pub enum Request {
         id_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audience: Option<String>,
+        /// How many times to try the exchange of these credentials when it fails for a moment (Go
+        /// `--auth-exchange-attempts`, 1 when absent). Without credentials it does nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_exchange_attempts: Option<u32>,
         /// When set, refuse the `up` unless the daemon's active profile id matches this value
         /// under the same lock that applies the settings, before anything is stored. `tnet login`
         /// sets this to the empty profile returned by [`Request::SwitchToEmptyProfile`] so a
@@ -3785,6 +3789,7 @@ mod tests {
             client_secret: Some("tskey-client-secret".to_string()),
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -3817,6 +3822,7 @@ mod tests {
                 client_secret,
                 id_token,
                 audience,
+                auth_exchange_attempts,
                 expected_profile: _,
             } => {
                 assert!(reset, "reset must survive the wire round-trip when set");
@@ -3830,6 +3836,7 @@ mod tests {
                 assert_eq!(client_id.as_deref(), Some("oauth-client-1"));
                 assert_eq!(client_secret.as_deref(), Some("tskey-client-secret"));
                 assert!(id_token.is_none() && audience.is_none());
+                assert!(auth_exchange_attempts.is_none());
                 assert_eq!(tun_mtu, Some(1280));
                 assert_eq!(exit_node, Some(Some("100.64.0.9".to_string())));
                 assert_eq!(advertise_exit_node, Some(true));
@@ -6346,6 +6353,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -6378,6 +6386,7 @@ mod tests {
                 client_secret,
                 id_token,
                 audience,
+                auth_exchange_attempts,
                 expected_profile: _,
             } => {
                 assert!(!reset);
@@ -6396,6 +6405,7 @@ mod tests {
                 assert!(ssh.is_none());
                 assert!(client_id.is_none() && client_secret.is_none());
                 assert!(id_token.is_none() && audience.is_none());
+                assert!(auth_exchange_attempts.is_none());
             }
             other => panic!("expected Up, got {other:?}"),
         }
@@ -6457,6 +6467,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         let json = serde_json::to_string(&clear).unwrap();
@@ -6521,6 +6532,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -6748,6 +6760,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         })
         .unwrap();
@@ -6778,6 +6791,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         })
         .unwrap();

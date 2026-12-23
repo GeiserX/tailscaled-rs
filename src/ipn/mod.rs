@@ -2759,17 +2759,19 @@ pub struct WifCreds {
     client_secret: Option<secrecy::SecretString>,
     id_token: Option<secrecy::SecretString>,
     audience: Option<String>,
+    attempts: Option<u32>,
 }
 
 impl WifCreds {
-    /// Build from the four optional wire strings, wrapping the two secret-bearing ones into
-    /// [`secrecy::SecretString`]. Returns `None` when every field is absent (the common
+    /// Build from the optional wire fields, wrapping the two secret-bearing ones into
+    /// [`secrecy::SecretString`]. Returns `None` when every credential is absent (the common
     /// authkey/interactive `up`), so callers skip the feature gate and the config plumbing entirely.
     pub fn from_wire(
         client_id: Option<String>,
         client_secret: Option<String>,
         id_token: Option<String>,
         audience: Option<String>,
+        attempts: Option<u32>,
     ) -> Option<Self> {
         if client_id.is_none()
             && client_secret.is_none()
@@ -2783,6 +2785,7 @@ impl WifCreds {
             client_secret: client_secret.map(secrecy::SecretString::from),
             id_token: id_token.map(secrecy::SecretString::from),
             audience,
+            attempts,
         })
     }
 
@@ -2798,6 +2801,7 @@ impl WifCreds {
         config.client_secret = None;
         config.id_token = None;
         config.audience = None;
+        config.auth_exchange_attempts = 1;
     }
 
     fn apply_to_config(&self, config: &mut tailscale::Config) {
@@ -2809,6 +2813,7 @@ impl WifCreds {
             .map(|s| s.expose_secret().to_owned());
         config.id_token = self.id_token.as_ref().map(|s| s.expose_secret().to_owned());
         config.audience = self.audience.clone();
+        config.auth_exchange_attempts = self.attempts.unwrap_or(1);
     }
 }
 
@@ -16248,12 +16253,12 @@ mod tests {
         // The common case (plain authkey / interactive `up`): no WIF flag → `None`, so the daemon
         // skips the feature gate and the config plumbing entirely.
         assert!(
-            WifCreds::from_wire(None, None, None, None).is_none(),
-            "all-absent WIF must collapse to None"
+            WifCreds::from_wire(None, None, None, None, Some(3)).is_none(),
+            "a number of attempts is no credential"
         );
         // Any single field present → `Some` (so e.g. a lone `--audience` still triggers the gate).
-        assert!(WifCreds::from_wire(None, None, None, Some("aud".into())).is_some());
-        assert!(WifCreds::from_wire(Some("cid".into()), None, None, None).is_some());
+        assert!(WifCreds::from_wire(None, None, None, Some("aud".into()), None).is_some());
+        assert!(WifCreds::from_wire(Some("cid".into()), None, None, None, None).is_some());
     }
 
     #[tokio::test]
@@ -16276,6 +16281,7 @@ mod tests {
             Some("tskey-client-secret".into()),
             None,
             Some("sts.example".into()),
+            Some(3),
         )
         .expect("some WIF");
         wif.apply_to_config(&mut cfg);
@@ -16283,6 +16289,9 @@ mod tests {
         assert_eq!(cfg.client_secret.as_deref(), Some("tskey-client-secret"));
         assert_eq!(cfg.audience.as_deref(), Some("sts.example"));
         assert!(cfg.id_token.is_none(), "unset id_token stays None");
+        assert_eq!(cfg.auth_exchange_attempts, 3);
+        WifCreds::clear_from_config(&mut cfg);
+        assert_eq!(cfg.auth_exchange_attempts, 1);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -23686,6 +23695,7 @@ mod tests {
                         Some("secret-1".to_string()),
                         None,
                         None,
+                        None,
                     ),
                     UpOptions::default(),
                 )
@@ -23824,6 +23834,7 @@ mod tests {
                     WifCreds::from_wire(
                         Some("client-1".to_string()),
                         Some("secret-1".to_string()),
+                        None,
                         None,
                         None,
                     ),

@@ -633,6 +633,7 @@ mod tests {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: None,
             expected_profile: None,
         }
     }
