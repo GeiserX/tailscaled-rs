@@ -14255,8 +14255,8 @@ fn decode_dns_header(response_hex: &str) -> Option<DnsHeader> {
     })
 }
 
-/// Render one report (Go `printNetCheckReport`, `cmd/tailscale/cli/netcheck.go:158-233`). The times
-/// are in `zone`, the local one.
+/// Render one report (Go `printNetCheckReport`, `cmd/tailscale/cli/netcheck.go:158-233`). The heading
+/// has the time in `zone`, the local one. In JSON it is in UTC, as Go's `Report.Now` is.
 fn format_netcheck<Tz: chrono::TimeZone>(
     r: &tailscaled_rs::localapi::NetcheckReport,
     derp_map: &tailscaled_rs::localapi::DerpMapView,
@@ -14267,7 +14267,7 @@ fn format_netcheck<Tz: chrono::TimeZone>(
     use std::fmt::Write as _;
     let now = chrono::DateTime::parse_from_rfc3339(&r.now)
         .with_context(|| format!("the time of the report: {:?}", r.now))?
-        .with_timezone(zone);
+        .to_utc();
     if !matches!(mode, NetcheckFormat::Human) {
         let mut r = r.clone();
         r.now = go_time(&now, 'T');
@@ -14297,7 +14297,7 @@ fn format_netcheck<Tz: chrono::TimeZone>(
         found.map(|(_, name)| *name).collect::<Vec<_>>().join(", ")
     };
     let mut out = String::from("\nReport:\n");
-    writeln!(out, "\t* Time: {}", go_time(&now, ' '))?;
+    writeln!(out, "\t* Time: {}", go_time(&now.with_timezone(zone), ' '))?;
     writeln!(out, "\t* UDP: {}", r.udp)?;
     writeln!(out, "\t* IPv4: {ipv4}")?;
     writeln!(out, "\t* IPv6: {ipv6}")?;
@@ -25591,7 +25591,7 @@ mod tests {
 
         let line = format_netcheck(&r, &map, NetcheckFormat::JsonLine, false, &zone).unwrap();
         assert!(
-            line.starts_with(r#"{"Now":"2026-12-01T11:00:00.12+01:00","UDP":true,"#),
+            line.starts_with(r#"{"Now":"2026-12-01T10:00:00.12Z","UDP":true,"#),
             "{line}"
         );
         assert!(
@@ -25599,7 +25599,7 @@ mod tests {
             "{line}"
         );
         assert_eq!(line.find('\n'), Some(line.len() - 1));
-        let json = format_netcheck(&r, &map, NetcheckFormat::Json, false, &chrono::Utc).unwrap();
+        let json = format_netcheck(&r, &map, NetcheckFormat::Json, false, &zone).unwrap();
         assert!(
             json.starts_with("{\n\t\"Now\": \"2026-12-01T10:00:00.12Z\",\n"),
             "{json}"
