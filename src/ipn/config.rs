@@ -959,7 +959,7 @@ pub(super) fn build_config_with_key(
     // A malformed CIDR FAILS LOUDLY (mirroring the `control_url` parse above) rather than being
     // silently dropped — naming the bad value — because an operator who asked to advertise a
     // route and instead got it silently discarded would have a confusing, hard-to-notice gap.
-    // (The engine itself is v4-only: it drops any IPv6 prefix internally after this point, so a
+    // (The engine advertises only IPv4 routes: it drops any IPv6 prefix internally after this point, so a
     // v6 CIDR is *accepted and parsed* here, then dropped by the engine with no error — we do
     // NOT pre-filter v6, matching the engine's "accept-then-drop" contract.)
     let advertise_routes = prefs
@@ -1057,15 +1057,8 @@ pub(super) fn build_config_with_key(
             // and `TunConfig` from the facade, so the daemon can construct the value directly.
             //
             // Interface name: when the operator did not pass `--tun-name`, we must pick a
-            // platform-appropriate default rather than let the engine apply its own. The engine
-            // defaults a `None` name to `"tailscale0"` (Linux-style), but on macOS the kernel
-            // requires utun interfaces to be named `utun*` — `tailscale0` is rejected by `tun-rs`
-            // with "device name must start with utun", and the device (hence the whole overlay
-            // data path) fails to come up. So on macOS we default to bare `"utun"`, which the
-            // kernel treats as "assign the next free utunN". On Linux we leave `None` so the
-            // engine's `tailscale0` default stands. (The real fix belongs in the engine's
-            // platform-aware default; tracked as an engine ask — until then this keeps TUN
-            // working cross-platform.)
+            // free `utunN` on macOS, where the kernel requires that form. On Linux we leave `None` so
+            // the engine's `tailscale0` default stands. See `default_tun_name`.
             let tun_name = prefs
                 .tun_name
                 .clone()

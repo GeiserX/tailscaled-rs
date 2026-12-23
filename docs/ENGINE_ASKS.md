@@ -431,6 +431,9 @@ design discussion. After #1 lands and the engine cuts a release, the daemon bump
 
 ## 5. (BLOCKER for macOS TUN) Platform-aware default TUN interface name
 
+**✅ SHIPPED in the engine after v0.68.0.** It asks macOS for the next free `utunN`. The daemon still
+picks the name itself until that has run as root on a Mac.
+
 **Why:** `ts_runtime::tun_actor::tun_config_from_control` defaults a `None` interface name to
 `"tailscale0"` (Linux-style). On macOS the kernel requires utun interfaces to be named `utun*`, so
 `tun-rs`'s `DeviceBuilder::name("tailscale0").build_async()` fails with **"device name must start
@@ -1385,6 +1388,8 @@ pref + `get_settings` row, and the refusal is deleted. `--sync`/`--no-sync` is t
 `--remote-config` keeps its refusal permanently. Tracked in daemon bead tsd-re94825b. — daemon lane
 
 ## 35. Proxied-flow `whois` — a `(proto, ip:port) → node` lookup (for `tnet whois --proto`)
+
+**✅ SHIPPED in the engine after v0.68.0** (`Device::whois_proto`), and `tnet whois` uses it.
 
 **Why:** Go's `whois` is a *flow* lookup, not an address lookup. `cmd/tailscale/cli/whois.go` @
 `53a0d659afa51835dd7a9283873cca44261454f8` takes `ip[:port]` and a `--proto` selector (`protocol; one

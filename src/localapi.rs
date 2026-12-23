@@ -936,18 +936,13 @@ pub enum Request {
         /// The flow's port, from Go's `ip[:port]` argument form. `None` when the caller named a bare
         /// IP (Go's `netip.AddrPortFrom(ip, 0)`).
         ///
-        /// HONEST SCOPE: a whois is a *flow* lookup in Go only for flows tailscaled itself proxies —
-        /// `LocalBackend.WhoIs` consults the port (and [`proto`](Request::Whois::proto)) solely in its
-        /// `ProxyMapper` fallback, reached when the address matches no node in the netmap. When the
-        /// address IS a tailnet address — every address this fork can answer for — Go resolves it by
-        /// IP and never looks at the port. The engine's `Device::whois` likewise resolves by IP and
-        /// discards the port, so this field records what was asked without changing the answer. The
-        /// engine surface a proxied-flow lookup would need is engine ask #35.
+        /// Go `LocalBackend.WhoIs` resolves a tailnet address by IP and consults the port (and
+        /// [`proto`](Request::Whois::proto)) only for a flow that the node itself proxied to this
+        /// host. The engine does the same.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         port: Option<u16>,
         /// The flow's protocol (Go `whois --proto`, `?proto=` on the LocalAPI query). `None` is Go's
-        /// empty value: "both". See [`port`](Request::Whois::port) for why this fork records it but
-        /// cannot select on it.
+        /// empty value: "both". See [`port`](Request::Whois::port) for when it matters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proto: Option<WhoisProto>,
     },

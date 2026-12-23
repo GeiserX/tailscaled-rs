@@ -206,7 +206,8 @@ pub struct Prefs {
     pub advertise_exit_node: bool,
     /// Subnet routes (CIDRs) this node advertises to the tailnet so peers can reach the LANs behind
     /// it (Go `--advertise-routes`). Stored as raw CIDR strings, parsed into `ipnet::IpNet` in
-    /// `build_config`. Empty = advertise nothing. v6 prefixes are dropped by the engine (v4-only).
+    /// `build_config`. Empty = advertise nothing. v6 prefixes are dropped by the engine, which advertises only IPv4
+    /// routes.
     // Go persists nil route and tag slices as null and considers them equal to empty slices
     // (ipn/prefs.go:170,204,679-684,720-721,1024-1028). Keep writing arrays on disk.
     #[serde_as(deserialize_as = "DefaultOnNull")]
