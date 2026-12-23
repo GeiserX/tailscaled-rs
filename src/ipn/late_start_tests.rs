@@ -3,7 +3,7 @@
 //! their test runs on a fake engine.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     net::SocketAddr,
     pin::Pin,
@@ -52,11 +52,15 @@ impl Answer {
     }
 }
 
-/// The nodes that asked for a network map, in that order, each as its last map request.
-type Nodes = watch::Sender<Vec<Value>>;
-
-/// The node keys that control has accepted.
-type Accepted = std::sync::Arc<Mutex<HashSet<String>>>;
+/// What control knows.
+#[derive(Default)]
+pub(super) struct Tailnet {
+    /// The nodes that asked for a network map, in that order, each as its last map request.
+    nodes: Vec<Value>,
+    /// The tailnet lock key of each node key that control has accepted.
+    accepted: HashMap<String, String>,
+    pub(super) lock: super::lock_tests::Lock,
+}
 
 /// A response body that ends when its sender is gone.
 struct Reply(mpsc::UnboundedReceiver<Bytes>);
@@ -77,23 +81,23 @@ impl Body for Reply {
 
 /// Start a control server and return its URL.
 pub(crate) async fn control(answer: watch::Receiver<Answer>) -> String {
+    control_for(answer, watch::Sender::default()).await
+}
+
+/// The same, for a tailnet that the test can look at.
+pub(super) async fn control_for(
+    answer: watch::Receiver<Answer>,
+    tailnet: watch::Sender<Tailnet>,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let key = *X25519::genkey();
-    let nodes = Nodes::default();
-    let accepted = Accepted::default();
     tokio::spawn(async move {
         while let Ok((conn, _)) = listener.accept().await {
             if *answer.borrow() == Answer::Down {
                 continue;
             }
-            tokio::spawn(connection(
-                conn,
-                key,
-                answer.clone(),
-                nodes.clone(),
-                accepted.clone(),
-            ));
+            tokio::spawn(connection(conn, key, answer.clone(), tailnet.clone()));
         }
     });
     url
@@ -104,8 +108,7 @@ async fn connection(
     mut conn: TcpStream,
     key: [u8; 32],
     answer: watch::Receiver<Answer>,
-    nodes: Nodes,
-    accepted: Accepted,
+    tailnet: watch::Sender<Tailnet>,
 ) {
     let key = <X25519 as DH>::Key::from_slice(&key);
     let mut head = Vec::new();
@@ -159,7 +162,7 @@ async fn connection(
     let (plain, http) = tokio::io::duplex(1 << 16);
     tokio::spawn(records(conn, plain, from_client, to_client));
     let service = hyper::service::service_fn(move |request| {
-        respond(request, answer.clone(), nodes.clone(), accepted.clone())
+        respond(request, answer.clone(), tailnet.clone())
     });
     hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
         .serve_connection(hyper_util::rt::TokioIo::new(http), service)
@@ -207,8 +210,9 @@ async fn records(
 
 /// The network map for the node with `key`. The nodes have the addresses 100.64.0.1, 100.64.0.2 and
 /// so on, and may connect to each other.
-fn network_map(nodes: &[Value], key: &Value, locked: bool) -> Value {
-    let (me, peers): (Vec<Value>, Vec<Value>) = nodes
+fn network_map(tailnet: &Tailnet, key: &Value, locked: bool) -> Value {
+    let (me, peers): (Vec<Value>, Vec<Value>) = tailnet
+        .nodes
         .iter()
         .enumerate()
         .map(|(i, node)| {
@@ -219,13 +223,13 @@ fn network_map(nodes: &[Value], key: &Value, locked: bool) -> Value {
                 "Addresses": [format!("100.64.0.{id}/32")],
                 "AllowedIPs": [format!("100.64.0.{id}/32")],
                 "Cap": node["Version"], "MachineAuthorized": true, "Online": true,
-                "HomeDERP": 1,
+                "HomeDERP": 1, "KeySignature": tailnet.lock.signature(&node["NodeKey"]),
             })
         })
         .partition(|node| node["Key"] == *key);
     let lock = json!({"Head": "A".repeat(52), "Disabled": false});
     json!({
-        "TKAInfo": if locked { lock } else { Value::Null },
+        "TKAInfo": if locked { lock } else { tailnet.lock.info() },
         "Node": me[0],
         "Peers": peers,
         // The engine gives a peer without a relay region no route. Nothing answers at this relay.
@@ -250,8 +254,7 @@ pub(super) fn login_url(n: u8) -> String {
 async fn respond(
     request: Request<Incoming>,
     mut answer: watch::Receiver<Answer>,
-    nodes: Nodes,
-    accepted: Accepted,
+    tailnet: watch::Sender<Tailnet>,
 ) -> Result<Response<Reply>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
@@ -260,7 +263,7 @@ async fn respond(
     if path == "/machine/register" {
         let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
         let key = body["NodeKey"].as_str().unwrap_or_default().to_owned();
-        let known = accepted.lock().unwrap().contains(&key);
+        let known = tailnet.borrow().accepted.contains_key(&key);
         let ready = |answer: &Answer| match answer {
             Answer::Down => false,
             Answer::LoginUrl(_) if known => true,
@@ -273,7 +276,11 @@ async fn respond(
             answer => answer,
         };
         if answer.is_some_and(Answer::accepts) {
-            accepted.lock().unwrap().insert(key);
+            let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();
+            tailnet.send_if_modified(|tailnet| {
+                tailnet.accepted.insert(key, lock_key);
+                false
+            });
         }
         let mut response = json!({
             "User": {"ID": 1},
@@ -292,29 +299,51 @@ async fn respond(
     } else if path == "/machine/map" {
         let key = body["NodeKey"].clone();
         let stream = body["Stream"] == true;
-        nodes.send_modify(
-            |nodes| match nodes.iter_mut().find(|node| node["NodeKey"] == key) {
+        tailnet.send_modify(|tailnet| {
+            let mut nodes = tailnet.nodes.iter_mut();
+            match nodes.find(|node| node["NodeKey"] == key) {
                 Some(node) => *node = body,
-                None => nodes.push(body),
-            },
-        );
+                None => tailnet.nodes.push(body),
+            }
+        });
         if stream {
-            let known = accepted.lock().unwrap().contains(key.as_str().unwrap());
+            let known = tailnet
+                .borrow()
+                .accepted
+                .contains_key(key.as_str().unwrap());
             let sent = |answer: &Answer| known || answer.accepts();
             let sent = answer.wait_for(sent).await.map(|answer| *answer);
             let locked = sent.ok() == Some(Answer::AcceptLocked);
             tokio::spawn(async move {
-                let mut nodes = nodes.subscribe();
+                let mut tailnet = tailnet.subscribe();
                 loop {
-                    let map = network_map(&nodes.borrow_and_update(), &key, locked).to_string();
+                    let map = network_map(&tailnet.borrow_and_update(), &key, locked).to_string();
                     let mut frame = (map.len() as u32).to_le_bytes().to_vec();
                     frame.extend(map.as_bytes());
-                    if reply.send(frame.into()).is_err() || nodes.changed().await.is_err() {
+                    if reply.send(frame.into()).is_err() || tailnet.changed().await.is_err() {
                         return;
                     }
                 }
             });
         }
+    } else if let Some(path) = path.strip_prefix("/machine/tka/") {
+        let mut answer = Err(String::new());
+        tailnet.send_modify(|tailnet| {
+            let lock_key = |node: &Value| {
+                let key = node["NodeKey"].as_str().unwrap().to_owned();
+                let lock_key = tailnet.accepted[&key].clone();
+                (key, lock_key)
+            };
+            let nodes: Vec<_> = tailnet.nodes.iter().map(lock_key).collect();
+            answer = tailnet.lock.answer(path, &body, &nodes);
+        });
+        let (status, body) = match answer {
+            Ok(answer) => (200, answer.to_string()),
+            Err(message) => (400, message),
+        };
+        reply.send(body.into()).ok();
+        let response = Response::builder().status(status);
+        return Ok(response.body(Reply(reply_body)).unwrap());
     }
     Ok(Response::new(Reply(reply_body)))
 }

@@ -1,0 +1,563 @@
+//! The `Lock...` requests on real engine nodes, against a control server on 127.0.0.1 that holds a
+//! real lock. The server checks every signature it gets, and the nodes check everything it sends.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use tailscale::Device;
+use tokio::sync::watch;
+use ts_tka::{Aum, AumHash, Authority, MemAumStore, SyncOffer};
+
+use super::{
+    diag::encode_hex,
+    late_start_tests::{Answer, Tailnet, control_for},
+    lock::command,
+};
+use crate::localapi::{LOCK_NOT_TRUSTED, LockReport, LockTrustedKey, Request, Response};
+
+/// Tailnet Lock as control keeps it.
+#[derive(Default)]
+pub(super) struct Lock {
+    /// The first change of a lock that is not on yet.
+    genesis: Option<Aum>,
+    chain: Option<Chain>,
+    /// Per node key.
+    signatures: BTreeMap<String, Vec<u8>>,
+    /// The secret that turned the lock off.
+    disabled_with: Option<Vec<u8>>,
+    /// The secret for support.
+    support: Vec<u8>,
+}
+
+struct Chain {
+    authority: Authority,
+    store: MemAumStore,
+    genesis: Aum,
+}
+
+fn bytes(value: &Value) -> Vec<u8> {
+    STANDARD.decode(value.as_str().unwrap_or_default()).unwrap()
+}
+
+fn hash(value: &Value) -> Result<AumHash, String> {
+    AumHash::from_base32(value.as_str().unwrap_or_default()).ok_or("not a hash".to_string())
+}
+
+fn text(e: ts_tka::TkaError) -> String {
+    e.to_string()
+}
+
+impl Chain {
+    fn authorizes(&self, node_key: &str, signature: &[u8]) -> Result<(), String> {
+        let node: tailscale::keys::NodePublicKey = node_key.parse().unwrap();
+        self.authority
+            .node_key_authorized(&node.to_bytes(), signature)
+            .map_err(text)
+    }
+}
+
+impl Lock {
+    /// `TKAInfo` of a network map.
+    pub(super) fn info(&self) -> Value {
+        match &self.chain {
+            Some(_) if self.disabled_with.is_some() => json!({"Head": "", "Disabled": true}),
+            Some(chain) => json!({"Head": chain.authority.head().to_base32(), "Disabled": false}),
+            None => Value::Null,
+        }
+    }
+
+    /// `KeySignature` of a node in a network map.
+    pub(super) fn signature(&self, node_key: &Value) -> Value {
+        let signature = self.signatures.get(node_key.as_str().unwrap());
+        signature.map_or(Value::Null, |signature| STANDARD.encode(signature).into())
+    }
+
+    /// Answer `/machine/tka/<path>`. `nodes` are the node key and the tailnet lock key of each node.
+    pub(super) fn answer(
+        &mut self,
+        path: &str,
+        body: &Value,
+        nodes: &[(String, String)],
+    ) -> Result<Value, String> {
+        if path == "init/begin" {
+            self.genesis = Some(Aum::from_cbor(&bytes(&body["GenesisAUM"])).map_err(text)?);
+            let nodes = nodes.iter().enumerate().map(|(i, (node_key, lock_key))| {
+                let lock_key: tailscale::keys::NetworkLockPublicKey = lock_key.parse().unwrap();
+                json!({
+                    "NodeID": i + 1, "NodePublic": node_key,
+                    "RotationPubkey": STANDARD.encode(lock_key.to_bytes()),
+                })
+            });
+            return Ok(json!({"NeedSignatures": nodes.collect::<Vec<_>>()}));
+        }
+        if path == "init/finish" {
+            let genesis = self.genesis.take().ok_or("no init/begin")?;
+            let chain = Chain {
+                authority: Authority::from_chain(std::slice::from_ref(&genesis)).map_err(text)?,
+                store: MemAumStore::from_aums([genesis.clone()]),
+                genesis,
+            };
+            for (i, (node_key, _)) in nodes.iter().enumerate() {
+                let signature = bytes(&body["Signatures"][(i + 1).to_string()]);
+                chain.authorizes(node_key, &signature)?;
+                self.signatures.insert(node_key.clone(), signature);
+            }
+            self.support = bytes(&body["SupportDisablement"]);
+            self.chain = Some(chain);
+            return Ok(json!({}));
+        }
+
+        let chain = self.chain.as_mut().ok_or("no lock")?;
+        let oldest = chain.genesis.hash();
+        match path {
+            "bootstrap" => Ok(match &self.disabled_with {
+                Some(secret) => json!({"DisablementSecret": STANDARD.encode(secret)}),
+                None => json!({"GenesisAUM": STANDARD.encode(chain.genesis.serialize())}),
+            }),
+            "sync/offer" => {
+                let ancestors = body["Ancestors"].as_array().unwrap();
+                let theirs = SyncOffer {
+                    head: hash(&body["Head"])?,
+                    ancestors: ancestors.iter().map(hash).collect::<Result<_, _>>()?,
+                };
+                let ours = chain.authority.sync_offer(&chain.store, oldest);
+                let ours = ours.map_err(text)?;
+                let missing = chain.authority.missing_aums(&chain.store, &theirs, oldest);
+                let missing = missing.map_err(text)?;
+                Ok(json!({
+                    "Head": ours.head.to_base32(),
+                    "Ancestors": ours.ancestors.iter().map(AumHash::to_base32).collect::<Vec<_>>(),
+                    "MissingAUMs":
+                        missing.iter().map(|aum| STANDARD.encode(aum.serialize())).collect::<Vec<_>>(),
+                }))
+            }
+            "sync/send" => {
+                let changes = body["MissingAUMs"].as_array().unwrap().iter();
+                let changes: Result<Vec<_>, _> =
+                    changes.map(|aum| Aum::from_cbor(&bytes(aum))).collect();
+                let changes = changes.map_err(text)?;
+                if !changes.is_empty() {
+                    let next = chain.authority.inform(&mut chain.store, oldest, &changes);
+                    chain.authority = next.map_err(text)?;
+                }
+                Ok(json!({"Head": chain.authority.head().to_base32()}))
+            }
+            "sign" => {
+                let signature = bytes(&body["Signature"]);
+                let node = ts_tka::decode_node_key_signature(&signature).map_err(text)?;
+                let node = node.node_public_key().map_err(text)?;
+                let node_key = tailscale::keys::NodePublicKey::from(node).to_string();
+                chain.authorizes(&node_key, &signature)?;
+                self.signatures.insert(node_key, signature);
+                Ok(json!({}))
+            }
+            "disable" => {
+                let secret = bytes(&body["DisablementSecret"]);
+                if hash(&body["Head"])? != chain.authority.head() {
+                    return Err("not the head".into());
+                }
+                if !chain.authority.valid_disablement(&secret) {
+                    return Err("wrong secret".into());
+                }
+                self.disabled_with = Some(secret);
+                Ok(json!({}))
+            }
+            "affected-sigs" => {
+                let key = bytes(&body["KeyID"]);
+                let by_key = |signature: &&Vec<u8>| {
+                    let signature = ts_tka::decode_node_key_signature(signature).unwrap();
+                    signature.unverified_authorizing_key_id() == Ok(&key)
+                };
+                let signatures = self.signatures.values().filter(by_key);
+                let signatures: Vec<_> = signatures.map(|s| STANDARD.encode(s)).collect();
+                Ok(json!({"Signatures": signatures}))
+            }
+            _ => Err(format!("no such request: {path}")),
+        }
+    }
+}
+
+/// A tailnet whose control accepts every node.
+struct Net {
+    url: String,
+    tailnet: watch::Sender<Tailnet>,
+    _answer: watch::Sender<Answer>,
+}
+
+impl Net {
+    async fn new() -> Self {
+        let answer = watch::Sender::new(Answer::Accept);
+        let tailnet = watch::Sender::new(Tailnet::default());
+        Self {
+            url: control_for(answer.subscribe(), tailnet.clone()).await,
+            tailnet,
+            _answer: answer,
+        }
+    }
+
+    /// A node that is up.
+    async fn node(&self) -> Device {
+        let config = tailscale::Config {
+            control_server_url: self.url.parse().unwrap(),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let device = Device::new(&config, None).await.unwrap();
+        let up = tokio::time::timeout(Duration::from_secs(40), device.self_node()).await;
+        up.expect("up").unwrap();
+        device
+    }
+
+    /// Two nodes, and a lock that trusts both. Returns their lock keys too.
+    async fn locked(&self, secret: &[u8]) -> [(Device, String); 2] {
+        let (a, b) = tokio::join!(self.node(), self.node());
+        let keys = [report(&a).await.public_key, report(&b).await.public_key];
+        ok(
+            &a,
+            Request::LockInit {
+                trusted_keys: keys.iter().map(|key| trusted(key)).collect(),
+                disablement_values: vec![encode_hex(&ts_tka::disablement_value(secret))],
+                support_disablement: None,
+            },
+        )
+        .await;
+        for node in [&a, &b] {
+            until(node, "locked and signed", |s| {
+                s.enabled && s.node_key_signed
+            })
+            .await;
+        }
+        let [key_a, key_b] = keys;
+        [(a, key_a), (b, key_b)]
+    }
+}
+
+fn trusted(key: &str) -> LockTrustedKey {
+    LockTrustedKey {
+        key: key.to_string(),
+        votes: 1,
+        ..Default::default()
+    }
+}
+
+fn add(key: &str) -> Request {
+    Request::LockModify {
+        add: vec![trusted(key)],
+        remove: Vec::new(),
+    }
+}
+
+fn remove(key: &str) -> Request {
+    Request::LockModify {
+        add: Vec::new(),
+        remove: vec![key.to_string()],
+    }
+}
+
+fn sign(node: &LockReport) -> Request {
+    Request::LockSign {
+        node_key: node.node_key.clone(),
+        rotation_key: Some(node.public_key.clone()),
+    }
+}
+
+async fn ok(node: &Device, request: Request) {
+    let what = format!("{request:?}");
+    match command(node, request).await {
+        Response::Ok { .. } => {}
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+async fn refused(node: &Device, request: Request) -> String {
+    let what = format!("{request:?}");
+    match command(node, request).await {
+        Response::Error { message } => message,
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+async fn recovery(node: &Device, request: Request) -> String {
+    match command(node, request).await {
+        Response::LockRecovery { recovery } => recovery,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn affected(node: &Device, key: &str) -> Vec<String> {
+    let key = key.to_string();
+    match command(node, Request::LockAffectedSigs { key }).await {
+        Response::LockSigs { signatures } => signatures,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn report(node: &Device) -> LockReport {
+    match command(node, Request::LockStatus).await {
+        Response::Lock(report) => report,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The first lock status that `wanted` accepts. A change reaches the nodes with the next network map.
+async fn until(node: &Device, what: &str, wanted: impl Fn(&LockReport) -> bool) -> LockReport {
+    let mut last = None;
+    let seen = async {
+        loop {
+            let report = report(node).await;
+            if wanted(&report) {
+                return report;
+            }
+            last = Some(report);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(40), seen).await;
+    seen.unwrap_or_else(|_| panic!("{what}: {last:?}"))
+}
+
+fn keys(report: &LockReport) -> Vec<&str> {
+    report.trusted_keys.iter().map(|k| k.key.as_str()).collect()
+}
+
+fn trusts<'a>(expected: &'a [&'a str]) -> impl Fn(&LockReport) -> bool + 'a {
+    move |report| {
+        let (mut now, mut expected) = (keys(report), expected.to_vec());
+        now.sort_unstable();
+        expected.sort_unstable();
+        report.enabled && now == expected
+    }
+}
+
+const NOT_ACTIVE: &str = "tailnet-lock is not active";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_lock_only_status_log_and_init_work() {
+    let net = Net::new().await;
+    let node = net.node().await;
+    let status = report(&node).await;
+    assert!(!status.enabled && !status.node_key_signed && status.trusted_keys.is_empty());
+    assert!(status.public_key.starts_with("tlpub:") && status.node_key.starts_with("nodekey:"));
+    match command(&node, Request::LockLog { limit: 50 }).await {
+        Response::LockLog(log) => assert!(!log.enabled && log.entries.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let key = status.public_key.clone();
+    let modify = format!("tailnet-lock modify failed: modify tailnet-lock keys: {NOT_ACTIVE}");
+    for (request, expected) in [
+        (add(&key), modify.clone()),
+        (remove(&key), modify),
+        (sign(&status), format!("signing failed: {NOT_ACTIVE}")),
+        (
+            Request::LockAffectedSigs { key: key.clone() },
+            NOT_ACTIVE.into(),
+        ),
+        (
+            Request::LockSignAuthKey {
+                auth_key: "tskey-auth-kXCNTRL-secret".into(),
+            },
+            format!("wrapping failed: {NOT_ACTIVE}"),
+        ),
+        (
+            Request::LockRecoveryStart {
+                remove: vec![key.clone()],
+                fork_from: None,
+            },
+            NOT_ACTIVE.into(),
+        ),
+        (
+            Request::LockLocalDisable,
+            format!("tailnet-lock local disable failed: {NOT_ACTIVE}"),
+        ),
+    ] {
+        assert_eq!(refused(&node, request).await, expected);
+    }
+    // A lock that does not trust this node would lock it out at once.
+    let other = format!("tlpub:{}", "22".repeat(32));
+    let init = Request::LockInit {
+        trusted_keys: vec![trusted(&other)],
+        disablement_values: vec!["33".repeat(32)],
+        support_disablement: None,
+    };
+    let message = refused(&node, init).await;
+    assert!(message.starts_with("initialization failed: "), "{message}");
+    assert!(net.tailnet.borrow().lock.genesis.is_none());
+    node.shutdown(Some(Duration::from_secs(5))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_from_init_to_disable() {
+    let net = Net::new().await;
+    let (a, b) = tokio::join!(net.node(), net.node());
+    let (key_a, key_b) = (report(&a).await.public_key, report(&b).await.public_key);
+    let (secret, support) = ([7; 32], [8; 32]);
+    let values = [&secret, &support].map(|s| encode_hex(&ts_tka::disablement_value(s)));
+    // Go's CLI sends the support secret itself, and control keeps it.
+    let init = Request::LockInit {
+        trusted_keys: vec![trusted(&key_a), trusted(&key_b)],
+        disablement_values: values.to_vec(),
+        support_disablement: Some(encode_hex(&support)),
+    };
+    ok(&a, init).await;
+    assert_eq!(net.tailnet.borrow().lock.support, support);
+    // Every node that was there stays connected.
+    for node in [&a, &b] {
+        let status = until(node, "signed", |s| s.enabled && s.node_key_signed).await;
+        assert!(trusts(&[&key_a, &key_b])(&status), "{status:?}");
+        assert!(status.trusted_keys.iter().all(|k| k.votes == 1));
+    }
+
+    // A new node is locked out until a trusted node signs it. It cannot sign itself.
+    let c = net.node().await;
+    let locked_out = until(&c, "enabled", |s| s.enabled).await;
+    assert!(!locked_out.node_key_signed);
+    let key_c = locked_out.public_key.clone();
+    let message = refused(&c, sign(&locked_out)).await;
+    assert_eq!(message, format!("signing failed: {LOCK_NOT_TRUSTED}"));
+    let garbage = Request::LockSign {
+        node_key: "nodekey:00".into(),
+        rotation_key: None,
+    };
+    assert!(refused(&b, garbage).await.contains("invalid node key"));
+    ok(&b, sign(&locked_out)).await;
+    until(&c, "signed by b", |s| s.node_key_signed).await;
+
+    // `remove` signs the nodes of the removed key again first, so they stay connected.
+    until(&a, "synced", |s| s.enabled).await;
+    let signatures = affected(&a, &key_b).await;
+    assert_eq!(signatures.len(), 1);
+    let signature = super::diag::decode_hex(&signatures[0]).unwrap();
+    let signature = ts_tka::decode_node_key_signature(&signature).unwrap();
+    let wrapping = signature.unverified_wrapping_public().map(encode_hex);
+    assert_eq!(
+        wrapping.map(|key| format!("tlpub:{key}")),
+        Some(key_c.clone())
+    );
+    ok(&a, sign(&locked_out)).await;
+    assert!(affected(&a, &key_b).await.is_empty());
+    ok(&a, remove(&key_b)).await;
+    for node in [&a, &b, &c] {
+        until(node, "b removed", trusts(&[&key_a])).await;
+    }
+    until(&c, "still signed", |s| s.node_key_signed).await;
+    let message = refused(&b, add(&key_b)).await;
+    assert!(
+        message.starts_with("tailnet-lock modify failed: "),
+        "{message}"
+    );
+
+    // `add`, and the log with every change.
+    ok(&a, add(&key_c)).await;
+    let status = until(&a, "c added", trusts(&[&key_a, &key_c])).await;
+    match command(&a, Request::LockLog { limit: 50 }).await {
+        Response::LockLog(log) => {
+            let changes: Vec<_> = log.entries.iter().map(|e| e.change.as_str()).collect();
+            assert_eq!(changes, ["add-key", "remove-key", "checkpoint"]);
+            assert_eq!(log.entries[0].hash, status.head);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A wrong secret changes nothing.
+    let disable = |secret: &[u8]| Request::LockDisable {
+        secret_hex: encode_hex(secret),
+    };
+    let message = refused(&a, disable(&[9; 32])).await;
+    assert!(
+        message.starts_with("tailnet-lock disable failed: "),
+        "{message}"
+    );
+    assert!(
+        !message.contains("0909"),
+        "the secret is in the error: {message}"
+    );
+    assert!(report(&a).await.enabled);
+    ok(&a, disable(&secret)).await;
+    for node in [&a, &b, &c] {
+        until(node, "off", |s| !s.enabled).await;
+    }
+    for node in [a, b, c] {
+        node.shutdown(Some(Duration::from_secs(5))).await;
+    }
+}
+
+/// `lock revoke-keys`: a stolen key loses what it signed, also changes to the lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_takes_back_what_a_stolen_key_changed() {
+    let net = Net::new().await;
+    let [(a, key_a), (b, key_b)] = net.locked(&[7; 32]).await;
+    let c = net.node().await;
+    let key_c = until(&c, "enabled", |s| s.enabled).await.public_key;
+    ok(&a, add(&key_c)).await;
+    until(&c, "c trusted", trusts(&[&key_a, &key_b, &key_c])).await;
+    let thief = format!("tlpub:{}", "22".repeat(32));
+    ok(&c, add(&thief)).await;
+    let all = [key_a.as_str(), &key_b, &key_c, &thief];
+    for node in [&a, &b] {
+        until(node, "the change of the stolen key", trusts(&all)).await;
+    }
+
+    let start = |remove: &[&str], fork_from| Request::LockRecoveryStart {
+        remove: remove.iter().map(ToString::to_string).collect(),
+        fork_from,
+    };
+    let bad_fork = refused(&a, start(&[&key_c], Some("junk".into()))).await;
+    assert_eq!(bad_fork, "decoding fork-from: not a hash");
+    let everything = refused(&a, start(&all, None)).await;
+    assert!(!everything.is_empty());
+
+    let one = recovery(&a, start(&[&key_c, &thief], None)).await;
+    let cosign = |recovery: &str| Request::LockRecoveryCosign {
+        recovery: recovery.to_string(),
+    };
+    let twice = refused(&a, cosign(&one)).await;
+    assert!(twice.contains("already signed"), "{twice}");
+    // `tnet` prints and sends the recovery in upper case, as Go prints it.
+    let two = recovery(&b, cosign(&one.to_uppercase())).await;
+    assert!(two.len() > one.len());
+    let finish = Request::LockRecoveryFinish {
+        recovery: two.to_uppercase(),
+    };
+    ok(&b, finish).await;
+    for node in [&a, &b, &c] {
+        until(node, "recovered", trusts(&[&key_a, &key_b])).await;
+    }
+    for node in [a, b, c] {
+        node.shutdown(Some(Duration::from_secs(5))).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_auth_key_and_a_local_disable() {
+    let net = Net::new().await;
+    let [(a, key_a), (b, key_b)] = net.locked(&[7; 32]).await;
+    let sign = |auth_key: &str| Request::LockSignAuthKey {
+        auth_key: auth_key.to_string(),
+    };
+    let signed = match command(&a, sign("tskey-auth-kXCNTRL-secret")).await {
+        Response::LockAuthKey { auth_key } => auth_key,
+        other => panic!("{other:?}"),
+    };
+    assert!(signed.starts_with("tskey-auth-kXCNTRL-secret--TL"));
+    let status = until(&a, "a key for the auth key", |s| s.trusted_keys.len() == 3).await;
+    let is_new = |k: &&LockTrustedKey| k.key != key_a && k.key != key_b;
+    let key = status.trusted_keys.iter().find(is_new).unwrap();
+    assert_eq!(key.metadata["purpose"], "pre-auth key");
+    assert_eq!(key.metadata["authkey_stableid"], "kXCNTRL");
+    let again = refused(&a, sign(&signed)).await;
+    assert!(again.contains("already wrapped"), "{again}");
+
+    // `local-disable` counts for this node, and stays when the lock changes.
+    ok(&b, Request::LockLocalDisable).await;
+    assert!(!report(&b).await.enabled);
+    ok(&a, remove(&key.key)).await;
+    until(&a, "removed", trusts(&[&key_a, &key_b])).await;
+    for _ in 0..20 {
+        assert!(!report(&b).await.enabled);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for node in [a, b] {
+        node.shutdown(Some(Duration::from_secs(5))).await;
+    }
+}

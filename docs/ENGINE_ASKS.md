@@ -752,6 +752,10 @@ bead `tsd-xkq`.
 
 ## 17. TKA mutation — `Device::tka_{init,sign,disable,…}` (for `tnet lock` write-ops)
 
+> ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock init`, `sign`, `add`, `remove` and
+> `revoke-keys`. The text below is the
+> original ask.
+
 The daemon ships `tnet lock status` (read-only) faithfully, but the **write half** of Go's
 `tailscale lock` (`init` / `add` / `remove` / `sign` / `disable` / `local-disable` / `revoke-keys` —
 `cmd/tailscale/cli/tailnet-lock.go`) has no engine surface. At v0.28.2 the only TKA primitive is
@@ -1010,6 +1014,9 @@ Consumed via a pin bump. Tracked in daemon bead tsd-jz2. — daemon lane
 
 ## 25. TKA key-set mutation + AUM log — `Device::tka_{add,remove,log}` (for `tnet lock add/remove/log`)
 
+> ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock add`, `remove` and `log`. The text below is the
+> original ask.
+
 > ✅ **PART (b) SHIPPED — `Device::tka_log(limit) -> Result<Vec<TkaLogEntry>, Error>` is on the facade
 > at the current pin** (documented there as the Rust analog of Go `LocalClient.NetworkLockLog`;
 > `TkaLogEntry` re-exported at the engine root, defined in `ts_runtime/src/tka_sync.rs`). It reads the
@@ -1069,6 +1076,9 @@ tsd-rst. — daemon lane
 ---
 
 ## 27. `Device::tka_local_disable()` — disable tailnet lock for THIS node only (for `tnet lock local-disable`)
+
+> ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock local-disable`. The text below is the
+> original ask.
 
 **Why:** `tnet lock` ships `init`/`status`/`sign`/`disable` over the engine's `tka_{init,status,sign,disable}`.
 Go additionally has `lock local-disable` (`tailscale lock local-disable` → `NetworkLockForceLocalDisable`):
@@ -1428,6 +1438,9 @@ and the wire docs. Until then a proxied flow that Go attributes to a peer is rep
 no node, with or without the flag. Tracked in daemon bead tsd-re4d7624. — daemon lane
 
 ## 36. Tailnet-lock init with a trusted-key set, several disablements, and this node's own lock key (for `tnet lock init`)
+
+> ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock init`. The text below is the
+> original ask.
 
 **Why:** Go's `lock init` initializes the authority the operator describes, not a fixed one.
 `cmd/tailscale/cli/tailnet-lock.go` @ `53a0d659afa51835dd7a9283873cca44261454f8` takes

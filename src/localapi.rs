@@ -597,19 +597,82 @@ pub enum Request {
     /// counted from the chain head (newest) backwards; the CLI defaults it to Go's `--limit` default
     /// of 50.
     LockLog { limit: usize },
-    /// Initialize Tailnet Lock with this node as the sole initial trusted key (Go `tailscale lock
-    /// init`, single-node case). Submits the signed genesis to control; replies with
-    /// [`Response::Ok`]/[`Response::Error`]. A **write** — gated like `up`/`down` (root/same-uid): it
-    /// establishes tailnet-wide trust. Requires the node to be up. `secret_hex` is the hex-encoded
-    /// disablement secret the lock is gated with (the daemon decodes it to the bytes `tka_init` takes);
-    /// operator-supplied, never logged.
-    LockInit { secret_hex: String },
-    /// Co-sign a node key into Tailnet Lock (Go `tailscale lock sign`). Submits the signature to
-    /// control over the engine's TKA mutation RPC; replies with [`Response::Ok`]/[`Response::Error`].
-    /// A **write** — gated like `up`/`down` (root/same-uid): it mutates tailnet-wide trust. Requires
-    /// the node to be up. `node_key` is the `nodekey:<hex>` form (the daemon parses it to the engine's
-    /// `NodePublicKey`).
-    LockSign { node_key: String },
+    /// Initialize Tailnet Lock for the tailnet (Go `tailscale lock init`; LocalAPI `tka/init`,
+    /// `ipn/localapi/tailnetlock.go:83-119`). Replies with [`Response::Ok`]/[`Response::Error`]. A
+    /// **write**: it establishes tailnet-wide trust. Requires the node to be up.
+    LockInit {
+        /// The keys that may sign nodes and change the lock. This node's own key must be one of them.
+        /// Only `key` and `votes` count.
+        trusted_keys: Vec<LockTrustedKey>,
+        /// The hex-encoded values of the disablement secrets. A value does not reveal its secret.
+        disablement_values: Vec<String>,
+        /// One more disablement secret, hex-encoded, for control to keep. Its value must also be in
+        /// `disablement_values`. Never logged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        support_disablement: Option<String>,
+    },
+    /// Add or remove trusted keys (Go `tailscale lock add` and `lock remove`; LocalAPI `tka/modify`,
+    /// `ipn/localapi/tailnetlock.go:123-148`). Replies with [`Response::Ok`]/[`Response::Error`]. A
+    /// **write**. Requires the node to be up, and its own key to be trusted.
+    LockModify {
+        /// The keys to add. Only `key` and `votes` count.
+        #[serde(default)]
+        add: Vec<LockTrustedKey>,
+        /// The keys to remove, `tlpub:<hex>`.
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    /// List the node signatures that end when a trusted key is removed (LocalAPI `tka/affected-sigs`,
+    /// `ipn/localapi/tailnetlock.go:292-315`). Replies with [`Response::LockSigs`]. A read, as in Go:
+    /// signatures are public. Requires the node to be up.
+    LockAffectedSigs {
+        /// The key, `tlpub:<hex>`.
+        key: String,
+    },
+    /// Sign a node key, so that the node may connect in the locked tailnet (Go `tailscale lock sign
+    /// <node-key>`; LocalAPI `tka/sign`, `ipn/localapi/tailnetlock.go:55-81`). Replies with
+    /// [`Response::Ok`]/[`Response::Error`]. A **write**. Requires the node to be up, and its own key
+    /// to be trusted.
+    LockSign {
+        /// The key of the node, `nodekey:<hex>`.
+        node_key: String,
+        /// The node's tailnet lock key, `tlpub:<hex>`. The node can then change its node key later
+        /// without another signature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_key: Option<String>,
+    },
+    /// Sign an auth key, so that nodes that log in with it may connect in the locked tailnet (Go
+    /// `tailscale lock sign <auth-key>`, `cmd/tailscale/cli/tailnet-lock.go:747-798`). Replies with
+    /// [`Response::LockAuthKey`]. A **write**: it adds a trusted key. Requires the node to be up, and
+    /// its own key to be trusted. The auth key is never logged.
+    LockSignAuthKey {
+        /// The auth key.
+        auth_key: String,
+    },
+    /// Start to revoke trusted keys, also for the past (Go `tailscale lock revoke-keys <key>...`;
+    /// LocalAPI `tka/generate-recovery-aum`, `ipn/localapi/tailnetlock.go:318-353`). Replies with
+    /// [`Response::LockRecovery`]. Nothing is sent to control. A **write**. Requires the node to be up.
+    LockRecoveryStart {
+        /// The keys to revoke, `tlpub:<hex>`.
+        remove: Vec<String>,
+        /// The base32 hash of the last change to keep. Without it the engine finds that change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_from: Option<String>,
+    },
+    /// Add this node's signature to a recovery (Go `lock revoke-keys --cosign`; LocalAPI
+    /// `tka/cosign-recovery-aum`, `ipn/localapi/tailnetlock.go:355-384`). Replies with
+    /// [`Response::LockRecovery`]. Nothing is sent to control. A **write**. Requires the node to be up.
+    LockRecoveryCosign {
+        /// The recovery, as hex-encoded CBOR.
+        recovery: String,
+    },
+    /// Send a recovery to control (Go `lock revoke-keys --finish`; LocalAPI
+    /// `tka/submit-recovery-aum`, `ipn/localapi/tailnetlock.go:386-413`). Replies with
+    /// [`Response::Ok`]/[`Response::Error`]. A **write**. Requires the node to be up.
+    LockRecoveryFinish {
+        /// The recovery, as hex-encoded CBOR.
+        recovery: String,
+    },
     /// Disable Tailnet Lock for the tailnet by presenting the disablement secret (Go `tailscale lock
     /// disable`). Submits to control; replies with [`Response::Ok`]/[`Response::Error`]. A **write**,
     /// and a tailnet-wide irreversible one — gated like `up`/`down`. Requires the node to be up.
@@ -1505,6 +1568,21 @@ pub enum Response {
     },
     /// Tailnet Lock (TKA) status (reply to [`Request::LockStatus`]), rendered by `tnet lock status`.
     Lock(LockReport),
+    /// The result of a [`Request::LockAffectedSigs`].
+    LockSigs {
+        /// Each signature as hex-encoded CBOR.
+        signatures: Vec<String>,
+    },
+    /// The result of a [`Request::LockSignAuthKey`].
+    LockAuthKey {
+        /// The signed auth key. Nodes log in with it.
+        auth_key: String,
+    },
+    /// The result of a [`Request::LockRecoveryStart`] or a [`Request::LockRecoveryCosign`].
+    LockRecovery {
+        /// The recovery with this node's signature, as hex-encoded CBOR.
+        recovery: String,
+    },
     /// Tailnet Lock (TKA) update-chain history (reply to [`Request::LockLog`]), rendered by
     /// `tnet lock log`.
     LockLog(LockLogReport),
@@ -2632,6 +2710,10 @@ pub struct LockReport {
     /// Go `StateID`: the first half of the number that `lock init` gave this lock.
     pub state_id: u64,
 }
+
+/// The end of the error when this node may not sign (Go `tsconst.TailnetLockNotTrustedMsg`,
+/// `tsconst/tsconst.go:18`). `tnet lock sign` looks for it.
+pub const LOCK_NOT_TRUSTED: &str = "this node is not trusted by Tailnet Lock";
 
 /// One trusted key of a [`LockReport`] (Go `ipnstate.TKAKey`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

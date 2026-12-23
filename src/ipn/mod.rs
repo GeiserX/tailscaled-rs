@@ -77,6 +77,7 @@ mod captive;
 mod config;
 mod control_url;
 mod diag;
+mod lock;
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
@@ -8799,43 +8800,12 @@ impl Backend {
         doctor::Probe::gather(dev).await
     }
 
-    /// Report Tailnet Lock status (the `tnet lock status` path). Thin `pub` shim over
-    /// [`diag::lock_status`].
-    pub async fn lock_status(dev: &tailscale::Device) -> crate::localapi::Response {
-        diag::lock_status(dev).await
-    }
-
-    /// Read the Tailnet Lock update-chain history (the `tnet lock log` path). Thin `pub` shim over
-    /// [`diag::lock_log`].
-    pub async fn lock_log(dev: &tailscale::Device, limit: usize) -> crate::localapi::Response {
-        diag::lock_log(dev, limit).await
-    }
-
-    /// Initialize Tailnet Lock (the `tnet lock init` path). Thin `pub` shim over [`diag::lock_init`]
-    /// (hex-decodes the disablement secret and calls `Device::tka_init`).
-    pub async fn lock_init(dev: &tailscale::Device, secret_hex: &str) -> crate::localapi::Response {
-        diag::lock_init(dev, secret_hex).await
-    }
-
-    /// Co-sign a node key into Tailnet Lock (the `tnet lock sign` path). Thin `pub` shim over
-    /// [`diag::lock_sign`] (parses the `nodekey:<hex>` and calls `Device::tka_sign`).
-    pub async fn lock_sign(dev: &tailscale::Device, node_key: &str) -> crate::localapi::Response {
-        diag::lock_sign(dev, node_key).await
-    }
-
-    /// Disable Tailnet Lock (the `tnet lock disable` path). Thin `pub` shim over
-    /// [`diag::lock_disable`] (hex-decodes the secret and calls `Device::tka_disable`).
-    pub async fn lock_disable(
+    /// Run a Tailnet Lock request on the engine ([`lock::command`]).
+    pub async fn lock_command(
         dev: &tailscale::Device,
-        secret_hex: &str,
+        request: crate::localapi::Request,
     ) -> crate::localapi::Response {
-        diag::lock_disable(dev, secret_hex).await
-    }
-
-    /// Disable Tailnet Lock on this node only (the `tnet lock local-disable` path). Thin `pub` shim
-    /// over [`diag::lock_local_disable`] (calls `Device::tka_force_local_disable`).
-    pub async fn lock_local_disable(dev: &tailscale::Device) -> crate::localapi::Response {
-        diag::lock_local_disable(dev).await
+        lock::command(dev, request).await
     }
 
     /// Report the control-pushed MagicDNS configuration (the `tnet dns status` path). Thin `pub`
@@ -25344,5 +25314,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod late_start_tests;
+#[cfg(test)]
+mod lock_tests;
 #[cfg(test)]
 mod relogin_tests;
