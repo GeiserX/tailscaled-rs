@@ -415,6 +415,13 @@ pub enum Request {
         /// `tailscale up --exit-node-allow-lan-access`). `None` unchanged; `Some(b)` sets it.
         #[serde(default)]
         exit_node_allow_lan_access: Option<bool>,
+        /// Changes to the Linux router settings (Go `--snat-subnet-routes`, `--stateful-filtering`
+        /// and `--netfilter-mode`). An absent key leaves its setting unchanged.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::prefs::LinuxNetfilterEdit::is_empty"
+        )]
+        linux_netfilter: crate::prefs::LinuxNetfilterEdit,
         /// Advertise this node as an app connector (Go `tailscale up --advertise-connector`). `None`
         /// unchanged; `Some(b)` sets it.
         #[serde(default)]
@@ -562,6 +569,13 @@ pub enum Request {
         /// `tailscale set --exit-node-allow-lan-access`). `None` unchanged; `Some(b)` sets it.
         #[serde(default)]
         exit_node_allow_lan_access: Option<bool>,
+        /// Changes to the Linux router settings (Go `--snat-subnet-routes`, `--stateful-filtering`
+        /// and `--netfilter-mode`). An absent key leaves its setting unchanged.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::prefs::LinuxNetfilterEdit::is_empty"
+        )]
+        linux_netfilter: crate::prefs::LinuxNetfilterEdit,
         /// When set, refuse the `set` unless the daemon's active profile id matches this value
         /// under the same lock that applies the settings, before anything is stored. `tnet login
         /// --nickname` sets this to the empty profile returned by [`Request::SwitchToEmptyProfile`]
@@ -2402,6 +2416,12 @@ pub struct PrefsView {
     /// Whether a peer using this node as an exit node may reach this node's local LAN (Go
     /// `Prefs.ExitNodeAllowLANAccess`).
     pub exit_node_allow_lan_access: bool,
+    /// Whether the source address of forwarded traffic is replaced (Go `!Prefs.NoSNAT`).
+    pub snat_subnet_routes: bool,
+    /// Whether forwarded traffic is filtered by connection (Go `!Prefs.NoStatefulFiltering`).
+    pub stateful_filtering: bool,
+    /// How much of the Linux firewall the node manages (Go `Prefs.NetfilterMode`).
+    pub netfilter_mode: tailscale::NetfilterMode,
 }
 
 impl PrefsView {
@@ -3378,6 +3398,7 @@ mod tests {
             ssh: Some(true),
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: true,
@@ -3409,6 +3430,7 @@ mod tests {
                 ssh,
                 operator: _,
                 exit_node_allow_lan_access: _,
+                linux_netfilter: _,
                 advertise_connector: _,
                 report_posture: _,
                 reset,
@@ -5951,6 +5973,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -5982,6 +6005,7 @@ mod tests {
                 ssh,
                 operator: _,
                 exit_node_allow_lan_access: _,
+                linux_netfilter: _,
                 advertise_connector: _,
                 report_posture: _,
                 reset,
@@ -6060,6 +6084,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -6123,6 +6148,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -6152,6 +6178,7 @@ mod tests {
         // `up` carries the four Go registers on BOTH commands.
         match serde_json::from_str::<Request>(
             r#"{"cmd":"up","operator":"alice","exit_node_allow_lan_access":true,
+                "linux_netfilter":{"snat_subnet_routes":false,"netfilter_mode":"nodivert"},
                 "advertise_connector":true,"report_posture":false}"#,
         )
         .expect("up with the shared pref flags must parse")
@@ -6159,12 +6186,21 @@ mod tests {
             Request::Up {
                 operator,
                 exit_node_allow_lan_access,
+                linux_netfilter,
                 advertise_connector,
                 report_posture,
                 ..
             } => {
                 assert_eq!(operator, Some(Some("alice".to_string())));
                 assert_eq!(exit_node_allow_lan_access, Some(true));
+                assert_eq!(
+                    linux_netfilter,
+                    crate::prefs::LinuxNetfilterEdit {
+                        snat_subnet_routes: Some(false),
+                        stateful_filtering: None,
+                        netfilter_mode: Some(tailscale::NetfilterMode::NoDivert),
+                    }
+                );
                 assert_eq!(advertise_connector, Some(true));
                 assert_eq!(report_posture, Some(false));
             }
@@ -6174,12 +6210,14 @@ mod tests {
             Request::Up {
                 operator,
                 exit_node_allow_lan_access,
+                linux_netfilter,
                 advertise_connector,
                 report_posture,
                 ..
             } => {
                 assert_eq!(operator, None, "absent → unchanged");
                 assert_eq!(exit_node_allow_lan_access, None, "absent → unchanged");
+                assert!(linux_netfilter.is_empty(), "absent → unchanged");
                 assert_eq!(advertise_connector, None, "absent → unchanged");
                 assert_eq!(report_posture, None, "absent → unchanged");
             }
@@ -6266,6 +6304,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: None,
         })
         .unwrap();
@@ -6336,6 +6375,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -6365,6 +6405,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -6472,6 +6513,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: None,
         })
         .unwrap();
@@ -6493,6 +6535,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: None,
         })
         .unwrap();

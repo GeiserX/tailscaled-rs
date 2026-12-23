@@ -31,18 +31,19 @@
 //! `53a0d659afa51835dd7a9283873cca44261454f8` (upstream v1.102.3), and [`ConfigVAlpha`] declares its
 //! fields in Go's own declaration order so the next re-derivation is a straight read-down.
 //!
-//! **Honored** (17 of Go's 27 settable keys): `Enabled` → `want_running`, `ServerURL` →
+//! **Honored** (20 of Go's 27 settable keys): `Enabled` → `want_running`, `ServerURL` →
 //! `control_url`, `OperatorUser` → `operator_user`, `Hostname`, `acceptDNS` → `accept_dns`,
 //! `acceptRoutes` → `accept_routes`, `exitNode` → `exit_node`, `allowLANWhileUsingExitNode` →
 //! `exit_node_allow_lan_access`, `AdvertiseRoutes`, `AdvertiseExitNode` → `advertise_exit_node`,
+//! `DisableSNAT` → `snat_subnet_routes`, `NoStatefulFiltering` → `stateful_filtering` (both negated),
+//! `NetfilterMode` → `netfilter_mode`,
 //! `AppConnector.Advertise` → `advertise_app_connector`, `PostureChecking` → `posture_checking`,
 //! `RunSSHServer` → `ssh_enabled`, `RunWebClient` → `run_web_client`, `ShieldsUp` → `shields_up`,
 //! `AutoUpdate.Check`/`.Apply` → `auto_update_check`/`auto_update_apply`. `AuthKey` is returned
 //! separately (it is a registration credential, not a persisted pref).
 //!
-//! **Parsed but not honored** (warned by `unmapped_fields`): `Locked`, `DisableSNAT`,
-//! `AdvertiseServices`, `NetfilterMode`, `NoStatefulFiltering`, `RemoteConfig`, `ServeConfigTemp`,
-//! `StaticEndpoints`, `RelayServerPort`, `RelayServerStaticEndpoints`.
+//! **Parsed but not honored** (warned by `unmapped_fields`): `Locked`,
+//! `AdvertiseServices`, `RemoteConfig`, `ServeConfigTemp`, `StaticEndpoints`, `RelayServerPort`, `RelayServerStaticEndpoints`.
 //!
 //! The drift runs both ways, so the two lists together must cover **every** Go field: a Go field in
 //! neither is a silent drop (what `AdvertiseExitNode`, `RemoteConfig`, `RelayServerPort` and
@@ -161,10 +162,9 @@ pub struct ConfigVAlpha {
     /// keeps the two as separate prefs that the engine composes, so the same "routes AND exit" outcome
     /// falls out of setting both — see [`Config::apply_to_prefs`].
     pub advertise_exit_node: Option<bool>,
-    /// WARNED. Go `DisableSNAT`. Engine routing concern, not a daemon pref. Explicit rename:
-    /// `rename_all = "PascalCase"` would mangle this to `DisableSnat`, but Go's field is `DisableSNAT`
-    /// (all-caps acronym) — without the rename a real Go config's `DisableSNAT` would be silently
-    /// ignored and the honest-omission warning would never fire for it.
+    /// HONORED → [`Prefs::snat_subnet_routes`], negated. Go `DisableSNAT`. Explicit rename:
+    /// `rename_all = "PascalCase"` would mangle this to `DisableSnat`, and a real Go config's
+    /// `DisableSNAT` would be silently ignored.
     #[serde(rename = "DisableSNAT")]
     pub disable_snat: Option<bool>,
     /// WARNED. Go `AdvertiseServices` — Tailscale Services this node advertises. No
@@ -175,9 +175,9 @@ pub struct ConfigVAlpha {
     /// advertise this node as an app connector. `Advertise: true` is refused: the engine has no
     /// app-connector data path and will not build such a device.
     pub app_connector: Option<AppConnectorPrefs>,
-    /// WARNED. Go `NetfilterMode` ("on"/"off"/"nodivert"). Engine routing concern.
+    /// HONORED → [`Prefs::netfilter_mode`]. Go `NetfilterMode` ("on"/"off"/"nodivert").
     pub netfilter_mode: Option<String>,
-    /// WARNED. Go `NoStatefulFiltering`. Engine routing concern.
+    /// HONORED → [`Prefs::stateful_filtering`], negated. Go `NoStatefulFiltering`.
     pub no_stateful_filtering: Option<bool>,
     /// HONORED → [`Prefs::posture_checking`]. Go `PostureChecking` (`--report-posture`).
     pub posture_checking: Option<bool>,
@@ -586,6 +586,12 @@ impl Config {
                 other => bail!("config: ServerURL {url:?} scheme {other:?} is not http or https"),
             }
         }
+        let netfilter_mode = match &c.netfilter_mode {
+            Some(v) => Some(crate::prefs::parse_netfilter_mode(v).ok_or_else(|| {
+                anyhow!("error parsing config to prefs: unknown netfilter mode {v:?}")
+            })?),
+            None => None,
+        };
         // The advertised routes are checked as a SET, by the one function the `up`/`set`/`check-prefs`
         // paths ask (`crate::routes::calc_advertise_routes`, Go `netutil.CalcAdvertiseRoutes`): every
         // CIDR must parse at all (Go gets that for free — its `AdvertiseRoutes` is a
@@ -801,6 +807,15 @@ impl Config {
         if let Some(v) = c.allow_lan_while_using_exit_node {
             prefs.exit_node_allow_lan_access = v;
         }
+        if let Some(v) = c.disable_snat {
+            prefs.snat_subnet_routes = !v;
+        }
+        if let Some(v) = c.no_stateful_filtering {
+            prefs.stateful_filtering = !v;
+        }
+        if let Some(mode) = netfilter_mode {
+            prefs.netfilter_mode = mode;
+        }
         if let Some(v) = c.posture_checking {
             prefs.posture_checking = v;
         }
@@ -865,17 +880,8 @@ fn unmapped_fields(c: &ConfigVAlpha) -> Vec<&'static str> {
     if c.locked == Some(true) {
         unmapped.push("Locked");
     }
-    if c.disable_snat.is_some() {
-        unmapped.push("DisableSNAT");
-    }
     if !c.advertise_services.is_empty() {
         unmapped.push("AdvertiseServices");
-    }
-    if c.netfilter_mode.is_some() {
-        unmapped.push("NetfilterMode");
-    }
-    if c.no_stateful_filtering.is_some() {
-        unmapped.push("NoStatefulFiltering");
     }
     if c.remote_config.is_some() {
         unmapped.push("RemoteConfig");
@@ -1435,7 +1441,7 @@ mod tests {
     fn go_config_fields_without_a_pref_parse_and_are_not_applied() {
         // Go's ConfigVAlpha carries fields this fork has no pref for — AdvertiseServices,
         // ServeConfigTemp, StaticEndpoints, RemoteConfig, RelayServerPort,
-        // RelayServerStaticEndpoints, DisableSNAT, NetfilterMode, NoStatefulFiltering, Locked. A real
+        // RelayServerStaticEndpoints, Locked. A real
         // Go config that sets them MUST parse (no error) and MUST NOT mutate prefs — they are
         // surfaced by `unmapped_fields` (honest omission), never silently applied. Critically, Go has
         // NO tags field in the config (tags ride the auth key), so there is no AdvertiseTags mapping
@@ -1475,6 +1481,25 @@ mod tests {
                 "RelayServerStaticEndpoints",
             ]
         );
+    }
+
+    #[test]
+    fn an_unknown_netfilter_mode_is_refused_all_or_nothing() {
+        // Go `ToPrefs` (`ipn/conf.go:147-151`, `types/preftype/netfiltermode.go:31`).
+        let mut p = Prefs::default();
+        let err = cfg(r#"{"version":"alpha0","Hostname":"h","NetfilterMode":"maybe"}"#)
+            .apply_to_prefs(&mut p)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(r#"unknown netfilter mode "maybe""#),
+            "{err:#}"
+        );
+        assert_eq!(p.hostname, None, "nothing is applied");
+        // Go reads an empty mode as "off".
+        cfg(r#"{"version":"alpha0","NetfilterMode":""}"#)
+            .apply_to_prefs(&mut p)
+            .unwrap();
+        assert_eq!(p.netfilter_mode, tailscale::NetfilterMode::Off);
     }
 
     /// `AdvertiseExitNode` is the field whose absence was actually damaging: it is not engine-gated —
@@ -1794,7 +1819,7 @@ mod tests {
                 "AdvertiseServices":["svc:web"],
                 "AppConnector":{"Advertise":false},
                 "NetfilterMode":"nodivert",
-                "NoStatefulFiltering":true,
+                "NoStatefulFiltering":false,
                 "PostureChecking":true,
                 "RunSSHServer":true,
                 "RunWebClient":true,
@@ -1812,7 +1837,7 @@ mod tests {
         // reading that from the runner would pin this contract on only half the world's CI.
         let key = c.apply_to_prefs_gated(&mut p, None).unwrap();
 
-        // HONORED — 16 keys onto prefs, plus AuthKey returned as a credential.
+        // HONORED — 19 keys onto prefs, plus AuthKey returned as a credential.
         assert_eq!(key_str(key).as_deref(), Some("tskey-abc123"));
         assert!(p.want_running);
         assert_eq!(p.control_url.as_deref(), Some("https://hs.example.com"));
@@ -1822,6 +1847,9 @@ mod tests {
         assert!(p.accept_routes);
         assert_eq!(p.exit_node.as_deref(), Some("100.64.0.9"));
         assert!(p.exit_node_allow_lan_access);
+        assert!(!p.snat_subnet_routes);
+        assert!(p.stateful_filtering);
+        assert_eq!(p.netfilter_mode, tailscale::NetfilterMode::NoDivert);
         assert_eq!(p.advertise_routes, vec!["192.0.2.0/24".to_string()]);
         assert!(p.advertise_exit_node);
         // Honored, as `false`: `true` is refused (`app_connector_is_refused_all_or_nothing`).
@@ -1833,17 +1861,14 @@ mod tests {
         assert!(p.auto_update_check);
         assert_eq!(p.auto_update_apply, Some(true));
 
-        // WARNED — the remaining 10, in Go's declaration order. An exact match (not `contains`) is
+        // WARNED — the remaining 7, in Go's declaration order. An exact match (not `contains`) is
         // the point: it fails both when a Go field goes unreported AND when a field lingers here
         // after its pref shipped.
         assert_eq!(
             unmapped_fields(&c.parsed),
             vec![
                 "Locked",
-                "DisableSNAT",
                 "AdvertiseServices",
-                "NetfilterMode",
-                "NoStatefulFiltering",
                 "RemoteConfig",
                 "ServeConfigTemp",
                 "StaticEndpoints",

@@ -105,8 +105,9 @@ usage block Go's parser appends to both, for the same reason no other refusal he
 message already says what to run.
 
 `tnet set` (Go `tailscale set`) adjusts policy prefs on an already-running node. Changing
-`--exit-node`, `--hostname`, `--accept-routes`, `--advertise-routes`, `--advertise-exit-node` or
-`--exit-node-allow-lan-access` applies **live** — in place, with no reconnect (matching Go's `set`).
+`--exit-node`, `--hostname`, `--accept-routes`, `--advertise-routes`, `--advertise-exit-node`,
+`--exit-node-allow-lan-access`, `--snat-subnet-routes`, `--stateful-filtering` or
+`--netfilter-mode` applies **live** — in place, with no reconnect (matching Go's `set`).
 In preparation for a future Windows build (there is no Windows build of the daemon yet),
 `--exit-node` and `--accept-routes` are refused in Windows kernel-TUN mode before anything is
 stored, with guidance to clear them (`tnet set --exit-node=`, `tnet set --accept-routes=false`, or
@@ -136,6 +137,29 @@ but nothing in this build acts on them yet — each flag's `--help` says exactly
 not do. `--nickname` is the exception among them: like Go, it also renames the current login profile,
 so the name you pick is what `tnet switch --list` shows and what `tnet switch <name>` resolves
 against. `set` never re-authenticates and never changes whether the node is up or down.
+
+### The Linux firewall
+
+On Linux in TUN mode the node manages firewall rules, as Go does. They let tailnet traffic in, drop
+packets from other interfaces that claim a tailnet address, and make a subnet router or an exit node
+work without rules of your own. `up`, `login` and `set` take three flags for them. On other platforms
+the flags are refused, and in netstack mode they change nothing.
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--snat-subnet-routes` | `true` | Traffic to your advertised routes gets this node's address as its source. With `=false` the machines there see the tailnet addresses, and need a route back to them. |
+| `--stateful-filtering` | `false` | Forwards only replies to connections that the tailnet opened. |
+| `--netfilter-mode` | `on` | `on` keeps the `ts-*` chains and calls them. `nodivert` keeps the chains, and you add the calls. `off` leaves the firewall alone. On a Synology it is always `off`. |
+
+`tnet set` changes the rules of a running node at once, and shutdown removes them. If the firewall
+cannot be changed, `tnet status` shows the error. A host needs `iptables` or `nft` for every mode but
+`off`. In a config file the keys are Go's: `DisableSNAT`, `NoStatefulFiltering` and `NetfilterMode`.
+
+**When you upgrade:** earlier versions never touched the firewall. A TUN node now starts with
+`--netfilter-mode=on`. To keep the old behaviour, run `tnet set --netfilter-mode=off` after
+the restart.
+
+### Tailnet Lock
 
 `tnet lock` (Go `tailscale lock`) manages Tailnet Lock: with the lock on, a node can connect only
 after a trusted key has signed it. Without a subcommand it prints the status, with this node's lock

@@ -194,6 +194,22 @@ pub(super) fn check_accidental_reverts(
             value: prefs.exit_node_allow_lan_access.to_string(),
         });
     }
+    // Go does not guard `stateful-filtering` (`up.go:1099-1103`): it was on by default for a while,
+    // so a stored `true` says nothing about what the operator wants. `up` leaves it as it is here.
+    if opts.linux_netfilter.snat_subnet_routes.is_none()
+        && prefs.snat_subnet_routes != d.snat_subnet_routes
+    {
+        reverts.push(RevertedPref {
+            key: "snat_subnet_routes".into(),
+            value: prefs.snat_subnet_routes.to_string(),
+        });
+    }
+    if opts.linux_netfilter.netfilter_mode.is_none() && prefs.netfilter_mode != d.netfilter_mode {
+        reverts.push(RevertedPref {
+            key: "netfilter_mode".into(),
+            value: crate::prefs::netfilter_mode_str(prefs.netfilter_mode).into(),
+        });
+    }
     if opts.advertise_connector.is_none()
         && prefs.advertise_app_connector != d.advertise_app_connector
     {
@@ -305,6 +321,11 @@ mod tests {
             exit_node_allow_lan_access: _,
             advertise_app_connector: _,
             posture_checking: _,
+            // UP-MANAGED on Linux, like Go's flags.
+            snat_subnet_routes: _,
+            netfilter_mode: _,
+            // Reset by `--reset`, but not guarded, as in Go: see `check_accidental_reverts`.
+            stateful_filtering: _,
         } = Prefs::default();
 
         // Runtime half: for EACH field classified up-managed above, build a node where ONLY that
@@ -347,6 +368,10 @@ mod tests {
             }),
             ("advertise_connector", |p| p.advertise_app_connector = true),
             ("report_posture", |p| p.posture_checking = true),
+            ("snat_subnet_routes", |p| p.snat_subnet_routes = false),
+            ("netfilter_mode", |p| {
+                p.netfilter_mode = tailscale::NetfilterMode::NoDivert
+            }),
         ];
 
         for (expected_key, set_non_default) in &cases {
@@ -416,9 +441,54 @@ mod tests {
                 "report_posture" => {
                     assert_eq!(reset_prefs.posture_checking, d.posture_checking)
                 }
+                "snat_subnet_routes" => {
+                    assert_eq!(reset_prefs.snat_subnet_routes, d.snat_subnet_routes)
+                }
+                "netfilter_mode" => assert_eq!(reset_prefs.netfilter_mode, d.netfilter_mode),
                 other => panic!("unclassified up-managed key in test table: {other}"),
             }
         }
+    }
+
+    #[test]
+    fn stateful_filtering_is_reset_but_not_guarded() {
+        let mut prefs = Prefs {
+            stateful_filtering: true,
+            ..Prefs::default()
+        };
+        let named = UpOptions {
+            hostname: Some("other".into()),
+            ..UpOptions::default()
+        };
+        assert!(check_accidental_reverts(&prefs, &named, true).is_empty());
+        prefs.reset_up_managed_to_default();
+        assert!(!prefs.stateful_filtering);
+    }
+
+    #[test]
+    fn a_named_router_setting_is_not_a_revert() {
+        use tailscale::NetfilterMode;
+        let prefs = Prefs {
+            snat_subnet_routes: false,
+            netfilter_mode: NetfilterMode::NoDivert,
+            ..Prefs::default()
+        };
+        let keys = |snat_subnet_routes, netfilter_mode| {
+            let opts = UpOptions {
+                linux_netfilter: crate::prefs::LinuxNetfilterEdit {
+                    snat_subnet_routes,
+                    netfilter_mode,
+                    ..Default::default()
+                },
+                ..UpOptions::default()
+            };
+            check_accidental_reverts(&prefs, &opts, true)
+                .into_iter()
+                .map(|r| r.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(Some(true), None), ["netfilter_mode"]);
+        assert_eq!(keys(None, Some(NetfilterMode::On)), ["snat_subnet_routes"]);
     }
 
     #[test]
@@ -450,6 +520,7 @@ mod tests {
             exit_node_allow_lan_access: _,
             advertise_connector: _,
             report_posture: _,
+            linux_netfilter: _, // `stateful_filtering` in it has no guard arm, as in Go.
             // --- DIRECTIVE: not a pref; bypasses or is exempt from the guard, NOT in mentions_any_pref ---
             reset: _,        // its own guard-BYPASS path (caller skips the guard when set).
             force_reauth: _, // re-key lifecycle action; excluded from mentions_any_pref + the guard.

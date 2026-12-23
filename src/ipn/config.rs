@@ -1010,6 +1010,7 @@ pub(super) fn build_config_with_key(
     // Not carried: since engine v0.68.0 it shapes the TUN exit-node routes. Set here at
     // construction; `set` changes it live (`Device::set_exit_node_allow_lan_access`).
     config.exit_node_allow_lan_access = prefs.exit_node_allow_lan_access;
+    config.linux_netfilter = prefs.linux_netfilter();
     // Apply a custom control server when prefs carry one; this wins over `TS_CONTROL_URL` and
     // the engine default. A malformed URL fails loudly rather than silently falling back —
     // pointing at the wrong control plane must never be silent. Only `http`/`https` are accepted
@@ -1338,6 +1339,34 @@ mod tests {
         })
         .await;
         assert!(on.run_web_client);
+    }
+
+    #[tokio::test]
+    async fn linux_router_settings_reach_the_engine_config() {
+        use tailscale::{LinuxNetfilter, NetfilterMode};
+        // The engine leaves the firewall alone unless it is told otherwise. Go's default is `on`.
+        let netfilter = config_for_prefs(&Prefs::default()).await.linux_netfilter;
+        assert_eq!(
+            netfilter,
+            LinuxNetfilter {
+                mode: NetfilterMode::On,
+                snat_subnet_routes: true,
+                stateful_filtering: false,
+            }
+        );
+        let netfilter = LinuxNetfilter {
+            mode: NetfilterMode::NoDivert,
+            snat_subnet_routes: false,
+            stateful_filtering: true,
+        };
+        let config = config_for_prefs(&Prefs {
+            netfilter_mode: netfilter.mode,
+            snat_subnet_routes: netfilter.snat_subnet_routes,
+            stateful_filtering: netfilter.stateful_filtering,
+            ..Prefs::default()
+        })
+        .await;
+        assert_eq!(config.linux_netfilter, netfilter);
     }
 
     #[tokio::test]

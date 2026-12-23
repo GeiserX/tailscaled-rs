@@ -609,6 +609,7 @@ mod tests {
             ssh: None,
             operator: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             advertise_connector: None,
             report_posture: None,
             reset: false,
@@ -641,6 +642,7 @@ mod tests {
             report_posture: None,
             webclient: None,
             exit_node_allow_lan_access: None,
+            linux_netfilter: crate::prefs::LinuxNetfilterEdit::default(),
             expected_profile: None,
         }
     }

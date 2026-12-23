@@ -37,6 +37,10 @@ Type=notify
 # disable the experiment gate; it only adds/overrides knobs that do not fight the sandbox.
 EnvironmentFile=-/etc/default/tailnetd
 
+# The firewall rules mark connections, and the kernel uses the mark in its reverse-path check only
+# with this setting (Go: router_linux.go, src_valid_mark). The sandbox below keeps /proc/sys from the
+# daemon, so it is set here, outside the sandbox (`+`). A failure does not stop the start (`-`).
+ExecStartPre=-+/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/conf/all/src_valid_mark'
 ExecStart=/usr/local/bin/tailnetd
 # Revert OS-level state when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
 # `--cleanup` removes the daemon's own stale LocalAPI socket and is structurally incapable of touching
@@ -82,8 +86,9 @@ UMask=0077
 # device node, and the interface-configuration syscalls/address-families the userspace unit strips.
 #
 # Capability: grant CAP_NET_ADMIN both in the bounding set (the ceiling) AND as an ambient
-# capability (so the non-root-dropping process actually holds it at exec). Nothing else is granted.
-CapabilityBoundingSet=CAP_NET_ADMIN
+# capability (so the non-root-dropping process actually holds it at exec). CAP_NET_RAW is only for the
+# legacy variant of `iptables`, which reads and writes the firewall through a raw socket.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN
 # Device access: the userspace unit sets PrivateDevices=true, which hides /dev/net/tun entirely.
 # TUN mode needs the device visible, so PrivateDevices is OFF here and /dev/net/tun is allowlisted
