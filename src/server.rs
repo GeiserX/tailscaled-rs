@@ -1741,8 +1741,7 @@ async fn handle_conn_with_auth_and_timeout(
                         )
                         .await;
                         // The wait runs as a backend-owned task (not here), so `down`, a profile
-                        // switch or daemon shutdown ends it before reclaiming the device `Arc`
-                        // instead of finding it still held by this connection.
+                        // switch or daemon shutdown ends it before it stops the device.
                         let (_stream_permit, wait) = match granted {
                             Ok(granted) => granted,
                             Err(StreamRefusal::Denied) => {
@@ -2621,7 +2620,7 @@ async fn stream_notify(
             Err(e) => {
                 tracing::debug!(error = %e, "watch_ipn_bus failed; awaiting lifecycle change");
                 // The handle goes back before anything waits on the backend lock or on a lifecycle
-                // change: a teardown holds that lock while it reclaims the device.
+                // change: a teardown holds that lock while it stops the device.
                 let weak = Arc::downgrade(&dev);
                 drop(dev);
                 // No bus to order against: an owed snapshot does not wait for the next change.
@@ -2700,9 +2699,8 @@ async fn stream_notify(
                 continue;
             }
         };
-        // Release the device Arc before parking on the selects below: holding it would keep the old
-        // engine alive across a concurrent `down` (the documented `Arc::into_inner` clone-count
-        // concern in `device_handle`). The watcher reads cloned `watch` receivers internally, so it
+        // Release the device Arc before parking on the selects below: holding it would keep a stopped
+        // engine in memory after a concurrent `down`. The watcher reads cloned `watch` receivers internally, so it
         // does not need our `Arc` to keep streaming. A `Weak` stays behind so a netmap tick can ask
         // THIS epoch's device for its self node (Go `Notify.SelfChange`) without keeping the engine
         // alive between ticks. `had_self` records whether this epoch has already given us one: the
@@ -2746,7 +2744,7 @@ async fn stream_notify(
                 None => None,
             };
             // The status frames and the publish below wait for the backend lock, which a teardown
-            // holds while it reclaims the device: the handle goes back first.
+            // holds while it stops the device: the handle goes back first.
             drop(dev);
             if emit_status_front_loads(
                 write_half,
@@ -3521,9 +3519,8 @@ async fn emit_outgoing_files_frame(
 
 /// Run `f` on the device, then give the handle back before returning: only a `Weak` survives, and `T`
 /// must not borrow from the device. A caller about to wait on the backend lock, or to park for the
-/// life of a connection, calls this first so it never pins the engine across the wait; a teardown
-/// that holds the lock while it reclaims the device could otherwise never succeed, because the waiter
-/// holds the very handle it is reclaiming.
+/// life of a connection, calls this first so it never keeps a stopped engine in memory across the
+/// wait.
 async fn released_after<D, T>(
     dev: Arc<D>,
     f: impl AsyncFnOnce(&D) -> T,
@@ -3842,7 +3839,7 @@ async fn stream_debug_capture(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     dev: Arc<tailscale::Device>,
 ) -> Result<bool> {
-    // The stream can run for hours: the tap does not keep a teardown from reclaiming the device.
+    // The stream can run for hours: the tap does not keep a stopped device in memory.
     let tap = match crate::capture::Tap::start(dev).await {
         Ok(tap) => tap,
         Err(e) => {
@@ -3933,7 +3930,7 @@ async fn stream_nc(
     // address can't park this task (holding a stream permit) for the netstack's full dead-connection
     // window — mirroring the proxies' HANDSHAKE_TIMEOUT.
     // The handle goes back as soon as the connect returns: the splice below can run for hours, and
-    // holding the device through it would keep a teardown from reclaiming the engine.
+    // holding the device through it would keep a stopped engine in memory.
     let (_, connected) = released_after(dev, async |d| {
         tokio::time::timeout(NC_CONNECT_TIMEOUT, d.connect_by_name(host, port)).await
     })
@@ -5089,9 +5086,8 @@ async fn dispatch_with_operator_match(
         // `file_get` are writes (gated above); `file_list` is a read.
         //
         // NB: because the transfer runs off-lock holding only an `Arc` clone of the device, a
-        // concurrent `down` may land mid-flight; `stop_device`'s `Arc::into_inner` then observes this
-        // extra clone and takes the documented benign "drop the last clone" path. That is the correct
-        // trade — a `down` no longer blocks for a multi-minute transfer — not a regression.
+        // concurrent `down` may land mid-flight. It does not wait for the transfer: it stops the engine,
+        // and the transfer ends with an error.
         Request::FileCp {
             path,
             peer,
@@ -9717,7 +9713,7 @@ mod tests {
         );
     }
 
-    /// A publish parked on the backend lock (a teardown holds it while reclaiming the device) must not
+    /// A publish parked on the backend lock (a teardown holds it while it stops the device) must not
     /// be holding the device it waits behind.
     #[tokio::test]
     async fn a_front_load_waiting_for_the_lock_does_not_hold_the_device() {
@@ -9736,7 +9732,7 @@ mod tests {
         assert!(!waiter.is_finished(), "the publish is parked on the lock");
         assert!(
             weak.upgrade().is_none(),
-            "the teardown can reclaim the device while the publish waits"
+            "nothing holds the device while the publish waits"
         );
         drop(teardown);
         assert_eq!(waiter.await.unwrap(), 7);
@@ -10031,7 +10027,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_list_wait_ends_empty_when_backend_stops_the_wait() {
-        // `stop_device` shuts down the backend-owned wait task before reclaiming the device, which
+        // `stop_device` shuts down the backend-owned wait task before it stops the device, which
         // drops its reply sender: the client gets an empty list and re-queries, like a deadline.
         let mut tasks = tokio::task::JoinSet::new();
         let (tx, rx) = tokio::sync::oneshot::channel::<

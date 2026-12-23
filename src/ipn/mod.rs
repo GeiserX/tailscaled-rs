@@ -35,10 +35,8 @@
 //!   installing the device, storing its [`JoinHandle`](tokio::task::JoinHandle) in
 //!   [`ssh_task`](Backend::ssh_task). The engine authorizes every connection against the
 //!   control-pushed SSH policy and drops privileges to the policy-mapped local user.
-//! - **Abort + reclaim-on-stop:** [`stop_device`](Backend::stop_device) **aborts** the SSH task and
-//!   awaits the aborted handle (so its `Arc` clone is gone), **then** reclaims the sole `Device` from
-//!   the `Arc` via [`Arc::into_inner`](std::sync::Arc::into_inner) for a graceful, bounded
-//!   `shutdown`. Toggling SSH via `set` on a running node takes the device-rebuild path (a brief
+//! - **Abort on stop:** [`stop_device`](Backend::stop_device) **aborts** the SSH task and awaits the
+//!   aborted handle, **then** stops the device and waits for its end, bounded. Toggling SSH via `set` on a running node takes the device-rebuild path (a brief
 //!   reconnect; see [`drive_set`]), which tears the task down and re-spawns it from the updated pref.
 //! - **Opt-in twice — build AND runtime:** the server task is compiled in only with the `ssh` cargo
 //!   feature, and only ever started when the `ssh_enabled` pref is set. [`build_config`](Backend::build_config)
@@ -455,8 +453,7 @@ impl KeyWriterFeed {
         }
     }
 
-    /// Whether this writer's key feed is still open (meaning its device is still alive or held by
-    /// another request).
+    /// Whether this writer's key feed is still open (meaning its device has not ended yet).
     fn is_open(&self) -> bool {
         let mut tmp = self
             .rx
@@ -492,14 +489,11 @@ enum KeyWriter {
     },
 }
 
-/// The teardown error when the node-key writer missed its deadline because another request still
-/// holds the device: the engine's key feed is open, not necessarily a save. The key file must still
-/// not be deleted, since the engine could accept a key until the device drops.
+/// The teardown error when the node-key writer missed its deadline because the engine still shuts
+/// down: its key feed is open, not necessarily a save. The key file must still not be deleted, since
+/// the engine could accept a key until the feed closes.
 fn key_feed_held_open() -> anyhow::Error {
-    anyhow!(
-        "the node is still in use by another request (such as a file transfer), so its node key \
-         can still change; retry once that request ends"
-    )
+    anyhow!("the node is still shutting down, so its node key can still change; retry shortly")
 }
 
 /// Retries the save of an accepted node key that a writer gave up on. Resolves `true` once it lands.
@@ -4178,20 +4172,15 @@ pub struct Backend {
     /// the engine's `Device::listen_ssh` takes `self: Arc<Self>` (it runs an accept loop forever and
     /// internally authorizes each connection against the control-pushed policy). Every existing
     /// `&self` engine call (`ipv4_addr`/`status`/`device_state`/`watch_state`/`set_exit_node`) works
-    /// unchanged through `Arc`'s `Deref`; the only owned-`self` consumer is `Device::shutdown`, which
-    /// [`stop_device`](Backend::stop_device) reaches by *reclaiming* the unique `Device` from the
-    /// `Arc` (via [`Arc::into_inner`](std::sync::Arc::into_inner)) **after** aborting the SSH task so
-    /// its `Arc` clone is gone — see `stop_device`. When the `ssh` feature is off no clone is ever
-    /// made, so the `Arc` is always uniquely owned and reclaim is infallible.
+    /// unchanged through `Arc`'s `Deref`. Other holders do not keep the engine running: a teardown
+    /// calls [`Device::stop`](tailscale::Device::stop), which ends it under them.
     device: Option<std::sync::Arc<tailscale::Device>>,
     /// The spawned Tailscale SSH server task, when SSH is running (the node is up **and**
     /// `prefs.ssh_enabled`); `None` otherwise. The task holds an [`Arc`](std::sync::Arc) clone of
     /// [`device`](Backend::device) and runs the engine's `listen_ssh` accept loop, which never
     /// returns under normal operation — so its lifecycle is bound to the device's: it is **spawned**
     /// on install in [`finish_up`](Backend::finish_up) and **aborted** (then awaited) in
-    /// [`stop_device`](Backend::stop_device) before the device is reclaimed and shut down. Aborting
-    /// drops the task's `Arc` clone, which is what lets `stop_device` reclaim the sole `Device` from
-    /// the `Arc` for a graceful `shutdown`. Only ever populated in a daemon built with the `ssh`
+    /// [`stop_device`](Backend::stop_device) before the device stops. Only ever populated in a daemon built with the `ssh`
     /// cargo feature; without it, spawning is a no-op and this stays `None`.
     ssh_task: Option<tokio::task::JoinHandle<()>>,
     /// The `serve` accept-loop tasks, one per plain-TCP-forward entry in the serve config (Go
@@ -4200,15 +4189,14 @@ pub struct Backend {
     /// connection to the configured localhost target. Like [`ssh_task`](Backend::ssh_task), they are
     /// bound to the device lifecycle: spawned on install in [`finish_up`](Backend::finish_up) (and
     /// re-armed on a serve-config change while up), and **aborted + awaited** in
-    /// [`stop_device`](Backend::stop_device) BEFORE the device `Arc` is reclaimed (their clones must
-    /// be gone first). Empty when the node is down or no plain TCP forward is configured.
+    /// [`stop_device`](Backend::stop_device) before the device stops. Empty when the node is down or no plain TCP forward is configured.
     serve_tasks: Vec<ServeSupervisor>,
     /// The link-change monitor task: a poll loop that snapshots the host's interface addresses and
     /// calls [`Device::rebind`](tailscale::Device::rebind) when the network path changes (Wi-Fi
     /// switch / sleep-wake), so magicsock re-homes. Like [`ssh_task`](Backend::ssh_task), it holds an
     /// [`Arc`](std::sync::Arc) clone of the device and is bound to the device lifecycle: spawned on
     /// install in [`finish_up`](Backend::finish_up) and **aborted + awaited** in
-    /// [`stop_device`](Backend::stop_device) before the device `Arc` is reclaimed. `None` when down.
+    /// [`stop_device`](Backend::stop_device) before the device stops. `None` when down.
     monitor_task: Option<tokio::task::JoinHandle<()>>,
     /// Whether the node has ever been configured (brought `up`/`down`), distinguishing a fresh
     /// `NoState` from an explicit `Stopped`. Persists across restarts: it is derived in
@@ -4278,8 +4266,8 @@ pub struct Backend {
     /// `suggestExitNodeLocked` calls from the netmap path and from `sysPolicyChanged`. Like
     /// [`monitor_task`](Backend::monitor_task) it holds an [`Arc`](std::sync::Arc) clone of the
     /// device and is bound to the device lifecycle: spawned in [`finish_up`](Backend::finish_up) and
-    /// **aborted + awaited** in [`stop_device`](Backend::stop_device) before the device `Arc` is
-    /// reclaimed. `None` when down.
+    /// **aborted + awaited** in [`stop_device`](Backend::stop_device) before the device
+    /// stops. `None` when down.
     suggestion_task: Option<tokio::task::JoinHandle<()>>,
     /// The node-key writer for the live device ([`spawn_key_writer`]), joined by
     /// [`stop_device`](Backend::stop_device) so nothing deletes or reuses the key file while a save
@@ -4292,12 +4280,12 @@ pub struct Backend {
     /// `feature/taildrop/ext.go:293-328`). Each holds an [`Arc`](std::sync::Arc) clone of the
     /// device for as long as no file arrives (up to an hour per request), so unlike a bounded
     /// off-lock call it must not outlive the device: [`stop_device`](Backend::stop_device) aborts
-    /// and awaits every one before it reclaims the device `Arc`. Spawned only by
+    /// and awaits every one before it stops the device. Spawned only by
     /// [`spawn_taildrop_wait`](Backend::spawn_taildrop_wait).
     taildrop_waits: tokio::task::JoinSet<()>,
     /// The probes of every running ping, including the losing leg of a race that has already been
     /// answered. Each holds an [`Arc`](std::sync::Arc) clone of the device, so
-    /// [`stop_device`](Backend::stop_device) aborts and awaits them before it reclaims the device.
+    /// [`stop_device`](Backend::stop_device) aborts and awaits them before it stops the device.
     /// Spawned only by [`start_ping`](Backend::start_ping).
     ping_legs: tokio::task::JoinSet<()>,
     /// Orders LocalAPI writes against changes of the active profile: a write authorized by the
@@ -7286,7 +7274,7 @@ impl Backend {
     /// spawn is compiled in only with the `ssh` cargo feature; without it, it is a no-op (and
     /// [`build_config`](Backend::build_config) has already failed the bring-up loudly if SSH was
     /// requested, so a feature-less daemon never reaches here with `ssh_enabled`). The task is torn
-    /// down (aborted, then the device reclaimed and shut down) by [`stop_device`](Backend::stop_device).
+    /// down (aborted, then the device stopped) by [`stop_device`](Backend::stop_device).
     #[must_use = "the returned orphan device must be shut down off-lock"]
     pub async fn finish_up(
         &mut self,
@@ -7504,8 +7492,7 @@ impl Backend {
     /// which binds the node's tailnet IPv4 on port 22 and serves an accept loop **forever**,
     /// authorizing every connection against the control-pushed SSH policy (fail-closed) and dropping
     /// privileges to the policy-mapped local user. `listen_ssh` only returns on a bind/setup error,
-    /// which we log; the loop is otherwise terminated by the abort in `stop_device` (which also drops
-    /// this task's `Arc` clone, letting `stop_device` reclaim and gracefully shut down the device).
+    /// which we log; the loop is otherwise terminated by the abort in `stop_device`.
     ///
     /// With the `ssh` cargo feature **off** this is an unconditional no-op: the `device` is dropped
     /// here, no task is spawned, and `ssh_task` stays `None`. That is safe because
@@ -7570,7 +7557,7 @@ impl Backend {
     /// loop runs inside the task. The task holds an [`Arc`](std::sync::Arc) clone of `device` and calls
     /// [`Device::rebind`](tailscale::Device::rebind) on a host network-path change. Always spawned
     /// (unlike the SSH task, this has no pref gate — every up-node wants to re-home on a link change);
-    /// torn down in `stop_device` before the device `Arc` is reclaimed.
+    /// torn down in `stop_device` before the device stops.
     fn spawn_link_monitor(&mut self, device: std::sync::Arc<tailscale::Device>) {
         let handle = tokio::spawn(link_monitor_loop(
             device,
@@ -7609,7 +7596,7 @@ impl Backend {
     ///   out; the rest still serve.
     ///
     /// The TCP-forward tasks hold `Arc` clones of `device` and are torn down in
-    /// [`stop_device`](Backend::stop_device) before the device is reclaimed; the engine web serve is
+    /// [`stop_device`](Backend::stop_device) before the device stops; the engine web serve is
     /// torn down with the device itself. Stores the supervisor handle in
     /// [`serve_tasks`](Backend::serve_tasks).
     ///
@@ -7634,7 +7621,7 @@ impl Backend {
 
     /// Stop + await all `serve` supervisors and their child accept loops (so every
     /// `FunnelAcceptedReceiver` and device `Arc` clone is dropped before this returns). Called by
-    /// [`stop_device`](Backend::stop_device) before reclaiming the device, and before re-arming on
+    /// [`stop_device`](Backend::stop_device) before the device stops, and before re-arming on
     /// a serve-config change or foreground session teardown. Idempotent (empty when no serve tasks
     /// run).
     async fn stop_serve_tasks(&mut self) {
@@ -8141,10 +8128,9 @@ impl Backend {
     /// off-lock against the borrowed device — the same "clone the work out, drop the lock" discipline
     /// [`drive_up`] uses for the registration handshake. It is sound because every read/file engine
     /// method takes `&self` and the [`device`](Backend::device) is **already** an `Arc` (shared with
-    /// the SSH task), so cloning it adds no new aliasing constraint. A concurrent `down` during an
-    /// in-flight off-lock call merely makes [`stop_device`](Backend::stop_device)'s `Arc::into_inner`
-    /// observe an extra clone (the documented benign drop-the-last-clone path) — the correct trade: a
-    /// `down` no longer waits for a multi-minute transfer to finish.
+    /// the SSH task), so cloning it adds no new aliasing constraint. A concurrent `down` does not
+    /// wait for an in-flight off-lock call: [`stop_device`](Backend::stop_device) stops the engine
+    /// under it, and the call returns an error.
     pub fn device_handle(&self) -> Option<std::sync::Arc<tailscale::Device>> {
         self.device.clone()
     }
@@ -8161,7 +8147,7 @@ impl Backend {
 
     /// Start a Taildrop long-poll on the live device (Go `AwaitWaitingFiles`,
     /// `feature/taildrop/ext.go:293-328`) as a task owned by this backend, so that
-    /// [`stop_device`](Backend::stop_device) can end it before reclaiming the device. Returns
+    /// [`stop_device`](Backend::stop_device) can end it before it stops the device. Returns
     /// `None` when no device is up. The receiver yields the engine's result, or a `RecvError` when
     /// the device was stopped first; the [`AbortHandle`](tokio::task::AbortHandle) lets the caller
     /// end the wait early (deadline, client gone).
@@ -8890,7 +8876,7 @@ impl Backend {
     /// This only computes. The caller publishes
     /// ([`publish_front_loaded_suggestion`](Backend::publish_front_loaded_suggestion)) after
     /// releasing its device handle: the publish waits for the backend lock, and a handle held across
-    /// that wait would keep the engine from being reclaimed by a teardown holding the lock.
+    /// that wait would keep the stopped engine in memory while a teardown holds the lock.
     pub async fn front_load_suggested_exit_node(
         dev: &tailscale::Device,
     ) -> Option<FrontLoadedSuggestion> {
@@ -9721,7 +9707,7 @@ impl Backend {
     /// `ipn/localapi/localapi.go:1276-1321`), and return the future of its reply.
     ///
     /// The probes run as tasks owned by this backend, so that
-    /// [`stop_device`](Backend::stop_device) can end them before reclaiming the device. The future
+    /// [`stop_device`](Backend::stop_device) can end them before it stops the device. The future
     /// holds neither the device nor the backend: await it after dropping the backend lock.
     ///
     /// Set `privileged` for a caller with write access: a part of the probes that may run at once is
@@ -9872,12 +9858,9 @@ impl Backend {
     ///
     // NOTE (tsd-tcq): the teardown order here is already correct and is *not* the source of the
     // netstack's "possible socket leak: the remote end of the channel has closed" warning seen on
-    // SIGTERM. `shutdown` → [`stop_device`] takes the `Device` out of the `Backend` and fully
-    // `await`s [`tailscale::Device::shutdown`] (which *consumes* the device and awaits the engine's
-    // graceful shutdown) before returning, and the daemon awaits this before the process exits. The
-    // `Backend` holds no clone or handle to the device that could outlive it — `device:
-    // Option<tailscale::Device>` is the sole owner, and `Device::shutdown(self, …)` moves it. The
-    // warning originates *inside* the engine's own netstack shutdown sequence (a command-channel
+    // SIGTERM. `shutdown` → [`stop_device`] stops the engine and waits for its end
+    // ([`tailscale::Device::stopped`]) before returning, and the daemon awaits this before the
+    // process exits. The warning originates *inside* the engine's own netstack shutdown sequence (a command-channel
     // receiver dropped slightly before its last sender during the engine's internal teardown) and
     // is not daemon-controllable from this crate. Deliberately no cargo-cult `sleep` is added to
     // paper over it: the shutdown is already awaited to completion, and a sleep would only slow exit
@@ -9888,21 +9871,14 @@ impl Backend {
 
     /// Tear down the live engine (and its SSH server task, if any), gracefully and bounded.
     ///
-    /// ## Order matters (abort SSH, *then* reclaim the device)
+    /// ## Order
     ///
-    /// The SSH server task holds an [`Arc`](std::sync::Arc) clone of the device, so the backend is
-    /// NOT the sole owner while it runs. We therefore tear down in two steps:
-    ///
-    /// 1. **Abort the SSH task and `await` the aborted handle.** `abort()` requests cancellation;
-    ///    awaiting the handle blocks until the task has actually stopped (it resolves to a
-    ///    `JoinError` reporting the cancel, which we ignore). This `await` is the load-bearing
-    ///    guarantee: once it returns, the task — and thus its `Arc` clone of the device — is gone.
-    /// 2. **Reclaim the sole `Device` from the `Arc`** via [`Arc::into_inner`](std::sync::Arc::into_inner)
-    ///    and call the consuming `Device::shutdown` (bounded by [`SHUTDOWN_TIMEOUT`] so a wedged
-    ///    engine can't hang the daemon). The abort+await in step 1 makes `into_inner` return `Some`
-    ///    in the normal path; if it somehow returns `None` (a clone unexpectedly outlived the abort),
-    ///    we log and drop — the engine's `Runtime::drop` still kills its actors — rather than leak.
-    ///    With the `ssh` feature off there is never a clone, so reclaim is trivially infallible.
+    /// The daemon's own tasks on the device (SSH, `serve`, the link monitor, parked waits) end first:
+    /// each is aborted and awaited, so none of them reports the shutdown as a failure. Then
+    /// [`Device::stop`](tailscale::Device::stop) ends the engine, also while a request such as a file
+    /// send still holds the device, and [`Device::stopped`](tailscale::Device::stopped) waits for the
+    /// end, bounded by [`SHUTDOWN_TIMEOUT`] so a wedged engine can't hang the daemon. Afterwards its
+    /// sockets are closed and the state directory is free for the next device.
     ///
     /// ## The key writer
     ///
@@ -9937,22 +9913,19 @@ impl Backend {
         }
         // Bounded teardown: the engine shutdown below is capped at SHUTDOWN_TIMEOUT (5s), so a caller
         // holding the backend lock across this (e.g. the Down/Logout dispatch arms) blocks at most that.
-        // Step 1: stop the SSH server task first so its `Arc` clone of the device is released before
-        // we try to reclaim sole ownership. Aborting an already-finished task is harmless.
+        // Step 1: stop the SSH server task first. Aborting an already-finished task is harmless.
         if let Some(task) = self.ssh_task.take() {
             task.abort();
-            // Await the aborted handle so the task (and its `Arc` clone) is truly gone before we
-            // reclaim the device. The result is the expected cancellation `JoinError` — ignore it.
+            // Await the aborted handle so the task is truly gone before the engine stops. The result
+            // is the expected cancellation `JoinError` — ignore it.
             let _ = task.await;
         }
-        // Step 1b: likewise stop the link-change monitor — it holds a device `Arc` clone too, so it
-        // must be gone before `into_inner` can reclaim the sole `Device`.
+        // Step 1b: likewise stop the link-change monitor.
         if let Some(task) = self.monitor_task.take() {
             task.abort();
             let _ = task.await;
         }
-        // Step 1b': and the exit-node suggestion recompute task, which holds a device `Arc` clone
-        // for the same reason.
+        // Step 1b': and the exit-node suggestion recompute task.
         if let Some(task) = self.suggestion_task.take() {
             task.abort();
             let _ = task.await;
@@ -9962,44 +9935,25 @@ impl Backend {
             guard.resolved_id = None;
             guard.link_refresh = None;
         }
-        // Step 1c: likewise stop every `serve` accept-loop task — they also hold device `Arc` clones,
-        // so they must be gone before `into_inner` can reclaim the sole `Device`.
+        // Step 1c: likewise stop every `serve` accept-loop task.
         self.stop_serve_tasks().await;
-        // Step 1d: and every parked Taildrop long-poll, which holds a device `Arc` clone while it
-        // waits for a file. Their clients get an empty list and re-query.
+        // Step 1d: and every parked Taildrop long-poll. Their clients get an empty list and re-query.
         self.taildrop_waits.shutdown().await;
         // Step 1e: and every ping leg. A leg that is still running lost its race or has no answer
         // yet; a request still waiting for one gets an error.
         self.ping_legs.shutdown().await;
-        // Step 2: reclaim and gracefully shut down the engine. After the abort+await above, the
-        // backend holds the only `Arc`, so `into_inner` yields the owned `Device` for `shutdown`.
+        // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
+        // device; `stop` ends the engine under it, so its key feed closes and its state is free.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
         if let Some(dev) = self.device.take() {
-            match std::sync::Arc::into_inner(dev) {
-                Some(owned) => {
-                    // `shutdown` consumes the device; bounded so a wedged engine can't hang the daemon.
-                    let _ = owned
-                        .shutdown(Some(
-                            deadline.saturating_duration_since(tokio::time::Instant::now()),
-                        ))
-                        .await;
-                    // Known lifecycle transition: a live device was just torn down (the node left
-                    // Running/Starting). Logged only when a device was actually present, so a no-op
-                    // teardown (already-down node) stays quiet.
-                    tracing::info!("engine stopped, device torn down");
-                }
-                None => {
-                    // Another request (an in-flight Taildrop send) still holds the device. Its key
-                    // feed stays open until that request ends, so the writer cannot end either;
-                    // `join_key_writer` inspects the live feed state if teardown times out.
-                    // Should not happen after the SSH task was aborted and awaited above (the backend
-                    // is then the sole owner). Drop the last clone rather than leak — the engine's
-                    // `Runtime::drop` tears down its actors — but flag the unexpected sharing.
-                    tracing::warn!(
-                        "device Arc still shared at stop_device after aborting the SSH task; \
-                         dropping (engine Runtime::drop will tear down its actors)"
-                    );
-                }
+            dev.stop();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // Logged only when a device was actually present, so a no-op teardown (already-down
+            // node) stays quiet.
+            if dev.stopped(Some(left)).await {
+                tracing::info!("engine stopped, device torn down");
+            } else {
+                tracing::warn!("the engine did not stop within {SHUTDOWN_TIMEOUT:?}; dropping it");
             }
         }
         // Step 3: the key writer ends once the engine's key feed is closed and the last save is done.
@@ -10764,10 +10718,9 @@ mod tests {
     // dir via `process::id()` + the test name (the prefs-module idiom) so no `tempfile` dep is added.
 
     #[tokio::test]
-    async fn stop_device_ends_parked_taildrop_waits_before_reclaiming_the_device() {
-        // A parked `file_list` wait holds a device `Arc` clone (see `spawn_taildrop_wait`). If it
-        // survived `stop_device`, `Arc::into_inner` would find the clone and skip the graceful
-        // engine shutdown. The sentinel stands in for that clone.
+    async fn stop_device_ends_parked_taildrop_waits() {
+        // A parked `file_list` wait holds a device `Arc` clone (see `spawn_taildrop_wait`), and its
+        // client must get an answer when the node goes down. The sentinel stands in for that clone.
         let dir =
             std::env::temp_dir().join(format!("tsd-taildrop-wait-stop-{}", std::process::id()));
         let mut be = backend_for(&dir);
@@ -10836,7 +10789,7 @@ mod tests {
         (be, dir)
     }
 
-    /// `down` must reclaim the device and run `Device::shutdown`, not drop a shared handle.
+    /// `down` must stop the engine, wait for its end, and leave no handle to it.
     async fn assert_down_shuts_the_engine_down(be: &mut Backend) {
         let dev = std::sync::Arc::downgrade(be.device.as_ref().unwrap());
         let logs = LogLines::default();
@@ -10848,8 +10801,8 @@ mod tests {
         }
         let logs = logs.text();
         assert!(
-            logs.contains("engine stopped, device torn down") && !logs.contains("still shared"),
-            "Device::shutdown must run: {logs}"
+            logs.contains("engine stopped, device torn down"),
+            "the engine must end: {logs}"
         );
         assert!(dev.upgrade().is_none(), "the engine must be gone");
     }
@@ -14049,8 +14002,7 @@ mod tests {
         assert_eq!(
             std::sync::Arc::strong_count(&held),
             1,
-            "stop_serve_tasks must release every loop's Arc before returning (stop_device's \
-             Arc::into_inner depends on it)"
+            "stop_serve_tasks must release every loop's Arc before returning"
         );
         assert!(be.serve_tasks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -22092,11 +22044,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_device_held_open_is_not_reported_as_a_running_save() {
-        // When another request holds the `Arc<Device>`, its key feed stays open even with no save
-        // running. Both the first teardown and any retry while that holder is still alive must
-        // report that the node is still in use (not that a save is running) and keep the key file
-        // intact; once the holder drops the device (closing the feed), logout succeeds.
+    async fn an_open_key_feed_is_not_reported_as_a_running_save() {
+        // While the engine still shuts down, its key feed stays open even with no save running. Both
+        // the first teardown and any retry in that time must report that the node is still shutting
+        // down (not that a save is running) and keep the key file intact; once the feed closes,
+        // logout succeeds.
         let dir = writer_dir("held-open-feed").await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -22109,7 +22061,7 @@ mod tests {
             panic!("no key changed, so save must not run")
         });
 
-        // First attempt and retry of logout while the other request still holds the device.
+        // First attempt and retry of logout while the feed is open.
         for _ in 0..2 {
             let mut fut = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
             stays_pending(&mut fut).await;
@@ -22118,7 +22070,7 @@ mod tests {
                 .await
                 .expect_err("an open key feed must block logout");
             let msg = format!("{err:#}");
-            assert!(msg.contains("another request"), "{msg}");
+            assert!(msg.contains("still shutting down"), "{msg}");
             assert!(!msg.contains("save is still running"), "{msg}");
             assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
         }
@@ -22131,11 +22083,11 @@ mod tests {
             panic!("an open key feed must block plain up");
         };
         let msg = format!("{err:#}");
-        assert!(msg.contains("another request"), "{msg}");
+        assert!(msg.contains("still shutting down"), "{msg}");
         assert!(!msg.contains("save is still running"), "{msg}");
         assert!(!msg.contains("node-key save finishes"), "{msg}");
 
-        // Once the other request drops the device, the feed closes and logout completes.
+        // Once the feed closes, logout completes.
         drop(tx);
         assert_ok(
             drive(Box::pin(
@@ -22147,11 +22099,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file send holds the device for as long as it takes. A logout in that time still ends the
+    /// engine, so the last node key is saved and the key file goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_ends_a_device_that_a_request_still_holds() {
+        let dir = writer_dir("logout-shared-device").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
+        let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
+        let built = build_device(&pending, None).await;
+        assert!(be.finish_up(pending, built).await.unwrap().is_none());
+        let held = be.device.clone().expect("device installed");
+        assert!(tokio::fs::try_exists(&be.key_path).await.unwrap());
+
+        let logout = be.logout(alwayson::Actor::Operator { reason: None });
+        logout.await.expect("the holder does not block the logout");
+        assert!(held.stopped(Some(Duration::ZERO)).await);
+        assert!(!tokio::fs::try_exists(&be.key_path).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn key_writer_timeout_reports_live_blocker_across_release_and_successor() {
-        // Case 1: another request initially holds the device (and its key feed) open while a save
-        // is also running. Once that request releases the device (closing the feed) while the save
-        // is still running, the next timeout must report the running save, not the stale open feed.
+        // Case 1: the key feed is open while a save is also running. Once the feed closes while the
+        // save is still running, the next timeout must report the running save, not the stale open
+        // feed.
         let dir = writer_dir("live-blocker-release").await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -22168,8 +22142,6 @@ mod tests {
                 .expect("initial finish_up")
                 .is_none()
         );
-        // Hold an extra Arc clone so teardown cannot reclaim the device.
-        let extra_device = be.device.clone().expect("device installed");
         if let KeyWriter::Running { task, .. } =
             std::mem::replace(&mut be.key_writer, KeyWriter::Idle)
         {
@@ -22185,17 +22157,19 @@ mod tests {
         tx.send(k2).unwrap();
         held.entered().await;
 
-        // First teardown: extra device + open feed -> must report another request.
+        // First teardown: open feed -> must report the shutdown.
         let mut fut = Box::pin(be.stop_device_checked());
         stays_pending(&mut fut).await;
         let err = drive_past_timeout(fut)
             .await
             .expect_err("open feed + held save must time out");
-        assert!(format!("{err:#}").contains("another request"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("still shutting down"),
+            "{err:#}"
+        );
 
-        // Release the other request (drop device clone and close the feed) while the save is still
-        // held: the next timeout must report the running save, not the closed feed.
-        drop(extra_device);
+        // Close the feed while the save is still held: the next timeout must report the running save,
+        // not the closed feed.
         drop(tx);
         let mut fut = Box::pin(be.stop_device_checked());
         stays_pending(&mut fut).await;
@@ -22205,7 +22179,7 @@ mod tests {
             .expect_err("held save after feed close must still time out");
         let msg = format!("{err:#}");
         assert!(msg.contains("save is still running"), "{msg}");
-        assert!(!msg.contains("another request"), "{msg}");
+        assert!(!msg.contains("still shutting down"), "{msg}");
 
         held.release();
         assert!(held.finished().await);
@@ -22237,7 +22211,7 @@ mod tests {
             .await
             .expect_err("successor blocked on predecessor's open feed must time out");
         let msg = format!("{err:#}");
-        assert!(msg.contains("another request"), "{msg}");
+        assert!(msg.contains("still shutting down"), "{msg}");
         assert!(!msg.contains("save is still running"), "{msg}");
 
         // Path-specific wait on `earlier_path` must also report the open feed.
@@ -22248,7 +22222,7 @@ mod tests {
             .await
             .expect_err("path wait on open predecessor feed must time out");
         let msg = format!("{err:#}");
-        assert!(msg.contains("another request"), "{msg}");
+        assert!(msg.contains("still shutting down"), "{msg}");
         assert!(!msg.contains("save is still running"), "{msg}");
 
         drop(tx1);
@@ -22283,7 +22257,7 @@ mod tests {
             .expect_err("path wait on held earlier save must time out");
         let msg = format!("{err:#}");
         assert!(msg.contains("save is still running"), "{msg}");
-        assert!(!msg.contains("another request"), "{msg}");
+        assert!(!msg.contains("still shutting down"), "{msg}");
 
         held3.release();
         assert!(held3.finished().await);
