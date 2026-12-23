@@ -9290,11 +9290,12 @@ fn parse_go_base0_int(s: &str) -> Option<i64> {
     if digits.starts_with('+') || digits.starts_with('-') {
         return None;
     }
-    let magnitude = i64::from_str_radix(digits, radix).ok()?;
+    // Unsigned, because the lowest number has no positive counterpart.
+    let magnitude = u64::from_str_radix(digits, radix).ok()?;
     if negative {
-        magnitude.checked_neg()
+        0i64.checked_sub_unsigned(magnitude)
     } else {
-        Some(magnitude)
+        i64::try_from(magnitude).ok()
     }
 }
 
@@ -36764,6 +36765,13 @@ mod file_cp_tests {
                 Some(2),
             ),
             (&["--auth-exchange-attempts=4294967296"], Some(u32::MAX)),
+            // The ends of Go's 64-bit `int`.
+            (
+                &["--auth-exchange-attempts=9223372036854775807"],
+                Some(u32::MAX),
+            ),
+            (&["--auth-exchange-attempts=-9223372036854775808"], Some(1)),
+            (&["--auth-exchange-attempts=-0x8000000000000000"], Some(1)),
         ] {
             for command in ["up", "login"] {
                 let argv = [&["tnet", command], args].concat();
@@ -36783,7 +36791,16 @@ mod file_cp_tests {
                 assert_eq!(auth_exchange_attempts, wire, "{command} {args:?}");
             }
         }
-        for bad in ["", "x", "08", "1.5"] {
+        for bad in [
+            "",
+            "x",
+            "08",
+            "1.5",
+            "9223372036854775808",
+            "0x8000000000000000",
+            "-9223372036854775809",
+            "-0x8000000000000001",
+        ] {
             let flag = format!("--auth-exchange-attempts={bad}");
             assert!(parse_cli_from(["tnet", "up", &flag]).is_err(), "{bad:?}");
         }
