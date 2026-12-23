@@ -10297,6 +10297,23 @@ mod tests {
         assert_eq!(netmap["NodeKey"], netmap["SelfNode"]["Key"]);
         assert_eq!(netmap["Peers"], json!([peer, router]));
 
+        // A netcheck that a client asks for leaves the node's own report alone, which it goes by for
+        // its home region and its exit-node suggestions.
+        let last_report = async || {
+            let dev = backend.lock().await.device_handle().unwrap();
+            dev.last_netcheck_report().map(|report| report.now)
+        };
+        let own = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            loop {
+                if let Some(own) = last_report().await {
+                    return own;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a report of the node's own");
+
         // The map's only DERP region does not answer.
         let bind_address = Some("127.0.0.1".parse().unwrap());
         for (bind_address, bind_port) in [(None, None), (bind_address, Some(0))] {
@@ -10312,6 +10329,11 @@ mod tests {
             assert!(!report.udp && report.preferred_derp == 0, "{report:?}");
             assert!(report.region_latency.is_empty(), "{report:?}");
         }
+        assert_eq!(
+            last_report().await,
+            Some(own),
+            "the node's own report changed"
+        );
         // An address of no interface here.
         let request = Request::Netcheck {
             bind_address: Some("192.0.2.1".parse().unwrap()),

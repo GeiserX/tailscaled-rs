@@ -520,15 +520,38 @@ pub(super) async fn cert_pair(
 
 /// `netcheck` (Go `runNetcheck`, `cmd/tailscale/cli/netcheck.go:70-156`): probe the DERP regions of
 /// the node's map now, from `bind`.
+///
+/// Go's CLI probes with a netcheck client of its own. So does this: the node keeps its last report
+/// and the history it picks its home region from, whatever address was asked for here.
 pub(super) async fn netcheck(
     dev: &tailscale::Device,
     bind: tailscale::ProbeBindConfig,
 ) -> Response {
-    let config = tailscale::NetcheckReportConfig {
-        bind,
-        ..Default::default()
+    // One at a time: each report opens its own sockets.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let map = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, dev.derp_map()).await;
+    let regions = map.ok().and_then(Result::ok).flatten();
+    let report = match regions.as_ref().and_then(|map| map.regions.as_ref()) {
+        Some(regions) => {
+            let config = tailscale::NetcheckReportConfig {
+                bind,
+                // As the engine's own probes: a node that uses no IPv6 sends none.
+                enable_ipv6: tailscale::Config::default().enable_ipv6,
+                port_map: dev
+                    .port_map_status()
+                    .map(|status| tailscale::PortMapProbeResult {
+                        upnp: status.facets.upnp,
+                        pmp: status.facets.pmp,
+                        pcp: status.facets.pcp,
+                    }),
+                ..Default::default()
+            };
+            ts_netcheck::run_report(regions, &config).await
+        }
+        None => Err(tailscale::NetcheckReportError::NoDerpMap),
     };
-    match dev.run_netcheck(config).await {
+    match report {
         Ok(report) => Response::Netcheck(Box::new(netcheck_report(&report))),
         Err(e) => Response::Error {
             message: e.to_string(),
@@ -3659,6 +3682,7 @@ mod tests {
             region_v6_latency: [(9, Duration::from_micros(1500))].into(),
             global_v4: Some("192.0.2.1:7".parse().unwrap()),
             global_v4_counters: [("192.0.2.1:7".parse().unwrap(), 2)].into(),
+            global_v6_counters: [("[2001:db8::1]:7".parse().unwrap(), 3)].into(),
             captive_portal: Some(true),
             ..Default::default()
         };
@@ -3672,7 +3696,7 @@ mod tests {
                 "PreferredDERP": 10,
                 "RegionLatency": {"9": 1_500_000, "10": 1_000_000},
                 "RegionV4Latency": {"10": 1_000_000}, "RegionV6Latency": {"9": 1_500_000},
-                "GlobalV4Counters": {"192.0.2.1:7": 2}, "GlobalV6Counters": null,
+                "GlobalV4Counters": {"192.0.2.1:7": 2}, "GlobalV6Counters": {"[2001:db8::1]:7": 3},
                 "GlobalV4": "192.0.2.1:7", "GlobalV6": "", "CaptivePortal": true,
             })
         );

@@ -732,9 +732,9 @@ pub enum Request {
     DnsOsConfig,
     /// Check the network now (Go `tailscale netcheck`, which probes in the CLI itself): is UDP
     /// blocked, which public address does the node have, and how far are the DERP regions? Replies
-    /// with [`Response::Netcheck`]. Read-only without a bind address and port. With one, the daemon
-    /// opens the socket for the caller and the report replaces the node's own, so that needs write
-    /// access.
+    /// with [`Response::Netcheck`]. The node's own last report stays as it is. Read-only without a
+    /// bind address and port. With one, the daemon opens that socket for the caller, so that needs
+    /// write access.
     Netcheck {
         /// The local address to probe from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
