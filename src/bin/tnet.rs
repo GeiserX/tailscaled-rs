@@ -2421,6 +2421,13 @@ enum DebugCmd {
     /// engine keeps of the map: this node, its peers, the DERP map and the users, but not the packet
     /// filter, the SSH policy or the DNS configuration.
     Netmap,
+    /// See current control knobs: what control asks of this node through its attributes. This build
+    /// does not act on every one of them.
+    ControlKnobs {
+        /// Go's leftover non-flag arguments, for Go's own refusal.
+        #[arg(value_name = "ARG", hide = true)]
+        args: Vec<String>,
+    },
 }
 
 /// `tnet serve` subcommands. Mirrors the TCP-forward subset of Go `tailscale serve`.
@@ -4586,6 +4593,7 @@ async fn main() -> Result<()> {
                 Ok(())
             }
             DebugCmd::Netmap => run_debug_netmap(&socket).await,
+            DebugCmd::ControlKnobs { args } => run_debug_control_knobs(&socket, &args).await,
         },
         // `install` / `uninstall` (Go `tailscaled install-system-daemon` / `uninstall-system-daemon`):
         // purely LOCAL, privileged file + service-manager work — they never touch the LocalAPI socket.
@@ -6917,6 +6925,24 @@ async fn run_debug_netmap(socket: &std::path::Path) -> Result<()> {
         Ok(Response::Error { message }) => exit_with_daemon_error(&message),
         Ok(other) => anyhow::bail!("unexpected response to debug netmap: {other:?}"),
         Err(e) => Err(e).with_context(|| format!("asking for the netmap at {}", socket.display())),
+    }
+}
+
+/// `debug control-knobs` (Go `debugControlKnobs`, `cmd/tailscale/cli/debug.go:1488-1500`).
+async fn run_debug_control_knobs(socket: &std::path::Path, args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        anyhow::bail!("unexpected arguments");
+    }
+    match round_trip(socket, &Request::DebugControlKnobs).await {
+        Ok(Response::ControlKnobs { knobs }) => {
+            println!("{}", serde_json::to_string_pretty(&knobs)?);
+            Ok(())
+        }
+        Ok(Response::Error { message }) => exit_with_daemon_error(&message),
+        Ok(other) => anyhow::bail!("unexpected response to debug control-knobs: {other:?}"),
+        Err(e) => {
+            Err(e).with_context(|| format!("asking for the control knobs at {}", socket.display()))
+        }
     }
 }
 

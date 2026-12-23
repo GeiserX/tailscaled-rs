@@ -4906,6 +4906,10 @@ async fn dispatch_with_operator_match(
                 },
             }
         }
+        Request::DebugControlKnobs => {
+            let dev = { backend.lock().await.device_handle() };
+            Backend::control_knobs(dev.as_deref()).await
+        }
         Request::RouteCheck { probe, timeout_ms } => {
             let dev = { backend.lock().await.device_handle() };
             let timeout = timeout_ms.map(std::time::Duration::from_millis);
@@ -10218,6 +10222,18 @@ mod tests {
         let netmap =
             async || dispatch(Request::DebugNetmap, Access::ReadWrite, None, &backend).await;
         assert_eq!(error(netmap().await), "no netmap");
+        let knobs = async || {
+            let request = Request::DebugControlKnobs;
+            match dispatch(request, Access::ReadWrite, None, &backend).await {
+                Response::ControlKnobs { knobs } => knobs,
+                other => panic!("no knobs: {other:?}"),
+            }
+        };
+        // Go's zero knobs: all off, and one that control did not say.
+        let mut wanted = knobs().await;
+        assert_eq!(wanted.len(), 27);
+        assert_eq!(wanted.insert("OneCGNAT".into(), Some(false)), Some(None));
+        assert!(wanted.values().all(|on| *on == Some(false)), "{wanted:?}");
         let route_check = async |probe| {
             let timeout_ms = Some(20);
             match ask(Request::RouteCheck { probe, timeout_ms }).await {
@@ -10253,15 +10269,21 @@ mod tests {
         router["Key"] = format!("nodekey:{}", "22".repeat(32)).into();
         router["Addresses"] = json!(["100.64.0.3/32"]);
         router["AllowedIPs"] = json!(["100.64.0.3/32", "10.1.0.0/16"]);
-        let answer = tokio::sync::watch::Sender::new(Answer::Accept);
+        let answer = tokio::sync::watch::Sender::new(Answer::LoginUrl(1));
         let map = json!({
             "DERPMap": {"Regions": {"900": region}},
             "UserProfiles": [user],
             "Peers": [peer, router],
             "Domain": "example.com",
+            "Node": {"CapMap": {"silent-disco": null, "one-cgnat?v=true": null}},
         });
         let url = control_with_map(answer.subscribe(), map).await;
         backend.lock().await.install_device_for_test(url).await;
+        // A node that waits for a login has no network map, and that is no error.
+        let mut off = wanted.clone();
+        off.insert("OneCGNAT".into(), None);
+        assert_eq!(knobs().await, off);
+        answer.send_replace(Answer::Accept);
         let netmap = tokio::time::timeout(std::time::Duration::from_secs(40), async {
             loop {
                 if let Response::Netmap { netmap } = netmap().await {
@@ -10296,6 +10318,11 @@ mod tests {
         assert_eq!(netmap["SelfNode"]["Name"], "me.tail.ts.net.");
         assert_eq!(netmap["NodeKey"], netmap["SelfNode"]["Key"]);
         assert_eq!(netmap["Peers"], json!([peer, router]));
+
+        for on in ["SilentDisco", "OneCGNAT"] {
+            wanted.insert(on.into(), Some(true));
+        }
+        assert_eq!(knobs().await, wanted);
 
         // A netcheck that a client asks for leaves the node's own report alone, which it goes by for
         // its home region and its exit-node suggestions.

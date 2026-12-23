@@ -113,8 +113,8 @@ matching Go v1.106.0 (`ipn/ipnauth/ipnauth.go:166-225`, `ipn/ipnserver/server.go
   `dns status`, `netcheck`, `routecheck`, `debug derp-map`, the user-profile and
   certificate-status lookups, etc.) are permitted to any caller that can reach the socket.
 - **Write verbs** (`up`, `down`, `set`, `logout`, `serve`, `shutdown`, and privacy-sensitive reads
-  that Go gates on write: `switch --list`, `file list`, `dns query`, `debug netmap`) are granted only
-  to the callers below. `netcheck --bind-address`/`--bind-port` is a write too, which is stricter than
+  that Go gates on write: `switch --list`, `file list`, `dns query`, `debug netmap`,
+  `debug control-knobs`) are granted only to the callers below. `netcheck --bind-address`/`--bind-port` is a write too, which is stricter than
   Go: here the daemon opens the socket, where Go's CLI opens it as the calling user.
   1. `root` (uid 0),
   2. the daemon's own non-root effective UID,

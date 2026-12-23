@@ -9491,6 +9491,11 @@ impl Backend {
         netmap_view::netmap(dev).await
     }
 
+    /// What control asks of this node. See [`netmap_view::control_knobs`].
+    pub async fn control_knobs(dev: Option<&tailscale::Device>) -> crate::localapi::Response {
+        netmap_view::control_knobs(dev).await
+    }
+
     /// Which routers of shared routes answer. See [`netmap_view::route_check`].
     pub async fn route_check(
         dev: Option<&tailscale::Device>,

@@ -521,6 +521,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         | Request::DebugReStun
         | Request::DebugStateDir
         | Request::DebugNetmap
+        | Request::DebugControlKnobs
         | Request::DebugPortmap { .. } => Some("debug access denied"),
         // Go's CLI probes with its own rights. Here the daemon binds the socket, with the daemon's.
         Request::Netcheck { .. } => Some("netcheck bind access denied"),
@@ -1381,6 +1382,7 @@ mod tests {
                 None,
             ),
             (Request::DebugNetmap, Some("debug access denied")),
+            (Request::DebugControlKnobs, Some("debug access denied")),
             // feature/routecheck/localapi.go:29-68.
             (
                 Request::RouteCheck {

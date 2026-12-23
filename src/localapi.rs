@@ -1343,6 +1343,10 @@ pub enum Request {
     /// `ipn/localapi/debug.go:252-264`); replies with [`Response::Netmap`]. Needs write access, as
     /// everything on Go's `debug` route does.
     DebugNetmap,
+    /// What control asks of this node through its attributes (Go `debug?action=control-knobs`,
+    /// `ipn/localapi/debug.go:210-218`); replies with [`Response::ControlKnobs`]. Needs write access,
+    /// as everything on Go's `debug` route does.
+    DebugControlKnobs,
     /// Which routers answer, of the routes that more than one peer offers (Go `routecheck`,
     /// `feature/routecheck/localapi.go`); replies with [`Response::RouteCheck`]. Read-only (Go has
     /// no access check).
@@ -2001,6 +2005,12 @@ pub enum Response {
     Netmap {
         /// Go's `netmap.NetworkMap` as JSON, which is not a stable format.
         netmap: serde_json::Value,
+    },
+    /// The control knobs by Go's names (reply to [`Request::DebugControlKnobs`]).
+    ControlKnobs {
+        /// Each on or off. `OneCGNAT` has a third value, Go's `null`: control did not say. Before the
+        /// first network map all are off, as in Go.
+        knobs: std::collections::BTreeMap<String, Option<bool>>,
     },
     /// The routers that answered (reply to [`Request::RouteCheck`]).
     RouteCheck {
