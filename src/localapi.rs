@@ -978,7 +978,7 @@ pub enum Request {
         /// `AlwaysOn.OverrideWithReason` — without it the daemon answers Go's "disconnect not
         /// allowed: reason required" and the node stays up. What is still missing is delivery: the
         /// audit record a permitted disconnect leaves goes to the daemon's own log, not to the
-        /// control plane, because the engine exposes no audit-log transport (ask #41).
+        /// control plane: the daemon does not use the engine's audit-log call yet (ask #41).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -998,7 +998,7 @@ pub enum Request {
         /// `AlwaysOn.Enabled` makes the daemon refuse this logout outright, and one that also sets
         /// `AlwaysOn.OverrideWithReason` makes it refuse a logout with no reason. The second half is
         /// still local — the audit record is written to the daemon's own log rather than shipped to
-        /// control, which needs an engine transport that does not exist (ask #41).
+        /// control: the daemon does not use the engine's audit-log call yet (ask #41).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -2045,9 +2045,8 @@ pub struct RevertedPref {
 ///
 /// Go passes the flag's string straight through to `?proto=` unvalidated (an unrecognized value
 /// simply matches nothing in its proxied-flow table). This fork parses it into a closed enum
-/// instead — see [`FromStr`](WhoisProto::from_str) — because the value can never select anything
-/// here (engine ask #35), and a silently-ignored `--proto=TCP` typo would be indistinguishable from
-/// a working one.
+/// instead — see [`FromStr`](WhoisProto::from_str) — because a silently-ignored `--proto=TCP` typo
+/// would look like an address that no node owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WhoisProto {
@@ -2477,8 +2476,8 @@ pub struct LoginReport {
 pub struct StatusReport {
     /// The IPN state name. One of the seven [`crate::ipn::State`] variants (the authoritative
     /// list is [`crate::ipn::State::as_str`]): `NoState`, `NeedsLogin`, `NeedsMachineAuth`,
-    /// `InUseOtherUser`, `Starting`, `Running`, `Stopped`. (`NeedsMachineAuth`/`InUseOtherUser`
-    /// exist for Go-`ipn.State` parity and are not currently reachable; see `ipn::State`.)
+    /// `InUseOtherUser`, `Starting`, `Running`, `Stopped`. (`InUseOtherUser` exists for
+    /// Go-`ipn.State` parity and is never reported; see `ipn::State`.)
     pub state: String,
     /// The persisted `WantRunning` intent.
     pub want_running: bool,

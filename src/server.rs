@@ -5012,7 +5012,7 @@ async fn dispatch_with_operator_match(
         // `AlwaysOn.OverrideWithReason` is also set. The log line below is written before the
         // attempt, so a logout that is refused, or that fails later, still carries the justification
         // an operator reading the log wants attached to it. (The reason is still not forwarded to
-        // control; that half needs an engine transport — ask #41.)
+        // control: the daemon does not use the engine's audit-log call yet, ask #41.)
         Request::Logout { reason } => {
             let mut be = backend.lock().await;
             if let Some(reason) = reason.as_deref() {

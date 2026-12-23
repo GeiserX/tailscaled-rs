@@ -250,9 +250,9 @@ mod tests {
     use super::*;
 
     // `derive_state_from` is the whole state machine's decision in one pure function; exercise the
-    // full input matrix here so the reported `ipn.State` can never silently drift. (The two
-    // parity-only variants — `NeedsMachineAuth` / `InUseOtherUser` — are intentionally not produced
-    // by this function; see the `// LIMITATION:` note on `Backend::derive_state`.)
+    // full input matrix here so the reported `ipn.State` can never silently drift. (`NeedsMachineAuth`
+    // and `InUseOtherUser` are intentionally not produced by this function; see the
+    // `// LIMITATION:` note on `Backend::derive_state`.)
 
     #[test]
     fn no_device_not_configured_is_no_state() {
