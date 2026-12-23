@@ -9545,6 +9545,12 @@ impl Backend {
         self.netmap_name = Some(name.to_string());
     }
 
+    /// Set the update-check pref in memory only.
+    #[cfg(test)]
+    pub(crate) fn set_update_check_for_test(&mut self, check: bool) {
+        self.prefs.auto_update_check = check;
+    }
+
     /// The live foreground serves that belong to the current profile, keyed by session id.
     fn current_serve_foreground(&self) -> std::collections::BTreeMap<String, serve::ServeConfig> {
         self.serve_foreground
