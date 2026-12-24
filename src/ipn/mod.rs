@@ -993,13 +993,14 @@ fn resolve_auto_exit_node_target(
 /// `set_exit_node` is the device's setter (`Device::set_exit_node(Some(sel))` in production), taken
 /// as a function so the tests drive this exact code. It is called only when the target moved, and
 /// `resolved_id` advances only when it succeeds, so a failed apply is retried on the next pass. The
-/// call is dropped when the backend wants the tracker ([`AutoExitNodeState::lock_first`]).
+/// call is dropped when the backend wants the tracker ([`AutoExitNodeState::lock_first`]). Then the
+/// answer is `false`: this suggestion was not used, and what caused the pass is still due.
 async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
     set_exit_node: impl AsyncFnOnce(tailscale::ExitNodeSelector) -> std::result::Result<(), E>,
     tracker: &AutoExitNodeState,
     suggested: std::result::Result<Option<&str>, ()>,
     allow_list: Option<&std::collections::BTreeSet<String>>,
-) {
+) -> bool {
     let mut guard = tracker.lock().await;
     let Some(target) = resolve_auto_exit_node_target(
         guard.expr.as_deref(),
@@ -1007,19 +1008,20 @@ async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
         guard.resolved_id.as_deref(),
         allow_list,
     ) else {
-        return;
+        return true;
     };
     if guard.resolved_id.as_deref() == Some(target.as_str()) {
-        return;
+        return true;
     }
     let sel = tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(target.clone()));
     let applied = tokio::select! {
+        // The change first: one that is done in the engine must be recorded.
         biased;
+        applied = set_exit_node(sel) => applied,
         () = tracker.wanted() => {
             tracing::debug!(exit_node_id = %target, "auto exit node: gave way to the backend");
-            return;
+            return false;
         }
-        applied = set_exit_node(sel) => applied,
     };
     match applied {
         Ok(()) => {
@@ -1038,6 +1040,7 @@ async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
             );
         }
     }
+    true
 }
 
 /// The exit-node suggestion recompute loop for one device: Go's `suggestExitNodeLocked` calls from
@@ -1130,13 +1133,18 @@ impl SuggestionHost for EngineSuggestions {
                 None => Err(()),
             };
             let device = &self.device;
-            reconcile_auto_exit_node(
+            let used = reconcile_auto_exit_node(
                 async |sel| change_exit_node(device.set_exit_node(Some(sel))).await,
                 &self.auto_tracker,
                 suggested,
                 allow_list.as_ref(),
             )
             .await;
+            if !used {
+                // The backend can still fail to set an exit node, so take the same report again.
+                self.last_fired = None;
+                return;
+            }
             if trigger == SuggestionTrigger::NetInfo {
                 consume_link_refresh(&mut *self.auto_tracker.lock().await, accepted_refresh);
             }
@@ -16911,7 +16919,7 @@ mod tests {
             started.notified().await;
             state.lock_first().await.resolved_id.clone()
         };
-        let (resolved_id, ()) = tokio::join!(
+        let (resolved_id, used) = tokio::join!(
             set,
             reconcile_auto_exit_node(stuck, &state, Ok(Some("nExit2")), None)
         );
@@ -16921,6 +16929,16 @@ mod tests {
             Some("nExit1"),
             "nothing was applied"
         );
+        assert!(!used, "the suggestion is still due");
+
+        // The backend asks in the moment the change is done: the engine has it, so it is recorded.
+        let done = async |_| {
+            state.waiting.send_modify(|n| *n += 1);
+            anyhow::Ok(())
+        };
+        assert!(reconcile_auto_exit_node(done, &state, Ok(Some("nExit3")), None).await);
+        assert_eq!(state.lock().await.resolved_id.as_deref(), Some("nExit3"));
+        state.waiting.send_modify(|n| *n -= 1);
 
         // The wait is over, so the next pass is not held back.
         let applied = std::sync::Mutex::new(Vec::<String>::new());
