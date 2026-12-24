@@ -1094,6 +1094,11 @@ impl SuggestionHost for EngineSuggestions {
                 if t.expr.is_none() {
                     continue;
                 }
+                // The engine refused the switch to automatic mode, so traffic can go out directly.
+                // Try again without a report: the unresolved selector needs none.
+                if t.resolved_id.is_none() {
+                    return;
+                }
                 (
                     t.resolved_id.as_deref() == Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID),
                     t.link_refresh.is_some(),
@@ -3920,22 +3925,23 @@ const WARN_EXIT_NODE_NOT_IN_USE: &str = "The exit node in the preferences is not
      with `tnet set --exit-node`.";
 
 /// Whether the engine uses another exit node than `prefs` ask for. Automatic mode picks the node
-/// itself, so there any selection counts.
+/// itself and always by its stable id. A name or an address is an exit node from before that mode.
 fn exit_node_differs(prefs: &Prefs, in_use: Option<&tailscale::ExitNodeSelector>) -> bool {
     let auto = prefs
         .auto_exit_node
         .as_deref()
         .is_some_and(|e| !e.is_empty());
     if auto {
-        in_use.is_none()
+        !matches!(in_use, Some(tailscale::ExitNodeSelector::StableId(_)))
     } else {
         Backend::desired_engine_exit_node(prefs).as_ref() != in_use
     }
 }
 
 /// How long a change of the exit node can take. In TUN mode the engine answers only when the host has
-/// the routes, and the callers hold the backend lock or the lock of the automatic exit node, which
-/// `set` takes under the backend lock.
+/// the routes, and the callers hold the backend lock or the lock of the automatic exit node. `set`
+/// takes the second under the first, so it can wait for two changes: the one of the suggestion loop
+/// and its own.
 const EXIT_NODE_CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wait for a change of the exit node, but no longer than [`EXIT_NODE_CHANGE_TIMEOUT`]. On an error
@@ -6704,6 +6710,8 @@ impl Backend {
             // successful reconcile (same persisted-but-not-yet-live semantics as Go).
             Some(dev) => {
                 let mut ops = Vec::new();
+                // Held like `rename_error`: the other prefs are saved too, and must reach the engine.
+                let mut exit_node_error = None;
                 // Order: exit_node, hostname, accept_routes, accept_dns, advertise_routes,
                 // advertise_exit_node, exit_node_allow_lan_access, linux_netfilter.
                 // The advertise pair composes engine-side (each setter re-reads the other's stored
@@ -6753,10 +6761,14 @@ impl Backend {
                         let sel = tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(
                             target.clone(),
                         ));
-                        change_exit_node(dev.set_exit_node(Some(sel))).await?;
-                        guard.resolved_id = Some(target);
-                        drop(guard);
-                        ops.push(LiveSetOp::ExitNode(self.prefs.effective_exit_node_arg()));
+                        match change_exit_node(dev.set_exit_node(Some(sel))).await {
+                            Ok(()) => {
+                                guard.resolved_id = Some(target);
+                                let arg = self.prefs.effective_exit_node_arg();
+                                ops.push(LiveSetOp::ExitNode(arg));
+                            }
+                            Err(e) => exit_node_error = Some(e),
+                        }
                     } else {
                         // Concrete selector, clear, or TUN-suppressed: disarm auto mode first
                         // under the tracker lock so the background loop cannot overwrite this
@@ -6771,9 +6783,12 @@ impl Backend {
                         let engine_exit = self.prefs.exit_node.as_deref();
                         let sel: Option<tailscale::ExitNodeSelector> =
                             engine_exit.map(|s| s.parse().unwrap());
-                        change_exit_node(dev.set_exit_node(sel)).await?;
-                        drop(guard);
-                        ops.push(LiveSetOp::ExitNode(engine_exit.map(str::to_string)));
+                        match change_exit_node(dev.set_exit_node(sel)).await {
+                            Ok(()) => {
+                                ops.push(LiveSetOp::ExitNode(engine_exit.map(str::to_string)));
+                            }
+                            Err(e) => exit_node_error = Some(e),
+                        }
                     }
                 }
                 if named_hostname {
@@ -6838,7 +6853,10 @@ impl Backend {
                 // Live path: every changed pref applied in place via engine setters — NO reconnect.
                 // Record what was issued so the operator can see the set took the seamless path.
                 tracing::info!(action = "live", ops = ?ops, "set: reconcile decided (applied live, no reconnect)");
-                Ok(SetAction::Live(ops))
+                match exit_node_error {
+                    Some(e) => Err(e),
+                    None => Ok(SetAction::Live(ops)),
+                }
             }
         };
 
@@ -7564,6 +7582,8 @@ impl Backend {
                 error = %e,
                 "finish_up: failed to apply exit-node edit made during bring-up"
             );
+            // The engine has not even the unresolved selector, so the suggestion loop must set it.
+            self.auto_exit_node_tracker.lock().await.resolved_id = None;
         }
         // The same for the other prefs `set` applies live through a peer-state republish. A `set`
         // that lands while the device is built off-lock finds no device, so it only persists
@@ -19802,6 +19822,10 @@ mod tests {
     #[test]
     fn a_saved_exit_node_that_is_not_in_use_is_noticed() {
         let sel = |s: &str| Some(s.parse::<tailscale::ExitNodeSelector>().unwrap());
+        let id = |s: &str| {
+            let id = tailscale::StableNodeId(s.to_string());
+            Some(tailscale::ExitNodeSelector::StableId(id))
+        };
         for (saved, auto, in_use, differs) in [
             (None, None, None, false),
             (Some("exit"), None, sel("exit"), false),
@@ -19810,7 +19834,10 @@ mod tests {
             (Some("exit"), None, sel("earlier"), true),
             (None, None, sel("earlier"), true),
             // Automatic mode: the engine has the pick, whatever it is.
-            (None, Some("any"), sel("pick"), false),
+            (None, Some("any"), id("pick"), false),
+            (None, Some("any"), id("auto:any"), false),
+            // The switch to automatic mode was refused.
+            (None, Some("any"), sel("earlier"), true),
             (None, Some("any"), None, true),
         ] {
             let prefs = Prefs {
