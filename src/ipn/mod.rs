@@ -16931,12 +16931,24 @@ mod tests {
         );
         assert!(!used, "the suggestion is still due");
 
-        // The backend asks in the moment the change is done: the engine has it, so it is recorded.
+        // The backend asks in the moment the change is done, so the loop sees both at once: the
+        // engine has the change, so it is recorded.
+        let finish = tokio::sync::Notify::new();
         let done = async |_| {
-            state.waiting.send_modify(|n| *n += 1);
+            started.notify_one();
+            finish.notified().await;
             anyhow::Ok(())
         };
-        assert!(reconcile_auto_exit_node(done, &state, Ok(Some("nExit3")), None).await);
+        let backend = async {
+            started.notified().await;
+            state.waiting.send_modify(|n| *n += 1);
+            finish.notify_one();
+        };
+        let ((), used) = tokio::join!(
+            backend,
+            reconcile_auto_exit_node(done, &state, Ok(Some("nExit3")), None)
+        );
+        assert!(used, "a finished change is not given up");
         assert_eq!(state.lock().await.resolved_id.as_deref(), Some("nExit3"));
         state.waiting.send_modify(|n| *n -= 1);
 
