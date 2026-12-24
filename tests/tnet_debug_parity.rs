@@ -257,7 +257,7 @@ async fn debug_watch_ipn_mask_flags_toggle_initial_and_suggested_exit_node() {
 /// would swallow this signal and leave the loop running.
 #[tokio::test]
 async fn debug_metrics_watch_dies_on_sigint_during_a_request() {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     let path = std::env::temp_dir().join(format!(
         "cligaps-metrics-sigint-{}.sock",
@@ -266,14 +266,22 @@ async fn debug_metrics_watch_dies_on_sigint_during_a_request() {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tnet"));
+    command
         .arg("--socket")
         .arg(&path)
         .args(["debug", "metrics", "--watch"])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::null());
+    // A shell starts a background job with SIGINT ignored, and a child inherits that.
+    // SAFETY: signal(2) is async-signal-safe, and the closure does nothing else.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
     let pid = child.id() as libc::pid_t;
 
     // First poll: answer it, so the loop reaches its sleep and goes round again.
