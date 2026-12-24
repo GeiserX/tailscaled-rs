@@ -34,7 +34,8 @@ fn harden_process_is_best_effort_and_survives_a_memory_limit() {
     }
     assert!(!report.skipped, "without the opt-out the pass must run");
 
-    // More than the limit. If the memory is locked and the process is not exempt, this aborts.
-    let above_the_limit = vec![1_u8; 1200 << 20];
-    assert_eq!(std::hint::black_box(&above_the_limit).last(), Some(&1));
+    // More than the limit. If the memory is locked and the process is not exempt, this aborts. The
+    // kernel checks the limit when it reserves the memory, so nothing has to be written to it.
+    let above_the_limit = vec![0_u8; 1200 << 20];
+    assert_eq!(std::hint::black_box(&above_the_limit).last(), Some(&0));
 }
