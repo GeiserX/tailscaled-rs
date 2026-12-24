@@ -261,7 +261,7 @@ Honest caveats, all reflected in the residual column of §7:
   ptrace. The root/live-memory gap remains exactly as stated in §5.1.
 
 So the §3 row for **(e)** is now "best-effort mitigated when `harden_process()` succeeds" rather
-than "not mitigated" — with the residual that a denied `mlockall`, a macOS host, an opt-out, or a
+than "not mitigated" — with the residual that a skipped or denied `mlockall`, a macOS host, an opt-out, or a
 cold-boot capture all leave a window open (see §5.2).
 
 ### 4.8 Terminal-output sanitization of semi-trusted text — adversaries (d), (peer)
