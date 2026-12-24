@@ -1074,7 +1074,7 @@ impl SuggestionHost for EngineSuggestions {
             };
             let device = &self.device;
             reconcile_auto_exit_node(
-                async |sel| device.set_exit_node(Some(sel)).await,
+                async |sel| change_exit_node(device.set_exit_node(Some(sel))).await,
                 &self.auto_tracker,
                 suggested,
                 allow_list.as_ref(),
@@ -3905,12 +3905,55 @@ pub(crate) const APP_CONNECTOR_REFUSAL: &str = "--advertise-connector: app conne
 /// `WantRunning` is false (`health/health.go:1155-1162`).
 pub(crate) const WARN_TAILSCALE_STOPPED: &str = "Tailscale is stopped.";
 
-/// Go `healthmsg.TailscaleSSHOnBut` (`health/healthmsg/healthmsg.go:12`).
 /// Go `warnNoSNATWithExitNode` (`ipn/ipnlocal/local.go:8655-8665`).
 const WARN_NO_SNAT_WITH_EXIT_NODE: &str = "snat-subnet-routes is disabled while advertising as an \
      exit node; internet traffic through this exit node may not work as expected";
 
+/// Go `healthmsg.TailscaleSSHOnBut` (`health/healthmsg/healthmsg.go:12`).
 const TAILSCALE_SSH_ON_BUT: &str = "Tailscale SSH enabled, but ";
+
+/// A change of the exit node failed after the preference was saved. Go has no such state: it keeps the
+/// new exit node and tries its routes again. The engine goes back to the exit node before, which can
+/// be none, and has no failure left to report.
+const WARN_EXIT_NODE_NOT_IN_USE: &str = "The exit node in the preferences is not the one in use, \
+     because the last change failed. Internet traffic can go out directly. Set the exit node again \
+     with `tnet set --exit-node`.";
+
+/// Whether the engine uses another exit node than `prefs` ask for. Automatic mode picks the node
+/// itself, so there any selection counts.
+fn exit_node_differs(prefs: &Prefs, in_use: Option<&tailscale::ExitNodeSelector>) -> bool {
+    let auto = prefs
+        .auto_exit_node
+        .as_deref()
+        .is_some_and(|e| !e.is_empty());
+    if auto {
+        in_use.is_none()
+    } else {
+        Backend::desired_engine_exit_node(prefs).as_ref() != in_use
+    }
+}
+
+/// How long a change of the exit node can take. In TUN mode the engine answers only when the host has
+/// the routes, and the callers hold the backend lock or the lock of the automatic exit node, which
+/// `set` takes under the backend lock.
+const EXIT_NODE_CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wait for a change of the exit node, but no longer than [`EXIT_NODE_CHANGE_TIMEOUT`]. On an error
+/// and at the timeout, which drops `change`, the engine goes back to the exit node before.
+async fn change_exit_node<E: std::fmt::Display>(
+    change: impl Future<Output = std::result::Result<(), E>>,
+) -> Result<()> {
+    match tokio::time::timeout(EXIT_NODE_CHANGE_TIMEOUT, change).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow!(
+            "set exit node failed: {e}; the exit node in use has not changed"
+        )),
+        Err(_) => Err(anyhow!(
+            "set exit node failed: the host routes were not ready after \
+             {EXIT_NODE_CHANGE_TIMEOUT:?}; the exit node in use has not changed"
+        )),
+    }
+}
 
 /// Go `nodecap.Admin` (`tailcfg/nodecap/nodecap.go:33`).
 const NODE_CAP_ADMIN: &str = "https://tailscale.com/cap/is-admin";
@@ -6654,8 +6697,9 @@ impl Backend {
             // device's `Arc` could be cloned to hoist these off-lock, but they are quick mailbox
             // round-trips (local state edit + a control re-push on the established map-poll), not the
             // multi-second registration handshake the off-lock split exists for, so we keep them
-            // atomic with the prefs-apply under the one lock. Only NEW flows use the new values. A
-            // setter error returns `Err` with the device fully INTACT (no teardown) — strictly safer
+            // atomic with the prefs-apply under the one lock. The exit node in TUN mode is the slow
+            // one: it waits for the host's routes, and `change_exit_node` bounds that. Only NEW flows
+            // use the new values. A setter error returns `Err` with the device fully INTACT (no teardown) — strictly safer
             // than the rebuild path; the pref is already persisted, so it applies on the next
             // successful reconcile (same persisted-but-not-yet-live semantics as Go).
             Some(dev) => {
@@ -6709,9 +6753,7 @@ impl Backend {
                         let sel = tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(
                             target.clone(),
                         ));
-                        dev.set_exit_node(Some(sel))
-                            .await
-                            .map_err(|e| anyhow!("set exit node failed: {e:?}"))?;
+                        change_exit_node(dev.set_exit_node(Some(sel))).await?;
                         guard.resolved_id = Some(target);
                         drop(guard);
                         ops.push(LiveSetOp::ExitNode(self.prefs.effective_exit_node_arg()));
@@ -6729,9 +6771,7 @@ impl Backend {
                         let engine_exit = self.prefs.exit_node.as_deref();
                         let sel: Option<tailscale::ExitNodeSelector> =
                             engine_exit.map(|s| s.parse().unwrap());
-                        dev.set_exit_node(sel)
-                            .await
-                            .map_err(|e| anyhow!("set exit node failed: {e:?}"))?;
+                        change_exit_node(dev.set_exit_node(sel)).await?;
                         drop(guard);
                         ops.push(LiveSetOp::ExitNode(engine_exit.map(str::to_string)));
                     }
@@ -7518,7 +7558,7 @@ impl Backend {
         self.sync_auto_exit_node_tracker().await;
         let desired_exit = Self::desired_engine_exit_node(&self.prefs);
         if desired_exit != pending_config.exit_node
-            && let Err(e) = device.set_exit_node(desired_exit).await
+            && let Err(e) = change_exit_node(device.set_exit_node(desired_exit)).await
         {
             tracing::warn!(
                 error = %e,
@@ -8398,6 +8438,11 @@ impl Backend {
         // Go's SSH and netmap-derived lines after them.
         let engine_health = self.device.as_ref().map(|dev| dev.health_state());
         let mut health = self.health_warnings(engine_health.as_ref());
+        if let Some(dev) = &self.device
+            && exit_node_differs(&self.prefs, dev.exit_node().as_ref())
+        {
+            health.push(WARN_EXIT_NODE_NOT_IN_USE.to_string());
+        }
         // Before the device state: the engine drops the URL first and ends the login then, so a report of
         // a login that has ended carries no URL.
         let login = self.relogin.as_ref().map(Relogin::report);
@@ -19730,6 +19775,55 @@ mod tests {
 
         be.stop_device().await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_node_change_that_does_not_end_is_given_up() {
+        let dropped = std::sync::Arc::new(());
+        let held = dropped.clone();
+        let stuck = async move {
+            let _held = held;
+            std::future::pending::<Result<()>>().await
+        };
+        let start = tokio::time::Instant::now();
+        let err = change_exit_node(stuck).await.unwrap_err().to_string();
+        assert_eq!(start.elapsed(), EXIT_NODE_CHANGE_TIMEOUT);
+        assert!(err.contains("not ready after 10s"), "{err}");
+        // The engine takes the change back when the call is dropped.
+        assert_eq!(std::sync::Arc::strong_count(&dropped), 1);
+
+        let refused = tailscale::Error::Internal(tailscale::InternalErrorKind::HostRoutesFailed);
+        let err = change_exit_node(async { Err::<(), _>(refused) }).await;
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("host routes could not be installed"), "{err}");
+        assert!(change_exit_node(async { anyhow::Ok(()) }).await.is_ok());
+    }
+
+    #[test]
+    fn a_saved_exit_node_that_is_not_in_use_is_noticed() {
+        let sel = |s: &str| Some(s.parse::<tailscale::ExitNodeSelector>().unwrap());
+        for (saved, auto, in_use, differs) in [
+            (None, None, None, false),
+            (Some("exit"), None, sel("exit"), false),
+            // The first exit node was refused: the engine has none, and traffic goes out directly.
+            (Some("exit"), None, None, true),
+            (Some("exit"), None, sel("earlier"), true),
+            (None, None, sel("earlier"), true),
+            // Automatic mode: the engine has the pick, whatever it is.
+            (None, Some("any"), sel("pick"), false),
+            (None, Some("any"), None, true),
+        ] {
+            let prefs = Prefs {
+                exit_node: saved.map(str::to_string),
+                auto_exit_node: auto.map(str::to_string),
+                ..Prefs::default()
+            };
+            assert_eq!(
+                exit_node_differs(&prefs, in_use.as_ref()),
+                differs,
+                "saved={saved:?} auto={auto:?} in_use={in_use:?}"
+            );
+        }
     }
 
     #[test]
