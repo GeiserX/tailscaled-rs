@@ -23,6 +23,19 @@ change.
   `packaging/systemd/tailnetd-tun.service`.
 - Do not run this daemon and Go's `tailscaled` on one host at the same time. Both use the same chains.
 
+### Memory is locked only when it is safe
+
+The daemon locks its memory at start, so that keys never reach swap. It now does that only with
+`CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`. With a finite limit the lock could succeed at start,
+and a later allocation above the limit then aborted the daemon.
+
+A host with a finite limit where the lock worked before now runs with unlocked memory. The log has a
+warning at start, and keys can reach swap. To lock the memory again, do one of these:
+
+- In a systemd unit, set `LimitMEMLOCK=infinity`.
+- In a container, set the `memlock` limit to unlimited, or add the `IPC_LOCK` capability. In a rootless
+  container the capability has no effect, so the limit must be unlimited.
+
 ### `tnet lock init` needs the trusted keys
 
 `tnet lock init` trusted the key of the node it ran on. It now needs every key to trust as an argument,
