@@ -335,8 +335,17 @@ async fn respond(
             let locked = sent.ok() == Some(Answer::AcceptLocked);
             tokio::spawn(async move {
                 let mut tailnet = tailnet.subscribe();
+                let mut first = true;
                 loop {
-                    let map = network_map(&tailnet.borrow_and_update(), &key, locked).to_string();
+                    let mut map = network_map(&tailnet.borrow_and_update(), &key, locked);
+                    // A map without these fields changes nothing about them (Go `tailcfg.MapResponse`).
+                    // The node measures its relays again for every relay map it gets.
+                    if !std::mem::take(&mut first) {
+                        let map = map.as_object_mut().unwrap();
+                        map.remove("ClientVersion");
+                        map.remove("DERPMap");
+                    }
+                    let map = map.to_string();
                     let mut frame = (map.len() as u32).to_le_bytes().to_vec();
                     frame.extend(map.as_bytes());
                     if reply.send(frame.into()).is_err() || tailnet.changed().await.is_err() {

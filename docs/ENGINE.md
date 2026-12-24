@@ -27,7 +27,7 @@ The pin is the same `rev` on six lines in [`Cargo.toml`](../Cargo.toml): the fac
 engine crates the daemon names directly, and one that only the tests use. The facade line is:
 
 ```toml
-tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "b9f843c41f80a5d893362471fdab0211fda4f96b" }
+tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
 ```
 
 and `ts_control`, `ts_capabilityversion`, `ts_tka` and `ts_netcheck` follow it with the same `rev`, as does
@@ -47,7 +47,7 @@ and `ts_control`, `ts_capabilityversion`, `ts_tka` and `ts_netcheck` follow it w
 
 | Field                              | Value                                                                 |
 | ---------------------------------- | --------------------------------------------------------------------- |
-| Pinned engine `rev`                | `b9f843c41f80a5d893362471fdab0211fda4f96b`                            |
+| Pinned engine `rev`                | `22bd8434e035d783ad428c85253d799dd9a22b5b`                            |
 | Engine version at that rev         | `0.68.0` in its manifests; an unreleased commit after tag `v0.68.0`   |
 | Engine `CapabilityVersion::CURRENT`| `152` (see [§2](#2-capability-version-tracking-discipline))           |
 
