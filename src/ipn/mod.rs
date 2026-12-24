@@ -116,7 +116,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// monitor.
 async fn link_monitor_loop(
     device: std::sync::Arc<tailscale::Device>,
-    auto_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+    auto_tracker: std::sync::Arc<AutoExitNodeState>,
 ) {
     let mut last = linkmon::snapshot();
     tracing::debug!("linkmon: monitor started; baseline snapshot taken");
@@ -801,6 +801,54 @@ struct AutoExitNodeTracker {
     link_refresh: Option<LinkRefresh>,
 }
 
+/// The [`AutoExitNodeTracker`] that the backend and the suggestion loop share.
+///
+/// The loop holds it while it changes the exit node, which can take as long as the host takes to set
+/// its routes. The backend takes it under its own lock, where every other request waits. So the
+/// backend goes first: the loop gives its change up as soon as the backend asks.
+#[derive(Debug, Default)]
+struct AutoExitNodeState {
+    tracker: tokio::sync::Mutex<AutoExitNodeTracker>,
+    /// How many calls of [`lock_first`](Self::lock_first) wait.
+    waiting: tokio::sync::watch::Sender<usize>,
+}
+
+impl AutoExitNodeState {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, AutoExitNodeTracker> {
+        self.tracker.lock().await
+    }
+
+    /// Lock for a caller that sets the exit node itself or replaces the device: a change that the
+    /// suggestion loop has in flight is given up.
+    async fn lock_first(&self) -> tokio::sync::MutexGuard<'_, AutoExitNodeTracker> {
+        struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n -= 1);
+            }
+        }
+        self.waiting.send_modify(|n| *n += 1);
+        let _waiting = Waiting(&self.waiting);
+        self.tracker.lock().await
+    }
+
+    /// Ends when a [`lock_first`](Self::lock_first) waits.
+    async fn wanted(&self) {
+        // An error means that the sender is gone, and `self` owns it.
+        let _ = self.waiting.subscribe().wait_for(|n| *n > 0).await;
+    }
+}
+
+#[cfg(test)]
+impl From<AutoExitNodeTracker> for AutoExitNodeState {
+    fn from(tracker: AutoExitNodeTracker) -> Self {
+        Self {
+            tracker: tokio::sync::Mutex::new(tracker),
+            ..Self::default()
+        }
+    }
+}
+
 /// A pending post-link-change re-selection (see [`AutoExitNodeTracker::link_refresh`]).
 #[derive(Debug)]
 struct LinkRefresh {
@@ -944,10 +992,11 @@ fn resolve_auto_exit_node_target(
 ///
 /// `set_exit_node` is the device's setter (`Device::set_exit_node(Some(sel))` in production), taken
 /// as a function so the tests drive this exact code. It is called only when the target moved, and
-/// `resolved_id` advances only when it succeeds, so a failed apply is retried on the next pass.
+/// `resolved_id` advances only when it succeeds, so a failed apply is retried on the next pass. The
+/// call is dropped when the backend wants the tracker ([`AutoExitNodeState::lock_first`]).
 async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
     set_exit_node: impl AsyncFnOnce(tailscale::ExitNodeSelector) -> std::result::Result<(), E>,
-    tracker: &tokio::sync::Mutex<AutoExitNodeTracker>,
+    tracker: &AutoExitNodeState,
     suggested: std::result::Result<Option<&str>, ()>,
     allow_list: Option<&std::collections::BTreeSet<String>>,
 ) {
@@ -964,7 +1013,15 @@ async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
         return;
     }
     let sel = tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(target.clone()));
-    match set_exit_node(sel).await {
+    let applied = tokio::select! {
+        biased;
+        () = tracker.wanted() => {
+            tracing::debug!(exit_node_id = %target, "auto exit node: gave way to the backend");
+            return;
+        }
+        applied = set_exit_node(sel) => applied,
+    };
+    match applied {
         Ok(()) => {
             tracing::info!(
                 auto_exit_node = guard.expr.as_deref().unwrap_or(""),
@@ -1001,7 +1058,7 @@ async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
 async fn suggested_exit_node_loop(
     device: std::sync::Arc<tailscale::Device>,
     cell: tokio::sync::watch::Sender<String>,
-    auto_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+    auto_tracker: std::sync::Arc<AutoExitNodeState>,
 ) {
     drive_suggestions(
         &mut EngineSuggestions {
@@ -1034,7 +1091,7 @@ trait SuggestionHost {
 struct EngineSuggestions {
     device: std::sync::Arc<tailscale::Device>,
     cell: tokio::sync::watch::Sender<String>,
-    auto_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+    auto_tracker: std::sync::Arc<AutoExitNodeState>,
     /// The netcheck report the last [`SuggestionTrigger::NetInfo`] recompute ran on.
     last_fired: Option<tailscale::NetcheckReport>,
     /// The link refresh (its [`LinkRefresh::since`]) that [`refresh_due`](SuggestionHost::refresh_due)
@@ -3939,9 +3996,9 @@ fn exit_node_differs(prefs: &Prefs, in_use: Option<&tailscale::ExitNodeSelector>
 }
 
 /// How long a change of the exit node can take. In TUN mode the engine answers only when the host has
-/// the routes, and the callers hold the backend lock or the lock of the automatic exit node. `set`
-/// takes the second under the first, so it can wait for two changes: the one of the suggestion loop
-/// and its own.
+/// the routes, and `set` waits for it under the backend lock, as Go holds `LocalBackend.mu` while its
+/// router works (`ipn/ipnlocal/local.go:5953,6426,6539`, without a limit). A change of the suggestion
+/// loop does not add to it ([`AutoExitNodeState`]).
 const EXIT_NODE_CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wait for a change of the exit node, but no longer than [`EXIT_NODE_CHANGE_TIMEOUT`]. On an error
@@ -4546,7 +4603,7 @@ pub struct Backend {
     /// [`profile_gate`](Backend::profile_gate).
     profile_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// Shared auto exit-node selection state between `Backend` and `suggested_exit_node_loop`.
-    auto_exit_node_tracker: std::sync::Arc<tokio::sync::Mutex<AutoExitNodeTracker>>,
+    auto_exit_node_tracker: std::sync::Arc<AutoExitNodeState>,
     /// Per-profile coordinator for netmap-cache wipes, post-wipe build claims, and pre-wipe orphan
     /// cleanup. Shared with off-lock `build_device` and `shutdown_orphan` so check-and-remove runs
     /// atomically against post-wipe builds. Keyed by [`profile::profile_files_key`], like
@@ -4979,9 +5036,7 @@ impl Backend {
             taildrop_waits: tokio::task::JoinSet::new(),
             ping_legs: tokio::task::JoinSet::new(),
             profile_gate: std::sync::Arc::default(),
-            auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
-                AutoExitNodeTracker::default(),
-            )),
+            auto_exit_node_tracker: std::sync::Arc::default(),
             cache_coordinators: std::collections::HashMap::new(),
             in_flight_builds: std::collections::HashMap::new(),
             // Seed the cache once, at startup, from an actual on-disk check — startup is not the hot
@@ -6749,7 +6804,7 @@ impl Backend {
                                 Err(())
                             };
                         let suggested = picked.as_ref().map(Option::as_deref).map_err(|_| ());
-                        let mut guard = self.auto_exit_node_tracker.lock().await;
+                        let mut guard = self.auto_exit_node_tracker.lock_first().await;
                         guard.expr = Some(expr);
                         let target = resolve_auto_exit_node_target(
                             guard.expr.as_deref(),
@@ -6773,7 +6828,7 @@ impl Backend {
                         // Concrete selector, clear, or TUN-suppressed: disarm auto mode first
                         // under the tracker lock so the background loop cannot overwrite this
                         // manual selection (or re-arm on TUN).
-                        let mut guard = self.auto_exit_node_tracker.lock().await;
+                        let mut guard = self.auto_exit_node_tracker.lock_first().await;
                         guard.expr = None;
                         guard.resolved_id = None;
                         guard.link_refresh = None;
@@ -7491,7 +7546,7 @@ impl Backend {
     /// Align `auto_exit_node_tracker` with the current `self.prefs`.
     async fn sync_auto_exit_node_tracker(&self) {
         let active_auto = self.prefs.auto_exit_node.clone().filter(|e| !e.is_empty());
-        let mut guard = self.auto_exit_node_tracker.lock().await;
+        let mut guard = self.auto_exit_node_tracker.lock_first().await;
         guard.resolved_id = active_auto
             .as_ref()
             .map(|_| crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string());
@@ -11430,9 +11485,7 @@ mod tests {
             taildrop_waits: tokio::task::JoinSet::new(),
             ping_legs: tokio::task::JoinSet::new(),
             profile_gate: std::sync::Arc::default(),
-            auto_exit_node_tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
-                AutoExitNodeTracker::default(),
-            )),
+            auto_exit_node_tracker: std::sync::Arc::default(),
             cache_coordinators: std::collections::HashMap::new(),
             in_flight_builds: std::collections::HashMap::new(),
             // Cache starts `false` (a fresh backend, no key checked yet). Tests that need a key
@@ -16760,7 +16813,7 @@ mod tests {
     /// [`reconcile_auto_exit_node`] with a recording setter in place of the device. `fail` makes
     /// the setter refuse, as a device whose runtime is gone does.
     async fn reconcile_pass(
-        tracker: &tokio::sync::Mutex<AutoExitNodeTracker>,
+        tracker: &AutoExitNodeState,
         applied: &std::sync::Mutex<Vec<String>>,
         suggested: std::result::Result<Option<&str>, ()>,
         fail: bool,
@@ -16789,7 +16842,7 @@ mod tests {
         // 4. All exit nodes disappear (`Ok(None)`) -> `nExit2` is kept (Go `local.go:3046-3051`);
         //    it is gone from the netmap, so it routes nothing.
         // 5. Auto mode is turned off (`expr = None`) -> next netmap does not touch `set_exit_node`.
-        let tracker = tokio::sync::Mutex::new(AutoExitNodeTracker {
+        let tracker = AutoExitNodeState::from(AutoExitNodeTracker {
             expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
             link_refresh: None,
@@ -16818,7 +16871,7 @@ mod tests {
     /// tries again instead of believing the device already uses the pick.
     #[tokio::test]
     async fn auto_exit_node_retries_a_pick_the_device_refused() {
-        let tracker = tokio::sync::Mutex::new(AutoExitNodeTracker {
+        let tracker = AutoExitNodeState::from(AutoExitNodeTracker {
             expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
             link_refresh: None,
@@ -16837,6 +16890,42 @@ mod tests {
             *applied.lock().unwrap(),
             vec!["nExit1".to_string(), "nExit1".to_string()]
         );
+    }
+
+    /// The host never answers the loop's change. `set` holds the backend lock while it waits for the
+    /// tracker, so the loop must give the change up at once and not at the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn the_suggestion_loop_gives_way_to_the_backend() {
+        let state = AutoExitNodeState::from(AutoExitNodeTracker {
+            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            resolved_id: Some("nExit1".to_string()),
+            link_refresh: None,
+        });
+        let start = tokio::time::Instant::now();
+        let started = tokio::sync::Notify::new();
+        let stuck = async |_| {
+            started.notify_one();
+            change_exit_node(std::future::pending::<Result<()>>()).await
+        };
+        let set = async {
+            started.notified().await;
+            state.lock_first().await.resolved_id.clone()
+        };
+        let (resolved_id, ()) = tokio::join!(
+            set,
+            reconcile_auto_exit_node(stuck, &state, Ok(Some("nExit2")), None)
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(
+            resolved_id.as_deref(),
+            Some("nExit1"),
+            "nothing was applied"
+        );
+
+        // The wait is over, so the next pass is not held back.
+        let applied = std::sync::Mutex::new(Vec::<String>::new());
+        reconcile_pass(&state, &applied, Ok(Some("nExit2")), false).await;
+        assert_eq!(*applied.lock().unwrap(), vec!["nExit2".to_string()]);
     }
 
     /// A link change recorded while the poll reads the netcheck report voids that report: it may
