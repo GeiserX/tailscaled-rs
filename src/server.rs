@@ -10579,7 +10579,7 @@ mod tests {
         assert_eq!(netmap["Domain"], "example.com");
         assert_eq!(netmap["DERPMap"], derp_map);
         assert_eq!(netmap["UserProfiles"], json!({"7": user}));
-        assert_eq!(netmap["SelfNode"]["Name"], "me.tail.ts.net.");
+        assert_eq!(netmap["SelfNode"]["Name"], "node1.tail.ts.net.");
         assert_eq!(netmap["NodeKey"], netmap["SelfNode"]["Key"]);
         assert_eq!(netmap["Peers"], json!([peer, router]));
 

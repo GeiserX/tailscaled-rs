@@ -3916,6 +3916,7 @@ mod tests {
         tailscale::ExitNodeSuggestion {
             id: tailscale::StableNodeId(id.to_string()),
             name: name.to_string(),
+            location: None,
         }
     }
 
