@@ -231,26 +231,28 @@ can't hang the daemon (`stop_device`, `src/ipn/mod.rs:2611`).
 
 ### 4.7 Best-effort swap / coredump hardening — adversary (e)
 
-A startup pass (`harden_process`, `src/hardening.rs:57`, called early in `main` before any key
+A startup pass (`harden_process`, `src/hardening.rs:58`, called early in `main` before any key
 material lands in memory) raises the cost of recovering secrets from a swap image or a coredump.
 Each step is **best-effort and non-fatal** — a denial downgrades to a logged `warn` rather than
 refusing to start, because losing a defense-in-depth layer is not a reason to take the node offline:
 
 - **No swap.** `mlockall(MCL_CURRENT | MCL_FUTURE)` pins current and future pages resident so secret
-  pages are never paged out to swap (`lock_all_memory`, `src/hardening.rs:145`). This is the step
-  most likely to be denied: it needs `CAP_IPC_LOCK` (or root) or a sufficient `RLIMIT_MEMLOCK`, and
-  a denial leaves secrets swappable — the warning says so plainly.
+  pages are never paged out to swap (`lock_all_memory` in `src/hardening.rs`). It needs
+  `CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`. Without them the step is skipped, because under a
+  finite limit a later allocation would abort the daemon. That leaves secrets swappable — the warning
+  says so plainly.
 - **No coredump (Linux).** `prctl(PR_SET_DUMPABLE, 0)` clears the dumpable bit, which both suppresses
-  coredumps and blocks `ptrace` attach by a **non-root** peer (`set_undumpable`, `src/hardening.rs:98`).
+  coredumps and blocks `ptrace` attach by a **non-root** peer (`set_undumpable`, `src/hardening.rs:99`).
 - **No coredump (portable).** `setrlimit(RLIMIT_CORE, 0)` caps the core size at zero as
   belt-and-suspenders, so no core file is written even if something re-enables the dumpable bit
-  (`zero_core_limit`, `src/hardening.rs:122`). On macOS/BSD there is **no `prctl`**, so coredump
-  suppression there is **rlimit-only** (`set_undumpable` returns `false`, `src/hardening.rs:115`).
+  (`zero_core_limit`, `src/hardening.rs:123`). On macOS/BSD there is **no `prctl`**, so coredump
+  suppression there is **rlimit-only** (`set_undumpable` returns `false`, `src/hardening.rs:116`).
 
 Honest caveats, all reflected in the residual column of §7:
 
-- The `mlockall` step is **only effective when granted** `CAP_IPC_LOCK`/root or enough
-  `RLIMIT_MEMLOCK`; without it the swap route stays open (logged, non-fatal).
+- The `mlockall` step is **only taken with** `CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`;
+  otherwise the swap route stays open (logged, non-fatal). Root is not enough by itself: a container
+  or a systemd bounding set can take the capability away, and in a user namespace it does not count.
 - macOS coredump suppression is **rlimit-only** (no dumpable-bit clear, no non-root-ptrace block).
 - The whole pass can be **disabled** with `TAILNETD_NO_HARDEN=1` (debugging / noisy containers),
   in which case none of the above applies (`NO_HARDEN_VAR`, `src/hardening.rs:18`).
@@ -349,9 +351,9 @@ The swap and coredump routes are now addressed **best-effort** by the §4.7 hard
 (`mlockall` + `prctl(PR_SET_DUMPABLE, 0)` + `setrlimit(RLIMIT_CORE, 0)`), so this is no longer an
 unmitigated gap — but the mitigation is conditional, and the conditions are real:
 
-- **`mlockall` can be denied.** Without `CAP_IPC_LOCK`/root (or a high enough `RLIMIT_MEMLOCK`) the
-  lock fails and secret pages **can** still be paged to swap or captured in a hibernation image. The
-  failure is logged at `warn`, non-fatal — so a node running unprivileged in a stock container is
+- **`mlockall` can be skipped or denied.** Without `CAP_IPC_LOCK` (or an unlimited `RLIMIT_MEMLOCK`)
+  the memory is not locked and secret pages **can** still be paged to swap or captured in a hibernation image. This
+  is logged at `warn`, non-fatal — so a node running unprivileged in a stock container is
   swap-exposed unless you grant the capability.
 - **macOS coredump suppression is rlimit-only.** There is no `prctl` on macOS, so the dumpable bit
   is never cleared there; coredump suppression rests solely on `RLIMIT_CORE = 0`, and there is no
@@ -528,7 +530,7 @@ the language; and the privileged-attacker and cold-boot leaks remain unaddressed
 | LocalAPI DoS (buffer OOM / conn flood) | (a) | **Yes** — line cap + conn semaphore | Bounded resource use only; not an availability *guarantee* | `src/server.rs:31`, `src/server.rs:36` |
 | Accidental key leak (logs / `Debug` / serialize) | (e) | **Yes** — `SecretString`, no-`Debug`, expose-once | One forced un-zeroized `String` copy at the CLI's LocalAPI wire boundary (engine path stays wrapped) | §5.5; `src/bin/tnet.rs:1250` |
 | Live key read by root / ptrace / `/proc/mem` | (b) | **No** | Full key disclosure to a privileged local attacker | Out of scope — OS-level threat |
-| Keys in swap / hibernation / coredump | (e) | **Best-effort** — `mlockall` + `PR_SET_DUMPABLE=0` + `RLIMIT_CORE=0` when `harden_process()` succeeds | Swap still exposed if `mlockall` denied (no `CAP_IPC_LOCK`); macOS coredump is rlimit-only; opt-out via `TAILNETD_NO_HARDEN=1`; cold-boot RAM remanence uncovered; root unaffected | §4.7, §5.2; `src/hardening.rs` |
+| Keys in swap / hibernation / coredump | (e) | **Best-effort** — `mlockall` + `PR_SET_DUMPABLE=0` + `RLIMIT_CORE=0` when `harden_process()` succeeds | Swap still exposed if `mlockall` is skipped or denied (no `CAP_IPC_LOCK` and a finite `RLIMIT_MEMLOCK`); macOS coredump is rlimit-only; opt-out via `TAILNETD_NO_HARDEN=1`; cold-boot RAM remanence uncovered; root unaffected | §4.7, §5.2; `src/hardening.rs` |
 | Broken handshake / traffic disclosure | (c) | **No** — engine is unaudited | Confidentiality unproven until audited | Engine; `SECURITY.md` |
 | Rogue peer-key injection | (d) | **No** — Tailnet Lock inert | Compromised control plane can add trusted peers | Engine; §5.4, `SECURITY.md` |
 | Operator repoints control plane | (b)/operator | **N/A** — by design | A write-authed caller can move the root of trust (authz-gated) | §5.6; `src/ipn/config.rs:118` |
