@@ -48,7 +48,7 @@ and `ts_control`, `ts_capabilityversion`, `ts_tka` and `ts_netcheck` follow it w
 | Field                              | Value                                                                 |
 | ---------------------------------- | --------------------------------------------------------------------- |
 | Pinned engine `rev`                | `22bd8434e035d783ad428c85253d799dd9a22b5b`                            |
-| Engine version at that rev         | `0.68.0` in its manifests; an unreleased commit after tag `v0.68.0`   |
+| Engine version at that rev         | `0.69.0` in its manifests; an unreleased commit after tag `v0.69.0`   |
 | Engine `CapabilityVersion::CURRENT`| `152` (see [§2](#2-capability-version-tracking-discipline))           |
 
 ### Step-by-step
