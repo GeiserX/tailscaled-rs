@@ -1079,9 +1079,6 @@ tsd-rst. — daemon lane
 > **Closed.** The engine has `Device::tka_force_local_disable` and `tnet lock local-disable` uses it. The text
 > below is the ask as filed.
 
-> ✅ **SHIPPED** in the engine pinned here, and used by `tnet lock local-disable`. The text below is the
-> original ask.
-
 **Why:** `tnet lock` ships `init`/`status`/`sign`/`disable` over the engine's `tka_{init,status,sign,disable}`.
 Go additionally has `lock local-disable` (`tailscale lock local-disable` → `NetworkLockForceLocalDisable`):
 turn tailnet lock off for **this node only** (a local escape hatch when the node is locked out and can't

@@ -51,7 +51,12 @@ Change every script that runs `tnet lock init` without keys.
 
 ### LocalAPI
 
+Upgrade `tailnetd` and `tnet` together. If a program of your own talks to the socket, check these:
+
+- `Netcheck` answers with Go's report. `PreferredDERP` replaces `preferred_derp`, and `RegionLatency`
+  replaces `region_latencies`.
+- `Ping` answers with a report of the answer, or with the reason why there was none. The old probe
+  names are gone.
+- `LockInit` takes the trusted keys and the disablement values. The daemon no longer makes the secret.
 - The status of Tailnet Lock comes from the copy that the node holds. After `tnet lock local-disable`
   it says that the lock is off, although control still announces it.
-- A client must accept fields that it does not know, in the status, the netcheck report and the
-  notifications.
