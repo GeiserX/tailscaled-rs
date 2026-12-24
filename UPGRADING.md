@@ -57,6 +57,7 @@ Upgrade `tailnetd` and `tnet` together. If a program of your own talks to the so
   replaces `region_latencies`.
 - `Ping` answers with a report of the answer, or with the reason why there was none. The old probe
   names are gone.
-- `LockInit` takes the trusted keys and the disablement values. The daemon no longer makes the secret.
+- `LockInit` takes `trusted_keys` and `disablement_values` in place of `secret_hex`. `support_disablement`
+  is optional.
 - The status of Tailnet Lock comes from the copy that the node holds. After `tnet lock local-disable`
   it says that the lock is off, although control still announces it.
