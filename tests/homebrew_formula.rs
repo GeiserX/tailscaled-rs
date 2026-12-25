@@ -353,6 +353,8 @@ fn a_prerelease_is_older_than_its_release() {
         ("v1.2.3-alpha.beta", "v1.2.3-alpha.1", true),
         ("v1.2.3-alpha", "v1.2.3-alpha.1", false),
         ("v1.10.0", "v1.9.0", true),
+        ("v1.2.3+build", "v1.2.4", false),
+        ("v1.2.4", "v1.2.3+a-b", true),
     ]
     .into_iter()
     .enumerate()
