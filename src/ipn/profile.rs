@@ -25,6 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 /// The reserved id of the always-present default profile (lives at the legacy top-level paths).
@@ -247,85 +248,55 @@ pub(super) fn profiles_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join("profiles.json")
 }
 
-/// Read the current profile id from the pointer file. A missing/empty/unreadable/invalid pointer
-/// falls back to [`DEFAULT_PROFILE_ID`] — so a fresh or legacy daemon (no pointer file) is always on
-/// the default profile, which is exactly the legacy top-level layout.
-pub(super) async fn load_current_profile(state_dir: &Path) -> String {
+/// Read the current profile id from the pointer file. A missing file means the default profile, so a
+/// fresh or legacy daemon is on the legacy top-level layout. So does a file without a valid id. A
+/// file that cannot be read is an error, as in Go (`readAutoStartKey`,
+/// `ipn/ipnlocal/profiles.go:911-923`): the node must not come up as another profile.
+pub(super) async fn load_current_profile(state_dir: &Path) -> std::io::Result<String> {
     let path = current_profile_path(state_dir);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(s) => {
-            let id = s.trim();
-            if is_valid_profile_id(id) {
-                id.to_string()
-            } else {
-                DEFAULT_PROFILE_ID.to_string()
-            }
+    let id = match tokio::fs::read(&path).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DEFAULT_PROFILE_ID.to_string());
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_PROFILE_ID.to_string(),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "profile: current-profile pointer unreadable; treating as default");
-            DEFAULT_PROFILE_ID.to_string()
-        }
+        Err(e) => return Err(e),
+    };
+    if is_valid_profile_id(&id) {
+        return Ok(id);
     }
+    tracing::warn!(path = %path.display(), "profile: current-profile holds no valid profile id; using the default profile");
+    Ok(DEFAULT_PROFILE_ID.to_string())
 }
 
-/// Atomically persist the current profile pointer (crash-safe via temp-then-rename — see
-/// [`atomic_write`]). A torn pointer would otherwise be read back as invalid and silently fall back
-/// to the default profile, losing the active selection.
+/// Persist the current profile pointer. A cut pointer would be read back as invalid and fall back to
+/// the default profile, losing the active selection.
 pub(super) async fn save_current_profile(state_dir: &Path, id: &str) -> std::io::Result<()> {
     tokio::fs::create_dir_all(state_dir).await?;
-    atomic_write(&current_profile_path(state_dir), id.as_bytes()).await
+    crate::atomicfile::write(&current_profile_path(state_dir), id.as_bytes()).await
 }
 
-/// Load the `profiles.json` metadata map (missing/malformed → empty, with the malformed case logged
-/// — the default profile still works without it).
-pub(super) async fn load_profiles_file(state_dir: &Path) -> ProfilesFile {
-    match tokio::fs::read(profiles_file_path(state_dir)).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "profile: profiles.json is malformed; treating as empty");
-            ProfilesFile::default()
+/// Load the `profiles.json` metadata map. Only a missing file is an empty map. A file that cannot be
+/// read or parsed is an error, as in Go (`readKnownProfiles`, `ipn/ipnlocal/profiles.go:925-941`):
+/// saving an empty map over it would lose every other profile.
+pub(super) async fn load_profiles_file(state_dir: &Path) -> anyhow::Result<ProfilesFile> {
+    let path = profiles_file_path(state_dir);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "{} is damaged; repair it, or move it away to start a new profile list",
+                path.display()
+            )
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProfilesFile::default(),
-        Err(e) => {
-            tracing::warn!(error = %e, "profile: profiles file unreadable; treating as empty");
-            ProfilesFile::default()
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProfilesFile::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
-/// Persist the `profiles.json` metadata map (crash-safe via temp-then-rename — see [`atomic_write`],
-/// so a crash mid-write can never truncate the map into the malformed-→-empty fallback).
+/// Persist the `profiles.json` metadata map.
 pub(super) async fn save_profiles_file(state_dir: &Path, f: &ProfilesFile) -> std::io::Result<()> {
     tokio::fs::create_dir_all(state_dir).await?;
     let bytes = serde_json::to_vec_pretty(f).expect("profiles file serialize");
-    atomic_write(&profiles_file_path(state_dir), &bytes).await
-}
-
-/// Write `bytes` to `path` atomically: stage them in a temp file in the *same* directory, then
-/// [`tokio::fs::rename`] it over `path` (atomic on POSIX within one filesystem). On any failure the
-/// temp file is removed best-effort so no stray `.tmp` is left behind. Same-dir staging is required —
-/// a cross-filesystem rename is neither atomic nor guaranteed to succeed. Both profile writers set no
-/// explicit file mode, so the temp file (created in the same state dir) carries the same umask/dir
-/// perms the previous in-place write produced.
-async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    let mut tmp_name = file_name;
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp = dir.join(tmp_name);
-
-    if let Err(e) = tokio::fs::write(&tmp, bytes).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    Ok(())
+    crate::atomicfile::write(&profiles_file_path(state_dir), &bytes).await
 }
 
 #[cfg(test)]
@@ -419,15 +390,21 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         // Missing pointer → default.
-        assert_eq!(load_current_profile(&dir).await, DEFAULT_PROFILE_ID);
+        assert_eq!(
+            load_current_profile(&dir).await.unwrap(),
+            DEFAULT_PROFILE_ID
+        );
         // Round-trip a real id.
         save_current_profile(&dir, "work").await.unwrap();
-        assert_eq!(load_current_profile(&dir).await, "work");
+        assert_eq!(load_current_profile(&dir).await.unwrap(), "work");
         // A garbage pointer falls back to default (never an invalid path component).
         tokio::fs::write(current_profile_path(&dir), b"../evil")
             .await
             .unwrap();
-        assert_eq!(load_current_profile(&dir).await, DEFAULT_PROFILE_ID);
+        assert_eq!(
+            load_current_profile(&dir).await.unwrap(),
+            DEFAULT_PROFILE_ID
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -437,7 +414,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         // Missing → empty.
-        assert!(load_profiles_file(&dir).await.profiles.is_empty());
+        assert!(load_profiles_file(&dir).await.unwrap().profiles.is_empty());
         let mut f = ProfilesFile::default();
         f.profiles.insert(
             "work".to_string(),
@@ -446,7 +423,7 @@ mod tests {
             },
         );
         save_profiles_file(&dir, &f).await.unwrap();
-        let back = load_profiles_file(&dir).await;
+        let back = load_profiles_file(&dir).await.unwrap();
         assert_eq!(back.profiles.get("work").unwrap().name, "Work tailnet");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

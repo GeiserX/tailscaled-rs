@@ -1040,10 +1040,9 @@ pub async fn save(cfg: &ServeConfig, state_dir: &Path, profile_id: &str) -> std:
         tokio::fs::create_dir_all(dir).await?;
     }
     let bytes = serde_json::to_vec_pretty(&background(cfg)).expect("serve config serialize");
-    // Atomic write (temp+rename), the same crash-safety prefs uses: a crash mid-write must leave the
-    // OLD complete config or the NEW one, never a truncated file that `load` would discard back to an
-    // empty serve config (silently un-serving a node after a crash).
-    crate::prefs::atomic_write(&path, &bytes).await
+    // Never a cut file, which `load` would discard back to an empty serve config (silently
+    // un-serving a node after a crash).
+    crate::atomicfile::write(&path, &bytes).await
 }
 
 /// Go tailcfg/tailcfg.go:1062-1070, ipn/serve.go:497-512.
