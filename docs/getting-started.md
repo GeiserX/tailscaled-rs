@@ -31,6 +31,7 @@ sudo ./target/release/tnet uninstall
 `sudo tnet install` copies the `tailnetd` that lies in the same directory as `tnet` to
 `/usr/local/bin/tailnetd`, installs the service unit, and starts the service now and at each boot. Then
 check `tnet status` (or `sudo tnet status` — as root the CLI resolves the same system state dir).
+Build both programs with the same features: `tnet` picks the systemd unit by its own.
 
 To upgrade, run the `tnet install` of the new version. It replaces the running one. If the new version does
 not start, `tnet install` puts the old one back and starts it. On macOS it can only tell that launchd
