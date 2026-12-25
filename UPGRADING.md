@@ -36,6 +36,14 @@ The daemon now logs a warning for each key in the policy file that Go acts on an
 - Look for `system policy` warnings in the log of `tailnetd` after the upgrade. Do not rely on a key that is
   named there.
 
+### A node in TUN mode has a PeerAPI
+
+A node in TUN mode now serves and advertises its PeerAPI, as in netstack mode. Peers can reach it with
+`tnet ping --peerapi`. If the node has a Taildrop directory, peers can also send it files.
+
+- It answers on one TCP port of the tailnet address, between 32768 and 65535. Peers do not reach a program of
+  the host that listens on that port of the tailnet address.
+
 ### `tnet install` installs the daemon
 
 `tnet install` now installs the `tailnetd` that lies in the same directory as `tnet`. Before, it copied
