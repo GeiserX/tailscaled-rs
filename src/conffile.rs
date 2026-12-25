@@ -611,7 +611,7 @@ impl Config {
         // operator and client/web — never from a config file). They are applied here as well because a
         // declaratively-managed subnet router is exactly the deployment where nobody reads command
         // output: a half-advertised default route would otherwise boot silently and leak with no
-        // operator on the other end. Same rules, same messages as `Backend::check_prefs`, so the
+        // operator on the other end. Same rules, same messages as `Backend::check_prefs_with_base`, so the
         // declarative and interactive paths refuse the same configs. Every offender is collected (Go
         // `errors.Join`) rather than only the first: a headless deploy should learn about all its bad
         // routes in one boot, not one per restart.
@@ -685,7 +685,7 @@ impl Config {
         // not local state: the engine advertises it as `Hostinfo.AllowsUpdate` at registration and on
         // every map request, so a `--config` daemon on a host whose binary can never be replaced
         // would otherwise tell the tailnet admin that a remote update trigger will be honoured —
-        // precisely the dishonest advertisement `Backend::begin_set` and `Backend::check_prefs`
+        // precisely the dishonest advertisement `Backend::begin_set` and `Backend::check_prefs_with_base`
         // refuse to make. Same rule and same predicate as those two
         // (`ipn::selfupdate::check_auto_update_pref`, Go `checkAutoUpdatePrefsLocked`), so every
         // ingress to this pref answers alike; the closing sentence differs because the way out does

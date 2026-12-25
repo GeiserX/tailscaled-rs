@@ -22,8 +22,10 @@
 //! `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tailscaled_rs::ipn::{Backend, SetOptions, syspolicy};
+use tailscaled_rs::ipn::{Backend, SetOptions, drive_set, syspolicy};
+use tokio::sync::Mutex;
 
 /// The control server the administrator pins with `LoginURL`. A documentation host, never resolved
 /// by this test — nothing here reaches the network.
@@ -59,14 +61,15 @@ fn register_policy(tag: &str, json: &str) {
 
 /// A backend on a freshly-created state dir — the daemon's own load path, so the profile-load
 /// reconcile applies the registered policy exactly as it does at boot.
-async fn fresh_backend(dir: &Path) -> Backend {
+async fn fresh_backend(dir: &Path) -> Arc<Mutex<Backend>> {
     let _ = tokio::fs::remove_dir_all(dir).await;
     tokio::fs::create_dir_all(dir)
         .await
         .expect("create the state dir");
-    Backend::load(dir)
+    let be = Backend::load(dir)
         .await
-        .expect("a backend should load from the state dir")
+        .expect("a backend should load from the state dir");
+    Arc::new(Mutex::new(be))
 }
 
 /// The PERSISTED prefs, read off disk rather than off the backend: a policy that moved only memory
@@ -103,21 +106,24 @@ async fn a_policy_file_moves_the_prefs_and_outranks_what_the_operator_just_typed
     );
 
     let dir = temp_dir("pinned");
-    let mut be = fresh_backend(&dir).await;
+    let be = fresh_backend(&dir).await;
 
     // The operator now asks for the opposite of every key the administrator pinned, plus two the
     // policy says nothing about. The `set` itself is ACCEPTED — none of these keys has an edit gate
     // in front of it, and Go has none either; the policy wins by being re-applied over the
     // command's own overrides, just before the persist.
-    be.set(SetOptions {
-        hostname: Some(OPERATOR_HOSTNAME.to_string()),
-        shields_up: Some(false),
-        accept_routes: Some(false),
-        update_check: Some(true),
-        accept_dns: Some(false),
-        exit_node_allow_lan_access: Some(true),
-        ..Default::default()
-    })
+    drive_set(
+        &be,
+        SetOptions {
+            hostname: Some(OPERATOR_HOSTNAME.to_string()),
+            shields_up: Some(false),
+            accept_routes: Some(false),
+            update_check: Some(true),
+            accept_dns: Some(false),
+            exit_node_allow_lan_access: Some(true),
+            ..Default::default()
+        },
+    )
     .await
     .expect("a `set` under a policy is permitted; the policy answers it, it does not refuse it");
 
@@ -162,11 +168,14 @@ async fn a_policy_file_moves_the_prefs_and_outranks_what_the_operator_just_typed
     register_policy("cleared", r#"{"Hostname": ""}"#);
 
     let dir = temp_dir("cleared");
-    let mut be = fresh_backend(&dir).await;
-    be.set(SetOptions {
-        hostname: Some(OPERATOR_HOSTNAME.to_string()),
-        ..Default::default()
-    })
+    let be = fresh_backend(&dir).await;
+    drive_set(
+        &be,
+        SetOptions {
+            hostname: Some(OPERATOR_HOSTNAME.to_string()),
+            ..Default::default()
+        },
+    )
     .await
     .expect("naming a hostname under a policy that clears it is still a permitted `set`");
 

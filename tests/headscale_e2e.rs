@@ -44,12 +44,14 @@
 //! Tokens come from the environment only — none are ever read from or written to a committed file.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tailscaled_rs::ipn::Backend;
 use tailscaled_rs::ipn::alwayson::Actor;
+use tailscaled_rs::ipn::{Backend, SetOptions, drive_set};
 use tailscaled_rs::localapi::StatusReport;
+use tokio::sync::Mutex;
 
 /// Per-process-unique counter so a re-run never collides on a temp path.
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
@@ -522,7 +524,7 @@ async fn headscale_down_during_an_unanswered_ping_stops_the_engine() {
 /// Live `set` test (the live-vs-rebuild reconcile dispatch): bring a node up against headscale, then
 /// drive two `set`s and assert each takes the right reconcile path against the *real* engine:
 ///
-/// 1. **Live-applicable pref** (`--hostname`): `Backend::set` applies it through the engine's runtime
+/// 1. **Live-applicable pref** (`--hostname`): `drive_set` applies it through the engine's runtime
 ///    setter (`set_hostname`) with NO reconnect, so the node must STAY Running with the SAME tailnet
 ///    IP — the registration is never torn down. (This is the path manually proven on a Mac Mini:
 ///    hostname changes live, IP unchanged, node stays Running.)
@@ -589,23 +591,27 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
     let ip_before = settled.as_ref().ok().and_then(|r| r.self_ipv4.clone());
     let wait_failure = settled.err().unwrap_or_default();
 
+    let backend = Arc::new(Mutex::new(backend));
+
     // 1. LIVE pref: change the hostname. `set` applies it via the engine's `set_hostname` with no
     //    reconnect, so the node stays Running and the tailnet IP is unchanged.
     let live_set_ok = if running {
-        backend
-            .set(tailscaled_rs::ipn::SetOptions {
+        drive_set(
+            &backend,
+            SetOptions {
                 hostname: Some("tailscaled-rs-hs-set-live".to_string()),
                 ..Default::default()
-            })
-            .await
-            .is_ok()
+            },
+        )
+        .await
+        .is_ok()
     } else {
         false
     };
     // Read state immediately after the live set — it must NOT have reconnected, so it is Running now
     // (no reconvergence window) and reports the same IP.
     let after_live = {
-        let backend = &backend;
+        let backend = &*backend.lock().await;
         settled_or_reason(wait_until(STATUS_CALL, move || backend.status(), |_| true).await)
     };
     let after_live_state = match &after_live {
@@ -618,23 +624,26 @@ async fn headscale_set_live_vs_rebuild_dispatch() {
     // 2. REBUILD-only pref: shields_up has no live setter, so `set` rebuilds (brief reconnect). The
     //    node must reconverge to Running. Drive the set, then poll back to Running.
     let rebuild_set_ok = if live_still_running {
-        backend
-            .set(tailscaled_rs::ipn::SetOptions {
+        drive_set(
+            &backend,
+            SetOptions {
                 shields_up: Some(true),
                 ..Default::default()
-            })
-            .await
-            .is_ok()
+            },
+        )
+        .await
+        .is_ok()
     } else {
         false
     };
     let rebuild_reconverged = if rebuild_set_ok {
-        is_running(&backend, RUNNING_WAIT).await
+        is_running(&*backend.lock().await, RUNNING_WAIT).await
     } else {
         Err("the rebuild-only set did not run".to_string())
     };
 
     // ALWAYS tear down + clean up before asserting, so a failure can't leave a registered node behind.
+    let mut backend = backend.lock().await;
     backend
         .down(Actor::Operator { reason: None })
         .await

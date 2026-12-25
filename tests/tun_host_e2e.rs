@@ -43,11 +43,13 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tailscaled_rs::ipn::alwayson::Actor;
-use tailscaled_rs::ipn::{Backend, SetOptions, UpOptions};
+use tailscaled_rs::ipn::{Backend, SetOptions, UpOptions, drive_set};
 use tailscaled_rs::prefs::LinuxNetfilterEdit;
+use tokio::sync::Mutex;
 
 /// The engine's default Linux interface name, which the daemon keeps when `--tun-name` is unset.
 const IF_NAME: &str = "tailscale0";
@@ -278,7 +280,7 @@ fn live_env(test: &str) -> Option<(String, String)> {
 async fn with_tun_node(
     hs_url: String,
     hs_authkey: String,
-    checks: impl AsyncFnOnce(&mut Backend, String, String) -> Result<(), String>,
+    checks: impl AsyncFnOnce(&Arc<Mutex<Backend>>, String, String) -> Result<(), String>,
 ) {
     // Whether the kernel has IPv6 policy routing. The engine installs IPv6 rules only then.
     // Only the kernel's "not supported" answer means no; any other failure stops the test.
@@ -291,10 +293,13 @@ async fn with_tun_node(
     tokio::fs::create_dir_all(&state_dir)
         .await
         .expect("state dir");
-    let mut backend = Backend::load(&state_dir).await.expect("Backend::load");
+    let backend = Backend::load(&state_dir).await.expect("Backend::load");
+    let backend = Arc::new(Mutex::new(backend));
 
     let outcome = async {
         backend
+            .lock()
+            .await
             .up(
                 Some(secrecy::SecretString::from(hs_authkey)),
                 UpOptions {
@@ -311,7 +316,8 @@ async fn with_tun_node(
         let deadline = tokio::time::Instant::now() + WAIT;
         let mut last = String::from("no status() call answered");
         let (self_ipv4, self_name) = loop {
-            let Ok(report) = tokio::time::timeout_at(deadline, backend.status()).await else {
+            let status = async { backend.lock().await.status().await };
+            let Ok(report) = tokio::time::timeout_at(deadline, status).await else {
                 return Err(format!(
                     "the node never reached Running in TUN mode (last state: {last})"
                 ));
@@ -355,11 +361,12 @@ async fn with_tun_node(
             );
         }
 
-        checks(&mut backend, self_ipv4, fqdn).await
+        checks(&backend, self_ipv4, fqdn).await
     }
     .await;
 
     // Always tear down, also when `up` failed, and keep the errors.
+    let mut backend = backend.lock().await;
     let down = backend.down(Actor::Operator { reason: None }).await;
     backend.shutdown().await;
     drop(backend);
@@ -599,13 +606,15 @@ async fn tun_host_firewall_follows_the_settings() {
                 [true, true, true, false],
             ),
         ] {
-            backend
-                .set(SetOptions {
+            drive_set(
+                backend,
+                SetOptions {
                     linux_netfilter,
                     ..Default::default()
-                })
-                .await
-                .map_err(|e| format!("{step}: {e:#}"))?;
+                },
+            )
+            .await
+            .map_err(|e| format!("{step}: {e:#}"))?;
             expect(step, want).await?;
         }
         Ok(())

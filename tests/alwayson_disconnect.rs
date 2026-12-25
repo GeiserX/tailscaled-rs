@@ -24,9 +24,11 @@
 //! `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tailscaled_rs::ipn::alwayson::Actor;
-use tailscaled_rs::ipn::{Backend, syspolicy};
+use tailscaled_rs::ipn::{Backend, SetOptions, drive_set, syspolicy};
+use tokio::sync::Mutex;
 
 /// A temp directory unique to this test binary's process, so a leftover from a previous run can
 /// never be mistaken for this run's state.
@@ -265,13 +267,17 @@ async fn a_policy_file_decides_whether_a_node_may_be_disconnected() {
 
     // The reconcile point that used to undo it: an unrelated `set`, which applies the effective
     // policy after the caller's own overrides. The node must stay down.
-    bounded
-        .set(tailscaled_rs::ipn::SetOptions {
+    let bounded = Arc::new(Mutex::new(bounded));
+    drive_set(
+        &bounded,
+        SetOptions {
             hostname: Some("documented-node".to_string()),
             ..Default::default()
-        })
-        .await
-        .expect("an unrelated `set` on a down node just persists");
+        },
+    )
+    .await
+    .expect("an unrelated `set` on a down node just persists");
+    let mut bounded = bounded.lock().await;
     assert!(
         !persisted_want_running(&bounded_dir).await,
         "a permitted disconnect must survive a reconcile point — otherwise the administrator's \
