@@ -40,7 +40,13 @@ EnvironmentFile=-/etc/default/tailnetd
 # The firewall rules mark connections, and the kernel uses the mark in its reverse-path check only
 # with this setting (Go: router_linux.go, src_valid_mark). The sandbox below keeps /proc/sys from the
 # daemon, so it is set here, outside the sandbox (`+`). A failure does not stop the start (`-`).
+# It stays set after the service stops: another VPN on the host can need it, and nothing here can tell.
 ExecStartPre=-+/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/conf/all/src_valid_mark'
+# The legacy variant of `iptables` takes a lock on /run/xtables.lock, which all its users on the host
+# share. ProtectSystem=strict can keep /run from the daemon (it depends on the systemd version), and then
+# no firewall rule is set. So the file is made here, outside the sandbox, and ReadWritePaths below opens
+# only this file.
+ExecStartPre=-+/bin/sh -c ': >> /run/xtables.lock'
 ExecStart=/usr/local/bin/tailnetd
 # Revert OS-level state when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
 # `--cleanup` removes the daemon's own stale LocalAPI socket and is structurally incapable of touching
@@ -100,13 +106,15 @@ AmbientCapabilities=CAP_NET_ADMIN
 PrivateDevices=false
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
-# ProtectSystem: KEEP `strict` (whole FS read-only) — same as the userspace unit. TUN mode adds no
-# filesystem writes: the tun device is governed by DeviceAllow above (not ProtectSystem), and route
-# (`ip route …`) + DNS (`resolvectl …`) programming are kernel/IPC operations that write nothing to
-# disk (the engine deliberately never edits /etc/resolv.conf). `strict` keeps /usr+/etc readable so
-# the `ip`/`resolvectl` binaries still execute; only the state dir is writable, carved out below.
+# ProtectSystem: KEEP `strict` (whole FS read-only) — same as the userspace unit. TUN mode writes only
+# one file outside the state dir, the lock of legacy `iptables` (see ExecStartPre above): the tun device is
+# governed by DeviceAllow above (not ProtectSystem), and route (`ip route …`) + DNS (`resolvectl …`)
+# programming are kernel/IPC operations that write nothing to disk (the engine deliberately never edits
+# /etc/resolv.conf). `strict` keeps /usr+/etc readable so the `ip`/`resolvectl`/`iptables` binaries still
+# execute. The leading `-` skips the lock file where it could not be made.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/tailnetd
+ReadWritePaths=-/run/xtables.lock
 # Address families: IDENTICAL to the userspace set. The kernel TUN data path opens no AF_PACKET
 # socket — it is L3 (the tun device delivers IP packets; WireGuard is L3), interface config uses
 # AF_INET/AF_INET6 SOCK_DGRAM ioctls + TUNSETIFF, and interface enumeration uses AF_NETLINK. Keep
@@ -121,9 +129,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources
 SystemCallErrorNumber=EPERM
-# /proc: still hide other processes and restrict to pid entries (TUN does not need a wider /proc).
+# /proc: still hide other processes. The userspace unit also sets ProcSubset=pid, but that hides /proc/sys,
+# where the daemon reads whether the host has IPv6 and forwards packets. Without it the node gets no IPv6
+# address, routes or firewall rules. ProtectKernelTunables above keeps /proc/sys read-only.
 ProtectProc=invisible
-ProcSubset=pid
 # Namespaces: KEEP the userspace unit's protection — the current single-namespace TUN data path
 # creates no namespaces (no unshare/setns/CLONE_NEW anywhere in the daemon or engine TUN path), so
 # blocking them costs nothing and denies a classic escalation primitive. A future netns-based TUN
