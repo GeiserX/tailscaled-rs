@@ -34,6 +34,17 @@ The SSH server starts each session as the user that logs in. If the daemon canno
   a node `tnet up` and `tnet set` refuse every change until you change the unit or run
   `tnet set --no-ssh`.
 
+### `tnet serve` switches Funnel off
+
+`tnet serve` on a port that has Funnel on now makes the port tailnet-only again, as in Go, and prints
+`Removing Funnel for <name>:<port>`. Before, the port stayed public. This applies to every form of
+`tnet serve` for a port of the node.
+
+- Run `tnet serve status` and look for ports that are public and should not be. `tnet funnel --https=<port> off`
+  makes a port tailnet-only.
+- If a script runs `tnet serve` to change the target of a public port, use `tnet funnel` there. If it runs
+  `tnet funnel <port> on` before `tnet serve`, change the order.
+
 ### Linux nodes in TUN mode manage the firewall
 
 The node now writes the firewall rules that Go's `tailscaled` writes, in chains whose names start with
