@@ -2577,7 +2577,7 @@ pub struct PrefsView {
     /// Surfaced so `tnet get` can show it (Go's `get` lists hostname). Back-compat: omitted when None.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
-    /// The configured exit-node selector (IP or MagicDNS name), or `None` if no exit node is set.
+    /// The configured exit node (IP, MagicDNS name or stable node ID), or `None` if no exit node is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<String>,
     /// Automatic exit-node selection expression (Go `Prefs.AutoExitNode`, `ipn/prefs.go:118`),

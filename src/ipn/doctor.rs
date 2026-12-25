@@ -240,7 +240,7 @@ pub fn checks(facts: &LocalFacts<'_>, probe: &Probe) -> Vec<String> {
     out.push(format!(
         "prefs: exit_node={} advertise_exit_node={} advertise_routes=[{}] accept_routes={} \
          accept_dns={} shields_up={} ssh={} tun={}",
-        p.exit_node.as_deref().unwrap_or("<none>"),
+        p.effective_exit_node_arg().as_deref().unwrap_or("<none>"),
         p.advertise_exit_node,
         p.advertise_routes.join(","),
         p.accept_routes,

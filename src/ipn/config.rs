@@ -927,29 +927,10 @@ pub(super) fn build_config_with_key(
     // Shields-up (Go `ShieldsUp`): block inbound peer connections terminating on this node. The
     // engine wraps the live packet filter in its `ShieldsUpFilter` when this is set.
     config.block_incoming = prefs.shields_up;
-    // Exit node: when `auto_exit_node` is set (Go `Prefs.AutoExitNode`, `ipn/prefs.go:101-118`),
-    // seed the engine with the unresolved sentinel `StableId("auto:any")`, which matches no peer
-    // (`ipn/prefs.go:1194-1201`), until `suggested_exit_node_loop` resolves the best permitted exit
-    // node from the live netmap. Otherwise parse the concrete selector string (`FromStr` is
-    // infallible: bare IP → `Ip`, else `Name`). `None` leaves `config.exit_node` at its default
-    // (no exit node = direct egress).
-    let has_exit_node = if prefs
-        .auto_exit_node
-        .as_deref()
-        .is_some_and(|e| !e.is_empty())
-    {
-        config.exit_node = Some(tailscale::ExitNodeSelector::StableId(
-            tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
-        ));
-        true
-    } else if let Some(s) = prefs.exit_node.as_deref() {
-        let sel: tailscale::ExitNodeSelector = s.parse().unwrap();
-        config.exit_node = Some(sel);
-        true
-    } else {
-        false
-    };
-    if has_exit_node {
+    // Exit node. `None` is direct egress. While the engine finds no peer for the selector, it drops the
+    // traffic that belongs to the exit node.
+    config.exit_node = prefs.initial_exit_node_selector();
+    if config.exit_node.is_some() {
         // LEAK-SAFETY POSTURE (tsd-iqq.3). In TUN mode the engine sends the traffic of the whole
         // host to the exit node. In netstack mode (the default) the OS default route and resolver
         // are UNTOUCHED, so an exit node only affects traffic that apps send *through the daemon*

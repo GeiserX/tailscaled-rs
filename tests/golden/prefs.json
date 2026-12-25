@@ -9,6 +9,7 @@
   "shields_up": true,
   "exit_node": "100.64.0.9",
   "auto_exit_node": "any",
+  "exit_node_id": "nStable",
   "advertise_exit_node": true,
   "advertise_routes": [
     "192.0.2.0/24"

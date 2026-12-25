@@ -123,7 +123,6 @@ pub(super) fn check_accidental_reverts(
         }
     }
     if opts.exit_node.is_none()
-        && (prefs.exit_node != d.exit_node || prefs.auto_exit_node != d.auto_exit_node)
         && let Some(v) = prefs.effective_exit_node_arg()
     {
         reverts.push(RevertedPref {
@@ -312,6 +311,7 @@ mod tests {
             shields_up: _,
             exit_node: _,
             auto_exit_node: _,
+            exit_node_id: _,
             advertise_exit_node: _,
             advertise_routes: _,
             advertise_tags: _,

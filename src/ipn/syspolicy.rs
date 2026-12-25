@@ -81,34 +81,21 @@
 //!   `UnattendedMode` (Go `ForceDaemon`), asks a GUI client to keep the daemon connected while no
 //!   user is logged in; a system daemon with no user session is unattended by construction, which is
 //!   why there is no pref for it — so it is reported as unenforced.
-//! - `ExitNodeID` is **not applied**. Go pins a `tailcfg.StableNodeID`, and parks the pref on a
-//!   deliberately invalid id while an `auto:` expression is unresolved so that traffic blackholes
-//!   instead of leaking past the policy. This fork's exit node is one selector resolved by tailnet IP
-//!   or MagicDNS name (`resolve_exit_node_arg`), with no stable-node-id form and no policy-driven
-//!   auto-selection (the operator's `--exit-node=auto:any` is not wired to this key) — so storing
-//!   the id would match no peer, and a selector that matches no peer egresses DIRECTLY.
-//!   That is the leak the blackhole exists to prevent, so the honest answer is to refuse the key
-//!   loudly instead of appearing to honour it. Go's mutual exclusion is kept: a configured
-//!   `ExitNodeID` suppresses `ExitNodeIP` here too, so the refusal is one message rather than a
-//!   silent downgrade to the key the admin de-prioritised. `ExitNodeIP` alone is applied.
+//! - `ExitNodeID` pins the node with that stable ID and nothing else: a peer that carries the ID as
+//!   its name is not used. `auto:<expression>` turns automatic selection on, within
+//!   `AllowedSuggestedExitNodes`. A non-empty `ExitNodeID` wins over `ExitNodeIP`, as in Go. While
+//!   the pinned node is unknown, gone or without a route, the engine drops the traffic that belongs to
+//!   the exit node instead of sending it out directly (Go gets the same from a selector that matches
+//!   no peer, `ipn/ipnlocal/local.go:2431-2441`).
 //! - Applying the exit node is, like `AlwaysOn.Enabled`, only half of the key's effect. The other
-//!   half is the **edit gate** ([`exitnodepolicy`](super::exitnodepolicy)): an `up`/`set` that names
-//!   an exit node while the policy pins one is refused outright (*exit node cannot be changed:
+//!   half is the **edit gate** ([`exitnodepolicy`](super::exitnodepolicy)): while either key is
+//!   configured, an `up` or `set` that names an exit node is refused (*exit node cannot be changed:
 //!   managed by policy*) unless [`PKEY_ALLOW_EXIT_NODE_OVERRIDE`] is set, and even then it may only
-//!   move the egress to another node, never turn it off. Without the gate the re-apply below is the
-//!   only thing standing between the administrator's node and the operator's, which makes
-//!   `tnet set --exit-node=<peer>` report success and silently store the administrator's value.
-//!   **What counts as "managed" here is the fork's one deviation**: Go asks
-//!   `HasAnyOf(pkey.ExitNodeID, pkey.ExitNodeIP)`, so a file naming only `ExitNodeID` locks the pref
-//!   upstream — but this build *refuses* that key (see the bullet above), so locking on it would
-//!   refuse the operator's exit node in the name of a value that pins nothing, leaving the node with
-//!   no exit node and no way to choose one. The lock is therefore on what is actually applied: a
-//!   non-empty, parseable `ExitNodeIP` that no configured `ExitNodeID` suppresses — exactly the
-//!   condition under which [`pinned_prefs`] already reports `exit_node` as pinned.
-//!   Go's `overrideExitNodePolicy` — the flag that remembers a permitted override so the re-apply
-//!   below does not immediately undo it — is ported as
-//!   [`Backend::override_exit_node_policy`](super::Backend::override_exit_node_policy) and passed
-//!   back in through [`PolicyOverrides`], the same way `overrideAlwaysOn` is.
+//!   move the egress to another node, never turn it off.
+//!   Go's `overrideExitNodePolicy`, the flag that remembers a permitted override so the re-apply
+//!   below does not immediately undo it, is
+//!   [`Backend::override_exit_node_policy`](super::Backend::override_exit_node_policy) and comes in
+//!   through [`PolicyOverrides`], the same way `overrideAlwaysOn` does.
 //!
 //! Refusals are returned, not swallowed: [`PolicyApplication::refused`] names every configured key
 //! this build cannot enforce, and the daemon logs it at WARN every time the policy is reconciled. A
@@ -173,7 +160,7 @@ use serde_json::{Map, Value};
 
 use crate::goduration::{format_go_duration, parse_go_duration};
 use crate::localapi::{PolicyReport, PolicySetting};
-use crate::prefs::Prefs;
+use crate::prefs::{ExitNodeChoice, Prefs, parse_auto_exit_node_string};
 
 /// Go `pkey.EncryptState` — the policy key that asks a daemon to encrypt its state file at rest.
 /// Named because `tailnetd` reads it by name (Go's `handleTPMFlags` does the same via
@@ -1665,109 +1652,78 @@ fn apply_settings_to_prefs(
     out
 }
 
-/// The exit-node half — Go `applyExitNodeSysPolicyLocked` — with this fork's ruling on `ExitNodeID`.
-///
-/// Go's mutual exclusion is preserved: a configured, non-empty `ExitNodeID` wins outright and
-/// `ExitNodeIP` is never consulted. Since the id cannot be honoured here (see the module docs), that
-/// means a file naming both pins neither, and says so once — rather than silently falling through to
-/// the key the administrator ranked second.
+/// The exit-node half: Go `applyExitNodeSysPolicyLocked` (`ipn/ipnlocal/local.go:2413-2475`).
 ///
 /// `override_exit_node_policy` is Go's `b.overrideExitNodePolicy`: while a permitted override
-/// stands, the pinned value is **not** re-applied, because re-applying it here is exactly how an
-/// override that the administrator opted into would be undone a moment after it was granted. The
-/// refusals are still reported while it stands — an unenforceable key is unenforceable either way,
-/// and an override can only ever stand against a key this build does apply.
+/// stands, the required value is **not** re-applied, because that would undo the override a moment
+/// after it was granted. An unusable value is reported either way.
 fn apply_exit_node_policy(
     settings: &[PolicySetting],
     prefs: &mut Prefs,
     out: &mut PolicyApplication,
     override_exit_node_policy: bool,
 ) {
-    if let Some(id) = configured_string(settings, PKEY_EXIT_NODE_ID).filter(|id| !id.is_empty()) {
-        // Go turns an `auto:`-prefixed id into an `ExitNodeExpression` and parks `ExitNodeID` on a
-        // deliberately invalid id until the pick resolves, so traffic blackholes rather than leaking
-        // outside the policy (`ipn/ipnlocal/local.go:2400-2431`). The operator path now has the
-        // expression (`--exit-node=auto:any`, `Prefs::auto_exit_node`), but this key is not wired
-        // to it yet. So the two cases are named separately and neither is applied.
-        let reason = if id.starts_with("auto:") {
-            format!(
-                "{id:?}: automatic exit-node selection (`auto:`…) from policy is not applied by \
-                 this build yet; pin a concrete node with ExitNodeIP"
-            )
-        } else {
-            format!(
-                "{id:?}: this build selects an exit node by tailnet IP or MagicDNS name, not by \
-                 stable node id, and a selector that matches no peer egresses DIRECTLY rather than \
-                 blackholing — which is the leak this key exists to prevent; pin the node with \
-                 ExitNodeIP"
-            )
-        };
-        out.refused.push(PolicyRefusal {
-            key: PKEY_EXIT_NODE_ID,
-            reason,
-        });
+    let (key, required) = match required_exit_node(settings) {
+        Ok(Some(required)) => required,
+        Ok(None) => return,
+        Err(refusal) => return out.refused.push(refusal),
+    };
+    if override_exit_node_policy || prefs.exit_node_choice().as_ref() == Some(&required) {
         return;
     }
+    out.changed.push(PolicyChange {
+        key,
+        pref: "exit_node",
+        value: required.to_string(),
+    });
+    prefs.set_exit_node_choice(Some(required));
+}
 
-    let Some(raw) = configured_string(settings, PKEY_EXIT_NODE_IP).filter(|ip| !ip.is_empty())
-    else {
-        return;
+/// The exit node that the policy requires and the key that says so, or `None` when it requires none.
+///
+/// A non-empty `ExitNodeID` wins, and `ExitNodeIP` is not read then. Go ignores an `ExitNodeIP` that
+/// is no address; it is an error here, so that the daemon reports it.
+fn required_exit_node(
+    settings: &[PolicySetting],
+) -> Result<Option<(&'static str, ExitNodeChoice)>, PolicyRefusal> {
+    let configured = |key| configured_string(settings, key).filter(|v| !v.is_empty());
+    if let Some(id) = configured(PKEY_EXIT_NODE_ID) {
+        let choice = match parse_auto_exit_node_string(id) {
+            Some(expr) => ExitNodeChoice::Auto(expr.to_string()),
+            None => ExitNodeChoice::StableId(id.to_string()),
+        };
+        return Ok(Some((PKEY_EXIT_NODE_ID, choice)));
+    }
+    let Some(raw) = configured(PKEY_EXIT_NODE_IP) else {
+        return Ok(None);
     };
-    // Go ignores a value `netip.ParseAddr` rejects (its `err == nil` guard). Ignoring it is right —
-    // an unparseable address must not become a peer NAME to match against — but doing it silently is
-    // not, so the refusal is reported.
-    let Ok(addr) = raw.parse::<std::net::IpAddr>() else {
-        out.refused.push(PolicyRefusal {
+    match raw.parse::<std::net::IpAddr>() {
+        // The canonical form of the address, which the engine's selector parses back.
+        Ok(ip) => Ok(Some((
+            PKEY_EXIT_NODE_IP,
+            ExitNodeChoice::IpOrName(ip.to_string()),
+        ))),
+        Err(_) => Err(PolicyRefusal {
             key: PKEY_EXIT_NODE_IP,
             reason: format!("{raw:?} is not an IP address"),
-        });
-        return;
-    };
-    // The operator's own pick stands (see the parameter's doc): the policy pinned a node, the
-    // administrator allowed an override, and one was taken.
-    if override_exit_node_policy {
-        return;
-    }
-    // Stored in the address's canonical form, which is what `resolve_exit_node_arg` and the engine's
-    // selector both parse back.
-    let want = addr.to_string();
-    let cleared_auto = prefs.auto_exit_node.take().is_some();
-    if cleared_auto || prefs.exit_node.as_deref() != Some(want.as_str()) {
-        prefs.exit_node = Some(want.clone());
-        out.changed.push(PolicyChange {
-            key: PKEY_EXIT_NODE_IP,
-            pref: "exit_node",
-            value: want,
-        });
+        }),
     }
 }
 
-/// The exit node the effective policy actually **pins**, in the canonical form
-/// [`apply_exit_node_policy`] stores — `None` when the policy pins nothing this build can apply.
-///
-/// This is the fork's reading of Go's `HasAnyOf(pkey.ExitNodeID, pkey.ExitNodeIP)`, and the one
-/// place it is decided: a configured `ExitNodeID` suppresses the pair (Go's mutual exclusion) and is
-/// itself refused here, and an `ExitNodeIP` that is empty or unparseable applies nothing either. See
-/// the module docs for why "managed" is the applied value rather than Go's "any of the two keys is
-/// configured".
-fn policy_exit_node_in(settings: &[PolicySetting]) -> Option<String> {
-    if configured_string(settings, PKEY_EXIT_NODE_ID).is_some_and(|id| !id.is_empty()) {
-        return None;
-    }
-    let raw = configured_string(settings, PKEY_EXIT_NODE_IP).filter(|ip| !ip.is_empty())?;
-    Some(raw.parse::<std::net::IpAddr>().ok()?.to_string())
-}
-
-/// The exit-node policy as the edit gate needs it: what is pinned, and whether the administrator
-/// allowed the user to pick something else.
+/// The exit-node policy as the edit gate needs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ExitNodePolicy {
-    /// The pinned selector ([`policy_exit_node_in`]), or `None` when nothing is pinned — in which
-    /// case the gate has nothing to refuse and the other field does not matter.
-    pub pinned: Option<String>,
-    /// [`PKEY_ALLOW_EXIT_NODE_OVERRIDE`], defaulting to false exactly as Go's
-    /// `GetBoolean(pkey.AllowExitNodeOverride, false)` does.
-    pub allow_override: bool,
+pub(super) enum ExitNodePolicy {
+    /// Neither key is configured: the exit node is the user's.
+    #[default]
+    Unmanaged,
+    /// `ExitNodeID` or `ExitNodeIP` is configured, with any value (Go
+    /// `HasAnyOf(pkey.ExitNodeID, pkey.ExitNodeIP)`).
+    Managed {
+        /// What the policy requires. `None` when the configured value is empty or unusable.
+        required: Option<ExitNodeChoice>,
+        /// [`PKEY_ALLOW_EXIT_NODE_OVERRIDE`], false by default as in Go.
+        allow_override: bool,
+    },
 }
 
 /// Read the current [`ExitNodePolicy`] from the registered stores — the input to the edit gate
@@ -1782,8 +1738,15 @@ pub(super) fn exit_node_policy() -> ExitNodePolicy {
 /// The decision behind [`exit_node_policy`], over an already-merged setting list so it is testable
 /// without the process-global registry (the same split [`get_boolean`] uses).
 fn exit_node_policy_in(settings: &[PolicySetting]) -> ExitNodePolicy {
-    ExitNodePolicy {
-        pinned: policy_exit_node_in(settings),
+    let configured = |key| configured_string(settings, key).is_some();
+    if !configured(PKEY_EXIT_NODE_ID) && !configured(PKEY_EXIT_NODE_IP) {
+        return ExitNodePolicy::Unmanaged;
+    }
+    ExitNodePolicy::Managed {
+        required: required_exit_node(settings)
+            .ok()
+            .flatten()
+            .map(|(_, choice)| choice),
         allow_override: boolean_setting(settings, PKEY_ALLOW_EXIT_NODE_OVERRIDE, false),
     }
 }
@@ -1853,11 +1816,9 @@ fn pinned_prefs_in(settings: &[PolicySetting]) -> Vec<&'static str> {
     if configured_string(settings, "Hostname").is_some() {
         pinned.push("hostname");
     }
-    // Only a value that is actually applied pins the pref: a refused `ExitNodeID` changes nothing,
-    // so the operator's own exit node is still theirs to lose and still worth guarding. Same
-    // decision the edit gate locks on, read from the same place so the guard and the refusal can
-    // never disagree about whether the exit node is policy-managed.
-    if policy_exit_node_in(settings).is_some() {
+    // Only a value that is applied pins the pref: an empty or unusable one changes nothing, so the
+    // operator's own exit node is still worth guarding.
+    if matches!(required_exit_node(settings), Ok(Some(_))) {
         pinned.push("exit_node");
     }
     for policy in PREFERENCE_POLICIES {
@@ -2498,7 +2459,8 @@ mod tests {
                 matches!(
                     crate::ipn::exitnodepolicy::check_exit_node_edit(
                         Some(Some("100.64.0.3")),
-                        &policy
+                        &policy,
+                        true
                     ),
                     Ok(crate::ipn::exitnodepolicy::ExitNodeEdit::Override)
                 )
@@ -3148,26 +3110,36 @@ mod tests {
     }
 
     #[test]
-    fn a_stable_exit_node_id_is_refused_and_suppresses_exit_node_ip() {
-        // Go's mutual exclusion (ID wins, IP is never consulted) is kept even though the ID cannot
-        // be honoured — so a file naming both pins NEITHER, and says so once.
-        let mut prefs = Prefs::default();
-        let applied = apply(
-            r#"{"ExitNodeID": "nABC123CNTRL", "ExitNodeIP": "100.64.0.9"}"#,
-            &mut prefs,
-        );
-        assert_eq!(
-            prefs.exit_node, None,
-            "a refused ExitNodeID must not fall through to the key the admin ranked second"
-        );
-        assert!(applied.changed.is_empty(), "{applied:?}");
-        assert_eq!(applied.refused.len(), 1);
-        assert_eq!(applied.refused[0].key, "ExitNodeID");
-        assert!(
-            applied.refused[0].reason.contains("stable node id"),
-            "{:?}",
-            applied.refused[0]
-        );
+    fn a_stable_exit_node_id_is_required_exactly_and_wins_over_exit_node_ip() {
+        let doc = r#"{"ExitNodeID": "nABC123CNTRL", "ExitNodeIP": "100.64.0.9"}"#;
+        // Whatever the node used before: nothing, automatic mode, an address, or a peer that only has
+        // the ID as its name.
+        for before in [
+            None,
+            Some(ExitNodeChoice::Auto("any".into())),
+            Some(ExitNodeChoice::IpOrName("100.64.0.3".into())),
+            Some(ExitNodeChoice::IpOrName("nABC123CNTRL".into())),
+        ] {
+            let mut prefs = Prefs::default();
+            prefs.set_exit_node_choice(before.clone());
+            let applied = apply(doc, &mut prefs);
+            assert_eq!(
+                prefs.exit_node_choice(),
+                Some(ExitNodeChoice::StableId("nABC123CNTRL".into())),
+                "{before:?}"
+            );
+            assert!(applied.refused.is_empty(), "{applied:?}");
+            assert_eq!(applied.changed.len(), 1, "{applied:?}");
+            assert_eq!(applied.changed[0].key, "ExitNodeID");
+            assert!(apply(doc, &mut prefs).is_quiet(), "in force already");
+            // Both transports hand the engine the ID, so an unknown node blocks instead of leaking.
+            assert_eq!(
+                prefs.initial_exit_node_selector(),
+                Some(tailscale::ExitNodeSelector::StableId(
+                    tailscale::StableNodeId("nABC123CNTRL".into())
+                ))
+            );
+        }
     }
 
     #[test]
@@ -3181,7 +3153,7 @@ mod tests {
         apply(r#"{"ExitNodeIP": "100.64.0.9"}"#, &mut prefs);
         assert_eq!(prefs.exit_node.as_deref(), Some("100.64.0.9"));
         assert_eq!(
-            super::super::Backend::desired_engine_exit_node(&prefs),
+            prefs.initial_exit_node_selector(),
             Some(tailscale::ExitNodeSelector::Ip(
                 "100.64.0.9".parse().unwrap()
             ))
@@ -3189,19 +3161,19 @@ mod tests {
     }
 
     #[test]
-    fn an_auto_exit_node_expression_is_refused_by_name() {
-        // The `auto:` form is not wired from policy yet (the operator path has it). The refusal must
-        // name the feature, not the node.
-        let mut prefs = Prefs::default();
+    fn an_auto_exit_node_expression_turns_automatic_mode_on() {
+        let mut prefs = Prefs {
+            exit_node: Some("100.64.0.3".into()),
+            ..Prefs::default()
+        };
         let applied = apply(r#"{"ExitNodeID": "auto:any"}"#, &mut prefs);
-        assert_eq!(prefs.exit_node, None);
-        assert_eq!(applied.refused.len(), 1);
-        assert_eq!(applied.refused[0].key, "ExitNodeID");
-        assert!(
-            applied.refused[0].reason.contains("auto:"),
-            "{:?}",
-            applied.refused[0]
+        assert_eq!(
+            prefs.exit_node_choice(),
+            Some(ExitNodeChoice::Auto("any".into()))
         );
+        assert_eq!(prefs.exit_node, None);
+        assert_eq!(applied.changed[0].value, "auto:any");
+        assert!(applied.refused.is_empty(), "{applied:?}");
     }
 
     #[test]
@@ -3238,53 +3210,58 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_locks_on_the_exit_node_the_policy_actually_applies() {
-        // The fork's ruling on Go's `HasAnyOf(ExitNodeID, ExitNodeIP)` (see the module docs): the
-        // lock is what `apply_exit_node_policy` writes, so a key this build refuses cannot be used
-        // to refuse the operator's exit node while pinning nothing in its place.
-        let pinned =
-            exit_node_policy_in(&resolve(r#"{"ExitNodeIP": "100.64.0.9"}"#).expect("load"));
-        assert_eq!(pinned.pinned.as_deref(), Some("100.64.0.9"));
-        assert!(
-            !pinned.allow_override,
-            "ExitNode.AllowOverride defaults to false, exactly as Go's GetBoolean(..., false) does"
-        );
-
-        for doc in [
-            // Refused: a stable node id pins nothing here, and it suppresses ExitNodeIP.
-            r#"{"ExitNodeID": "nABC123CNTRL"}"#,
-            r#"{"ExitNodeID": "nABC123CNTRL", "ExitNodeIP": "100.64.0.9"}"#,
-            r#"{"ExitNodeID": "auto:any"}"#,
-            // Ignored: an address the apply path drops, and an empty value.
-            r#"{"ExitNodeIP": "192.0.2.999"}"#,
-            r#"{"ExitNodeIP": ""}"#,
-            // No exit-node key at all, with the override key set to prove it pins nothing by itself.
-            r#"{"ExitNode.AllowOverride": true}"#,
-            "{}",
+    fn the_gate_locks_when_either_exit_node_key_is_configured() {
+        let policy = |doc: &str| exit_node_policy_in(&resolve(doc).expect("load"));
+        for (doc, required) in [
+            (
+                r#"{"ExitNodeIP": "100.64.0.9"}"#,
+                Some(ExitNodeChoice::IpOrName("100.64.0.9".into())),
+            ),
+            (
+                r#"{"ExitNodeID": "nABC123CNTRL", "ExitNodeIP": "100.64.0.9"}"#,
+                Some(ExitNodeChoice::StableId("nABC123CNTRL".into())),
+            ),
+            (
+                r#"{"ExitNodeID": "", "ExitNodeIP": "100.64.0.9"}"#,
+                Some(ExitNodeChoice::IpOrName("100.64.0.9".into())),
+            ),
+            (
+                r#"{"ExitNodeID": "auto:any"}"#,
+                Some(ExitNodeChoice::Auto("any".into())),
+            ),
+            // Go's `HasAnyOf` asks whether the key is there, not whether its value is usable.
+            (r#"{"ExitNodeIP": "192.0.2.999"}"#, None),
+            (r#"{"ExitNodeIP": ""}"#, None),
         ] {
-            let policy = exit_node_policy_in(&resolve(doc).expect("load"));
             assert_eq!(
-                policy.pinned, None,
-                "{doc} pins nothing this build applies, so it must lock nothing either"
+                policy(doc),
+                ExitNodePolicy::Managed {
+                    required: required.clone(),
+                    allow_override: false,
+                },
+                "{doc}"
             );
-            // Cross-check against the apply path itself, so the two cannot drift: what is locked is
-            // exactly what is written.
+            // What the gate requires is what the apply path writes.
             let mut prefs = Prefs::default();
             apply(doc, &mut prefs);
-            assert_eq!(prefs.exit_node, None, "{doc}");
+            assert_eq!(prefs.exit_node_choice(), required, "{doc}");
         }
-
-        let allowed = exit_node_policy_in(
-            &resolve(r#"{"ExitNodeIP": "100.64.0.9", "ExitNode.AllowOverride": true}"#)
-                .expect("load"),
-        );
-        assert!(allowed.allow_override);
+        for doc in [r#"{"ExitNode.AllowOverride": true}"#, "{}"] {
+            assert_eq!(policy(doc), ExitNodePolicy::Unmanaged, "{doc}");
+        }
+        assert!(matches!(
+            policy(r#"{"ExitNodeIP": "100.64.0.9", "ExitNode.AllowOverride": true}"#),
+            ExitNodePolicy::Managed {
+                allow_override: true,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn the_exit_node_snapshot_carries_the_raw_keys_tri_state() {
         // Go revokes a standing override when a KEY moves, not when its effect moves — an admin who
-        // swaps a pinned IP for an (unusable) stable id has still changed the policy. So the
+        // swaps a pinned IP for a stable id has still changed the policy. So the
         // snapshot holds the configured values, and "unset" differs from "set to empty"/"false".
         assert_eq!(
             exit_node_keys_in(&resolve("{}").expect("load")),
@@ -3387,16 +3364,15 @@ mod tests {
     }
 
     #[test]
-    fn pinned_prefs_ignores_user_decides_and_a_refused_exit_node_id() {
-        // `user-decides` is the policy declining to have an opinion, and a refused ExitNodeID
-        // applies nothing — in both cases the operator's own value is still theirs to lose, so the
-        // revert guard must keep warning about it.
-        let settings = resolve(
-            r#"{"AllowIncomingConnections": "user-decides", "ExitNodeID": "nABC123CNTRL",
-                "ExitNodeIP": "100.64.0.9"}"#,
-        )
-        .expect("load");
+    fn pinned_prefs_ignores_user_decides_and_an_unusable_exit_node() {
+        // In both cases the policy changes nothing, so the operator's own value is still theirs to
+        // lose and the revert guard must keep warning about it.
+        let settings =
+            resolve(r#"{"AllowIncomingConnections": "user-decides", "ExitNodeIP": "192.0.2.999"}"#)
+                .expect("load");
         assert!(pinned_prefs_in(&settings).is_empty());
+        let settings = resolve(r#"{"ExitNodeID": "nABC123CNTRL"}"#).expect("load");
+        assert_eq!(pinned_prefs_in(&settings), ["exit_node"]);
     }
 
     #[test]

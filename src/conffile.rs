@@ -61,7 +61,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use secrecy::SecretString;
 use serde::Deserialize;
 
-use crate::prefs::Prefs;
+use crate::prefs::{ExitNodeChoice, Prefs};
 
 /// A parsed `--config` document: the raw [`ConfigVAlpha`] plus the version string it declared.
 ///
@@ -133,7 +133,7 @@ pub struct ConfigVAlpha {
     /// HONORED → [`Prefs::accept_routes`]. `--accept-routes`.
     #[serde(rename = "acceptRoutes")]
     pub accept_routes: Option<bool>,
-    /// HONORED → [`Prefs::exit_node`]. Exit node selector: IP, StableID, or MagicDNS base name.
+    /// HONORED → the exit node ([`Prefs::exit_node_choice`]): IP, stable node ID or MagicDNS name.
     #[serde(rename = "exitNode")]
     pub exit_node: Option<String>,
     /// HONORED → [`Prefs::exit_node_allow_lan_access`]. Allow LAN access while using an exit node
@@ -760,10 +760,13 @@ impl Config {
             prefs.accept_routes = v;
         }
         if let Some(exit) = &c.exit_node {
-            prefs.exit_node = Some(exit.clone());
-            // A concrete `exitNode` in `--config` replaces any saved `auto:<expr>` selector so
-            // `build_config` does not keep prioritizing the stale auto expression.
-            prefs.auto_exit_node = None;
+            // Go writes a value that is no IP address to `ExitNodeID` (`ipn/conf.go:103-111`). Its
+            // comment also allows a MagicDNS name, which Go does not look up; here it works.
+            prefs.set_exit_node_choice(Some(if exit.parse::<std::net::IpAddr>().is_ok() {
+                ExitNodeChoice::IpOrName(exit.clone())
+            } else {
+                ExitNodeChoice::StableIdOrName(exit.clone())
+            }));
         }
         // Go: `if c.AdvertiseRoutes != nil { mp.AdvertiseRoutes = c.AdvertiseRoutes;
         // mp.AdvertiseRoutesSet = true }`. PRESENCE of the key is the switch, not non-emptiness —
@@ -1068,6 +1071,19 @@ mod tests {
         let mut p2 = Prefs::default();
         assert!(c2.apply_to_prefs(&mut p2).is_ok());
         assert_eq!(p2.exit_node.as_deref(), Some("exit-node.tailnet.ts.net"));
+        // A value that is no IP address can also be a stable node ID, as in Go.
+        let c3 = cfg(r#"{"version":"alpha0","exitNode":"nABC123CNTRL"}"#);
+        c3.apply_to_prefs(&mut p2).unwrap();
+        assert_eq!(
+            p2.exit_node_choice(),
+            Some(ExitNodeChoice::StableIdOrName("nABC123CNTRL".into()))
+        );
+        // An address replaces it.
+        c.apply_to_prefs(&mut p2).unwrap();
+        assert_eq!(
+            p2.exit_node_choice(),
+            Some(ExitNodeChoice::IpOrName("100.64.0.9".into()))
+        );
     }
 
     #[test]

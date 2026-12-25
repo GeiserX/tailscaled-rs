@@ -70,7 +70,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 
 use crate::localapi::{PeerReport, SelfReport, StatusReport};
-use crate::prefs::Prefs;
+use crate::prefs::{ExitNodeChoice, Prefs};
 
 pub mod alwayson;
 mod captive;
@@ -858,6 +858,30 @@ struct AutoExitNodeTracker {
     /// monitor after a host network change while auto mode is on (`local.go:1254-1256`), so the
     /// suggestion loop re-resolves on the next netcheck report (`local.go:7552-7574`).
     link_refresh: Option<LinkRefresh>,
+    /// The value of a [`ExitNodeChoice::StableIdOrName`], which only a network map can tell apart
+    /// (see [`EngineSuggestions::reconcile_id_or_name`]).
+    id_or_name: Option<String>,
+}
+
+impl AutoExitNodeTracker {
+    /// Start over for `choice`, which the engine gets with its
+    /// [`initial_selector`](ExitNodeChoice::initial_selector).
+    fn follow(&mut self, choice: Option<ExitNodeChoice>) {
+        *self = match choice {
+            Some(ExitNodeChoice::Auto(expr)) => Self {
+                expr: Some(expr),
+                resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
+                ..Self::default()
+            },
+            Some(ExitNodeChoice::StableIdOrName(value)) => Self {
+                id_or_name: Some(value),
+                ..Self::default()
+            },
+            Some(ExitNodeChoice::StableId(_) | ExitNodeChoice::IpOrName(_)) | None => {
+                Self::default()
+            }
+        };
+    }
 }
 
 /// The [`AutoExitNodeTracker`] that the backend and the suggestion loop share.
@@ -889,6 +913,20 @@ impl AutoExitNodeState {
         self.waiting.send_modify(|n| *n += 1);
         let _waiting = Waiting(&self.waiting);
         self.tracker.lock().await
+    }
+
+    /// Carry out `change`, which sets the exit node for the suggestion loop, unless the backend wants
+    /// the tracker ([`lock_first`](Self::lock_first)). `None` when it was given up.
+    async fn unless_wanted<T>(&self, change: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            // The change first: one that is done in the engine must be recorded.
+            biased;
+            done = change => Some(done),
+            () = self.wanted() => {
+                tracing::debug!("exit node: the suggestion loop gave way to the backend");
+                None
+            }
+        }
     }
 
     /// Ends when a [`lock_first`](Self::lock_first) waits.
@@ -1073,14 +1111,8 @@ async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
         return true;
     }
     let sel = tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(target.clone()));
-    let applied = tokio::select! {
-        // The change first: one that is done in the engine must be recorded.
-        biased;
-        applied = set_exit_node(sel) => applied,
-        () = tracker.wanted() => {
-            tracing::debug!(exit_node_id = %target, "auto exit node: gave way to the backend");
-            return false;
-        }
+    let Some(applied) = tracker.unless_wanted(set_exit_node(sel)).await else {
+        return false;
     };
     match applied {
         Ok(()) => {
@@ -1100,6 +1132,22 @@ async fn reconcile_auto_exit_node<E: std::fmt::Debug>(
         }
     }
     true
+}
+
+/// How the engine must look for a [`ExitNodeChoice::StableIdOrName`], given the peers it knows: by ID
+/// when a peer has that ID, or else by name. `None` while there are no peers to decide with, and the
+/// engine keeps the ID, which matches none of them.
+fn id_or_name_selector<'a>(
+    value: &str,
+    mut peer_ids: impl Iterator<Item = &'a tailscale::StableNodeId>,
+) -> Option<tailscale::ExitNodeSelector> {
+    let first = peer_ids.next()?;
+    let is_id = first.0 == value || peer_ids.any(|id| id.0 == value);
+    Some(if is_id {
+        tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(value.to_string()))
+    } else {
+        tailscale::ExitNodeSelector::Name(value.to_string())
+    })
 }
 
 /// The exit-node suggestion recompute loop for one device: Go's `suggestExitNodeLocked` calls from
@@ -1164,6 +1212,39 @@ struct EngineSuggestions {
     fired_refresh: Option<tokio::time::Instant>,
 }
 
+impl EngineSuggestions {
+    /// Look for a [`ExitNodeChoice::StableIdOrName`] the way the current peers call for
+    /// ([`id_or_name_selector`]). `false` when the backend wanted to change the exit node itself.
+    async fn reconcile_id_or_name(&self) -> bool {
+        let Some(value) = self.auto_tracker.lock().await.id_or_name.clone() else {
+            return true;
+        };
+        let peers = match self.device.status().await {
+            Ok(status) => status.peers,
+            Err(e) => {
+                tracing::debug!(error = %e, "exit node: could not read the peers");
+                return true;
+            }
+        };
+        let Some(selector) = id_or_name_selector(&value, peers.iter().map(|p| &p.stable_id)) else {
+            return true;
+        };
+        let guard = self.auto_tracker.lock().await;
+        if guard.id_or_name.as_ref() != Some(&value)
+            || self.device.exit_node().as_ref() == Some(&selector)
+        {
+            return true;
+        }
+        let change = change_exit_node(self.device.set_exit_node(Some(selector)));
+        match self.auto_tracker.unless_wanted(change).await {
+            Some(Err(e)) => tracing::warn!(error = %e, "exit node: could not look for it by name"),
+            Some(Ok(())) => {}
+            None => return false,
+        }
+        true
+    }
+}
+
 impl SuggestionHost for EngineSuggestions {
     type Bus = tailscale::IpnBusWatcher;
 
@@ -1182,6 +1263,9 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool {
+        if !self.reconcile_id_or_name().await {
+            return false;
+        }
         let accepted_refresh = self.fired_refresh.take();
         let computed = diag::suggest_exit_node(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
@@ -2332,25 +2416,11 @@ fn prospective_ssh(named_ssh: Option<bool>, current: &Prefs, reset: bool) -> boo
 }
 
 /// Apply a named `--exit-node` override (`Some(sel)` = set, `None` = clear) onto `prefs`,
-/// keeping `prefs.exit_node` and `prefs.auto_exit_node` mutually exclusive as in Go
+/// replacing the exit node that was there, automatic or not, as in Go
 /// (`cmd/tailscale/cli/up.go:344-345`, `cmd/tailscale/cli/set.go:187-189`,
 /// `ipn/ipnlocal/local.go:5662-5673`).
-fn apply_exit_node_override(prefs: &mut Prefs, en: Option<String>) {
-    match en {
-        Some(sel) => {
-            if let Some(expr) = crate::prefs::parse_auto_exit_node_string(&sel) {
-                prefs.auto_exit_node = Some(expr.to_string());
-                prefs.exit_node = None;
-            } else {
-                prefs.auto_exit_node = None;
-                prefs.exit_node = Some(sel);
-            }
-        }
-        None => {
-            prefs.auto_exit_node = None;
-            prefs.exit_node = None;
-        }
-    }
+fn apply_exit_node_override(prefs: &mut Prefs, en: Option<&str>) {
+    prefs.set_exit_node_choice(en.map(ExitNodeChoice::from_arg));
 }
 
 /// Go's refusal for prefs that both use and advertise an exit node (`checkExitNodePrefsLocked`,
@@ -2385,9 +2455,9 @@ fn check_exit_node_advertise_conflict(
     let base = if reset { &defaults } else { current };
     let mut prospective = base.clone();
     if let Some(en) = named_exit_node {
-        apply_exit_node_override(&mut prospective, en.clone());
+        apply_exit_node_override(&mut prospective, en.as_deref());
     }
-    let using = prospective.exit_node.is_some() || prospective.auto_exit_node.is_some();
+    let using = prospective.exit_node_choice().is_some();
     let (routes, advertise_flag) =
         prospective_route_set(named_routes, named_advertise_exit_node, current, reset);
     if using && (advertise_flag || contains_exit_routes(&routes)) {
@@ -3948,7 +4018,7 @@ fn apply_up_options(prefs: &mut Prefs, opts: UpOptions) {
     // the advertised set). These are persisted as raw selector/CIDR strings here and parsed
     // into the engine's typed `ExitNodeSelector` / `ipnet::IpNet` in `build_config`.
     if let Some(en) = opts.exit_node {
-        apply_exit_node_override(prefs, en);
+        apply_exit_node_override(prefs, en.as_deref());
     }
     if let Some(ae) = opts.advertise_exit_node {
         prefs.advertise_exit_node = ae;
@@ -4059,14 +4129,16 @@ const WARN_EXIT_NODE_NOT_IN_USE: &str = "The exit node in the preferences is not
 /// Whether the engine uses another exit node than `prefs` ask for. Automatic mode picks the node
 /// itself and always by its stable id. A name or an address is an exit node from before that mode.
 fn exit_node_differs(prefs: &Prefs, in_use: Option<&tailscale::ExitNodeSelector>) -> bool {
-    let auto = prefs
-        .auto_exit_node
-        .as_deref()
-        .is_some_and(|e| !e.is_empty());
-    if auto {
-        !matches!(in_use, Some(tailscale::ExitNodeSelector::StableId(_)))
-    } else {
-        Backend::desired_engine_exit_node(prefs).as_ref() != in_use
+    use tailscale::ExitNodeSelector;
+    match (prefs.exit_node_choice(), in_use) {
+        (Some(ExitNodeChoice::Auto(_)), in_use) => {
+            !matches!(in_use, Some(ExitNodeSelector::StableId(_)))
+        }
+        // The suggestion loop looks for it by name when no peer has the ID.
+        (Some(ExitNodeChoice::StableIdOrName(value)), Some(ExitNodeSelector::Name(name))) => {
+            value != *name
+        }
+        (choice, in_use) => choice.map(|c| c.initial_selector()).as_ref() != in_use,
     }
 }
 
@@ -5459,7 +5531,8 @@ impl Backend {
         &self,
         named: Option<Option<&str>>,
     ) -> Result<exitnodepolicy::ExitNodeEdit> {
-        exitnodepolicy::check_exit_node_edit(named, &syspolicy::exit_node_policy())
+        let in_use = self.prefs.exit_node_choice().is_some();
+        exitnodepolicy::check_exit_node_edit(named, &syspolicy::exit_node_policy(), in_use)
             .map_err(|refused| anyhow!(refused))
     }
 
@@ -5480,7 +5553,7 @@ impl Backend {
                     tracing::info!(
                         at,
                         "exit node: the policy permits a user override; the \
-                         administrator's ExitNodeIP will not be re-applied while it stands"
+                         administrator's exit node will not be re-applied while it stands"
                     );
                 }
                 self.override_exit_node_policy = true;
@@ -6744,7 +6817,7 @@ impl Backend {
                 prospective.accept_routes = ar;
             }
             if let Some(ref en) = opts.exit_node {
-                apply_exit_node_override(&mut prospective, en.clone());
+                apply_exit_node_override(&mut prospective, en.as_deref());
             }
             let overrides = syspolicy::PolicyOverrides {
                 always_on: self.override_always_on,
@@ -6794,7 +6867,7 @@ impl Backend {
             self.prefs.shields_up = su;
         }
         if let Some(en) = opts.exit_node {
-            apply_exit_node_override(&mut self.prefs, en);
+            apply_exit_node_override(&mut self.prefs, en.as_deref());
         }
         if let Some(ae) = opts.advertise_exit_node {
             self.prefs.advertise_exit_node = ae;
@@ -6988,8 +7061,9 @@ impl Backend {
                 // The advertise pair composes engine-side (each setter re-reads the other's stored
                 // contribution behind a shared lock), so the relative order of the two is immaterial.
                 if named_exit_node {
-                    if let Some(expr) = self.prefs.auto_exit_node.clone().filter(|e| !e.is_empty())
-                    {
+                    let choice = self.prefs.exit_node_choice();
+                    let arg = self.prefs.effective_exit_node_arg();
+                    if let Some(ExitNodeChoice::Auto(expr)) = choice {
                         // Go `set --exit-node=auto:any` (`cmd/tailscale/cli/set.go:187-189`,
                         // `ipn/ipnlocal/local.go:3023-3066`): compute the best permitted exit node
                         // immediately, or install the unresolved selector until one arrives, and
@@ -7022,6 +7096,7 @@ impl Backend {
                         let suggested = picked.as_ref().map(Option::as_deref).map_err(|_| ());
                         let mut guard = self.auto_exit_node_tracker.lock_first().await;
                         guard.expr = Some(expr);
+                        guard.id_or_name = None;
                         let target = resolve_auto_exit_node_target(
                             guard.expr.as_deref(),
                             suggested,
@@ -7035,7 +7110,6 @@ impl Backend {
                         match change_exit_node(dev.set_exit_node(Some(sel))).await {
                             Ok(()) => {
                                 guard.resolved_id = Some(target);
-                                let arg = self.prefs.effective_exit_node_arg();
                                 ops.push(LiveSetOp::ExitNode(arg));
                             }
                             Err(e) => exit_node_error = Some(e),
@@ -7045,19 +7119,10 @@ impl Backend {
                         // under the tracker lock so the background loop cannot overwrite this
                         // manual selection (or re-arm on TUN).
                         let mut guard = self.auto_exit_node_tracker.lock_first().await;
-                        guard.expr = None;
-                        guard.resolved_id = None;
-                        guard.link_refresh = None;
-                        // `ExitNodeSelector` `FromStr` is infallible (bare IP → `Ip`, else `Name`;
-                        // the `Err` is `Infallible`), the same total parse `build_config` relies on
-                        // — so `.unwrap()` cannot panic. `None` (cleared) clears the exit node.
-                        let engine_exit = self.prefs.exit_node.as_deref();
-                        let sel: Option<tailscale::ExitNodeSelector> =
-                            engine_exit.map(|s| s.parse().unwrap());
+                        let sel = choice.as_ref().map(ExitNodeChoice::initial_selector);
+                        guard.follow(choice);
                         match change_exit_node(dev.set_exit_node(sel)).await {
-                            Ok(()) => {
-                                ops.push(LiveSetOp::ExitNode(engine_exit.map(str::to_string)));
-                            }
+                            Ok(()) => ops.push(LiveSetOp::ExitNode(arg)),
                             Err(e) => exit_node_error = Some(e),
                         }
                     }
@@ -7542,7 +7607,7 @@ impl Backend {
                 prospective.accept_routes = ar;
             }
             if let Some(ref en) = opts.exit_node {
-                apply_exit_node_override(&mut prospective, en.clone());
+                apply_exit_node_override(&mut prospective, en.as_deref());
             }
             let overrides = syspolicy::PolicyOverrides {
                 always_on: self.override_always_on,
@@ -7797,30 +7862,13 @@ impl Backend {
             .clone()
     }
 
-    /// Compute the engine `ExitNodeSelector` implied by `prefs` (same rule as `ipn::config`).
-    fn desired_engine_exit_node(prefs: &Prefs) -> Option<tailscale::ExitNodeSelector> {
-        if prefs
-            .auto_exit_node
-            .as_deref()
-            .is_some_and(|e| !e.is_empty())
-        {
-            Some(tailscale::ExitNodeSelector::StableId(
-                tailscale::StableNodeId(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
-            ))
-        } else {
-            prefs.exit_node.as_deref().map(|s| s.parse().unwrap())
-        }
-    }
-
     /// Align `auto_exit_node_tracker` with the current `self.prefs`.
     async fn sync_auto_exit_node_tracker(&self) {
-        let active_auto = self.prefs.auto_exit_node.clone().filter(|e| !e.is_empty());
-        let mut guard = self.auto_exit_node_tracker.lock_first().await;
-        guard.resolved_id = active_auto
-            .as_ref()
-            .map(|_| crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string());
-        guard.expr = active_auto;
-        guard.link_refresh = None;
+        let choice = self.prefs.exit_node_choice();
+        self.auto_exit_node_tracker
+            .lock_first()
+            .await
+            .follow(choice);
     }
 
     /// Phase 3 of the concurrent bring-up: install the freshly-built device — but only if no later
@@ -7899,7 +7947,7 @@ impl Backend {
         // `build_device` was running off-lock, before installing the device or spawning the
         // suggestion loop.
         self.sync_auto_exit_node_tracker().await;
-        let desired_exit = Self::desired_engine_exit_node(&self.prefs);
+        let desired_exit = self.prefs.initial_exit_node_selector();
         if desired_exit != pending_config.exit_node
             && let Err(e) = change_exit_node(device.set_exit_node(desired_exit)).await
         {
@@ -9210,10 +9258,14 @@ impl Backend {
     /// configured posture. Reads only `self.prefs` + the SSH task handle — no engine round-trip — so
     /// it is cheap and safe to call under the brief backend lock.
     pub fn prefs_view(&self) -> crate::localapi::PrefsView {
+        let (exit_node, auto_exit_node) = match self.prefs.exit_node_choice() {
+            Some(ExitNodeChoice::Auto(expr)) => (None, Some(expr)),
+            choice => (choice.map(|c| c.to_string()), None),
+        };
         crate::localapi::PrefsView {
             hostname: self.prefs.hostname.clone(),
-            exit_node: self.prefs.exit_node.clone(),
-            auto_exit_node: self.prefs.auto_exit_node.clone(),
+            exit_node,
+            auto_exit_node,
             advertise_exit_node: self.prefs.advertise_exit_node,
             advertise_routes: self.prefs.advertise_routes.clone(),
             advertise_tags: self.prefs.advertise_tags.clone(),
@@ -9919,7 +9971,7 @@ impl Backend {
         {
             let mut prospective = base.clone();
             if let Some(en) = exit_node {
-                apply_exit_node_override(&mut prospective, en);
+                apply_exit_node_override(&mut prospective, en.as_deref());
             }
             let policy = if full_prefs.is_none() {
                 let overrides = syspolicy::PolicyOverrides {
@@ -10881,8 +10933,7 @@ impl Backend {
         // stop a config boot that does not touch it.
         let mut merged = self.prefs.clone();
         let authkey = config.apply_to_prefs(&mut merged)?;
-        let moved = merged.exit_node != self.prefs.exit_node
-            || merged.auto_exit_node != self.prefs.auto_exit_node
+        let moved = merged.exit_node_choice() != self.prefs.exit_node_choice()
             || merged.advertise_exit_node != self.prefs.advertise_exit_node
             || merged.advertise_routes != self.prefs.advertise_routes;
         if moved {
@@ -17802,19 +17853,19 @@ mod tests {
         // `exit_node` and clear `auto_exit_node`; `None` clears both.
         let mut p = Prefs::default();
 
-        apply_exit_node_override(&mut p, Some("auto:any".to_string()));
+        apply_exit_node_override(&mut p, Some("auto:any"));
         assert_eq!(p.auto_exit_node.as_deref(), Some("any"));
         assert_eq!(p.exit_node, None);
 
-        apply_exit_node_override(&mut p, Some("auto:geo:us".to_string()));
+        apply_exit_node_override(&mut p, Some("auto:geo:us"));
         assert_eq!(p.auto_exit_node.as_deref(), Some("geo:us"));
         assert_eq!(p.exit_node, None);
 
-        apply_exit_node_override(&mut p, Some("100.64.0.9".to_string()));
+        apply_exit_node_override(&mut p, Some("100.64.0.9"));
         assert_eq!(p.auto_exit_node, None);
         assert_eq!(p.exit_node.as_deref(), Some("100.64.0.9"));
 
-        apply_exit_node_override(&mut p, Some("auto:any".to_string()));
+        apply_exit_node_override(&mut p, Some("auto:any"));
         assert_eq!(p.auto_exit_node.as_deref(), Some("any"));
         assert_eq!(p.exit_node, None);
 
@@ -17946,7 +17997,7 @@ mod tests {
         let tracker = AutoExitNodeState::from(AutoExitNodeTracker {
             expr: Some("any".to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
-            link_refresh: None,
+            ..Default::default()
         });
         let applied = std::sync::Mutex::new(Vec::<String>::new());
 
@@ -17975,7 +18026,7 @@ mod tests {
         let tracker = AutoExitNodeState::from(AutoExitNodeTracker {
             expr: Some("any".to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
-            link_refresh: None,
+            ..Default::default()
         });
         let applied = std::sync::Mutex::new(Vec::<String>::new());
 
@@ -18000,7 +18051,7 @@ mod tests {
         let state = AutoExitNodeState::from(AutoExitNodeTracker {
             expr: Some("any".to_string()),
             resolved_id: Some("nExit1".to_string()),
-            link_refresh: None,
+            ..Default::default()
         });
         let start = tokio::time::Instant::now();
         let started = tokio::sync::Notify::new();
@@ -18112,6 +18163,7 @@ mod tests {
             baseline: None,
         };
         let mut tracker = AutoExitNodeTracker {
+            id_or_name: None,
             expr: Some("any".to_string()),
             resolved_id: Some("nExit1".to_string()),
             link_refresh: Some(refresh(second)),
@@ -18785,10 +18837,7 @@ mod tests {
         assert_not_refused_for_exit_node(&up, "up --tun --exit-node=auto:any");
         assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.auto_exit_node.as_deref(), Some("any"));
-        assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
-            engine_unresolved()
-        );
+        assert_eq!(be.prefs.initial_exit_node_selector(), engine_unresolved());
         assert_no_exit_node_warning(&be);
 
         // `up --tun` over a saved auto pick.
@@ -18819,10 +18868,7 @@ mod tests {
         .await
         .expect("set --exit-node=auto:any must be accepted in TUN mode");
         assert_eq!(be.prefs.auto_exit_node.as_deref(), Some("any"));
-        assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
-            engine_unresolved()
-        );
+        assert_eq!(be.prefs.initial_exit_node_selector(), engine_unresolved());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -18857,7 +18903,7 @@ mod tests {
         be.prefs.auto_exit_node = None;
         be.prefs.exit_node = Some("100.64.0.9".into());
         assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
+            be.prefs.initial_exit_node_selector(),
             engine_ip("100.64.0.9")
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -18883,7 +18929,7 @@ mod tests {
         assert!(be.prefs.tun_enabled, "up --tun must turn TUN on");
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
         assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
+            be.prefs.initial_exit_node_selector(),
             engine_ip("100.64.0.9")
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -18907,7 +18953,7 @@ mod tests {
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
         assert!(be.prefs.accept_routes);
         assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
+            be.prefs.initial_exit_node_selector(),
             engine_ip("100.64.0.9")
         );
         assert_no_exit_node_warning(&be);
@@ -18919,7 +18965,7 @@ mod tests {
         .await
         .expect("clearing the exit node in TUN mode is allowed");
         assert!(be.prefs.exit_node.is_none());
-        assert_eq!(Backend::desired_engine_exit_node(&be.prefs), None);
+        assert_eq!(be.prefs.initial_exit_node_selector(), None);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -19270,7 +19316,7 @@ mod tests {
         assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
         assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
+            be.prefs.initial_exit_node_selector(),
             engine_ip("100.64.0.9")
         );
         assert_no_exit_node_warning(&be);
@@ -19293,7 +19339,7 @@ mod tests {
         be.reload_config().await.unwrap();
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.9"));
         assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
+            be.prefs.initial_exit_node_selector(),
             engine_ip("100.64.0.9")
         );
         assert_no_exit_node_warning(&be);
@@ -19308,7 +19354,7 @@ mod tests {
         assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.exit_node.as_deref(), Some("100.64.0.10"));
         assert_eq!(
-            Backend::desired_engine_exit_node(&be.prefs),
+            be.prefs.initial_exit_node_selector(),
             engine_ip("100.64.0.10")
         );
         assert_no_exit_node_warning(&be);
@@ -22606,6 +22652,71 @@ mod tests {
                 warns,
                 "snat={snat} flag={flag} routes={routes:?}"
             );
+        }
+    }
+
+    /// The config file has one field for an ID and a name, and only the peers tell which one it is.
+    #[test]
+    fn an_id_or_a_name_is_looked_for_as_what_the_peers_say() {
+        use tailscale::{ExitNodeSelector, StableNodeId};
+        let peers = |ids: &[&str]| -> Vec<StableNodeId> {
+            ids.iter().map(|id| StableNodeId((*id).into())).collect()
+        };
+        for (known, expected) in [
+            (vec![], None),
+            (
+                vec!["n1", "n2"],
+                Some(ExitNodeSelector::StableId(StableNodeId("n2".into()))),
+            ),
+            (vec!["n1", "n3"], Some(ExitNodeSelector::Name("n2".into()))),
+        ] {
+            let known = peers(&known);
+            assert_eq!(id_or_name_selector("n2", known.iter()), expected);
+        }
+        // Either way it is the exit node of the preferences, so `status` has nothing to warn about.
+        let mut prefs = Prefs::default();
+        prefs.set_exit_node_choice(Some(ExitNodeChoice::StableIdOrName("n2".into())));
+        for (in_use, differs) in [
+            (
+                Some(ExitNodeSelector::StableId(StableNodeId("n2".into()))),
+                false,
+            ),
+            (Some(ExitNodeSelector::Name("n2".into())), false),
+            (Some(ExitNodeSelector::Name("n1".into())), true),
+            (None, true),
+        ] {
+            assert_eq!(exit_node_differs(&prefs, in_use.as_ref()), differs);
+        }
+    }
+
+    /// The tracker holds what the suggestion loop has to work on for each choice, and nothing of the
+    /// choice before.
+    #[test]
+    fn the_exit_node_tracker_follows_the_choice() {
+        let state = |choice| {
+            let mut tracker = AutoExitNodeTracker {
+                expr: Some("old".into()),
+                resolved_id: Some("old".into()),
+                id_or_name: Some("old".into()),
+                ..Default::default()
+            };
+            tracker.follow(choice);
+            (tracker.expr, tracker.resolved_id, tracker.id_or_name)
+        };
+        assert_eq!(
+            state(Some(ExitNodeChoice::Auto("any".into()))),
+            (Some("any".into()), Some("auto:any".into()), None)
+        );
+        assert_eq!(
+            state(Some(ExitNodeChoice::StableIdOrName("n1".into()))),
+            (None, None, Some("n1".into()))
+        );
+        for strict in [
+            Some(ExitNodeChoice::StableId("n1".into())),
+            Some(ExitNodeChoice::IpOrName("n1".into())),
+            None,
+        ] {
+            assert_eq!(state(strict), (None, None, None));
         }
     }
 

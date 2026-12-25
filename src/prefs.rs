@@ -190,6 +190,12 @@ pub struct Prefs {
     /// expressions act as `any` (Go `ipn.AnyExitNode`), matching Go (`ipn/prefs.go:112-117`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_exit_node: Option<String>,
+    /// The exit node by its stable node ID (Go `Prefs.ExitNodeID`, `ipn/prefs.go:91-99`), from the
+    /// system policy or the config file. Read and write it with
+    /// [`exit_node_choice`](Prefs::exit_node_choice) and
+    /// [`set_exit_node_choice`](Prefs::set_exit_node_choice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_node_id: Option<String>,
     /// Advertise this node as an exit node so peers can route their traffic out through it (Go
     /// `--advertise-exit-node`). Egress still requires control/admin approval (autoApprovers or a
     /// manual route approval) before peers may use it.
@@ -418,6 +424,7 @@ impl Default for Prefs {
             shields_up: false,
             exit_node: None,
             auto_exit_node: None,
+            exit_node_id: None,
             advertise_exit_node: false,
             advertise_routes: Vec::new(),
             advertise_tags: Vec::new(),
@@ -490,6 +497,60 @@ pub fn offers_exit_node(flag: bool, routes: &[String]) -> bool {
     flag || (has(crate::routes::all_ipv4()) && has(crate::routes::all_ipv6()))
 }
 
+/// Which exit node a node uses: the one way to read and write the exit-node fields of [`Prefs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitNodeChoice {
+    /// Automatic selection, with the expression after `auto:` (Go `Prefs.AutoExitNode`).
+    Auto(String),
+    /// Exactly the node with this stable ID (Go `Prefs.ExitNodeID`). A node that only has the ID as
+    /// its name is not used.
+    StableId(String),
+    /// The node with this stable ID, or else the node with this name: the config file has one field
+    /// for both.
+    StableIdOrName(String),
+    /// A tailnet IP address or a MagicDNS name.
+    IpOrName(String),
+}
+
+impl ExitNodeChoice {
+    /// The choice that a named `--exit-node` value stands for.
+    pub fn from_arg(value: &str) -> Self {
+        match parse_auto_exit_node_string(value) {
+            Some(expr) => Self::Auto(expr.to_string()),
+            None => Self::IpOrName(value.to_string()),
+        }
+    }
+
+    /// The engine's selector for this choice before a network map is known.
+    ///
+    /// Automatic mode and [`StableIdOrName`](Self::StableIdOrName) start with an ID that can match no
+    /// node or only the right one, and the suggestion loop moves them on. Until then the engine drops
+    /// the traffic that belongs to the exit node.
+    pub fn initial_selector(&self) -> tailscale::ExitNodeSelector {
+        let by_id = |id: &str| {
+            tailscale::ExitNodeSelector::StableId(tailscale::StableNodeId(id.to_string()))
+        };
+        match self {
+            Self::Auto(_) => by_id(UNRESOLVED_EXIT_NODE_ID),
+            Self::StableId(id) | Self::StableIdOrName(id) => by_id(id),
+            Self::IpOrName(selector) => match selector.parse() {
+                Ok(selector) => selector,
+                Err(e) => match e {},
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ExitNodeChoice {
+    /// The value as `--exit-node` and `tnet get` write it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto(expr) => f.write_str(&format_auto_exit_node_string(expr)),
+            Self::StableId(v) | Self::StableIdOrName(v) | Self::IpOrName(v) => f.write_str(v),
+        }
+    }
+}
+
 /// The Linux router settings that one `up` or `set` changes. `None` leaves a setting as it is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -541,17 +602,44 @@ impl Prefs {
         }
     }
 
-    /// Return the effective `--exit-node` CLI value represented by these prefs: `"auto:<expr>"`
-    /// when [`auto_exit_node`](Prefs::auto_exit_node) is set (taking precedence over
-    /// [`exit_node`](Prefs::exit_node), matching Go `cmd/tailscale/cli/get.go:137-145`), else the
-    /// concrete [`exit_node`](Prefs::exit_node) selector.
-    pub fn effective_exit_node_arg(&self) -> Option<String> {
-        if let Some(expr) = self.auto_exit_node.as_deref()
-            && !expr.is_empty()
-        {
-            return Some(format_auto_exit_node_string(expr));
+    /// The exit node that these prefs ask for, or `None` for direct traffic.
+    pub fn exit_node_choice(&self) -> Option<ExitNodeChoice> {
+        let set = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
+        if let Some(expr) = set(&self.auto_exit_node) {
+            return Some(ExitNodeChoice::Auto(expr));
         }
-        self.exit_node.clone()
+        match (set(&self.exit_node_id), &self.exit_node) {
+            (Some(id), None) => Some(ExitNodeChoice::StableId(id)),
+            (Some(id), Some(_)) => Some(ExitNodeChoice::StableIdOrName(id)),
+            (None, Some(selector)) => Some(ExitNodeChoice::IpOrName(selector.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// The engine's selector for these prefs (see [`ExitNodeChoice::initial_selector`]).
+    pub fn initial_exit_node_selector(&self) -> Option<tailscale::ExitNodeSelector> {
+        self.exit_node_choice()
+            .map(|choice| choice.initial_selector())
+    }
+
+    /// Store `choice` in the three fields that hold it, and clear the ones it does not use.
+    ///
+    /// [`ExitNodeChoice::StableIdOrName`] also fills `exit_node`, so that an older daemon that reads
+    /// the file still finds an exit node there and does not send traffic out directly.
+    pub fn set_exit_node_choice(&mut self, choice: Option<ExitNodeChoice>) {
+        (self.auto_exit_node, self.exit_node_id, self.exit_node) = match choice {
+            Some(ExitNodeChoice::Auto(expr)) => (Some(expr), None, None),
+            Some(ExitNodeChoice::StableId(id)) => (None, Some(id), None),
+            Some(ExitNodeChoice::StableIdOrName(value)) => (None, Some(value.clone()), Some(value)),
+            Some(ExitNodeChoice::IpOrName(selector)) => (None, None, Some(selector)),
+            None => (None, None, None),
+        };
+    }
+
+    /// Return the effective `--exit-node` CLI value represented by these prefs: `"auto:<expr>"`
+    /// in automatic mode, as Go `cmd/tailscale/cli/get.go:137-145`, else the ID, address or name.
+    pub fn effective_exit_node_arg(&self) -> Option<String> {
+        self.exit_node_choice().map(|choice| choice.to_string())
     }
 
     /// The prefs of a new profile.
@@ -657,6 +745,7 @@ impl Prefs {
         self.shields_up = d.shields_up;
         self.exit_node = d.exit_node;
         self.auto_exit_node = d.auto_exit_node;
+        self.exit_node_id = d.exit_node_id;
         self.advertise_exit_node = d.advertise_exit_node;
         self.advertise_routes = d.advertise_routes;
         self.advertise_tags = d.advertise_tags;
@@ -921,6 +1010,53 @@ mod tests {
         assert_eq!(parse_auto_exit_node_string("AUTO:any"), None);
         assert_eq!(parse_auto_exit_node_string("100.64.0.9"), None);
         assert_eq!(parse_auto_exit_node_string(""), None);
+    }
+
+    #[test]
+    fn the_exit_node_choice_survives_a_save_and_a_load() {
+        use tailscale::ExitNodeSelector;
+        let by_id = |id: &str| ExitNodeSelector::StableId(tailscale::StableNodeId(id.into()));
+        for (choice, selector, arg) in [
+            (
+                ExitNodeChoice::Auto("any".into()),
+                by_id(UNRESOLVED_EXIT_NODE_ID),
+                "auto:any",
+            ),
+            (ExitNodeChoice::StableId("n1".into()), by_id("n1"), "n1"),
+            (
+                ExitNodeChoice::StableIdOrName("n1".into()),
+                by_id("n1"),
+                "n1",
+            ),
+            (
+                ExitNodeChoice::IpOrName("n1".into()),
+                ExitNodeSelector::Name("n1".into()),
+                "n1",
+            ),
+            (
+                ExitNodeChoice::IpOrName("100.64.0.9".into()),
+                ExitNodeSelector::Ip("100.64.0.9".parse().unwrap()),
+                "100.64.0.9",
+            ),
+        ] {
+            // Over every other choice, so that no field of the one before stays behind.
+            let mut prefs = Prefs {
+                exit_node: Some("old".into()),
+                auto_exit_node: Some("old".into()),
+                exit_node_id: Some("old".into()),
+                ..Prefs::default()
+            };
+            prefs.set_exit_node_choice(Some(choice.clone()));
+            let json = serde_json::to_string(&prefs).unwrap();
+            let mut loaded: Prefs = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.exit_node_choice(), Some(choice.clone()), "{json}");
+            assert_eq!(choice.initial_selector(), selector);
+            assert_eq!(loaded.effective_exit_node_arg().as_deref(), Some(arg));
+            loaded.reset_up_managed_to_default();
+            assert_eq!(loaded.exit_node_choice(), None, "`up --reset` clears it");
+        }
+        let unset = serde_json::to_string(&Prefs::default()).unwrap();
+        assert!(!unset.contains("exit_node_id"), "{unset}");
     }
 
     #[test]

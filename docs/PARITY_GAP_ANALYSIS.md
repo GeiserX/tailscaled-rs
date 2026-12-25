@@ -898,13 +898,9 @@ not silently weaker than Go. They are surfaced to the user where relevant.
 - **TUN is a pref as well as a daemon flag** — `tnet up --tun` is this fork's own spelling and stays;
   `tailnetd --tun=<name>` is Go's and now works too (`#344`, `#401`).
 
-- **Policy `ExitNodeID` is refused, not applied** (`#445`). Go pins a `tailcfg.StableNodeID` and parks
-  the pref on a deliberately invalid id while an `auto:` expression resolves, so traffic blackholes
-  rather than leaking past the policy. This fork's exit node is one selector resolved by tailnet IP or
-  MagicDNS name, with no stable-node-id form — storing the id would match no peer, and a selector that
-  matches no peer egresses **directly**, the exact leak the blackhole exists to prevent. Go's mutual
-  exclusion is kept: a configured `ExitNodeID` suppresses `ExitNodeIP` here too, so a file naming both
-  pins neither and says so once. `ExitNodeIP` alone is applied.
+- **The config file's `exitNode` also takes a MagicDNS name.** Go stores every value that is no IP
+  address as a stable node ID (`ipn/conf.go:103-111`), so a name selects no peer there. Here a peer with
+  that ID comes first, and then a peer with that name.
 - **The advertised-route pairing rule is asked of the composed set** (`#439`), where Go asks it of the
   flag's literal argument before folding `--advertise-exit-node` in. So
   `--advertise-routes=0.0.0.0/0 --advertise-exit-node` is an error upstream and an accepted command
