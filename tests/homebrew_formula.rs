@@ -15,11 +15,13 @@
 //! reverse — a formula claiming a version this tree has not released — is not. The release
 //! workflow reminds of the refresh, and a weekly workflow fails while the formula on main is old.
 
+#[path = "support/source.rs"]
+mod source;
+
 const FORMULA: &str = include_str!("../packaging/homebrew/tailscaled-rs.rb");
 const CARGO_TOML: &str = include_str!("../Cargo.toml");
 const RELEASE_WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
 const WEEKLY_WORKFLOW: &str = include_str!("../.github/workflows/homebrew-formula.yml");
-const TAILNETD_MAIN: &str = include_str!("../src/bin/tailnetd.rs");
 const REFRESH_SCRIPT: &str = include_str!("../scripts/homebrew-formula.sh");
 
 /// The value of a `key = "value"` line in `Cargo.toml`'s `[package]` block (the first block in the
@@ -120,16 +122,6 @@ fn features_after_flag(haystack: &str) -> Vec<String> {
     feats
 }
 
-/// A `const NAME: &str = "value";` line in `src/bin/tailnetd.rs` — the daemon's own copy of the
-/// engine opt-in the formula has to reproduce.
-fn tailnetd_const(name: &str) -> &'static str {
-    let prefix = format!("const {name}: &str = \"");
-    TAILNETD_MAIN
-        .lines()
-        .find_map(|l| l.strip_prefix(&prefix)?.split('"').next())
-        .unwrap_or_else(|| panic!("src/bin/tailnetd.rs should still define `{name}`"))
-}
-
 #[test]
 fn formula_builds_a_released_tag_of_this_repository() {
     let url = formula_source_url();
@@ -207,8 +199,8 @@ fn formula_ships_the_same_features_the_release_binaries_do() {
 fn formula_sets_the_exact_engine_opt_in_the_daemon_demands() {
     // The daemon refuses to start unless this variable holds this value — a typo here is a service
     // that never comes up, discovered only on the user's machine.
-    let var = tailnetd_const("EXPERIMENT_VAR");
-    let value = tailnetd_const("REQUIRED_EXPERIMENT_VALUE");
+    let var = source::str_const("EXPERIMENT_VAR");
+    let value = source::str_const("REQUIRED_EXPERIMENT_VALUE");
     let assignment = format!("{var}: \"{value}\"");
     assert!(
         FORMULA.contains(&assignment),

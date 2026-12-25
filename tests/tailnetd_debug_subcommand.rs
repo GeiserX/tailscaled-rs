@@ -12,8 +12,10 @@
 //!
 //! Upstream: `cmd/tailscaled/debug.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`.
 
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 /// Run the built `tailnetd` with `TS_RS_EXPERIMENT` **removed** from the environment.
 ///
@@ -140,27 +142,50 @@ fn monitor_prints_the_initial_state_and_keeps_running() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tailnetd"))
         .args(["debug", "--monitor"])
         .env_remove("TS_RS_EXPERIMENT")
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("the `tailnetd` binary built for this test should run");
+    let stderr = BufReader::new(child.stderr.take().expect("stderr was piped"));
+    let (send, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
 
-    // The initial dump is immediate; give it a moment, then confirm it has NOT exited.
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // Go's post-start line is the last one, so wait for it. A busy machine can need many seconds.
+    const LAST: &str = "Started link change monitor; waiting...";
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut dump = String::new();
+    while !dump.contains(LAST) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => dump += &(line + "\n"),
+            Err(why) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("no {LAST:?} ({why}); got:\n{dump}");
+            }
+        }
+    }
+    // The other end of the pipe closes when the process ends. A change of the host's network can add
+    // lines.
+    let until = Instant::now() + Duration::from_millis(500);
+    let ended = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => break false,
+            Err(RecvTimeoutError::Disconnected) => break true,
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
     assert!(
-        child.try_wait().expect("try_wait should work").is_none(),
+        !ended,
         "--monitor should still be running (that is what makes it different from --ifconfig)"
     );
-
-    child.kill().expect("kill the monitor");
-    let mut dump = String::new();
-    child
-        .stderr
-        .take()
-        .expect("stderr was piped")
-        .read_to_string(&mut dump)
-        .expect("read the monitor's stderr");
-    let _ = child.wait();
 
     assert!(
         dump.contains("Starting link change monitor; initial state:"),
@@ -169,10 +194,6 @@ fn monitor_prints_the_initial_state_and_keeps_running() {
     assert!(
         dump.contains("\"InterfaceIPs\""),
         "the initial state should be dumped; got:\n{dump}"
-    );
-    assert!(
-        dump.contains("Started link change monitor; waiting..."),
-        "Go's post-start line; got:\n{dump}"
     );
 }
 

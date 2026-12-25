@@ -17,14 +17,16 @@
 //! `tests/engine_doc_publish_verdicts.rs` use to keep a document honest against something firmer
 //! than the next editor's memory.
 
-const ASKS: &str = include_str!("../docs/ENGINE_ASKS.md");
-const PREFS: &str = include_str!("../src/prefs.rs");
-const THREAT_MODEL: &str = include_str!("../docs/THREAT_MODEL.md");
-const SYSPOLICY: &str = include_str!("../src/ipn/syspolicy.rs");
+#[path = "support/source.rs"]
+mod source;
 
-/// Every c2n handler upstream registers at `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8` (v1.102.4),
+const ASKS: &str = include_str!("../docs/ENGINE_ASKS.md");
+const THREAT_MODEL: &str = include_str!("../docs/THREAT_MODEL.md");
+
+/// Every c2n handler upstream registers at `0b1472be1ee128b85c6214f3076941d7ac5f877e` (v1.106.8),
 /// method prefix dropped, each with the Go file that registers it. A census that misses one scopes
-/// the hook against a table that is not upstream's.
+/// the hook against a table that is not upstream's. For a new Go version, take the list from
+/// `git grep RegisterC2N` in Go's tree. The path that ends in a slash is a prefix.
 const GO_C2N_HANDLERS: &[(&str, &str)] = &[
     ("/echo", "ipn/ipnlocal/c2n.go"),
     ("/logtail/flush", "ipn/ipnlocal/c2n.go"),
@@ -50,6 +52,11 @@ const GO_C2N_HANDLERS: &[(&str, &str)] = &[
     ("/tls-cert-status", "ipn/ipnlocal/cert.go"),
     ("/ssh/usernames", "ssh/tailssh/tailssh.go"),
     ("/debug/tka/log", "feature/tailnetlock/tailnetlock.go"),
+    ("/debug/rejects", "feature/connreject/connreject.go"),
+    (
+        "/remoteapi/localapi/",
+        "feature/remoteconfig/remoteconfig.go",
+    ),
     ("/conn25/state", "feature/conn25/conn25.go"),
 ];
 
@@ -69,7 +76,7 @@ const DECLINED_HEADING: &str = "### The handlers nothing answers yet";
 const THREAT_HEADING: &str = "### 5.9 ";
 
 /// The pref doc comments that record a reduction this ask is the mechanism behind, each paired with
-/// the field's declaration as it is written in `src/prefs.rs`.
+/// the field's declaration as it is written in `Prefs`.
 const REDUCED_PREFS: &[&str] = &["posture_checking", "auto_update_apply"];
 
 /// Body of ask #43, heading excluded, up to the next top-level heading.
@@ -150,11 +157,11 @@ fn heading_number(line: &str) -> Option<&str> {
 
 /// The doc comment above a `Prefs` field, joined into one line.
 fn pref_doc(field: &str) -> String {
-    let decl = format!("    pub {field}: ");
-    let idx = PREFS
-        .find(&decl)
-        .unwrap_or_else(|| panic!("src/prefs.rs should still declare `{field}`"));
-    let mut lines: Vec<&str> = PREFS[..idx]
+    let prefs = source::body_of("struct Prefs");
+    let (above, _) = prefs
+        .split_once(&format!("    pub {field}: "))
+        .unwrap_or_else(|| panic!("`Prefs` should still declare `{field}`"));
+    let mut lines: Vec<&str> = above
         .lines()
         .rev()
         .map_while(|line| line.trim_start().strip_prefix("///"))
@@ -339,9 +346,12 @@ fn posture_disabled_honours_the_posture_checking_policy() {
         "ask #43's `/posture/identity` handler must say a failed `PostureChecking` read leaves the \
          pref to decide, as Go's handler logs the error and falls through to `ShouldEnable`"
     );
+    let definition = "def(\"PostureChecking\", ValueType::PreferenceOption)";
     assert!(
-        SYSPOLICY.contains("def(\"PostureChecking\", ValueType::PreferenceOption)"),
-        "src/ipn/syspolicy.rs should still register `PostureChecking` as a PreferenceOption, the \
-         policy ask #43's posture handler reads"
+        source::sources()
+            .iter()
+            .any(|s| s.code.contains(definition)),
+        "src/ should still register `PostureChecking` as a PreferenceOption, the policy ask #43's \
+         posture handler reads"
     );
 }
