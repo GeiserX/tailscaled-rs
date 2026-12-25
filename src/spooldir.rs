@@ -7,11 +7,13 @@
 //! and on open directories, so nothing can be swapped between the check and the use.
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 /// Links followed before the path counts as a loop, as in the Linux kernel (`MAXSYMLINKS`).
 const MAX_LINKS: u32 = 40;
@@ -28,14 +30,13 @@ pub struct SpoolDir {
 #[derive(Debug)]
 pub struct SpoolFile {
     dir: OwnedFd,
-    name: CString,
+    name: OsString,
 }
 
 impl SpoolFile {
     /// Remove the file from the directory it was made in, whatever its path names by now.
     pub fn remove(&self) {
-        // SAFETY: an open directory and a NUL-terminated name.
-        unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) };
+        let _ = rustix::fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
     }
 }
 
@@ -61,12 +62,12 @@ impl SpoolDir {
             )
         };
         let check_dir = |dir: &OwnedFd, path: &Path| {
-            let st = fstat(dir)?;
+            let st = rustix::fs::fstat(dir)?;
             if !trusted(st.st_uid) {
                 return Err(refuse(path, "belongs to another user"));
             }
             // Also when the group is root's: it can have members who are not root.
-            if st.st_mode & (libc::S_IWGRP | libc::S_IWOTH) != 0 {
+            if Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH) {
                 return Err(refuse(path, "other users can write to it"));
             }
             // The mode does not show what an ACL grants.
@@ -91,10 +92,11 @@ impl SpoolDir {
             let mut path = PathBuf::from("/");
             path.extend(open.iter().map(|(_, name)| name));
             path.push(&name);
-            let c_name = c_string(&name)?;
-            let st = fstatat(here, &c_name).map_err(|e| with_path(&path, e))?;
-            match st.st_mode & libc::S_IFMT {
-                libc::S_IFLNK => {
+            // The entry itself, not what a link points to.
+            let st = rustix::fs::statat(here, &name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| with_path(&path, e.into()))?;
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::Symlink => {
                     if !trusted(st.st_uid) {
                         return Err(refuse(&path, "is a link of another user"));
                     }
@@ -102,7 +104,9 @@ impl SpoolDir {
                     if links > MAX_LINKS {
                         return Err(refuse(&path, "too many links"));
                     }
-                    let target = readlinkat(here, &c_name).map_err(|e| with_path(&path, e))?;
+                    let target = rustix::fs::readlinkat(here, &name, Vec::new())
+                        .map_err(|e| with_path(&path, e.into()))?;
+                    let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
                     if target.is_absolute() {
                         open.clear();
                     }
@@ -110,13 +114,13 @@ impl SpoolDir {
                         rest.push_front(part);
                     }
                 }
-                libc::S_IFDIR => {
-                    let dir = openat(here, &c_name, libc::O_RDONLY | libc::O_DIRECTORY)
+                FileType::Directory => {
+                    let dir = open_in(here, &name, OFlags::RDONLY | OFlags::DIRECTORY)
                         .map_err(|e| with_path(&path, e))?;
                     check_dir(&dir, &path)?;
                     open.push((dir, name));
                 }
-                libc::S_IFSOCK if rest.is_empty() => {
+                FileType::Socket if rest.is_empty() => {
                     if st.st_uid != owner {
                         return Err(refuse(&path, "is not a socket of the daemon's user"));
                     }
@@ -137,19 +141,15 @@ impl SpoolDir {
 
     /// Make a new, empty file `name` that only the directory's daemon (and root) can read.
     pub fn create(&self, name: &str) -> io::Result<(std::fs::File, SpoolFile)> {
-        let c_name = c_string(OsStr::new(name))?;
+        let name = OsStr::new(name);
         // Before the file is made: without this handle nothing could remove it.
         let dir = self.dir.try_clone()?;
-        let fd = openat(
-            &self.dir,
-            &c_name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )?;
-        let made = SpoolFile { dir, name: c_name };
-        // On the open file, so it cannot be another one by now. `gid_t::MAX` (-1) keeps the group.
-        // SAFETY: an open file.
-        if unsafe { libc::fchown(fd.as_raw_fd(), self.owner, libc::gid_t::MAX) } != 0 {
-            let e = io::Error::last_os_error();
+        let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+        let fd = open_in(&self.dir, name, new)?;
+        let name = name.to_os_string();
+        let made = SpoolFile { dir, name };
+        // On the open file, so it cannot be another one by now. `None` keeps the group.
+        if let Err(e) = std::os::unix::fs::fchown(&fd, Some(self.owner), None) {
             made.remove();
             return Err(e);
         }
@@ -160,46 +160,21 @@ impl SpoolDir {
 /// Whether `dir` has an ACL: one on the directory itself, or a default one for the files made in it.
 #[cfg(target_os = "linux")]
 fn has_acl(dir: &OwnedFd) -> io::Result<bool> {
+    use rustix::io::Errno;
     for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
-        // SAFETY: an open directory and a NUL-terminated name; size 0 writes nothing.
-        let size =
-            unsafe { libc::fgetxattr(dir.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
-        if size >= 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        // No such ACL, or a filesystem without ACLs.
-        if !matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
-            return Err(e);
+        // Room for nothing: only the size is asked for.
+        match rustix::fs::fgetxattr(dir, name, &mut [0u8; 0][..]) {
+            Ok(_) => return Ok(true),
+            // No such ACL, or a filesystem without ACLs.
+            Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(false)
 }
 
-/// Whether `dir` has an ACL, inherited entries included.
 #[cfg(target_os = "macos")]
-fn has_acl(dir: &OwnedFd) -> io::Result<bool> {
-    use std::ffi::{c_int, c_void};
-    // `sys/acl.h`; the `libc` crate does not have these.
-    const ACL_TYPE_EXTENDED: c_int = 0x100;
-    unsafe extern "C" {
-        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
-        fn acl_free(acl: *mut c_void) -> c_int;
-    }
-    // SAFETY: an open directory. The result is null or an ACL that is ours to free, once.
-    let acl = unsafe { acl_get_fd_np(dir.as_raw_fd(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        let e = io::Error::last_os_error();
-        // No ACL, or a filesystem without ACLs.
-        return match e.raw_os_error() {
-            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
-            _ => Err(e),
-        };
-    }
-    // SAFETY: as above.
-    unsafe { acl_free(acl) };
-    Ok(true)
-}
+use crate::sys::has_acl;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn has_acl(_dir: &OwnedFd) -> io::Result<bool> {
@@ -222,76 +197,17 @@ fn with_path(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-fn c_string(name: &OsStr) -> io::Result<CString> {
-    CString::new(name.as_bytes()).map_err(io::Error::from)
-}
-
-fn fstat(dir: &OwnedFd) -> io::Result<libc::stat> {
-    let mut st = std::mem::MaybeUninit::uninit();
-    // SAFETY: an open descriptor and room for one `stat`.
-    if unsafe { libc::fstat(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: filled in by the successful call.
-    Ok(unsafe { st.assume_init() })
-}
-
-/// The entry `name` of `dir` itself, not what a link points to.
-fn fstatat(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
-    let mut st = std::mem::MaybeUninit::uninit();
-    // SAFETY: an open directory, a NUL-terminated name and room for one `stat`.
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: filled in by the successful call.
-    Ok(unsafe { st.assume_init() })
-}
-
 /// Open `name` in `dir`, never through a link. A new file gets mode 0600.
-fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-    // SAFETY: an open directory and a NUL-terminated name; the mode is read for `O_CREAT` only.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a new descriptor that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn readlinkat(dir: &OwnedFd, name: &CStr) -> io::Result<PathBuf> {
-    let mut buf = vec![0u8; libc::PATH_MAX as usize];
-    // SAFETY: an open directory, a NUL-terminated name and `buf.len()` writable bytes.
-    let n = unsafe {
-        libc::readlinkat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    };
-    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-    buf.truncate(n);
-    Ok(OsString::from_vec(buf).into())
+fn open_in(dir: &OwnedFd, name: &OsStr, flags: OFlags) -> io::Result<OwnedFd> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    Ok(rustix::fs::openat(dir, name, flags, mode)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::os::unix::net::UnixListener;
 
@@ -356,7 +272,10 @@ mod tests {
         // An absolute link, then a relative one with a `..`, both of the daemon's user.
         symlink("/etc/t.sock", fx.root.join("link")).unwrap();
         symlink("../run/./daemon/s", fx.root.join("etc/t.sock")).unwrap();
-        for socket in ["/run/daemon/s", "/link", "/run/../run/daemon/s"] {
+        // A target that no small buffer holds.
+        let long = format!("{}run/daemon/s", "./".repeat(400));
+        symlink(long, fx.root.join("long")).unwrap();
+        for socket in ["/run/daemon/s", "/link", "/long", "/run/../run/daemon/s"] {
             let dir = fx.open(socket, fx.me, NOBODY - 1).err();
             // Root's uid is not ours here, but the daemon's is, and that is enough.
             assert!(dir.is_none(), "{socket}: {dir:?}");
@@ -367,6 +286,11 @@ mod tests {
             let meta = std::fs::symlink_metadata(&real).unwrap();
             assert_eq!(meta.ino(), file.metadata().unwrap().ino());
             assert_eq!((meta.uid(), meta.mode() & 0o777), (fx.me, 0o600));
+            // Nothing that this process starts gets the file or the directory.
+            for fd in [file.as_fd(), dir.dir.as_fd(), made.dir.as_fd()] {
+                let flags = rustix::io::fcntl_getfd(fd).unwrap();
+                assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+            }
             made.remove();
             assert!(!real.exists());
         }
@@ -417,7 +341,7 @@ mod tests {
     #[test]
     fn a_directory_with_an_acl_is_refused() {
         #[cfg(target_os = "linux")]
-        fn with_acl(dir: &Path, kind: &CStr) {
+        fn with_acl(dir: &Path, kind: &std::ffi::CStr) {
             // The kernel's xattr form: version 2, then tag, permissions and id of each entry. The
             // third user may read and enter, the others as mode 0755.
             let mut acl = 2u32.to_le_bytes().to_vec();
@@ -432,18 +356,7 @@ mod tests {
                 acl.extend(perm.to_le_bytes());
                 acl.extend(id.to_le_bytes());
             }
-            let dir = c_string(dir.as_os_str()).unwrap();
-            // SAFETY: NUL-terminated strings and `acl.len()` readable bytes.
-            let rc = unsafe {
-                libc::setxattr(
-                    dir.as_ptr(),
-                    kind.as_ptr(),
-                    acl.as_ptr().cast(),
-                    acl.len(),
-                    0,
-                )
-            };
-            assert_eq!(rc, 0, "setxattr: {}", io::Error::last_os_error());
+            rustix::fs::setxattr(dir, kind, &acl, rustix::fs::XattrFlags::empty()).unwrap();
         }
         #[cfg(target_os = "linux")]
         let kinds = [c"system.posix_acl_access", c"system.posix_acl_default"];
@@ -486,6 +399,32 @@ mod tests {
             let e = fx.refusal(socket);
             assert!(e.contains(why), "{socket}: {e}");
         }
+    }
+
+    /// Only root can give a file away.
+    #[test]
+    fn a_file_that_cannot_be_given_to_the_daemon_is_removed() {
+        let fx = Fixture::new("give");
+        if fx.me == 0 {
+            return;
+        }
+        let mut dir = fx.open("/run/daemon/s", fx.me, fx.me).unwrap();
+        dir.owner = NOBODY;
+        let e = dir.create("spool").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!fx.root.join("run/daemon/spool").exists());
+    }
+
+    /// Also when the link appears after the check of the entry.
+    #[test]
+    fn nothing_is_opened_through_a_link() {
+        let fx = Fixture::new("nofollow");
+        symlink("daemon", fx.root.join("run/link")).unwrap();
+        let run = OwnedFd::from(std::fs::File::open(fx.root.join("run")).unwrap());
+        let open = |name: &str| open_in(&run, OsStr::new(name), OFlags::RDONLY);
+        open("daemon").unwrap();
+        let e = open("link").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
     }
 
     #[test]

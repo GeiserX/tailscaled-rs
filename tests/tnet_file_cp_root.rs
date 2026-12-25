@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::{PermissionsExt as _, chown};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -70,6 +70,12 @@ fn daemon(socket: &Path, uid: u32) -> DaemonThread {
                 continue;
             }
             let path = PathBuf::from(req["path"].as_str().unwrap());
+            let meta = std::fs::metadata(&path).unwrap();
+            // Root made it, so it keeps root's group.
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o777),
+                (uid, 0, 0o600)
+            );
             let read = std::fs::read(&path);
             writeln!(stream, r#"{{"kind":"ok","message":"sent"}}"#).unwrap();
             return Some((path, read));
@@ -178,18 +184,8 @@ fn refuses_a_directory_with_an_acl(perm: u16, shown: u32, why: &str) {
         acl.extend(perm.to_le_bytes());
         acl.extend(id.to_le_bytes());
     }
-    let path = std::ffi::CString::new(dir.0.to_str().unwrap()).unwrap();
-    // SAFETY: NUL-terminated strings and `acl.len()` readable bytes.
-    let rc = unsafe {
-        libc::setxattr(
-            path.as_ptr(),
-            c"system.posix_acl_access".as_ptr(),
-            acl.as_ptr().cast(),
-            acl.len(),
-            0,
-        )
-    };
-    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    let no_flags = rustix::fs::XattrFlags::empty();
+    rustix::fs::setxattr(&dir.0, "system.posix_acl_access", &acl, no_flags).unwrap();
     let mode = std::fs::metadata(&dir.0).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, shown);
 
