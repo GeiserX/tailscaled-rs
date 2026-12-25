@@ -842,8 +842,9 @@ pub struct FunnelRoute {
 /// goes to the backend Serve uses. A stale name, a refused port or a port without a web handler
 /// therefore publishes nothing.
 ///
-/// The daemon splices bytes and does not read the request path. So the port must have one handler, a
-/// proxy at `/`: with a second mount, it could not send each request where Serve sends it.
+/// The daemon sends every request of a port to one backend and does not look at the path. So the port
+/// must have one handler, a proxy at `/`: with a second mount, it could not send each request where
+/// Serve sends it.
 pub fn funnel_routes(
     cfg: &ServeConfig,
     served: &tailscale::ServeState,
@@ -1427,10 +1428,172 @@ where
             Ok::<_, std::convert::Infallible>(response)
         }
     });
-    hyper::server::conn::http1::Builder::new()
+    http_server()
         .serve_connection(TokioIo::new(stream), service)
         .await?;
     Ok(())
+}
+
+/// The HTTP/1 server that faces a client. Header names are written the way Go writes them.
+fn http_server() -> hyper::server::conn::http1::Builder {
+    let mut server = hyper::server::conn::http1::Builder::new();
+    server.title_case_headers(true);
+    server
+}
+
+/// What a public connection carries after the backend agreed to an upgrade.
+type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+
+/// Serve the requests of one public Funnel connection from `backend`, a `host:port`. `client` is the
+/// address the relay gave for the public client.
+///
+/// Go serves a Funnel connection with the web handler that also serves the tailnet
+/// (`ipn/ipnlocal/serve.go:511-514,1169-1186`), so each request is read here and marked as public. A
+/// backend can then trust the identity headers, which only a tailnet client gets.
+pub(super) async fn funnel_connection<S>(
+    stream: S,
+    backend: &str,
+    client: Option<std::net::IpAddr>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let tunnel = std::sync::Mutex::new(None);
+    let service = hyper::service::service_fn(async |req| {
+        let response = match funnel_request(req, backend, client).await {
+            Ok((response, upgraded)) => {
+                *tunnel.lock().unwrap() = upgraded;
+                response
+            }
+            Err(error) => {
+                tracing::warn!(%backend, %error, "funnel: the local backend failed");
+                reply(502, "Bad Gateway".into())
+            }
+        };
+        Ok::<_, std::convert::Infallible>(response)
+    });
+    http_server()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await?;
+    // Run it here and not in a task of its own, so that it counts as a connection of this port.
+    let tunnel = tunnel.into_inner().unwrap();
+    match tunnel {
+        Some(tunnel) => tunnel.await,
+        None => Ok(()),
+    }
+}
+
+/// Send one public request to `backend`. Go `ReverseProxy` with the `Rewrite` of
+/// `ipn/ipnlocal/serve.go:989-1016`.
+async fn funnel_request(
+    mut req: Request<Incoming>,
+    backend: &str,
+    client: Option<std::net::IpAddr>,
+) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
+    // Go's server refuses these before the handler sees them (`net/http/server.go`, `readRequest`).
+    let hosts = req.headers().get_all(header::HOST).iter().count();
+    let http_1_1 = req.version() == hyper::Version::HTTP_11;
+    if hosts > 1 || (hosts == 0 && http_1_1) {
+        return Ok((reply(400, "Bad Request".into()), None));
+    }
+    // `OPTIONS *` and CONNECT name no path, so no handler matches (`serve.go:883-891`).
+    if req.method() == hyper::Method::CONNECT || !req.uri().path().starts_with('/') {
+        return Ok((reply(404, "Not Found".into()), None));
+    }
+    // In an absolute target the name in the target counts, not the header (Go `Request.Host`).
+    if let Some(authority) = req.uri().authority() {
+        let host = authority.as_str().rsplit('@').next().unwrap_or_default();
+        let host = header::HeaderValue::from_str(host)?;
+        req.headers_mut().insert(header::HOST, host);
+    }
+    if let Some(target) = req.uri().path_and_query().cloned() {
+        *req.uri_mut() = target.into();
+    }
+    let protocol = upgrade_protocol(req.headers()).filter(|p| http_1_1 && !is_http(p));
+    let client_side = hyper::upgrade::on(&mut req);
+
+    clean_headers(req.headers_mut(), true);
+    let headers = req.headers_mut();
+    if let Some(host) = headers.get(header::HOST).cloned() {
+        headers.insert("x-forwarded-host", host);
+    } else {
+        headers.insert(header::HOST, backend.parse()?);
+    }
+    headers.insert(
+        "x-forwarded-proto",
+        header::HeaderValue::from_static("https"),
+    );
+    if let Some(client) = client {
+        headers.insert("x-forwarded-for", client.to_string().parse()?);
+    }
+    headers.insert(
+        "tailscale-funnel-request",
+        header::HeaderValue::from_static("?1"),
+    );
+    if let Some(protocol) = &protocol {
+        set_upgrade(headers, protocol);
+    }
+    // As Go's transport, whatever the client speaks.
+    *req.version_mut() = hyper::Version::HTTP_11;
+
+    let socket = dial_backend(tokio::net::TcpStream::connect(backend)).await?;
+    let mut response = send_to_backend(socket, req).await?;
+    *response.version_mut() = hyper::Version::HTTP_11;
+    let switched = upgrade_protocol(response.headers());
+    let backend_side = hyper::upgrade::on(&mut response);
+    clean_headers(response.headers_mut(), false);
+    if response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
+        return Ok((response.map(|b| b.boxed_unsync()), None));
+    }
+    // Go `handleUpgradeResponse`: only to the protocol that the client asked for.
+    let protocol = protocol
+        .filter(|asked| {
+            switched.is_some_and(|got| got.as_bytes().eq_ignore_ascii_case(asked.as_bytes()))
+        })
+        .context("the backend switched to a protocol that was not asked for")?;
+    set_upgrade(response.headers_mut(), &protocol);
+    let tunnel = async move {
+        let (client, backend) = tokio::try_join!(client_side, backend_side)?;
+        let (mut client, mut backend) = (TokioIo::new(client), TokioIo::new(backend));
+        tokio::io::copy_bidirectional(&mut client, &mut backend).await?;
+        Ok(())
+    };
+    Ok((
+        response.map(|b| b.boxed_unsync()),
+        Some(Box::pin(tunnel) as Tunnel),
+    ))
+}
+
+/// The protocol a message asks to switch to, when its `Connection` header names the upgrade (Go
+/// `upgradeType`, `net/http/httputil/reverseproxy.go`).
+fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
+    let named = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+    headers.get(header::UPGRADE).filter(|_| named).cloned()
+}
+
+fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
+    headers.insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(header::UPGRADE, protocol.clone());
+}
+
+/// Whether `protocol` offers another version of HTTP, such as `h2c`. The proxy ignores such an
+/// upgrade, which RFC 9110 section 7.8 allows, because it would not see the requests that follow.
+/// The engine's Serve proxy does not pass them on either.
+fn is_http(protocol: &header::HeaderValue) -> bool {
+    protocol.as_bytes().split(|&b| b == b',').any(|offer| {
+        let name = offer.split(|&b| b == b'/').next().unwrap_or_default();
+        [&b"h2c"[..], b"h2", b"http"]
+            .iter()
+            .any(|http| name.trim_ascii().eq_ignore_ascii_case(http))
+    })
 }
 
 // Go ipn/ipnlocal/serve.go:854-890,1297-1311. Match a whole path segment.
@@ -1460,8 +1623,13 @@ fn service_mount<'a>(web: &'a WebServerConfig, path: &str) -> Option<(&'a str, &
 }
 
 // Go httputil.ReverseProxy and ipn/ipnlocal/serve.go:989-1016,1149-1207,1226-1229.
-// Never forward caller-provided identity, including underscore variants.
+// Never forward caller-provided identity, including underscore variants. Header names are in lower
+// case here, and removing a name removes each of its values.
 fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
+    // hyper reads the body as chunked when both are there. The length must not go along.
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        headers.remove(header::CONTENT_LENGTH);
+    }
     let mut remove = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -1486,7 +1654,11 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
                 | "transfer-encoding"
                 | "upgrade"
         ) || (request
-            && (k.starts_with("tailscale-") || k.starts_with("x-forwarded-") || k == "forwarded"))
+            && (k.starts_with("tailscale-")
+                || matches!(
+                    k.as_str(),
+                    "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
+                )))
         {
             remove.push(key.clone());
         }
@@ -1545,12 +1717,14 @@ async fn service_request(
         backend.port_or_known_default().unwrap(),
     )))
     .await?;
-    if backend.scheme() == "https" {
+    let mut response = if backend.scheme() == "https" {
         let tls = tokio_rustls::TlsConnector::from(backend_tls_config()?);
-        send_to_service(tls.connect(host.to_owned().try_into()?, socket).await?, req).await
+        send_to_backend(tls.connect(host.to_owned().try_into()?, socket).await?, req).await?
     } else {
-        send_to_service(socket, req).await
-    }
+        send_to_backend(socket, req).await?
+    };
+    clean_headers(response.headers_mut(), false);
+    Ok(response.map(|b| b.boxed_unsync()))
 }
 
 // Go ipn/ipnlocal/serve.go:698 bounds a backend dial at 10 s.
@@ -1582,14 +1756,17 @@ fn backend_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
-async fn send_to_service<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<WebResponse>
+/// Send `req` over a connection of its own. The answer comes back as the backend sent it.
+async fn send_to_backend<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<Response<Incoming>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .title_case_headers(true)
+        .handshake(TokioIo::new(socket))
+        .await?;
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(super::SPLICE_TIMEOUT, connection).await;
+        let _ = tokio::time::timeout(super::SPLICE_TIMEOUT, connection.with_upgrades()).await;
     });
     // Keep untrusted request trailers out of the backend's identity headers too.
     let req = req.map(|body| {
@@ -1600,9 +1777,7 @@ where
             frame
         })
     });
-    let mut response = sender.send_request(req).await?;
-    clean_headers(response.headers_mut(), false);
-    Ok(response.map(|b| b.boxed_unsync()))
+    Ok(sender.send_request(req).await?)
 }
 
 #[cfg(test)]
