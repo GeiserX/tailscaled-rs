@@ -504,6 +504,7 @@ struct KeySaved {
     /// Those of [`KeyWriter::Running`].
     feeds: tokio::sync::watch::Receiver<Vec<KeyWriterFeed>>,
     pending_saves: tokio::sync::watch::Receiver<Vec<PathBuf>>,
+    unsaved_keys: UnsavedKeys,
 }
 
 impl KeySaved {
@@ -512,11 +513,14 @@ impl KeySaved {
         self.keys.mark_unchanged();
     }
 
-    /// Whether no accepted key waits for its save. In the order of
+    /// Whether no accepted key waits for its save, or was given up on. In the order of
     /// [`has_pending_key_write`](Backend::has_pending_key_write).
     fn is_written(&self) -> bool {
         !(self.feeds.borrow().iter()).any(|f| f.path == self.path && f.has_unread_update())
             && !self.pending_saves.borrow().contains(&self.path)
+            && !(self.unsaved_keys.lock())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&self.path)
     }
 
     /// Wait until every accepted key is on disk. `false` when that takes more than
@@ -7891,6 +7895,7 @@ impl Backend {
             path: self.key_path.clone(),
             feeds: feeds.clone(),
             pending_saves: pending_saves.clone(),
+            unsaved_keys: self.unsaved_keys.clone(),
         })
     }
 
@@ -21654,6 +21659,7 @@ mod tests {
                 path: be.key_path.clone(),
                 feeds: feeds.clone(),
                 pending_saves: pending_saves.clone(),
+                unsaved_keys: be.unsaved_keys.clone(),
             };
             assert!(saved.clone().written().await, "nothing to save");
             let mut waits = Box::pin(saved.clone().new_key_written());
@@ -21673,6 +21679,43 @@ mod tests {
             drop(tx);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// The writer hands a key that it could not save over to the next `up` and stops. The key is
+    /// still not on disk.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_that_the_writer_gave_up_on_does_not_count_as_written() {
+        let dir = writer_dir("key-given-up").await;
+        let mut be = backend_for(&dir);
+        let k1 = throwaway_key(&dir, "k1.json").await;
+        let k2 = throwaway_key(&dir, "k2.json").await;
+        let (tx, rx) = tokio::sync::watch::channel(k1);
+        let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        be.start_key_writer(rx.clone(), switchable_save(failing));
+        let KeyWriter::Running {
+            pending_saves,
+            feeds,
+            ..
+        } = &be.key_writer
+        else {
+            unreachable!()
+        };
+        let saved = KeySaved {
+            keys: rx,
+            path: be.key_path.clone(),
+            feeds: feeds.clone(),
+            pending_saves: pending_saves.clone(),
+            unsaved_keys: be.unsaved_keys.clone(),
+        };
+        tx.send(k2).unwrap();
+        drop(tx);
+        assert_eq!(
+            be.stop_device_checked().await.unwrap(),
+            KeyWriterStop::SaveFailed
+        );
+        assert!(!saved.is_written());
+        assert!(!saved.written().await);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(start_paused = true)]
