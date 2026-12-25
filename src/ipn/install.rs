@@ -296,7 +296,7 @@ fn daemon_beside(exe: &Path) -> Result<(PathBuf, File)> {
             .filter(|(_, m)| {
                 writable_by_a_group(m.mode(), m.uid(), m.gid(), cfg!(target_os = "macos"))
             })
-            .map(|(place, _)| format!("'{}'", place.display()))
+            .map(|(place, _)| quoted(place))
             .collect();
         if !shared.is_empty() {
             bail!(
@@ -312,6 +312,11 @@ fn daemon_beside(exe: &Path) -> Result<(PathBuf, File)> {
          lies beside it, so build or unpack both into one directory",
         real.as_deref().unwrap_or(exe).display()
     )
+}
+
+/// `path` as one word of a shell command.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// The users besides root and `owner` that can replace the program at `path`: they own it, what it
@@ -592,7 +597,10 @@ fn roll_back(plan: &InstallPlan, files: &mut [NewFile], before: &Before) -> Resu
     } else {
         Ok(())
     };
-    gone.and(started)
+    match (gone, started) {
+        (Err(gone), Err(also)) => Err(anyhow::anyhow!("{gone:#}; {also:#}")),
+        (gone, started) => gone.and(started),
+    }
 }
 
 /// Stop the version that a failed install started, and `disable` it too. That command also fails if
@@ -635,13 +643,15 @@ fn apply_uninstall(plan: &InstallPlan) -> Result<()> {
     // It can be stopped or absent already.
     try_step(&plan.disable_argv);
     let mut result = remove(&plan.unit_path);
-    if plan.bin_dest.is_symlink() {
+    if result.is_err() {
+        // The unit still names the program, so the program stays too.
+    } else if plan.bin_dest.is_symlink() {
         say(format_args!(
             "{} is a link and stays",
             plan.bin_dest.display()
         ));
     } else {
-        result = result.and(remove(&plan.bin_dest));
+        result = remove(&plan.bin_dest);
     }
     if let Some(reload) = &plan.reload_argv {
         try_step(reload);
@@ -912,10 +922,6 @@ mod tests {
     }
 
     /// A path as one word of a shell line.
-    fn quoted(path: &Path) -> String {
-        format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
-    }
-
     /// A directory with a service of its own, that is a few shell lines instead of systemd or launchd.
     ///
     /// The service "runs" while the file `running` exists, and starts at boot while `enabled` does. That file holds a copy of the program that
@@ -1276,6 +1282,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rollback_reports_each_step_that_failed() {
+        let mut host = Host::new("both").with_old_version();
+        std::fs::remove_file(host.dir.join("enabled")).unwrap();
+        *host.plan.start_argv.last_mut().unwrap() = "echo no start >&2; false".into();
+        let disable = host.plan.disable_argv.last_mut().unwrap();
+        *disable = disable.replace(" enabled", "");
+        let err = format!("{:#}", host.install().unwrap_err());
+        let (_, rollback) = err.split_once("could not be put back completely").unwrap();
+        // The error of the install itself comes after the parenthesis.
+        let (rollback, _) = rollback.split_once("): ").unwrap();
+        assert!(rollback.contains("still starts at boot"), "{err}");
+        assert!(rollback.contains("no start"), "{err}");
+    }
+
     /// systemd runs the `ExecStop` and `ExecStopPost` lines of the unit that is in place.
     #[test]
     fn the_old_version_stops_with_its_own_unit() {
@@ -1382,9 +1403,7 @@ mod tests {
             if !allowed.contains(&gid) {
                 let err = host.install().unwrap_err().to_string();
                 let real = host.dir.canonicalize().unwrap();
-                let places = shared
-                    .iter()
-                    .map(|n| format!(" '{}'", real.join(n).display()));
+                let places = shared.iter().map(|n| format!(" {}", quoted(&real.join(n))));
                 let command = format!("`chmod g-w{}`", places.collect::<String>());
                 assert!(err.contains(&command), "{err}");
                 assert_eq!(host.read("bin/tailnetd"), None);
@@ -1504,6 +1523,16 @@ mod tests {
         assert!(err.contains("more than one name"), "{err}");
         assert_eq!(host.mode("other"), 0o604);
         host.assert_old_version_runs();
+    }
+
+    #[test]
+    fn uninstall_keeps_the_program_while_the_unit_stays() {
+        let host = Host::new("unit-stays").with_old_version();
+        // A directory in place of the unit cannot be removed as a file.
+        std::fs::remove_file(&host.plan.unit_path).unwrap();
+        std::fs::create_dir(&host.plan.unit_path).unwrap();
+        apply_uninstall(&host.plan).unwrap_err();
+        assert_eq!(host.read("bin/tailnetd").as_deref(), Some("OLD DAEMON"));
     }
 
     #[test]
