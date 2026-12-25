@@ -439,9 +439,11 @@ consequences, both bounded by the §4.1 peer-credential gate:
 
 - **A symlinked ancestor is followed, not refused.** `~/dl/out.bin` where `dl` is a symlink resolves
   through the link and the file lands at its real target. This is a deliberate choice, not an
-  oversight: the caller is root or the daemon's own UID, so the link it is traversing is one it could
-  have written through anyway, and refusing would break the ordinary case — a home directory or a
-  download folder reached through a symlinked mount point. Only the *leaf* is refused-if-symlinked
+  oversight: every caller with write access (root, the daemon's own UID, the `--operator` user and, on
+  macOS, members of the `admin` group) gets the daemon's file-writing authority with it, also where its
+  own permissions would not let it write. Refusing the link would take nothing from such a caller, and it
+  would break the ordinary case — a home directory or a download folder reached through a symlinked mount
+  point. Only the *leaf* is refused-if-symlinked
   (§4.9), because that is the component an inbound file name could collide with.
 - **The target directory is otherwise unrestricted.** A write-authed caller can drop a received file
   anywhere the daemon's UID can write. That is the same authority §5.6 describes for `--control-url`:
