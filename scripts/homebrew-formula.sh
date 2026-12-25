@@ -8,10 +8,13 @@
 # refuses the reverse, a formula claiming a version this tree has not released). A hand-typed digest
 # is the one thing in that step nobody can review, so it is computed here instead.
 #
-# Usage:  scripts/homebrew-formula.sh [--write] [vX.Y.Z]
+# Usage:  scripts/homebrew-formula.sh [--write | --check] [vX.Y.Z]
 #         --write    edit the formula in place (default: print the rewritten formula to stdout)
+#         --check    change nothing, and fail if the formula does not install the tag. A formula for
+#                    a newer release passes. A weekly workflow runs this.
 #         vX.Y.Z     the release tag (default: `v` + the version in Cargo.toml)
-# Exit:   0 = formula rewritten; 2 = the question could not be answered (no tag published, the
+# Exit:   0 = formula rewritten, or it installs the tag; 1 = --check found an older version or
+#         another checksum; 2 = the question could not be answered (no tag published, the
 #         download failed, no SHA-256 tool, or the formula no longer has the lines to rewrite).
 #
 # Network: downloads the GitHub source tarball for the tag — the same URL Homebrew fetches, so the
@@ -24,16 +27,23 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 formula="$root/packaging/homebrew/tailscaled-rs.rb"
 write=0
+check=0
+tag=
 
 for arg in "$@"; do
     case "$arg" in
         --write) write=1 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        --check) check=1 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         -*) echo "unknown option: $arg" >&2; exit 2 ;;
         *) tag="$arg" ;;
     esac
 done
 
+if [ "$write" -eq 1 ] && [ "$check" -eq 1 ]; then
+    echo "--write and --check exclude each other" >&2
+    exit 2
+fi
 [ -r "$formula" ] || { echo "not readable: $formula" >&2; exit 2; }
 
 # Default tag: the crate version in Cargo.toml, which release-please keeps equal to the last cut
@@ -54,6 +64,35 @@ url_prefix=$(sed -n 's|^  url "\(https://github\.com/[^"]*/archive/refs/tags/\)v
 [ -n "$url_prefix" ] || { echo "no source url line to rewrite in $formula" >&2; exit 2; }
 grep -q '^  sha256 "' "$formula" || { echo "no sha256 line to rewrite in $formula" >&2; exit 2; }
 url="${url_prefix}${tag}.tar.gz"
+
+# Print the newer one of two different tags. A prerelease (v1.2.3-rc.1) is older than its release (v1.2.3),
+# which `sort -V` does not know.
+newer() {
+    if [ "${1%%-*}" = "$2" ]; then
+        echo "$2"
+    elif [ "${2%%-*}" = "$1" ]; then
+        echo "$1"
+    else
+        printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1
+    fi
+}
+
+# Say how to repair a formula that --check refuses.
+refuse() {
+    echo "$1" >&2
+    echo "Run \`scripts/homebrew-formula.sh --write $tag\` and commit the formula." >&2
+    exit 1
+}
+
+if [ "$check" -eq 1 ]; then
+    has=$(sed -n 's|^  url ".*/\(v[0-9][^"]*\)\.tar\.gz"$|\1|p' "$formula")
+    [ -n "$has" ] || { echo "no version in the source url of $formula" >&2; exit 2; }
+    if [ "$has" != "$tag" ]; then
+        [ "$(newer "$has" "$tag")" = "$has" ] || refuse "The formula installs $has, and $tag is released."
+        echo "The formula installs $has, which is newer than $tag."
+        exit 0
+    fi
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -82,7 +121,11 @@ awk -v url="$url" -v sha="$sha" '
     { print }
 ' "$formula" > "$tmp/formula.rb"
 
-if [ "$write" -eq 1 ]; then
+if [ "$check" -eq 1 ]; then
+    cmp -s "$tmp/formula.rb" "$formula" \
+        || refuse "The checksum in the formula is not the one of $tag ($sha)."
+    echo "The formula installs $tag."
+elif [ "$write" -eq 1 ]; then
     cat "$tmp/formula.rb" > "$formula"
     echo "$formula now builds $tag (sha256 $sha)" >&2
 else

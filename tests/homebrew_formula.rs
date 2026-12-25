@@ -11,12 +11,14 @@
 //!
 //! One asymmetry is deliberate. A formula pins its source tarball by SHA-256, and that digest cannot
 //! exist before the tag does, so the formula here necessarily LAGS `Cargo.toml` between a release
-//! being cut and `scripts/homebrew-formula.sh` being run against it. The lag is allowed; the reverse
-//! — a formula claiming a version this tree has not released — is not.
+//! being cut and `scripts/homebrew-formula.sh` being run against it. The lag is allowed here; the
+//! reverse — a formula claiming a version this tree has not released — is not. The release
+//! workflow reminds of the refresh, and a weekly workflow fails while the formula on main is old.
 
 const FORMULA: &str = include_str!("../packaging/homebrew/tailscaled-rs.rb");
 const CARGO_TOML: &str = include_str!("../Cargo.toml");
 const RELEASE_WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
+const WEEKLY_WORKFLOW: &str = include_str!("../.github/workflows/homebrew-formula.yml");
 const TAILNETD_MAIN: &str = include_str!("../src/bin/tailnetd.rs");
 const REFRESH_SCRIPT: &str = include_str!("../scripts/homebrew-formula.sh");
 
@@ -253,4 +255,132 @@ fn refresh_script_still_matches_the_lines_it_rewrites() {
         REFRESH_SCRIPT.contains("packaging/homebrew/tailscaled-rs.rb"),
         "the refresh script must still point at this formula"
     );
+}
+
+/// Run `scripts/homebrew-formula.sh` on a copy of the formula for the tag `has`, with a `curl` that
+/// "downloads" fixed bytes. Returns the exit code, all output, and the formula after the run.
+#[cfg(unix)]
+fn run_refresh_script(
+    name: &str,
+    has: &str,
+    sha256: &str,
+    args: &[&str],
+) -> (Option<i32>, String, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("tnet-formula-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["scripts", "bin", "packaging/homebrew"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let url = formula_source_url();
+    let released = url.replace(url.rsplit('/').next().unwrap(), &format!("{has}.tar.gz"));
+    let formula = FORMULA
+        .replace(url, &released)
+        .replace(formula_stanza("sha256"), sha256);
+    let formula_path = dir.join("packaging/homebrew/tailscaled-rs.rb");
+    std::fs::write(&formula_path, &formula).unwrap();
+    let curl = "#!/bin/sh\nwhile [ \"$1\" != --output ]; do shift; done\nprintf tarball > \"$2\"\n";
+    for (path, text) in [
+        ("scripts/homebrew-formula.sh", REFRESH_SCRIPT),
+        ("bin/curl", curl),
+    ] {
+        std::fs::write(dir.join(path), text).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.join(path), mode).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap();
+    let out = std::process::Command::new(dir.join("scripts/homebrew-formula.sh"))
+        .args(args)
+        .env("PATH", format!("{}:{path}", dir.join("bin").display()))
+        .output()
+        .unwrap();
+    let after = std::fs::read_to_string(&formula_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = [out.stdout, out.stderr].concat();
+    let text = String::from_utf8(text).unwrap();
+    (out.status.code(), text, after)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_check_passes_only_for_a_formula_that_installs_the_release() {
+    // The SHA-256 of the bytes that the stand-in for `curl` writes.
+    const RIGHT: &str = "db4b4d0d1cb480bf9aeea253771c00febe627f236765fa37d6a5614f079a3aa0";
+    let wrong = "0".repeat(64);
+    for (name, sha256, tag, code, says) in [
+        ("same", RIGHT, "v1.2.3", 0, "installs v1.2.3"),
+        ("sum", &wrong, "v1.2.3", 1, "checksum"),
+        (
+            "old",
+            RIGHT,
+            "v1.10.0",
+            1,
+            "installs v1.2.3, and v1.10.0 is",
+        ),
+        ("newer", RIGHT, "v1.2.2", 0, "newer than v1.2.2"),
+    ] {
+        let (got, text, after) = run_refresh_script(name, "v1.2.3", sha256, &["--check", tag]);
+        assert_eq!(got, Some(code), "{name}: {text}");
+        assert!(text.contains(says), "{name}: {text}");
+        let repair = format!("scripts/homebrew-formula.sh --write {tag}");
+        assert_eq!(text.contains(&repair), code == 1, "{name}: {text}");
+        assert!(after.contains(sha256), "{name}: --check must not write");
+    }
+    // What --write leaves is what --check accepts.
+    let (got, text, after) = run_refresh_script("write", "v1.2.3", &wrong, &["--write", "v1.10.0"]);
+    assert_eq!(got, Some(0), "{text}");
+    assert!(
+        after.contains("/v1.10.0.tar.gz\"") && after.contains(RIGHT),
+        "{after}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prerelease_is_older_than_its_release() {
+    let sum = "0".repeat(64);
+    for (nth, (has, tag, passes)) in [
+        ("v1.2.3-rc.1", "v1.2.3", false),
+        ("v1.2.3", "v1.2.3-rc.1", true),
+        ("v1.2.3-rc.2", "v1.2.3-rc.10", false),
+        ("v1.2.4-rc.1", "v1.2.3", true),
+        ("v1.2.3", "v1.2.4-rc.1", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (got, text, _) = run_refresh_script(&format!("pre{nth}"), has, &sum, &["--check", tag]);
+        assert_eq!(got, Some(i32::from(!passes)), "{has} for {tag}: {text}");
+        let says = if passes {
+            "is newer than"
+        } else {
+            "is released"
+        };
+        assert!(text.contains(says), "{has} for {tag}: {text}");
+    }
+}
+
+#[test]
+fn a_release_reminds_and_the_weekly_check_can_fail() {
+    // The formula cannot be right at the time of a release, so a check there would always fail.
+    assert!(!RELEASE_WORKFLOW.contains("--check"));
+    let job = RELEASE_WORKFLOW
+        .split_once("\n  homebrew-reminder:\n")
+        .expect("release.yml should remind of the formula")
+        .1;
+    assert!(
+        job.contains("::warning") && job.contains("GITHUB_STEP_SUMMARY"),
+        "{job}"
+    );
+    assert!(job.contains("permissions: {}\n"), "{job}");
+
+    for line in [
+        "  schedule:\n",
+        "  workflow_dispatch:\n",
+        "permissions:\n  contents: read\n",
+        "          ref: main\n",
+        "        run: scripts/homebrew-formula.sh --check\n",
+    ] {
+        assert!(WEEKLY_WORKFLOW.contains(line), "{line:?} is missing");
+    }
 }
