@@ -26,7 +26,7 @@
 
 use anyhow::{Context as _, ensure};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::connections::{Connections, Port, Route, Source};
@@ -544,7 +544,10 @@ pub fn validate_serve_config_update(
 }
 
 /// Every handler in `cfg.tcp` whose key parses to `port` (aliases like `"0443"` included).
-fn tcp_handlers_on_port(cfg: &ServeConfig, port: u16) -> impl Iterator<Item = &TcpPortHandler> {
+pub(super) fn tcp_handlers_on_port(
+    cfg: &ServeConfig,
+    port: u16,
+) -> impl Iterator<Item = &TcpPortHandler> {
     cfg.tcp
         .iter()
         .filter(move |(k, _)| k.parse::<u16>().is_ok_and(|p| p == port))
@@ -1470,7 +1473,7 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let moved = std::sync::atomic::AtomicU64::new(0);
+    let moved = Mutex::new(tokio::time::Instant::now());
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
     let mut there = std::pin::pin!(copy_to_end(&mut a_read, &mut b_write, &moved));
@@ -1479,6 +1482,8 @@ where
         done = &mut there => done.map(|()| true)?,
         done = &mut back => done.map(|()| false)?,
     };
+    // The quiet time counts from here, however long both sides were quiet before.
+    stamp(&moved);
     let mut rest = std::pin::pin!(async {
         if there_is_done {
             back.await
@@ -1487,21 +1492,26 @@ where
         }
     });
     loop {
-        let before = moved.load(std::sync::atomic::Ordering::Relaxed);
-        if let Ok(done) = tokio::time::timeout(IDLE_TIMEOUT, &mut rest).await {
-            return done;
-        }
-        if moved.load(std::sync::atomic::Ordering::Relaxed) == before {
+        let last = *moved.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.elapsed() >= IDLE_TIMEOUT {
             return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        if let Ok(done) = tokio::time::timeout_at(last + IDLE_TIMEOUT, &mut rest).await {
+            return done;
         }
     }
 }
 
-/// Copy until `from` ends, then end `to`. Adds the bytes to `moved` as they go.
+fn stamp(moved: &Mutex<tokio::time::Instant>) {
+    *moved.lock().unwrap_or_else(PoisonError::into_inner) = tokio::time::Instant::now();
+}
+
+/// Copy until `from` ends, then end `to`. `moved` gets the time of each write that takes bytes, also
+/// when it takes only some of them.
 async fn copy_to_end(
     from: &mut (impl tokio::io::AsyncRead + Unpin),
     to: &mut (impl tokio::io::AsyncWrite + Unpin),
-    moved: &std::sync::atomic::AtomicU64,
+    moved: &Mutex<tokio::time::Instant>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut buf = vec![0; 8 * 1024];
@@ -1510,9 +1520,16 @@ async fn copy_to_end(
         if n == 0 {
             return to.shutdown().await;
         }
-        to.write_all(&buf[..n]).await?;
+        let mut left = &buf[..n];
+        while !left.is_empty() {
+            let taken = to.write(left).await?;
+            if taken == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            left = &left[taken..];
+            stamp(moved);
+        }
         to.flush().await?;
-        moved.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1545,7 +1562,7 @@ pub(super) async fn funnel_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let tunnel = std::sync::Mutex::new(None);
+    let tunnel = Mutex::new(None);
     let service = hyper::service::service_fn(async |req| {
         let response = match funnel_request(req, backend, client).await {
             Ok((response, upgraded)) => {
@@ -2101,6 +2118,34 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         }
+
+        // The quiet time starts at the last byte, or when the first side finishes.
+        for last_byte in [true, false] {
+            let (mut client, mut backend, task) = start();
+            tokio::time::sleep(24 * 60 * MINUTE).await;
+            client.shutdown().await.unwrap();
+            assert_eq!(backend.read(&mut [0]).await.unwrap(), 0);
+            if last_byte {
+                tokio::time::sleep(MINUTE).await;
+                backend.write_u8(7).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 7);
+            }
+            let quiet = tokio::time::Instant::now();
+            assert!(task.await.unwrap().is_err());
+            let minutes = quiet.elapsed().as_secs_f64() / 60.0;
+            assert!((9.9..10.1).contains(&minutes), "{last_byte}: {minutes}");
+        }
+
+        // The client takes one byte a minute, far less than one read of the backend's data.
+        let (mut client, mut backend, task) = start();
+        client.shutdown().await.unwrap();
+        let answer = tokio::spawn(async move { backend.write_all(&[7; 256]).await });
+        for minute in 0..256 {
+            tokio::time::sleep(MINUTE).await;
+            assert_eq!(client.read_u8().await.unwrap(), 7, "minute {minute}");
+        }
+        answer.await.unwrap().unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

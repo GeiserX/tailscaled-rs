@@ -89,10 +89,8 @@ impl Route {
     /// being drained keeps its connections.
     pub(super) fn is_in(&self, cfg: &ServeConfig) -> bool {
         match self {
-            Self::Tcp { port, target } => cfg
-                .tcp
-                .get(&port.to_string())
-                .is_some_and(|h| serve::is_plain_tcp_forward(h) && h.tcp_forward == *target),
+            Self::Tcp { port, target } => serve::tcp_handlers_on_port(cfg, *port)
+                .any(|h| serve::is_plain_tcp_forward(h) && h.tcp_forward == *target),
             // With the name that the route was opened for: the node can have a new one by now.
             Self::Funnel(route) => serve::planned_funnel_routes(cfg, &route.host)
                 .values()
