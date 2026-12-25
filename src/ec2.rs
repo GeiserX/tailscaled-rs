@@ -134,4 +134,29 @@ mod tests {
         assert!(error.contains("401 Unauthorized"), "{error}");
         assert!(error.contains("403 Forbidden"), "{error}");
     }
+
+    /// Neither the token nor the user data may leave this link, so the host that a redirect names is
+    /// never contacted.
+    #[test]
+    fn a_redirect_is_not_followed() {
+        let elsewhere = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let found = format!("302 Found\r\nLocation: http://{addr}/");
+            (listener, &*found.leak())
+        };
+        let (token_target, found) = elsewhere();
+        let (base, _server) = metadata_service((found, ""), ("200 OK", "the data"));
+        let without_token = user_data(&base);
+        let (data_target, found) = elsewhere();
+        let (base, _server) = metadata_service(("200 OK", TOKEN), (found, ""));
+        let redirected = user_data(&base);
+
+        let contacted = [token_target, data_target].map(|target| target.accept().is_ok());
+        assert_eq!(contacted, [false, false], "[token, user data] redirect");
+        assert_eq!(without_token.expect("user data"), b"the data");
+        let error = format!("{:#}", redirected.expect_err("no user data"));
+        assert!(error.contains("302 Found"), "{error}");
+    }
 }
