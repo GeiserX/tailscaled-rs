@@ -686,7 +686,6 @@ const CAP_DAC_READ_SEARCH: u32 = 2;
 const CAP_FOWNER: u32 = 3;
 
 /// Whether capability `bit` is set in the `CapEff:` line of a Linux `/proc/<pid>/status`.
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn status_cap_eff_has_bit(status: &str, bit: u32) -> bool {
     bit < u64::BITS
