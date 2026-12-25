@@ -509,11 +509,12 @@ fn check_linux_router_flags(
 /// Refuse router flags that cannot be used, and print Go's warnings about the ones that can.
 ///
 /// Go looks at the settings that the command results in, so the daemon is asked for the ones that
-/// the command does not name, when the command names either half of the combination.
+/// the command does not name, when the command names a part of the combination.
 async fn check_and_warn_router_flags(
     socket: &std::path::Path,
     flags: &LinuxRouterFlags,
     advertise_exit_node: Option<bool>,
+    advertise_routes: Option<&[String]>,
     reset: bool,
     is_set: bool,
 ) {
@@ -521,9 +522,15 @@ async fn check_and_warn_router_flags(
     let synology = tailscaled_rs::prefs::is_synology();
     match check_linux_router_flags(flags, linux, synology, is_set) {
         Ok(warning) => {
-            if snat_can_break_the_exit_node(flags, advertise_exit_node)
+            if snat_can_break_the_exit_node(flags, advertise_exit_node, advertise_routes)
                 && let Ok(Response::Prefs(view)) = round_trip(socket, &Request::GetPrefs).await
-                && exit_node_without_snat(flags, advertise_exit_node, reset, &view)
+                && exit_node_without_snat(
+                    flags,
+                    advertise_exit_node,
+                    advertise_routes,
+                    reset,
+                    &view,
+                )
             {
                 eprintln!(
                     "Warning: --snat-subnet-routes=false is set with --advertise-exit-node; \
@@ -541,13 +548,16 @@ async fn check_and_warn_router_flags(
     }
 }
 
-/// Whether the command names a half of the combination that [`exit_node_without_snat`] looks for.
+/// Whether the command names a part of the combination that [`exit_node_without_snat`] looks for.
 fn snat_can_break_the_exit_node(
     flags: &LinuxRouterFlags,
     advertise_exit_node: Option<bool>,
+    advertise_routes: Option<&[String]>,
 ) -> bool {
-    (flags.snat_subnet_routes == Some(false) && advertise_exit_node != Some(false))
-        || (advertise_exit_node == Some(true) && flags.snat_subnet_routes != Some(true))
+    match flags.snat_subnet_routes {
+        Some(snat) => !snat,
+        None => advertise_exit_node == Some(true) || advertise_routes.is_some(),
+    }
 }
 
 /// Go `prefs.NoSNAT && prefs.AdvertisesExitNode()` (`up.go:372`, `set.go:275`) on the settings that
@@ -555,21 +565,31 @@ fn snat_can_break_the_exit_node(
 fn exit_node_without_snat(
     flags: &LinuxRouterFlags,
     advertise_exit_node: Option<bool>,
+    advertise_routes: Option<&[String]>,
     reset: bool,
     current: &tailscaled_rs::localapi::PrefsView,
 ) -> bool {
     let snat = flags
         .snat_subnet_routes
         .unwrap_or(reset || current.snat_subnet_routes);
-    let offered = !reset
+    let kept_routes: &[String] = if reset {
+        &[]
+    } else {
+        &current.advertise_routes
+    };
+    !snat
         && tailscaled_rs::prefs::offers_exit_node(
-            current.advertise_exit_node,
-            &current.advertise_routes,
-        );
-    !snat && advertise_exit_node.unwrap_or(offered)
+            advertise_exit_node.unwrap_or(!reset && current.advertise_exit_node),
+            advertise_routes.unwrap_or(kept_routes),
+        )
 }
 
 impl UpLoginFlags {
+    /// The routes that `--advertise-routes` or its clear flag names, `None` without either.
+    fn routes_to_advertise(&self) -> Option<Vec<String>> {
+        resolve_clearable_list(self.advertise_routes.clone(), self.advertise_routes_clear)
+    }
+
     /// Resolve these shared `up`/`login` flags into a wire [`Request::Up`].
     fn into_up_request(
         self,
@@ -578,6 +598,7 @@ impl UpLoginFlags {
         reset: bool,
         force_reauth: bool,
     ) -> Request {
+        let advertise_routes = self.routes_to_advertise();
         Request::Up {
             authkey: authkey.map(|k| k.expose_secret().to_owned()),
             control_url: self.control_url,
@@ -590,10 +611,7 @@ impl UpLoginFlags {
                 self.advertise_exit_node,
                 self.no_advertise_exit_node,
             ),
-            advertise_routes: resolve_clearable_list(
-                self.advertise_routes,
-                self.advertise_routes_clear,
-            ),
+            advertise_routes,
             advertise_tags: resolve_clearable_list(self.advertise_tags, self.advertise_tags_clear),
             accept_routes: resolve_go_bool_tristate(self.accept_routes, self.no_accept_routes),
             accept_dns: resolve_go_bool_tristate(self.accept_dns, self.no_accept_dns),
@@ -5257,6 +5275,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
         socket,
         &shared.router,
         resolve_go_bool_tristate(shared.advertise_exit_node, shared.no_advertise_exit_node),
+        shared.routes_to_advertise().as_deref(),
         reset,
         false,
     )
@@ -5542,6 +5561,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
         socket,
         &shared.router,
         resolve_go_bool_tristate(shared.advertise_exit_node, shared.no_advertise_exit_node),
+        shared.routes_to_advertise().as_deref(),
         true,
         false,
     )
@@ -5689,7 +5709,16 @@ async fn run_set(
     // before `EditPrefs`, so the ordering — and the fact that a refusal here changes nothing on the
     // node — matches upstream.
     check_unmodelled_set_flags(&unmodelled)?;
-    check_and_warn_router_flags(socket, &set_prefs.router, advertise_exit_node, false, true).await;
+    let advertise_routes = resolve_clearable_list(advertise_routes, advertise_routes_clear);
+    check_and_warn_router_flags(
+        socket,
+        &set_prefs.router,
+        advertise_exit_node,
+        advertise_routes.as_deref(),
+        false,
+        true,
+    )
+    .await;
     let request = Request::Set {
         hostname,
         accept_routes,
@@ -5698,7 +5727,7 @@ async fn run_set(
         // Go cmd/tailscale/cli/set.go:80-85 accepts an empty selector or route list to clear.
         exit_node: resolve_exit_node(exit_node, clear_exit_node),
         advertise_exit_node,
-        advertise_routes: resolve_clearable_list(advertise_routes, advertise_routes_clear),
+        advertise_routes,
         advertise_tags: resolve_clearable_list(advertise_tags, advertise_tags_clear),
         ssh,
         // The eight newer Go `set` pref flags, already resolved into their wire sentinels in `main`'s
@@ -34068,38 +34097,66 @@ users:
             advertise_exit_node,
             ..PrefsView::default()
         };
-        // (snat flag, exit-node flag, reset, stored snat, stored exit node) -> warns
-        for (flag, exit, reset, had_snat, had_exit, warns) in [
-            (Some(false), Some(true), false, true, false, true),
-            (Some(false), None, false, true, true, true),
-            (Some(false), None, false, true, false, false),
-            (Some(false), None, true, true, true, false),
-            (None, Some(true), false, false, false, true),
-            (None, Some(true), true, false, false, false),
-            (None, Some(true), false, true, false, false),
-            (Some(true), Some(true), false, false, true, false),
-            (Some(false), Some(false), false, true, true, false),
-            (Some(false), Some(true), true, true, false, true),
+        const NO: &[&str] = &[];
+        const EXIT: &[&str] = &["0.0.0.0/0", "::/0"];
+        const LAN: &[&str] = &["10.0.0.0/8"];
+        // (snat flag, exit-node flag, routes flag, reset, stored snat, stored exit node, stored
+        // routes) -> warns
+        for (flag, exit, routes, reset, had_snat, had_exit, had_routes, warns) in [
+            (Some(false), Some(true), None, false, true, false, NO, true),
+            (Some(false), None, None, false, true, true, NO, true),
+            (Some(false), None, None, false, true, false, NO, false),
+            (Some(false), None, None, true, true, true, NO, false),
+            (None, Some(true), None, false, false, false, NO, true),
+            (None, Some(true), None, true, false, false, NO, false),
+            (None, Some(true), None, false, true, false, NO, false),
+            (Some(true), Some(true), None, false, false, true, NO, false),
+            (Some(false), Some(false), None, false, true, true, NO, false),
+            (Some(false), Some(true), None, true, true, false, NO, true),
+            // Go counts the two default routes as an exit node too: the ones the node has, or the
+            // ones that the command names in their place.
+            (Some(false), None, None, false, true, false, EXIT, true),
+            (
+                Some(false),
+                Some(false),
+                None,
+                false,
+                true,
+                true,
+                EXIT,
+                true,
+            ),
+            (Some(false), None, Some(EXIT), false, true, false, NO, true),
+            (Some(false), None, Some(EXIT), true, true, false, NO, true),
+            (None, None, Some(EXIT), false, false, false, NO, true),
+            (None, None, Some(EXIT), false, true, false, NO, false),
+            (Some(false), None, Some(NO), false, true, false, EXIT, false),
+            (
+                Some(false),
+                None,
+                Some(LAN),
+                false,
+                true,
+                false,
+                EXIT,
+                false,
+            ),
+            (None, None, Some(LAN), false, false, true, NO, true),
         ] {
             let flags = snat(flag);
+            let owned = |routes: &[&str]| routes.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+            let named = routes.map(owned);
+            let mut node = node(had_snat, had_exit);
+            node.advertise_routes = owned(had_routes);
             assert_eq!(
-                snat_can_break_the_exit_node(&flags, exit)
-                    && exit_node_without_snat(&flags, exit, reset, &node(had_snat, had_exit)),
+                snat_can_break_the_exit_node(&flags, exit, named.as_deref())
+                    && exit_node_without_snat(&flags, exit, named.as_deref(), reset, &node),
                 warns,
-                "{flag:?} {exit:?} reset={reset} snat={had_snat} exit={had_exit}"
+                "{flag:?} {exit:?} {routes:?} reset={reset} snat={had_snat} exit={had_exit} \
+                 {had_routes:?}",
+                flag = flags.snat_subnet_routes,
             );
         }
-        // Go counts the two default routes as an exit node too.
-        let routes = PrefsView {
-            advertise_routes: vec!["0.0.0.0/0".into(), "::/0".into()],
-            ..node(true, false)
-        };
-        assert!(exit_node_without_snat(
-            &snat(Some(false)),
-            None,
-            false,
-            &routes
-        ));
     }
 
     #[test]
