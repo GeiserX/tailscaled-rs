@@ -474,6 +474,8 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // otherwise fall back to the `TAILNETD_LOG` env filter, else `info`. `--verbose` overriding the
     // env mirrors the flags-first resolution Go uses.
     tracing_subscriber::fmt()
+        // It reports a failed write with `eprintln!`, which panics if nobody reads stderr either.
+        .log_internal_errors(false)
         .with_env_filter(match args.verbose {
             Some(level) => EnvFilter::new(verbose_to_level(level)),
             None => {
