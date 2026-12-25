@@ -135,10 +135,15 @@ async fn link_monitor_loop(
                         .await
                         .ok()
                         .and_then(Result::ok);
-                    auto_tracker.lock().await.link_refresh = Some(LinkRefresh {
-                        since: tokio::time::Instant::now(),
-                        baseline,
-                    });
+                    // The user can turn automatic selection off while the netcheck runs. A refresh
+                    // stored after that would fire the next time it is turned on.
+                    let mut tracker = auto_tracker.lock().await;
+                    if tracker.expr.is_some() {
+                        tracker.link_refresh = Some(LinkRefresh {
+                            since: tokio::time::Instant::now(),
+                            baseline,
+                        });
+                    }
                 }
                 rebound
             })
@@ -2073,7 +2078,8 @@ async fn arm_web_lanes<E: WebEngine>(
 }
 
 /// How the daemon opens a Funnel listener: for public connections only. The serve lanes answer the
-/// tailnet. The listener of this engine carries public connections only, whatever this says.
+/// tailnet. Without `funnel_only` the engine's listener also binds the port on the tailnet, which
+/// takes it from Serve.
 const FUNNEL_LISTEN: ts_control::FunnelOptions = ts_control::FunnelOptions { funnel_only: true };
 
 /// LANE 3 of [`spawn_serve`](Backend::spawn_serve) — arm Funnel (Go `tailscale funnel`): expose each
