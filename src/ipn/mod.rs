@@ -7026,15 +7026,17 @@ impl Backend {
     pub async fn up_control_url_guard(&self, opts: &UpOptions) -> bool {
         (opts.control_url.is_some() || opts.reset)
             && !opts.force_reauth
-            && !self.keeps_control_server(opts)
+            // A server that this `up` names is judged as named, although a policy can overrule it.
+            && !self.keeps_control_server(opts, opts.control_url.is_none())
             && self.engine_state().await == Some(State::Running)
     }
 
-    /// Whether the node talks to the same control server after an `up` with these options.
-    fn keeps_control_server(&self, opts: &UpOptions) -> bool {
+    /// Whether the node talks to the same control server after an `up` with these options. With
+    /// `policy`, that is the server the new device is built with: a policy overrules the one that
+    /// `up` names (Go `applySysPolicyLocked`, `ipn/ipnlocal/local.go:2344-2347`).
+    fn keeps_control_server(&self, opts: &UpOptions, policy: bool) -> bool {
         let mut after = self.prefs_after_up(opts);
-        // A server that this `up` names is judged as named, although a policy can overrule it.
-        if opts.control_url.is_none() {
+        if policy {
             let overrides = syspolicy::PolicyOverrides {
                 always_on: self.override_always_on,
                 exit_node: self.override_exit_node_policy,
@@ -7206,7 +7208,7 @@ impl Backend {
             && !opts.has_auth_key
             && wif.is_none()
             && config::env_auth_key().is_none()
-            && self.keeps_control_server(opts)
+            && self.keeps_control_server(opts, true)
     }
 
     async fn begin_up_checked(
@@ -25011,7 +25013,7 @@ mod tests {
             let policy = serde_json::json!({ "LoginURL": url }).to_string();
             be.test_sys_policy = Some(syspolicy::resolve_json_for_test(&policy).unwrap());
         }
-        let cases: [(&str, bool, Prepare); 18] = [
+        let cases: [(&str, bool, Prepare); 21] = [
             ("accepted", true, |_, _| {}),
             ("running", true, |be, _| in_state(be, D::Running)),
             ("expired", true, |be, _| in_state(be, D::Expired)),
@@ -25060,6 +25062,23 @@ mod tests {
             }),
             ("another server from the policy", false, |be, _| {
                 set_policy(be, "https://hs.example.com");
+            }),
+            (
+                "the policy overrules the named server",
+                false,
+                |be, opts| {
+                    set_policy(be, "https://hs.example.com");
+                    opts.control_url = Some("https://controlplane.tailscale.com".into());
+                },
+            ),
+            ("the policy keeps the server", true, |be, opts| {
+                set_policy(be, "https://hs.example.com");
+                be.prefs.control_url = Some("https://hs.example.com".into());
+                opts.control_url = Some("https://other.example.com".into());
+            }),
+            ("the same server in another spelling", true, |be, opts| {
+                be.prefs.control_url = Some("https://hs.example.com".into());
+                opts.control_url = Some("HTTPS://HS.Example.com:443/".into());
             }),
             ("auth key", false, |_, opts| opts.has_auth_key = true),
             ("approval", false, |be, _| in_state(be, D::NeedsMachineAuth)),
