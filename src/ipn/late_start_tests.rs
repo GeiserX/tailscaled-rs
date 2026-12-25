@@ -499,21 +499,7 @@ pub(super) async fn everything_starts_when_the_node_comes_up_late(mut be: Backen
         ..Default::default()
     };
     let client = tailscale::Device::new(&config, None).await.unwrap();
-    // The engine does not look for a direct path until data flows, and no relay carries the handshake
-    // before that. So each node finds the other first.
-    for (from, to) in [(&client, 1), (&*device, 2)] {
-        let direct = async {
-            let to = [100, 64, 0, to].into();
-            while !matches!(
-                from.ping_disco(to, Duration::from_secs(2)).await,
-                Ok(Some(_))
-            ) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let direct = tokio::time::timeout(long, direct).await;
-        assert!(direct.is_ok(), "no direct path to node {to}");
-    }
+    direct(&client, &device, 2).await;
     for (port, expected) in served {
         let answered = async {
             loop {
@@ -535,6 +521,177 @@ pub(super) async fn everything_starts_when_the_node_comes_up_late(mut be: Backen
     client.shutdown(Some(Duration::from_secs(5))).await;
     drop((state, device));
     be.stop_device().await;
+}
+
+/// Wait until the first node, `server`, and `client`, which is node `n`, have a direct path. The engine
+/// does not look for one until data flows, and no relay carries the handshake before that.
+async fn direct(client: &tailscale::Device, server: &tailscale::Device, n: u8) {
+    for (from, to) in [(client, 1), (server, n)] {
+        let direct = async {
+            let to = [100, 64, 0, to].into();
+            while !matches!(
+                from.ping_disco(to, Duration::from_secs(2)).await,
+                Ok(Some(_))
+            ) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let direct = tokio::time::timeout(Duration::from_secs(40), direct).await;
+        assert!(direct.is_ok(), "no direct path to node {to}");
+    }
+}
+
+/// One node cannot take a whole port of `serve` from the others, and a change of the config closes the
+/// connections of the ports that changed only.
+pub(super) async fn serve_shares_a_port_between_the_nodes(mut be: Backend) {
+    use super::connections::{MAX_PER_SOURCE, Source};
+    let answer = watch::Sender::new(Answer::Accept);
+    let url = control(answer.subscribe()).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward = target.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        // Greet, then answer each byte.
+        while let Ok((mut conn, _)) = target.accept().await {
+            tokio::spawn(async move {
+                conn.write_all(b"data").await.ok();
+                let (mut read, mut write) = conn.split();
+                tokio::io::copy(&mut read, &mut write).await.ok();
+            });
+        }
+    });
+    let config = |ports: &[&str]| -> serve::ServeConfig {
+        let tcp = ports
+            .iter()
+            .map(|port| (port.to_string(), json!({"TCPForward": forward})));
+        serde_json::from_value(json!({"TCP": tcp.collect::<serde_json::Map<_, _>>()})).unwrap()
+    };
+    let device = be.install_device_for_test(url.clone()).await;
+    device.self_node().await.unwrap();
+    be.set_serve_config(&config(&["5432", "5433"]))
+        .await
+        .unwrap();
+    let mut clients = Vec::new();
+    for n in [2, 3] {
+        let config = tailscale::Config {
+            control_server_url: url.parse().unwrap(),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let client = tailscale::Device::new(&config, None).await.unwrap();
+        client.self_node().await.unwrap();
+        direct(&client, &device, n).await;
+        let source = Source::peer(&device, [100, 64, 0, n].into()).await;
+        assert_eq!(source, Source::Node(format!("node{n}")));
+        clients.push(client);
+    }
+    let open = async |from: &tailscale::Device, port: u16| {
+        let connect = async {
+            let mut stream = from
+                .tcp_connect(([100, 64, 0, 1], port).into())
+                .await
+                .ok()?;
+            let mut greeting = [0; 4];
+            stream.read_exact(&mut greeting).await.ok()?;
+            Some(stream)
+        };
+        let connected = tokio::time::timeout(Duration::from_secs(5), connect).await;
+        connected.ok().flatten()
+    };
+    let echoes = async |stream: &mut tailscale::netstack::TcpStream| {
+        let echo = async {
+            stream.write_all(b"x").await.ok()?;
+            stream.read_u8().await.ok()
+        };
+        let echo = tokio::time::timeout(Duration::from_secs(5), echo).await;
+        echo.ok().flatten() == Some(b'x')
+    };
+    // The port is bound in a moment.
+    let mut held = Vec::new();
+    let all = async {
+        while held.len() < MAX_PER_SOURCE {
+            held.extend(open(&clients[0], 5432).await);
+        }
+    };
+    let all = tokio::time::timeout(Duration::from_secs(40), all).await;
+    assert!(all.is_ok(), "{} connections", held.len());
+    assert!(
+        open(&clients[0], 5432).await.is_none(),
+        "the share of node 2"
+    );
+    assert!(open(&clients[1], 5432).await.is_some(), "node 3 gets in");
+    let mut other = open(&clients[0], 5433).await.expect("another port");
+
+    // A change of another port, with the accept loops started again.
+    be.set_serve_config(&config(&["5432", "5433", "5434"]))
+        .await
+        .unwrap();
+    for stream in &mut held {
+        assert!(echoes(stream).await, "it runs on");
+    }
+    be.set_serve_config(&config(&["5433"])).await.unwrap();
+    assert!(!echoes(&mut held[0]).await, "its port is gone");
+    assert!(echoes(&mut other).await, "the other port stays");
+
+    drop((held, other));
+    for client in clients {
+        client.shutdown(Some(Duration::from_secs(5))).await;
+    }
+    drop(device);
+    be.stop_device().await;
+}
+
+/// A peer counts as one source with all its addresses and with the hosts that it routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tailnet_source_is_a_node() {
+    use super::connections::Source;
+    let peer = |id: u8, more: &[&str]| {
+        let own = [
+            format!("100.64.0.{id}/32"),
+            format!("fd7a:115c:a1e0::{id}/128"),
+        ];
+        let allowed: Vec<_> = own
+            .iter()
+            .map(String::as_str)
+            .chain(more.iter().copied())
+            .collect();
+        json!({
+            "ID": id, "StableID": format!("node{id}"), "Name": format!("node{id}.tail.ts.net."),
+            "Key": format!("nodekey:{}", format!("{id:02x}").repeat(32)),
+            "DiscoKey": format!("discokey:{}", format!("{id:02x}").repeat(32)),
+            "Addresses": own, "AllowedIPs": allowed, "PrimaryRoutes": more,
+            "Cap": 130, "MachineAuthorized": true, "Online": true, "HomeDERP": 1,
+        })
+    };
+    let map = json!({"Peers": [
+        peer(7, &[]), peer(8, &[]), peer(9, &["192.168.1.0/24", "fd00:1::/64"]),
+    ]});
+    let answer = watch::Sender::new(Answer::Accept);
+    let config = tailscale::Config {
+        control_server_url: control_with_map(answer.subscribe(), map)
+            .await
+            .parse()
+            .unwrap(),
+        allow_http_key_fetch: true,
+        ..Default::default()
+    };
+    let device = tailscale::Device::new(&config, None).await.unwrap();
+    device.self_node().await.unwrap();
+    for (ip, node) in [
+        // Two nodes in one /64.
+        ("100.64.0.7", Some("node7")),
+        ("fd7a:115c:a1e0::7", Some("node7")),
+        ("fd7a:115c:a1e0::8", Some("node8")),
+        // Hosts behind a subnet router.
+        ("192.168.1.5", Some("node9")),
+        ("192.168.1.6", Some("node9")),
+        ("fd00:1::5", Some("node9")),
+        ("203.0.113.1", None),
+    ] {
+        let ip = ip.parse().unwrap();
+        let want = node.map_or(Source::address(Some(ip)), |id| Source::Node(id.into()));
+        assert_eq!(Source::peer(&device, ip).await, want, "{ip}");
+    }
+    device.shutdown(Some(Duration::from_secs(5))).await;
 }
 
 /// The tasks end when the device stops while they wait, also without an abort from the backend.

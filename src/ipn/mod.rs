@@ -76,6 +76,7 @@ pub mod alwayson;
 mod captive;
 mod change_user;
 mod config;
+mod connections;
 mod control_url;
 mod diag;
 mod lock;
@@ -102,6 +103,7 @@ pub use state::State;
 
 // Crate-internal pure helpers, factored into [`state`] so they are unit-testable without a live
 // `Backend`/engine. Imported here so the method call sites below read unchanged.
+use connections::{Connections, Port, Route, Source};
 pub(crate) use relogin::works_while_logging_in;
 use relogin::{Relogin, device_report};
 use state::{derive_state_from, state_from_device};
@@ -1780,19 +1782,15 @@ where
 /// connection to `target` (a localhost `host:port`). Runs forever until the listener errors (engine
 /// torn down) or the task is aborted. Spawns one sub-task per accepted connection so a slow peer
 /// never blocks new accepts. This is the `nc` splice, inbound: `tcp_listen`/`accept` then
-/// `copy_bidirectional` to a `TcpStream::connect`.
+/// [`serve::forward_tcp`].
 ///
-/// The detached splice tasks are bounded two ways so a flood of idle peers can't leak tasks/fds
-/// unboundedly (the accept loop itself is in the supervisor's `JoinSet`, but the per-connection
-/// splices are not): a shared [`Semaphore`](tokio::sync::Semaphore) caps the in-flight count
-/// ([`MAX_SERVE_CONNECTIONS`]) and a [`SPLICE_TIMEOUT`] caps each splice's lifetime. At cap, a new
-/// connection is dropped (shed, not queued). The `conn_limit` is per-accept-loop (each plain-TCP
-/// forward entry gets its own), passed in so the bound is visible at the spawn site.
+/// `connections` limits how many are open at once and outlives this loop. At the limit a new connection
+/// is dropped (shed, not queued).
 async fn serve_accept_loop(
     device: std::sync::Arc<tailscale::Device>,
     port: u16,
     target: String,
-    conn_limit: std::sync::Arc<tokio::sync::Semaphore>,
+    connections: std::sync::Arc<Port>,
 ) {
     // Bind the node's tailnet IPv4 on the served port, once the node has one.
     let Some(ipv4) = once_up(device.watch_state(), || device.ipv4_addr()).await else {
@@ -1818,39 +1816,11 @@ async fn serve_accept_loop(
                 return;
             }
         };
-        // Acquire a splice permit BEFORE spawning; if the per-loop cap is exhausted, drop this
-        // connection (closing it) rather than queueing unboundedly. The permit is moved into the task
-        // and released when the splice ends — so the cap bounds the live splice count, shedding a
-        // flood instead of leaking tasks/fds.
-        let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned() else {
-            tracing::warn!(%target, "serve: connection cap reached; dropping connection");
-            continue;
-        };
+        let source = Source::peer(&device, inbound.remote_addr().ip()).await;
         let target = target.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            match tokio::net::TcpStream::connect(&target).await {
-                Ok(mut local) => {
-                    let mut inbound = inbound;
-                    // Bidirectional splice inbound(tailnet) <-> local(target), to EOF either side,
-                    // bounded by SPLICE_TIMEOUT so an abandoned/dead idle peer can't pin the task (and
-                    // its permit + fds) forever. On elapse, drop (the streams close on task exit).
-                    match tokio::time::timeout(
-                        SPLICE_TIMEOUT,
-                        tokio::io::copy_bidirectional(&mut inbound, &mut local),
-                    )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(_) => tracing::debug!(
-                            %target,
-                            "serve: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
-                        ),
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, %target, "serve: dial to local target failed");
-                }
+        connections.run(source, async move {
+            if let Err(error) = serve::forward_tcp(inbound, &target).await {
+                tracing::warn!(%error, %target, "serve: forwarding to the local target failed");
             }
         });
     }
@@ -1914,6 +1884,7 @@ async fn arm_serve_lanes(
     profile: String,
     foreground: std::collections::BTreeMap<String, serve::ServeConfig>,
     tun: bool,
+    connections: std::sync::Arc<Connections>,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
     // What runs is the persisted background config plus every live foreground serve.
@@ -1921,7 +1892,7 @@ async fn arm_serve_lanes(
         foreground,
         ..serve::load(&state_dir, &profile).await
     });
-    serve::arm_services(&cfg, &device, tun, loops);
+    serve::arm_services(&cfg, &device, tun, &connections, loops);
     // LANE 1 — plain TCP-forward: the daemon's own raw accept→dial→splice loops (no TLS).
     for (port_str, handler) in &cfg.tcp {
         let Ok(port) = port_str.parse::<u16>() else {
@@ -1931,15 +1902,16 @@ async fn arm_serve_lanes(
         if serve::is_plain_tcp_forward(handler) {
             let target = handler.tcp_forward.clone();
             let dev = device.clone();
-            // Per-loop splice cap (see `serve_accept_loop` / `MAX_SERVE_CONNECTIONS`).
-            let conn_limit =
-                std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
-            loops.spawn(serve_accept_loop(dev, port, target, conn_limit));
+            let open = connections.port(Route::Tcp {
+                port,
+                target: target.clone(),
+            });
+            loops.spawn(serve_accept_loop(dev, port, target, open));
         }
         // Every other shape (web ports, TLS-terminated forwards) is LANE 2's: the engine
         // serves it or refuses it, and LANE 2 reports each refusal.
     }
-    arm_web_lanes(&*device, &cfg, loops).await;
+    arm_web_lanes(&*device, &cfg, &connections, loops).await;
 }
 
 /// A public connection that Funnel handed over, with TLS already terminated.
@@ -2043,6 +2015,7 @@ impl WebEngine for tailscale::Device {
 async fn arm_web_lanes<E: WebEngine>(
     device: &E,
     cfg: &serve::ServeConfig,
+    connections: &Connections,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
     // LANE 2 — HTTPS/HTTP web: delegate to the engine's native serve stack (full-replace
@@ -2126,7 +2099,7 @@ async fn arm_web_lanes<E: WebEngine>(
         tracing::warn!(error = %e, "serve: fail-closed clear of stale engine web serve failed");
     }
     // LANE 3 — FUNNEL: expose what LANE 2 serves to the PUBLIC internet (Go `tailscale funnel`).
-    arm_funnel_lane(device, cfg, &served.unwrap_or_default(), loops).await;
+    arm_funnel_lane(device, cfg, &served.unwrap_or_default(), connections, loops).await;
 }
 
 /// How the daemon opens a Funnel listener: for public connections only. The serve lanes answer the
@@ -2148,6 +2121,7 @@ async fn arm_funnel_lane<E: WebEngine>(
     device: &E,
     cfg: &serve::ServeConfig,
     served: &tailscale::ServeState,
+    connections: &Connections,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
     let routes = serve::funnel_routes(cfg, served);
@@ -2167,6 +2141,7 @@ async fn arm_funnel_lane<E: WebEngine>(
         }
     }
     for (target, route) in routes {
+        let open = connections.port(Route::Funnel(route.clone()));
         let serve::FunnelRoute {
             host,
             port,
@@ -2182,7 +2157,7 @@ async fn arm_funnel_lane<E: WebEngine>(
         match device.listen_funnel(fcfg, FUNNEL_LISTEN).await {
             Ok(l) => {
                 tracing::info!(%target, "funnel: armed via engine listen_funnel");
-                loops.spawn(funnel_accept_loop(l, target, backend));
+                loops.spawn(funnel_accept_loop(l, target, backend, open));
             }
             // Fail-closed in the engine: node lacks the https/funnel node-attrs, the port isn't in the
             // funnel-ports cap, or the cert couldn't be issued (acme off / non-SaaS control). Non-fatal
@@ -2202,26 +2177,18 @@ async fn funnel_accept_loop(
     mut listener: Box<dyn PublicListener>,
     target: String,
     backend: String,
+    connections: std::sync::Arc<Port>,
 ) {
-    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
     while let Some(accepted) = listener.accept().await {
         // Only this listener's own target reaches its backend. A connection for another name or port
         // must never fall through to it.
         if accepted.target != target {
             continue;
         }
-        // Acquire a splice permit before spawning; drop the connection if the cap is
-        // exhausted. Moved into the task, released when the splice ends.
-        let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned() else {
-            tracing::warn!(
-                %backend,
-                "funnel: connection cap reached; dropping public connection"
-            );
-            continue;
-        };
+        let client = accepted.src.parse::<std::net::SocketAddr>().ok();
+        let client = client.map(|addr| addr.ip());
         let backend = backend.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
+        connections.run(Source::address(client), async move {
             // `accepted.target`/`src` are the public ingress host:port hit + the public
             // client's addr (audit/debug trace of who reached the funnel).
             tracing::debug!(
@@ -2230,18 +2197,9 @@ async fn funnel_accept_loop(
                 %backend,
                 "funnel: proxying public ingress to local backend"
             );
-            let client = accepted.src.parse::<std::net::SocketAddr>().ok();
-            let served =
-                serve::funnel_connection(accepted.stream, &backend, client.map(|addr| addr.ip()));
-            match tokio::time::timeout(SPLICE_TIMEOUT, served).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(%backend, %error, "funnel: public connection ended");
-                }
-                Err(_) => tracing::debug!(
-                    %backend,
-                    "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
-                ),
+            let served = serve::funnel_connection(accepted.stream, &backend, client);
+            if let Err(error) = served.await {
+                tracing::debug!(%backend, %error, "funnel: public connection ended");
             }
         });
     }
@@ -2732,23 +2690,46 @@ fn sanitize_marker_note(note: &str) -> String {
         .collect()
 }
 
-/// Max concurrent in-flight splice tasks **per serve/funnel accept loop**. Defense-in-depth against a
-/// connection flood: `serve --tcp` is tailnet-facing and funnel is PUBLIC-internet-facing, so a
-/// slow-loris of idle connections must not be able to spawn splice tasks (and leak fds) without
-/// bound. Matches the LocalAPI server's `MAX_CONNECTIONS` precedent (`server.rs`). A permit is held
-/// for a splice's whole lifetime; when the loop is at cap a new connection is dropped (not queued),
-/// so a flood is *shed*, not absorbed.
-const MAX_SERVE_CONNECTIONS: usize = 128;
+/// The settings of the Tailscale SSH server.
+#[cfg(feature = "ssh")]
+fn ssh_server_config(
+    host_key: tailscale::ssh::russh::keys::PrivateKey,
+    idle: Option<Duration>,
+) -> tailscale::ssh::russh::server::Config {
+    use tailscale::ssh::russh;
+    russh::server::Config {
+        keys: vec![host_key],
+        // Authentication is the control-pushed SSH policy enforced inside the engine
+        // (`Device::authorize_ssh`), not an SSH userauth method — so the wire offers `none`,
+        // exactly like the engine example. The real gate is the fail-closed policy check.
+        methods: russh::MethodSet::from(&[russh::MethodKind::None][..]),
+        nodelay: true,
+        // The default of russh ends a session after 10 quiet minutes. The engine limits the time for
+        // the login by itself.
+        inactivity_timeout: idle,
+        ..Default::default()
+    }
+}
 
-/// Hard total cap on a single serve/funnel splice. A `copy_bidirectional`/`copy` runs until either
-/// side EOFs, so a peer that connects and then goes silent forever would otherwise pin a task + its
-/// permit + fds indefinitely. This is a *total* bound (not idle) — chosen long enough (10 minutes)
-/// that it does not cut a legitimately long-lived stream (e.g. an SSH-over-serve session or a slow
-/// SSE backend), yet short enough to reap a truly abandoned/dead idle peer and return its permit to
-/// the cap. On elapse we log at debug and drop. (A precise *idle* timeout would need read-activity
-/// tracking that `copy_bidirectional` does not expose; a generous total bound is the proportionate
-/// hardening — it only ever catches connections that are effectively dead.)
-const SPLICE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long an SSH connection may be quiet, from the value of `TS_SSH_IDLE_TIMEOUT`: a Go duration or
+/// a number of seconds. Anything else, and nothing, means no limit (Go `sshIdleTimeout`,
+/// `ssh/tailssh/listen.go:212-249`).
+#[cfg(feature = "ssh")]
+fn ssh_idle_timeout(value: &str) -> Option<Duration> {
+    let limit = match value.parse::<i64>() {
+        Ok(seconds) => Duration::from_secs(seconds.try_into().ok()?),
+        Err(_) => {
+            let nanos = crate::goduration::parse_go_duration(value).ok()?;
+            Duration::from_nanos(nanos.try_into().ok()?)
+        }
+    };
+    (!limit.is_zero()).then_some(limit)
+}
+
+/// The most connections that one served port may have open. `serve --tcp` is tailnet-facing and Funnel is
+/// PUBLIC-internet-facing, so tasks and fds must have a bound. Generous for a real service. At the limit
+/// the accept loop drops new connections. [`connections`] also limits each source.
+const MAX_SERVE_CONNECTIONS: usize = 128;
 
 /// Upper bound on the blocking netmap query inside [`Backend::status`]. The query is held under the
 /// backend lock, so this caps how long a `status` can head-of-line block `up`/`down` in the brief
@@ -4568,6 +4549,8 @@ pub struct Backend {
     /// re-armed on a serve-config change while up), and **aborted + awaited** in
     /// [`stop_device`](Backend::stop_device) before the device stops. Empty when the node is down or no plain TCP forward is configured.
     serve_tasks: Vec<ServeSupervisor>,
+    /// The connections that the loops of [`serve_tasks`](Backend::serve_tasks) accepted.
+    serve_connections: std::sync::Arc<Connections>,
     /// The link-change monitor task: a poll loop that snapshots the host's interface addresses and
     /// calls [`Device::rebind`](tailscale::Device::rebind) when the network path changes (Wi-Fi
     /// switch / sleep-wake), so magicsock re-homes. Like [`ssh_task`](Backend::ssh_task), it holds an
@@ -5099,6 +5082,7 @@ impl Backend {
             change_user: change_user::check,
             ssh_refused: None,
             serve_tasks: Vec::new(),
+            serve_connections: Default::default(),
             monitor_task: None,
             ever_configured,
             generation: 0,
@@ -8003,15 +7987,8 @@ impl Backend {
                     return;
                 }
             };
-            let config = russh::server::Config {
-                keys: vec![host_key],
-                // Authentication is the control-pushed SSH policy enforced inside the engine
-                // (`Device::authorize_ssh`), not an SSH userauth method — so the wire offers `none`,
-                // exactly like the engine example. The real gate is the fail-closed policy check.
-                methods: russh::MethodSet::from(&[russh::MethodKind::None][..]),
-                nodelay: true,
-                ..Default::default()
-            };
+            let idle = std::env::var("TS_SSH_IDLE_TIMEOUT").unwrap_or_default();
+            let config = ssh_server_config(host_key, ssh_idle_timeout(&idle));
             let handle = tokio::spawn(async move {
                 // Bind on the node's own tailnet IPv4:22, once the node has one.
                 let Some(ipv4) = once_up(device.watch_state(), || device.ipv4_addr()).await else {
@@ -8091,12 +8068,35 @@ impl Backend {
         let profile = self.current_profile.clone();
         let foreground = self.current_serve_foreground();
         let tun = self.prefs.tun_enabled;
+        let connections = self.serve_connections.clone();
         let supervisor = ServeSupervisor::spawn(move |loops| {
             Box::pin(arm_serve_lanes(
-                device, state_dir, profile, foreground, tun, loops,
+                device,
+                state_dir,
+                profile,
+                foreground,
+                tun,
+                connections,
+                loops,
             ))
         });
         self.serve_tasks.push(supervisor);
+    }
+
+    /// Serve what the stored config and the foreground serves say now. Connections of a route that is
+    /// gone are closed when this returns, the others stay open.
+    ///
+    /// Go lets them all run on: after a change it only stops new connections and requests
+    /// (`ipn/ipnlocal/serve.go:481-515,854-890`). Here "off" also ends what is open.
+    async fn rearm_serve(&mut self) {
+        self.stop_serve_tasks().await;
+        let cfg = serve::effective(&self.serve_config().await);
+        self.serve_connections
+            .close_unless(|route| route.is_in(&cfg))
+            .await;
+        if let Some(dev) = self.device.clone() {
+            self.spawn_serve(dev);
+        }
     }
 
     /// Stop + await all `serve` supervisors and their child accept loops (so every
@@ -10014,11 +10014,8 @@ impl Backend {
         let Some((profile, _)) = self.serve_foreground.remove(id) else {
             return;
         };
-        if profile == self.current_profile
-            && let Some(dev) = self.device.clone()
-        {
-            self.stop_serve_tasks().await;
-            self.spawn_serve(dev);
+        if profile == self.current_profile {
+            self.rearm_serve().await;
         }
     }
 
@@ -10179,10 +10176,7 @@ impl Backend {
                 .insert(id.clone(), (profile.clone(), fg.clone()));
         }
         // Re-arm live if a device is up; otherwise the config applies on the next `up`.
-        if let Some(dev) = self.device.clone() {
-            self.stop_serve_tasks().await;
-            self.spawn_serve(dev);
-        }
+        self.rearm_serve().await;
         Ok(())
     }
 
@@ -10467,8 +10461,9 @@ impl Backend {
             guard.resolved_id = None;
             guard.link_refresh = None;
         }
-        // Step 1c: likewise stop every `serve` accept-loop task.
+        // Step 1c: likewise stop every `serve` accept-loop task, and close what they accepted.
         self.stop_serve_tasks().await;
+        self.serve_connections.close_unless(|_| false).await;
         // Step 1d: and every parked Taildrop long-poll. Their clients get an empty list and re-query.
         self.taildrop_waits.shutdown().await;
         // Step 1e: and every ping leg. A leg that is still running lost its race or has no answer
@@ -11654,6 +11649,7 @@ mod tests {
             change_user: change_user::check,
             ssh_refused: None,
             serve_tasks: Vec::new(),
+            serve_connections: Default::default(),
             monitor_task: None,
             ever_configured: false,
             generation: 0,
@@ -14231,12 +14227,23 @@ mod tests {
 
         /// The client side of a public connection to `target`, handed to the listener of `listener`.
         async fn connect(&self, listener: &str, target: &str) -> Option<tokio::io::DuplexStream> {
+            let src = "203.0.113.9:40000";
+            self.connect_from(src, listener, target).await
+        }
+
+        /// [`connect`](Self::connect) for the public client with the address `src`.
+        async fn connect_from(
+            &self,
+            src: &str,
+            listener: &str,
+            target: &str,
+        ) -> Option<tokio::io::DuplexStream> {
             let queue = self.public.lock().unwrap().get(listener).cloned()?;
             let (client, server) = tokio::io::duplex(1024);
             queue
                 .send(PublicConn {
                     target: target.into(),
-                    src: "203.0.113.9:40000".into(),
+                    src: src.into(),
                     stream: Box::new(server),
                 })
                 .await
@@ -14503,6 +14510,344 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn an_ssh_session_has_an_idle_limit_only_when_asked() {
+        use tailscale::ssh::russh;
+        let seconds = |s| Some(Duration::from_secs(s));
+        // Go ssh/tailssh/listen_test.go:372-400.
+        for (value, want) in [
+            ("", None),
+            ("0", None),
+            ("-5", None),
+            ("-5s", None),
+            ("bogus", None),
+            ("90", seconds(90)),
+            ("+90", seconds(90)),
+            ("90s", seconds(90)),
+            ("1h30m", seconds(5400)),
+        ] {
+            let key =
+                russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                    .unwrap();
+            let config = ssh_server_config(key, ssh_idle_timeout(value));
+            assert_eq!(config.inactivity_timeout, want, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_public_connection_that_is_in_use_has_no_time_limit() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const MINUTE: Duration = Duration::from_secs(60);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = FakeEngine::new();
+        let backend = listener.local_addr().unwrap().to_string();
+        let _loops = arm(&engine, stored_funnel(&backend)).await;
+        let target = "host.ts.net:443";
+        for websocket in [false, true] {
+            let mut client = engine.connect(target, target).await.unwrap();
+            let (ask, answer) = if websocket {
+                (
+                    "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                )
+            } else {
+                ("", "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n")
+            };
+            let ask = format!("GET / HTTP/1.1\r\nHost: host.ts.net\r\n{ask}\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            read_head(&mut server).await.unwrap();
+            // Only now: a paused clock runs ahead while a real socket still connects.
+            tokio::time::pause();
+            // The backend can take its time for the answer, too.
+            tokio::time::sleep(11 * MINUTE).await;
+            server.write_all(answer.as_bytes()).await.unwrap();
+            read_head(&mut client).await.unwrap();
+            for byte in 0..21 {
+                tokio::time::sleep(MINUTE).await;
+                server.write_u8(byte).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), byte, "minute {byte}");
+            }
+            tokio::time::resume();
+        }
+    }
+
+    /// Whether the other side closes `stream` within a moment.
+    async fn is_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let read = tokio::time::timeout(Duration::from_millis(200), stream.read_u8()).await;
+        matches!(read, Ok(Err(_)))
+    }
+
+    #[tokio::test]
+    async fn one_public_client_leaves_room_for_the_others() {
+        use tokio::io::AsyncWriteExt as _;
+        let backend = greeting_backend("up").await;
+        let engine = FakeEngine::new();
+        let _loops = arm(&engine, stored_funnel(&backend)).await;
+        let target = "host.ts.net:443";
+        let request = b"GET / HTTP/1.1\r\nHost: host.ts.net\r\nConnection: close\r\n\r\n";
+        let ask = async |src: &str| {
+            let client = engine.connect_from(src, target, target).await.unwrap();
+            exchange(client, request).await.contains("up")
+        };
+        for (greedy, neighbour, other) in [
+            // One address, whatever the port and the notation.
+            ("192.0.2.1", "[::ffff:192.0.2.1]", "192.0.2.2"),
+            // One host can use all of a /64.
+            (
+                "[2001:db8:1:2::1]",
+                "[2001:db8:1:2::2]",
+                "[2001:db8:1:3::1]",
+            ),
+        ] {
+            let mut held = Vec::new();
+            for port in 1..=connections::MAX_PER_SOURCE {
+                let src = format!("{greedy}:{port}");
+                let mut client = engine.connect_from(&src, target, target).await.unwrap();
+                // The start of a request. Then it waits.
+                client.write_all(b"GET").await.unwrap();
+                held.push(client);
+            }
+            assert!(ask(&format!("{other}:1")).await, "{other} gets in");
+            assert!(
+                !ask(&format!("{greedy}:999")).await,
+                "{greedy} is at its share"
+            );
+            assert!(
+                !ask(&format!("{neighbour}:1")).await,
+                "{neighbour} counts as {greedy}"
+            );
+            assert!(!is_closed(&mut held[0]).await, "the open ones stay");
+            held.pop();
+            let freed = async { while !ask(&format!("{greedy}:999")).await {} };
+            let freed = tokio::time::timeout(Duration::from_secs(5), freed).await;
+            assert!(freed.is_ok(), "{greedy} gets the place that is free again");
+        }
+    }
+
+    /// A backend that serves `cfg`, a config in Go's JSON form, through `engine`.
+    async fn serving(
+        be: &mut Backend,
+        engine: &std::sync::Arc<FakeEngine>,
+        cfg: serde_json::Value,
+    ) -> Result<()> {
+        let cfg: serve::ServeConfig = serde_json::from_value(cfg).unwrap();
+        be.set_serve_config(&cfg).await?;
+        let live = serve::effective(&be.serve_config().await);
+        let (engine, connections) = (engine.clone(), be.serve_connections.clone());
+        let (armed, is_armed) = tokio::sync::oneshot::channel();
+        be.serve_tasks.push(ServeSupervisor::spawn(move |loops| {
+            Box::pin(async move {
+                arm_web_lanes(&*engine, &live, &connections, loops).await;
+                armed.send(()).ok();
+            })
+        }));
+        is_armed.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_public_connection_ends_with_its_permission_and_not_before() {
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap().to_string();
+        let (at_443, at_8443) = ("host.ts.net:443", "host.ts.net:8443");
+        let https = json!({"HTTPS": true});
+        let to = |backend: &str| json!({"Handlers": {"/": {"Proxy": backend}}});
+        let both = json!({
+            "TCP": {"443": https, "8443": https},
+            "Web": {at_443: to(&backend), at_8443: to(&backend)},
+            "AllowFunnel": {at_443: true, at_8443: true},
+        });
+        let with = |path: &str, value: serde_json::Value| {
+            let mut cfg = both.clone();
+            *cfg.pointer_mut(path).unwrap() = value;
+            cfg
+        };
+        let mut more = both.clone();
+        more["TCP"]["5432"] = json!({"TCPForward": "127.0.0.1:1"});
+        // What is written over `both`, or `None` for a node that goes down, and whether the
+        // connections to 443 and 8443 stay open.
+        for (what, next, stay) in [
+            ("the same config", Some(both.clone()), [true, true]),
+            ("another port is added", Some(more), [true, true]),
+            (
+                "Funnel is off",
+                Some(with("/AllowFunnel", json!({at_8443: true}))),
+                [false, true],
+            ),
+            (
+                "Funnel is false",
+                Some(with("/AllowFunnel", json!({at_443: false, at_8443: true}))),
+                [false, true],
+            ),
+            (
+                "another target",
+                Some(with(
+                    "/Web",
+                    json!({at_443: to("127.0.0.1:1"), at_8443: to(&backend)}),
+                )),
+                [false, true],
+            ),
+            (
+                "the port is off",
+                Some(
+                    json!({"TCP": {"8443": https}, "Web": {at_8443: to(&backend)},
+                    "AllowFunnel": {at_8443: true}}),
+                ),
+                [false, true],
+            ),
+            ("a reset", Some(json!({})), [false, false]),
+            ("down", None, [false, false]),
+        ] {
+            let dir = writer_dir("serve-permission").await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.netmap_name = Some("host.ts.net".into());
+            let engine = std::sync::Arc::new(FakeEngine::new());
+            serving(&mut be, &engine, both.clone()).await.unwrap();
+            // An upload in progress on each port, and a WebSocket.
+            let mut open = Vec::new();
+            for (target, stays) in [at_443, at_8443].into_iter().zip(stay) {
+                for (ask, answer) in [
+                    ("Content-Length: 9\r\n", ""),
+                    (
+                        "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+                        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                         Upgrade: websocket\r\n\r\n",
+                    ),
+                ] {
+                    let mut client = engine.connect(target, target).await.unwrap();
+                    let ask = format!("POST / HTTP/1.1\r\nHost: a\r\n{ask}\r\n");
+                    client.write_all(ask.as_bytes()).await.unwrap();
+                    let (mut server, _) = listener.accept().await.unwrap();
+                    read_head(&mut server).await.unwrap();
+                    server.write_all(answer.as_bytes()).await.unwrap();
+                    if !answer.is_empty() {
+                        read_head(&mut client).await.unwrap();
+                    }
+                    open.push((target, stays, client, server));
+                }
+            }
+            match next {
+                Some(next) => serving(&mut be, &engine, next).await.unwrap(),
+                None => be.stop_device().await,
+            }
+            for (target, stays, mut client, mut server) in open {
+                let what = format!("{what}: {target}");
+                if stays {
+                    client.write_all(b"x").await.expect(&what);
+                    assert_eq!(server.read_u8().await.expect(&what), b'x', "{what}");
+                } else {
+                    assert!(is_closed(&mut server).await, "{what}: the backend side");
+                    assert!(is_closed(&mut client).await, "{what}: the client side");
+                }
+            }
+            be.stop_device().await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tailnet_connection_ends_with_its_handler_and_not_before() {
+        use serde_json::json;
+        let web = |target: &str| json!({"web.ts.net:80": {"Handlers": {"/": {"Proxy": target}}}});
+        let service = |target: &str| {
+            json!({"svc:web": {"TCP": {"80": {"HTTP": true}, "22": {"TCPForward": "127.0.0.1:22"}},
+                "Web": web(target)}})
+        };
+        let tcp = |target: &str| json!({"5432": {"TCPForward": target}});
+        let (a, b) = ("127.0.0.1:1000", "127.0.0.1:2000");
+        let first = json!({"TCP": tcp(a), "Services": service(a)});
+        // The config after `first`, and which connections stay: the TCP forward, the web port of the
+        // service and its other port.
+        for (what, next, stay) in [
+            (
+                "another port",
+                json!({"TCP": {"5432": {"TCPForward": a}, "1": {"TCPForward": b}},
+                    "Services": service(a)}),
+                [true, true, true],
+            ),
+            (
+                "another target",
+                json!({"TCP": tcp(b), "Services": service(a)}),
+                [false, true, true],
+            ),
+            (
+                "another target of the service",
+                json!({"TCP": tcp(a), "Services": service(b)}),
+                [true, false, true],
+            ),
+            // As in Go, a drain only takes no new connections.
+            (
+                "a drain",
+                json!({"TCP": tcp(a), "Services": service(a), "DrainedServices": ["svc:web"]}),
+                [true, true, true],
+            ),
+            ("no service", json!({"TCP": tcp(a)}), [true, false, false]),
+            (
+                "no port",
+                json!({"Services": service(a)}),
+                [false, true, true],
+            ),
+        ] {
+            let dir = writer_dir("serve-handler").await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.netmap_name = Some("host.ts.net".into());
+            let _end = be.register_watch_session("s".into());
+            // Each config has the same foreground serve.
+            let config = |mut cfg: serde_json::Value| {
+                cfg["Foreground"] = json!({"s": {"TCP": {"7000": {"TCPForward": a}}}});
+                serde_json::from_value::<serve::ServeConfig>(cfg).unwrap()
+            };
+            let cfg = config(first.clone());
+            be.set_serve_config(&cfg).await.unwrap();
+            let services = |port| Route::service("svc:web", &cfg.services["svc:web"], port);
+            let mut open = Vec::new();
+            for route in [
+                Route::Tcp {
+                    port: 5432,
+                    target: a.into(),
+                },
+                services(80).unwrap(),
+                services(22).unwrap(),
+                Route::Tcp {
+                    port: 7000,
+                    target: a.into(),
+                },
+            ] {
+                let (held, client) = tokio::io::duplex(1);
+                be.serve_connections
+                    .port(route)
+                    .run(Source::address(None), async move {
+                        let _held = held;
+                        std::future::pending().await
+                    });
+                open.push(client);
+            }
+            be.set_serve_config(&config(next)).await.expect(what);
+            // The end of the foreground serve closes what it opened, and nothing else.
+            for foreground in [true, false] {
+                let stay = stay.into_iter().chain([foreground]);
+                for (n, (client, stays)) in open.iter_mut().zip(stay).enumerate() {
+                    assert_eq!(!is_closed(client).await, stays, "{what}: {n}, {foreground}");
+                }
+                be.end_watch_session("s").await;
+            }
+            be.stop_device().await;
+            for client in &mut open {
+                assert!(is_closed(client).await, "{what}, then down");
+            }
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_public_websocket_opens_only_when_the_backend_agrees() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -14570,7 +14915,7 @@ mod tests {
     async fn arm(engine: &FakeEngine, cfg: serde_json::Value) -> tokio::task::JoinSet<()> {
         let cfg: serve::ServeConfig = serde_json::from_value(cfg).unwrap();
         let mut loops = tokio::task::JoinSet::new();
-        arm_web_lanes(engine, &cfg, &mut loops).await;
+        arm_web_lanes(engine, &cfg, &Connections::default(), &mut loops).await;
         loops
     }
 
@@ -25444,6 +25789,15 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         super::late_start_tests::everything_starts_when_the_node_comes_up_late(backend_for(&dir))
             .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serve_connections_on_a_real_engine() {
+        let dir = writer_dir("serve-connections").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        super::late_start_tests::serve_shares_a_port_between_the_nodes(backend_for(&dir)).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

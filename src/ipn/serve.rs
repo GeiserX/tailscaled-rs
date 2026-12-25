@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::connections::{Connections, Port, Route, Source};
+
 pub use crate::localapi::{
     HttpHandler, RedirectSpec, ServeConfig, ServiceConfig, TcpPortHandler, WebMount,
     WebServerConfig,
@@ -1207,6 +1209,7 @@ pub(super) fn arm_services(
     cfg: &ServeConfig,
     device: &Arc<tailscale::Device>,
     tun: bool,
+    connections: &Connections,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
     for (name, service) in &cfg.services {
@@ -1240,11 +1243,15 @@ pub(super) fn arm_services(
         match service_plan(service, host) {
             Ok(plan) => {
                 for endpoint in plan {
+                    let Some(route) = Route::service(name, service, endpoint.mode.port()) else {
+                        continue;
+                    };
                     loops.spawn(run_service(
                         device.clone(),
                         name.clone(),
                         host.to_owned(),
                         endpoint,
+                        connections.port(route),
                     ));
                 }
             }
@@ -1252,6 +1259,10 @@ pub(super) fn arm_services(
         }
     }
 }
+
+/// How long a client of a service may take for its TLS handshake, as long as the engine gives a Funnel
+/// client. Without it, clients that connect and send nothing keep their places on the port.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const VIP_WAIT_WARN: Duration = Duration::from_secs(30);
 
@@ -1280,6 +1291,7 @@ async fn run_service(
     name: String,
     host: String,
     endpoint: Endpoint,
+    connections: Arc<Port>,
 ) {
     let port = endpoint.mode.port();
     if endpoint.tls && !cfg!(feature = "acme") {
@@ -1287,7 +1299,6 @@ async fn run_service(
         return;
     }
     let endpoint = Arc::new(endpoint);
-    let limit = Arc::new(tokio::sync::Semaphore::new(super::MAX_SERVE_CONNECTIONS));
     loop {
         let result: anyhow::Result<()> = async {
             let listener =
@@ -1315,18 +1326,18 @@ async fn run_service(
             };
             loop {
                 let stream = listener.accept().await?;
-                let Ok(permit) = limit.clone().try_acquire_owned() else {
-                    continue;
-                };
+                let peer = stream.remote_addr().ip();
+                let source = Source::peer(&device, peer).await;
                 let (tls, host, endpoint) = (tls.clone(), host.clone(), endpoint.clone());
                 // A drain closes just the listener. Accepted streams own no Device or
-                // advertisement and have the same lifetime bound as plain serve TCP.
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let peer = stream.remote_addr().ip();
+                // advertisement.
+                connections.run(source, async move {
                     let serve = async {
                         if let Some(tls) = tls {
-                            let stream = tls.accept(stream).await?;
+                            let stream =
+                                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream))
+                                    .await
+                                    .context("timed out in the TLS handshake")??;
                             ensure!(
                                 stream
                                     .get_ref()
@@ -1340,8 +1351,7 @@ async fn run_service(
                             service_connection(stream, endpoint, peer).await
                         }
                     };
-                    if let Ok(Err(error)) = tokio::time::timeout(super::SPLICE_TIMEOUT, serve).await
-                    {
+                    if let Err(error) = serve.await {
                         tracing::debug!(port, %error, "serve: service connection closed");
                     }
                 });
@@ -1400,7 +1410,7 @@ fn reply(status: u16, body: String) -> WebResponse {
 }
 
 async fn service_connection<S>(
-    mut stream: S,
+    stream: S,
     endpoint: Arc<Endpoint>,
     peer: std::net::IpAddr,
 ) -> anyhow::Result<()>
@@ -1408,9 +1418,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     if let ServiceTarget::Tcp(target) = &endpoint.target {
-        let mut local = dial_backend(tokio::net::TcpStream::connect(target)).await?;
-        tokio::io::copy_bidirectional(&mut stream, &mut local).await?;
-        return Ok(());
+        return forward_tcp(stream, target).await;
     }
     let service = hyper::service::service_fn(move |req| {
         let endpoint = endpoint.clone();
@@ -1434,10 +1442,89 @@ where
     Ok(())
 }
 
+/// Forward a TCP connection to `target`, a `host:port` (Go `tcpHandlerForServeTCP`,
+/// `ipn/ipnlocal/serve.go:694-748`: only the dial has a time limit).
+pub(super) async fn forward_tcp<S>(stream: S, target: &str) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let local = dial_backend(tokio::net::TcpStream::connect(target)).await?;
+    Ok(splice(stream, local).await?)
+}
+
+/// How long a connection may stay without a byte after one side has finished.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long an HTTP client may take to send the head of a request, the first one or the next one.
+const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Copy both ways until both sides have finished. A connection has no time limit, in use or idle, as
+/// in Go.
+///
+/// Go closes both sides when the first one finishes (`forwardTCPWithProxyProtocol`,
+/// `ipn/ipnlocal/serve.go:823-837`), which can cut off an answer. Here the other side can go on. But a
+/// connection that only one side still holds must not stay for ever, so from then on it ends
+/// after [`IDLE_TIMEOUT`] without a byte.
+async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let moved = std::sync::atomic::AtomicU64::new(0);
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let mut there = std::pin::pin!(copy_to_end(&mut a_read, &mut b_write, &moved));
+    let mut back = std::pin::pin!(copy_to_end(&mut b_read, &mut a_write, &moved));
+    let there_is_done = tokio::select! {
+        done = &mut there => done.map(|()| true)?,
+        done = &mut back => done.map(|()| false)?,
+    };
+    let mut rest = std::pin::pin!(async {
+        if there_is_done {
+            back.await
+        } else {
+            there.await
+        }
+    });
+    loop {
+        let before = moved.load(std::sync::atomic::Ordering::Relaxed);
+        if let Ok(done) = tokio::time::timeout(IDLE_TIMEOUT, &mut rest).await {
+            return done;
+        }
+        if moved.load(std::sync::atomic::Ordering::Relaxed) == before {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+    }
+}
+
+/// Copy until `from` ends, then end `to`. Adds the bytes to `moved` as they go.
+async fn copy_to_end(
+    from: &mut (impl tokio::io::AsyncRead + Unpin),
+    to: &mut (impl tokio::io::AsyncWrite + Unpin),
+    moved: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut buf = vec![0; 8 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        to.write_all(&buf[..n]).await?;
+        to.flush().await?;
+        moved.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The HTTP/1 server that faces a client. Header names are written the way Go writes them.
+///
+/// A request has no time limit once its head is there. Go has no limit for the head either.
 fn http_server() -> hyper::server::conn::http1::Builder {
     let mut server = hyper::server::conn::http1::Builder::new();
-    server.title_case_headers(true);
+    server
+        .title_case_headers(true)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(REQUEST_HEAD_TIMEOUT);
     server
 }
 
@@ -1555,9 +1642,7 @@ async fn funnel_request(
     set_upgrade(response.headers_mut(), &protocol);
     let tunnel = async move {
         let (client, backend) = tokio::try_join!(client_side, backend_side)?;
-        let (mut client, mut backend) = (TokioIo::new(client), TokioIo::new(backend));
-        tokio::io::copy_bidirectional(&mut client, &mut backend).await?;
-        Ok(())
+        Ok(splice(TokioIo::new(client), TokioIo::new(backend)).await?)
     };
     Ok((
         response.map(|b| b.boxed_unsync()),
@@ -1735,7 +1820,7 @@ async fn dial_backend(
 ) -> anyhow::Result<tokio::net::TcpStream> {
     Ok(tokio::time::timeout(BACKEND_DIAL_TIMEOUT, dial)
         .await
-        .context("timed out dialing the service backend")??)
+        .context("timed out dialing the backend")??)
 }
 
 // Built once: the roots and provider never change at run time.
@@ -1766,7 +1851,8 @@ where
         .handshake(TokioIo::new(socket))
         .await?;
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(super::SPLICE_TIMEOUT, connection.with_upgrades()).await;
+        // It ends with the answer, or when the client goes away and drops the answer.
+        let _ = connection.with_upgrades().await;
     });
     // Keep untrusted request trailers out of the backend's identity headers too.
     let req = req.map(|body| {
@@ -1966,6 +2052,98 @@ mod tests {
         assert_eq!(headers[header::HOST], "app.example.ts.net");
         assert!(!headers.contains_key("x-hop"));
         assert!(!headers.contains_key(header::CONNECTION));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forwarded_connection_ends_only_when_nobody_uses_it() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const MINUTE: Duration = Duration::from_secs(60);
+        let start = || {
+            let (client, near) = tokio::io::duplex(64);
+            let (far, backend) = tokio::io::duplex(64);
+            (client, backend, tokio::spawn(splice(near, far)))
+        };
+        // Go ipn/ipnlocal/serve.go:823-837 copies without a deadline.
+        let (mut client, mut backend, task) = start();
+        for byte in 0..21 {
+            tokio::time::sleep(MINUTE).await;
+            client.write_u8(byte).await.unwrap();
+            assert_eq!(backend.read_u8().await.unwrap(), byte, "minute {byte}");
+        }
+        tokio::time::sleep(24 * 60 * MINUTE).await;
+        backend.write_u8(7).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 7, "after a quiet day");
+
+        // The client has sent everything. The answer still arrives, however long it takes.
+        client.shutdown().await.unwrap();
+        assert_eq!(backend.read(&mut [0]).await.unwrap(), 0);
+        for byte in 0..21 {
+            tokio::time::sleep(MINUTE).await;
+            backend.write_u8(byte).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), byte, "answer {byte}");
+        }
+        drop(backend);
+        task.await.unwrap().unwrap();
+
+        // One side has left and the other one says nothing.
+        for client_leaves in [true, false] {
+            let (client, backend, task) = start();
+            let (left, _held) = if client_leaves {
+                (client, backend)
+            } else {
+                (backend, client)
+            };
+            drop(left);
+            let ended = tokio::time::timeout(2 * IDLE_TIMEOUT + MINUTE, task).await;
+            let error = ended
+                .expect("it gives its place back")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_the_request_at_the_backend() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap().to_string();
+        for answer in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let ask = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            client.write_all(ask).await.unwrap();
+            let gone = async {
+                let (mut at, _) = listener.accept().await.unwrap();
+                at.read_buf(&mut Vec::new()).await.unwrap();
+                at.write_all(answer.as_bytes()).await.unwrap();
+                if !answer.is_empty() {
+                    client.read_u8().await.unwrap();
+                }
+                drop(client);
+                while at.read_buf(&mut Vec::new()).await.is_ok_and(|n| n > 0) {}
+            };
+            let both = async { tokio::join!(funnel_connection(server, &backend, None), gone) };
+            let ended = tokio::time::timeout(Duration::from_secs(5), both).await;
+            assert!(ended.is_ok(), "after {answer:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_http_client_without_a_request_gives_its_place_back() {
+        const LIMIT: Duration = Duration::from_secs(65);
+        for sent in [
+            "",
+            "GET / HTTP/1.1\r\nHo",
+            // Answered here with 400. Then the client says nothing more.
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        ] {
+            use tokio::io::AsyncWriteExt as _;
+            let (mut client, server) = tokio::io::duplex(1024);
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let served = funnel_connection(server, "127.0.0.1:1", None);
+            let ended = tokio::time::timeout(LIMIT, served).await;
+            assert!(ended.is_ok(), "still open after {sent:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
