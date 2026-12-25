@@ -2483,3 +2483,14 @@ daemon then drops that refusal.
   it. A watch of the state per peer would do, for example `Device::watch_peer_wireguard_state()`.
 - **Taildrive shares** (`NotifyInitialDriveShares`). The engine has no Taildrive: no WebDAV server and
   no list of shares. This feed waits for that feature, not for an accessor.
+
+## 50. The tailnet a node asks for when it registers — for the policy key `Tailnet`
+
+**Why:** an administrator can bind a machine to one tailnet with the policy key `Tailnet`. Go sends the
+name in `RegisterRequest.Tailnet` (`control/controlclient/direct.go:113-145,383`, from
+`ipn/ipnlocal/local.go:2349,3467` at v1.106.8), and control then refuses a login to another tailnet.
+The engine has the field on the wire (`ts_control_serde/src/register.rs`), but `Config` has no way to set
+it. The daemon logs a warning when the key is configured.
+
+**Ask:** `Config::tailnet: Option<String>`, sent in every register request. The daemon then sets it from
+the policy and removes the key from `UNENFORCED_POLICIES`.

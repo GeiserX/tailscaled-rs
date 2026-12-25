@@ -81,6 +81,8 @@
 //!   `UnattendedMode` (Go `ForceDaemon`), asks a GUI client to keep the daemon connected while no
 //!   user is logged in; a system daemon with no user session is unattended by construction, which is
 //!   why there is no pref for it — so it is reported as unenforced.
+//! - The other keys that Go's daemon acts on and this build does not are listed with their reasons in
+//!   [`UNENFORCED_POLICIES`]. Each is reported on the platforms where Go acts on it.
 //! - `ExitNodeID` pins the node with that stable ID and nothing else: a peer that carries the ID as
 //!   its name is not used. `auto:<expression>` turns automatic selection on, within
 //!   `AllowedSuggestedExitNodes`. A non-empty `ExitNodeID` wins over `ExitNodeIP`, as in Go. While
@@ -1457,6 +1459,98 @@ const PREFERENCE_POLICIES: &[PreferencePolicy] = &[
     },
 ];
 
+/// A policy key that Go's daemon acts on and this build does not.
+struct UnenforcedPolicy {
+    /// The policy key, as spelled in the file and in [`DEFINITIONS`].
+    key: &'static str,
+    /// Where Go acts on it ([`std::env::consts::OS`]). Empty means everywhere.
+    platforms: &'static [&'static str],
+    /// The values that ask for what this build does anyway, as [`PolicySetting::value`] renders them.
+    satisfied: &'static [&'static str],
+    /// Why nothing happens, in words an administrator can act on.
+    reason: &'static str,
+}
+
+const UNENFORCED_POLICIES: &[UnenforcedPolicy] = &[
+    UnenforcedPolicy {
+        key: "UnattendedMode",
+        platforms: &[],
+        satisfied: &[],
+        reason: "this is a system daemon with no user session to be tied to, so it is already \
+                 unattended; there is no preference for the policy to move",
+    },
+    UnenforcedPolicy {
+        // `feature/posture/posture.go:78`
+        key: "PostureChecking",
+        platforms: &[],
+        satisfied: &["never", "user-decides"],
+        reason: "this daemon does not answer the control server's requests for the posture identity \
+                 of the device",
+    },
+    UnenforcedPolicy {
+        // `ipn/ipnlocal/local.go:2349,3467`
+        key: "Tailnet",
+        platforms: &[],
+        satisfied: &[""],
+        reason: "this daemon cannot ask the control server for a certain tailnet when it registers, \
+                 so a user can log in to another one",
+    },
+    UnenforcedPolicy {
+        // `cmd/tailscaled/tailscaled.go:521`
+        key: "LogTarget",
+        platforms: &[],
+        satisfied: &[""],
+        reason: "this daemon uploads no logs",
+    },
+    UnenforcedPolicy {
+        // `control/controlclient/sign_supported.go:7,33`
+        key: "MachineCertificateSubject",
+        platforms: &["macos", "windows"],
+        satisfied: &[""],
+        reason: "this daemon does not sign its registration with a certificate of the machine",
+    },
+    UnenforcedPolicy {
+        // `net/dns/manager_windows.go:617`
+        key: "EnableDNSRegistration",
+        platforms: &["windows"],
+        satisfied: &["never", "user-decides"],
+        reason: "this daemon always keeps the tailnet addresses out of the DNS server of the domain",
+    },
+    UnenforcedPolicy {
+        // `cmd/tailscaled/tailscaled_windows.go:435`
+        key: "FlushDNSOnSessionUnlock",
+        platforms: &["windows"],
+        satisfied: &["false"],
+        reason: "this daemon does not follow the sessions of Windows",
+    },
+    UnenforcedPolicy {
+        // `cmd/tailscaled/tailscaled_windows.go:175`
+        key: "LogSCMInteractions",
+        platforms: &["windows"],
+        satisfied: &["false"],
+        reason: "this daemon does not log the calls of the Service Control Manager",
+    },
+];
+
+/// The configured keys that ask for something this build does not do on `os`.
+fn unenforced_policies(settings: &[PolicySetting], os: &str) -> Vec<PolicyRefusal> {
+    UNENFORCED_POLICIES
+        .iter()
+        .filter(|p| p.platforms.is_empty() || p.platforms.contains(&os))
+        .filter(|p| {
+            settings
+                .iter()
+                .filter(|s| s.key == p.key)
+                .filter_map(|s| s.value.as_deref())
+                .any(|value| !p.satisfied.contains(&value))
+        })
+        .map(|p| PolicyRefusal {
+            key: p.key,
+            reason: p.reason.to_string(),
+        })
+        .collect()
+}
+
 /// One pref a policy setting actually changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyChange {
@@ -1640,14 +1734,8 @@ fn apply_settings_to_prefs(
             });
         }
     }
-    if configured_preference(settings, "UnattendedMode").is_some() {
-        out.refused.push(PolicyRefusal {
-            key: "UnattendedMode",
-            reason: "this is a system daemon with no user session to be tied to, so it is already \
-                     unattended; there is no preference for the policy to move"
-                .to_string(),
-        });
-    }
+    out.refused
+        .extend(unenforced_policies(settings, std::env::consts::OS));
 
     out
 }
@@ -2548,21 +2636,11 @@ mod tests {
         ),
         (
             "DeviceSerialNumber",
-            "overrides the serial a posture-reporting client sends; this daemon sends no posture \
-             identity",
-        ),
-        (
-            "EnableDNSRegistration",
-            "registers the tailnet interface with a Windows resolver; this daemon manages no host \
-             resolver registrations",
+            "Go reads it on Android and iOS only (`posture/serialnumber_syspolicy.go:4`)",
         ),
         (
             "ExitNodesPicker",
             "shows or hides a GUI menu item; this daemon has no UI",
-        ),
-        (
-            "FlushDNSOnSessionUnlock",
-            "a Windows session-unlock hook; a system daemon has no user session to unlock",
         ),
         (
             "HiddenNetworkDevices",
@@ -2575,18 +2653,6 @@ mod tests {
         (
             "KeyExpirationNotice",
             "how long before key expiry a GUI warns; this daemon has no UI to warn in",
-        ),
-        (
-            "LogSCMInteractions",
-            "traces Windows Service Control Manager calls; not how this daemon is supervised",
-        ),
-        (
-            "LogTarget",
-            "an alternate log-upload endpoint; this daemon uploads no logs",
-        ),
-        (
-            "MachineCertificateSubject",
-            "selects a machine certificate to sign control requests with; this daemon signs none",
         ),
         (
             "ManagedByCaption",
@@ -2606,14 +2672,6 @@ mod tests {
             "shows or hides a GUI first-run flow; this daemon has no UI",
         ),
         (
-            // A recorded GAP, not parity: upstream carries this in `preferencePolicies` and moves
-            // the pref with it.
-            "PostureChecking",
-            "upstream applies this to the posture-checking pref; this build answers no posture \
-             pull at all (c2n, engine ask #43), so applying it would advertise an intent nothing \
-             here serves — the pref is left to the operator until the channel exists",
-        ),
-        (
             "PreferencesMenu",
             "shows or hides a GUI menu item; this daemon has no UI",
         ),
@@ -2629,11 +2687,6 @@ mod tests {
         (
             "SuggestedExitNode",
             "shows or hides a GUI menu item; this daemon has no UI",
-        ),
-        (
-            "Tailnet",
-            "preselects the tailnet a GUI sign-in offers; this daemon signs in with an auth key \
-             and a control URL, with nothing to preselect",
         ),
         (
             "TestMenu",
@@ -2712,7 +2765,9 @@ mod tests {
         for def in DEFINITIONS {
             let applied = sample_values(def.ty)
                 .iter()
-                .any(|value| apply_path_acts_on(def.key, value));
+                .any(|value| apply_path_acts_on(def.key, value))
+                // Some of these only matter on another platform than this one.
+                || UNENFORCED_POLICIES.iter().any(|p| p.key == def.key);
             let reader = NAMED_READERS.iter().find(|r| r.key == def.key);
             let unread = REGISTERED_BUT_NOT_READ.iter().find(|(k, _)| *k == def.key);
 
@@ -3290,6 +3345,44 @@ mod tests {
             },
             "an administrator writing `false` where nothing was configured is a change"
         );
+    }
+
+    /// A key that Go acts on and this build does not is reported where Go acts on it, unless its
+    /// value asks for what happens anyway.
+    #[test]
+    fn keys_that_have_no_effect_here_are_reported() {
+        let reported = |doc: &str, os: &str| -> Vec<&'static str> {
+            let settings = resolve(doc).expect("load");
+            unenforced_policies(&settings, os)
+                .iter()
+                .map(|r| r.key)
+                .collect()
+        };
+        let asks = r#"{"UnattendedMode": "always", "PostureChecking": "always",
+            "Tailnet": "example.com", "LogTarget": "https://logs.example.com",
+            "MachineCertificateSubject": "CN=example", "EnableDNSRegistration": "always",
+            "FlushDNSOnSessionUnlock": true, "LogSCMInteractions": true,
+            "AdminConsole": "hide", "DeviceSerialNumber": "1234"}"#;
+        let everywhere = ["UnattendedMode", "PostureChecking", "Tailnet", "LogTarget"];
+        assert_eq!(reported(asks, "linux"), everywhere);
+        assert_eq!(
+            reported(asks, "macos"),
+            [&everywhere[..], &["MachineCertificateSubject"]].concat()
+        );
+        assert_eq!(
+            reported(asks, "windows").len(),
+            UNENFORCED_POLICIES.len(),
+            "Windows is where Go acts on all of them"
+        );
+        let satisfied = r#"{"PostureChecking": "never", "Tailnet": "", "LogTarget": "",
+            "MachineCertificateSubject": "", "EnableDNSRegistration": "user-decides",
+            "FlushDNSOnSessionUnlock": false, "LogSCMInteractions": false}"#;
+        for os in ["linux", "macos", "windows"] {
+            assert!(reported(satisfied, os).is_empty(), "{os}");
+        }
+        // The daemon logs what the apply path refuses.
+        let applied = apply(r#"{"Tailnet": "example.com"}"#, &mut Prefs::default());
+        assert_eq!(applied.refused[0].key, "Tailnet");
     }
 
     #[test]

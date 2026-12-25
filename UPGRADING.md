@@ -28,6 +28,14 @@ file; config file is locked", as in Go. Before, the change was accepted and the 
 - To keep the old behaviour, add `"Locked": false` to the config file.
 - To change a locked node, edit the config file and run `tnet reload-config`.
 
+### Policy keys without effect are reported
+
+The daemon now logs a warning for each key in the policy file that Go acts on and this daemon does not, such as
+`Tailnet`, `PostureChecking` and `LogTarget`. The policy itself works as before.
+
+- Look for `system policy` warnings in the log of `tailnetd` after the upgrade. Do not rely on a key that is
+  named there.
+
 ### `tnet install` installs the daemon
 
 `tnet install` now installs the `tailnetd` that lies in the same directory as `tnet`. Before, it copied

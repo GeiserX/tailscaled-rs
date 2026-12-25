@@ -904,11 +904,13 @@ not silently weaker than Go. They are surfaced to the user where relevant.
   `--advertise-routes=0.0.0.0/0 --advertise-exit-node` is an error upstream and an accepted command
   line here — both defaults end up advertised, which is what was asked for — while every genuinely lone
   default route is still refused in Go's own words.
-- **Two policy keys are reported as unenforced rather than silently ignored** (`#445`):
+- **A policy key that Go's daemon acts on and this one does not is reported as unenforced** (`#445`):
   `UnattendedMode` (Go's `ForceDaemon` — a system daemon with no user session is unattended by
-  construction, so there is no pref to move) and `AlwaysOn.OverrideWithReason` as an *applied* key
-  (there is no signed-in user session to grant a standing exemption to; the disconnect gate reads it by
-  name and does enforce it). Refusals are logged at WARN on every reconcile, not once.
+  construction, so there is no pref to move), `Tailnet` (waits for ask #50), `PostureChecking`,
+  `LogTarget`, on macOS and Windows `MachineCertificateSubject`, and on Windows
+  `EnableDNSRegistration`, `FlushDNSOnSessionUnlock` and `LogSCMInteractions`. A value that asks for
+  what the daemon does anyway is not reported. The list with the reasons is `UNENFORCED_POLICIES` in
+  `src/ipn/syspolicy.rs`. Refusals are logged at WARN on every reconcile, not once.
 - **`tnet syspolicy reload` re-reads but does not re-apply**, and stays a read-only LocalAPI verb: the
   only registered store is the JSON file, and the reconcile runs on every prefs write, so there is no
   drift for a re-apply to correct.
