@@ -19,6 +19,15 @@ pub fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+pub(crate) use rustix::fs::Access;
+
+/// Whether this process may do `access` to `path`, asked for the effective user id: the answer of the
+/// kernel, with group membership and ACLs in it. Nothing is opened or changed.
+pub(crate) fn access_as_euid(path: &std::path::Path, access: Access) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, accessat};
+    Ok(accessat(CWD, path, access, AtFlags::EACCESS)?)
+}
+
 /// The start size of the buffer for an account record, and the largest one tried.
 const RECORD_BUF: usize = 1024;
 const MAX_RECORD_BUF: usize = 65_536;
@@ -162,6 +171,33 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let owner = std::os::unix::fs::MetadataExt::uid(&file.metadata().unwrap());
         assert_eq!(euid(), owner);
+    }
+
+    #[test]
+    fn access_as_euid_gives_the_error_of_the_system() {
+        use std::io::ErrorKind;
+        use std::path::Path;
+        let all = Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK;
+        assert!(access_as_euid(&std::env::temp_dir(), all).is_ok());
+        let kind = |path: &str, access| {
+            let path = Path::new(path);
+            access_as_euid(path, access).unwrap_err().kind()
+        };
+        let read = Access::READ_OK;
+        assert_eq!(kind("/nonexistent/dir", read), ErrorKind::NotFound);
+        assert_eq!(kind("/tmp\0", read), ErrorKind::InvalidInput);
+        assert!(access_as_euid(Path::new("/usr"), read | Access::EXEC_OK).is_ok());
+        if euid() != 0 {
+            // macOS keeps `/usr` on a read-only volume.
+            let denied = kind("/usr", Access::WRITE_OK | Access::EXEC_OK);
+            assert!(
+                matches!(
+                    denied,
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ),
+                "{denied:?}"
+            );
+        }
     }
 
     /// The largest record can be longer than the first buffer: a group lists all its members.

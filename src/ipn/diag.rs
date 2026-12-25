@@ -14,7 +14,6 @@
 //! these free functions, so the `server.rs` dispatch call sites (`Backend::file_cp(&dev, ..)`, …)
 //! are unchanged by the move.
 
-use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt;
 
 use super::outgoing::{OutgoingFiles, OutgoingTransfer};
@@ -2385,25 +2384,13 @@ fn set_quarantine(path: &str) -> std::io::Result<()> {
     // value as quarantined; we use a minimal marker naming the agent. The semicolons are required
     // field separators even when the timestamp/UUID are empty.
     let value = b"0081;00000000;tailnetd;";
-    let c_path = std::ffi::CString::new(path)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has NUL byte"))?;
-    let name = c"com.apple.quarantine";
-    // SAFETY: `setxattr` reads `c_path`/`name` as NUL-terminated C strings (both valid for the call)
-    // and `value`/len as a byte buffer; all are live for the duration. No aliasing or lifetime issue.
-    let rc = unsafe {
-        libc::setxattr(
-            c_path.as_ptr(),
-            name.as_ptr(),
-            value.as_ptr() as *const libc::c_void,
-            value.len(),
-            0,
-            0,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    let flags = rustix::fs::XattrFlags::empty();
+    Ok(rustix::fs::setxattr(
+        path,
+        "com.apple.quarantine",
+        value,
+        flags,
+    )?)
 }
 
 /// No OS quarantine concept off macOS — a no-op success (matches Go setting it only where supported).
@@ -2674,10 +2661,8 @@ pub(super) async fn open_and_start<T, E: std::fmt::Debug>(
     }
     // A capture that is replaced still writes out what it has. A second one in the same file would
     // mix with it. The lock goes with the open file. A filesystem without locks has no such check.
-    // SAFETY: an open file.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
-    {
+    let lock = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+    if rustix::fs::flock(&file, lock) == Err(rustix::io::Errno::WOULDBLOCK) {
         return Err(format!("another capture still writes to {path}"));
     }
 
@@ -4743,5 +4728,32 @@ mod file_cp_tests {
         reader.read_to_end(&mut sent).await.unwrap();
         assert_eq!(sent, b"hello");
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 5);
+    }
+
+    /// The mark lands on the file, also through a link, and replaces an older one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_received_file_is_quarantined() {
+        use super::set_quarantine;
+        let dir = std::env::temp_dir().join(format!("tailnetd-quarantine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("f"), dir.join("l"));
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let first = set_quarantine(link.to_str().unwrap());
+        let again = set_quarantine(file.to_str().unwrap());
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output();
+        let absent = set_quarantine(dir.join("absent").to_str().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(first.is_ok() && again.is_ok(), "{first:?} {again:?}");
+        // The system may add an id after the last separator.
+        let mark = String::from_utf8(mark.unwrap().stdout).unwrap();
+        assert!(mark.starts_with("0081;00000000;tailnetd;"), "{mark:?}");
+        assert_eq!(absent.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let nul = set_quarantine("a\0b").unwrap_err();
+        assert_eq!(nul.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
