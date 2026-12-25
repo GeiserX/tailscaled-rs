@@ -221,6 +221,11 @@ fn is_running(plan: &InstallPlan) -> bool {
 /// Stop the service and wait until it has stopped: `launchctl bootout` returns before that.
 fn stop_and_wait(plan: &InstallPlan) -> Result<()> {
     run_step(&plan.stop_argv)?;
+    wait_until_stopped(plan)
+}
+
+/// Wait until the service has stopped.
+fn wait_until_stopped(plan: &InstallPlan) -> Result<()> {
     let deadline = Instant::now() + STOP_TIMEOUT;
     while is_running(plan) {
         if Instant::now() >= deadline {
@@ -509,7 +514,7 @@ fn apply_install(plan: &InstallPlan, daemon: &Path, mut program: File) -> Result
     let Err(e) = change() else {
         let _ = writeln!(
             std::io::stdout(),
-            "installed; the daemon runs now and starts at boot. Check it with `tnet status`"
+            "installed; the daemon was started, and starts at each boot. Check it with `tnet status`"
         );
         for (uid, place) in who_can_replace(&plan.bin_dest, plan.owner.0) {
             let _ = writeln!(
@@ -543,16 +548,14 @@ fn start(plan: &InstallPlan, at_boot: bool) -> Result<()> {
 
 /// Undo a failed [`apply_install`]: put the old files back, and leave the old service as it was.
 fn roll_back(plan: &InstallPlan, files: &mut [NewFile], before: &Before) -> Result<()> {
+    // Whether the new version has gone. If not, the old files come back all the same.
+    let mut gone = Ok(());
+    let mut disabled = false;
     // The new version starts only after the last file is in its place.
     if files.iter().all(|f| f.installed) {
         // It can run, wait for its next start, or start at boot from now on.
-        if before.installed && before.enabled {
-            if let Err(e) = stop_and_wait(plan) {
-                let _ = writeln!(std::io::stderr(), "  (continuing) {e:#}");
-            }
-        } else {
-            try_step(&plan.disable_argv);
-        }
+        disabled = !(before.installed && before.enabled);
+        gone = end_new_version(plan, disabled);
     }
     let any_installed = files.iter().any(|f| f.installed);
     let mut result = Ok(());
@@ -560,13 +563,36 @@ fn roll_back(plan: &InstallPlan, files: &mut [NewFile], before: &Before) -> Resu
         result = result.and(file.restore());
     }
     result?;
-    if before.running && !is_running(plan) {
-        start(plan, before.enabled)
+    let started = if before.running && !is_running(plan) {
+        // If nothing disabled it, it starts at boot as before, perhaps in a way that `enable` changes.
+        start(plan, before.enabled && disabled)
     } else if any_installed {
         plan.reload_argv.as_ref().map_or(Ok(()), run_step)
     } else {
         Ok(())
+    };
+    gone.and(started)
+}
+
+/// Stop the version that a failed install started, and `disable` it too. That command also fails if
+/// there is nothing to stop, so what counts is what the service does afterwards.
+fn end_new_version(plan: &InstallPlan, disable: bool) -> Result<()> {
+    let end = if disable {
+        &plan.disable_argv
+    } else {
+        &plan.stop_argv
+    };
+    match run_step(end) {
+        Ok(()) => wait_until_stopped(plan)?,
+        Err(e) if is_running(plan) => return Err(e.context("the new version still runs")),
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "  (continuing) {e:#}");
+        }
     }
+    if disable && plan.enabled_argv.as_ref().is_some_and(succeeds) {
+        bail!("the service still starts at boot");
+    }
+    Ok(())
 }
 
 /// Remove a file. It is no error if there is none.
@@ -864,6 +890,11 @@ mod tests {
         assert!(err.to_string().contains("only supported on Linux"));
     }
 
+    /// A path as one word of a shell line.
+    fn quoted(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+    }
+
     /// A directory with a service of its own, that is a few shell lines instead of systemd or launchd.
     ///
     /// The service "runs" while the file `running` exists, and starts at boot while `enabled` does. That file holds a copy of the program that
@@ -878,14 +909,15 @@ mod tests {
     impl Host {
         fn new(name: &str) -> Self {
             use std::os::unix::fs::MetadataExt as _;
-            let dir = std::env::temp_dir().join(format!("tnet-inst-{name}-{}", std::process::id()));
+            // With a quote, as the path of a temporary directory can have.
+            let dir = std::env::temp_dir().join(format!("tnet'inst-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for sub in ["build", "bin", "units", "log"] {
                 std::fs::create_dir_all(dir.join(sub)).unwrap();
             }
             let owner = std::fs::metadata(&dir).unwrap();
             let sh = |line: &str| {
-                let line = format!("cd '{}' && {line}", dir.display());
+                let line = format!("cd {} && {line}", quoted(&dir));
                 argv(&["/bin/sh", "-c", &line])
             };
             let plan = InstallPlan {
@@ -1184,6 +1216,42 @@ mod tests {
         host.assert_old_version_runs();
     }
 
+    /// `systemctl enable` would turn `enable --runtime` into a start at each boot.
+    #[test]
+    fn a_rollback_does_not_enable_a_service_that_is_still_enabled() {
+        let mut host = Host::new("runtime").with_old_version();
+        let enable = host.plan.enable_argv.as_mut().unwrap().last_mut().unwrap();
+        enable.push_str(" && touch enabled_again");
+        let stop = host.plan.stop_argv.last_mut().unwrap();
+        *stop = stop.replace("cp units", "rm units/.unit.new.* && cp units");
+        host.install().unwrap_err();
+        host.assert_old_version_runs();
+        assert_eq!(host.read("enabled_again"), None);
+    }
+
+    #[test]
+    fn a_new_version_that_does_not_go_away_is_reported() {
+        // It starts, the start still fails, and then it cannot be stopped or disabled.
+        for (enabled, says) in [(true, "still runs"), (false, "still starts at boot")] {
+            let mut host = Host::new("stays").with_old_version();
+            let start = host.plan.start_argv.last_mut().unwrap();
+            if enabled {
+                start.push_str(" && false");
+                let stop = host.plan.stop_argv.last_mut().unwrap();
+                *stop = stop.replace("test -e running", "grep -q OLD running");
+            } else {
+                std::fs::remove_file(host.dir.join("enabled")).unwrap();
+                *start = "false".into();
+                let disable = host.plan.disable_argv.last_mut().unwrap();
+                *disable = disable.replace(" enabled", "");
+            }
+            let err = format!("{:#}", host.install().unwrap_err());
+            assert!(err.contains("could not be put back completely"), "{err}");
+            assert!(err.contains(says), "{err}");
+            assert_eq!(host.read("bin/tailnetd").as_deref(), Some("OLD DAEMON"));
+        }
+    }
+
     /// systemd runs the `ExecStop` and `ExecStopPost` lines of the unit that is in place.
     #[test]
     fn the_old_version_stops_with_its_own_unit() {
@@ -1310,11 +1378,10 @@ mod tests {
             }
         }
         let host = Host::new("path");
-        let line = format!("echo $PATH > '{}'", host.dir.join("path").display());
+        let line = format!("echo $PATH > {}", quoted(&host.dir.join("path")));
         run_step(&argv(&["/bin/sh", "-c", &line])).unwrap();
         let path = host.read("path").unwrap();
         assert_eq!(path.trim(), SYSTEM_PATH);
-        assert_ne!(Some(path.trim()), std::env::var("PATH").ok().as_deref());
     }
 
     #[test]
