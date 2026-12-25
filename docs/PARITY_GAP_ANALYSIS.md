@@ -292,7 +292,6 @@ The CLI and IPN audits both found these rows still open. They were not re-rated.
 | Row | Evidence |
 | --- | --- |
 | The `mac-app-connector` risk is absent | |
-| `--config`'s `Locked` is not enforced | `src/conffile.rs:101-106` parses it and only warns |
 | `set --shields-up` is accepted while Funnel is on | only the serve-side half exists (`src/ipn/mod.rs:8659`) |
 | A duplicate `--nickname` is accepted | `rename_current_profile` (`src/ipn/mod.rs:3199`) checks no uniqueness |
 | The isRunningOrStarting gate covers `ping` and `status` only | `is_running_or_starting` in `src/bin/tnet.rs` |
@@ -511,8 +510,8 @@ kubeconfig write failures worded as Go words them (`#479`).
 
 **What the previous passes handed over and is still open.** Nine rows, all carried in §4.5 below: Go's
 single-dash long-flag spelling, the `--posture-checking` legacy spelling, the missing
-`mac-app-connector` risk, `--exit-node=auto:any`, `--config`'s unenforced and inverted `Locked` default
-(now ruled on — if it is ever honoured it must sit *below* policy, see `#445`), `set --shields-up` while
+`mac-app-connector` risk, `--exit-node=auto:any`, `--config`'s `Locked` default (closed since: the config
+lock is checked after the policy, see `#445`), `set --shields-up` while
 Funnel is on, a `--nickname` another profile already holds, `--hostname` accepted as any bytes at all,
 and `--operator`, which is persisted and grants nobody anything. Nothing merged against any of the nine
 in this cycle.
@@ -758,7 +757,6 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Every long flag dies unless it is spelled with two dashes | *(previous pass, shipped)* | **Shipped.** `normalize_go_argv` in `src/bin/tnet.rs` normalizes single-dash long flags (`-hostname`, `-accept-dns=false`) before clap. |
 | `--posture-checking` is an unknown argument, not the old spelling of `--report-posture` | *(previous pass, shipped)* | **Shipped.** `normalize_go_argv` rewrites `--posture-checking` and `-posture-checking` (with or without `=val`) to `--report-posture`, matching Go `CleanUpArgs`. |
 | The `mac-app-connector` risk has no counterpart, so macOS app-connector setup never warns | *(previous pass, filed)* | `risks.go` registers exactly two real risk types, `lose-ssh` and `mac-app-connector` (plus `all`). Both `up` and `set` present the second one when `goos == "darwin"` and `--advertise-connector` is set, with a specific message: macOS app connectors are not officially supported and should not carry anything mission-critical. This fork ports `lose-ssh` and `all` and ships `--advertise-connector` on both commands, and this daemon builds and runs on macOS — so the one platform Go warns about is the one where the warning is missing. |
-| `tailnetd --config`'s `Locked` defaults to **true** upstream and is enforced; here it is neither | *(previous pass, filed)* | Go's `ipn.ConfigVAlpha.Locked` is an `opt.Bool` documented as defaulting to true, and `isConfigLocked_Locked()` reads it as locked *unless* explicitly false — so with any config file in use, `checkPrefsLocked` refuses every prefs edit with "can't reconfigure tailscaled when using a config file; config file is locked". `src/conffile.rs` parses the field, warns only when it is explicitly `true`, and enforces nothing — so a config-driven node accepts `tnet set` silently, and the code comment asserting "absent is the default (no lock)" has the default backwards. |
 | `set --shields-up` is accepted while Funnel is running | *(previous pass, filed)* | `checkFunnelEnabledLocked` refuses "Cannot enable shields-up when Funnel is enabled." — shields-up drops the inbound connections Funnel exists to accept, so the pair is a silent outage. Both halves are already modelled here: `shields_up` is a pref and `serve::funnel_ports` is the exact "is Funnel on" signal, so this is one check on the `up`/`set` path. The serve-side half of the same exclusion shipped (`#433`), so this is the remaining direction: today a node can still reach the bad state by enabling shields-up *after* Funnel. |
 | A `--nickname` another profile already holds is accepted | *(previous pass, filed)* | `checkProfileNameLocked` refuses `profile name %q already in use` when the name resolves to a different profile, which is what keeps Go's name→profile lookup unambiguous. `rename_current_profile` writes the name unconditionally, so two profiles can share one — and `switch <name>` then resolves to whichever comes first, a behaviour this fork documents as "first-hit matching" but which Go makes unreachable. |
 | Go's `isRunningOrStarting` gate reaches one command of six | *(previous pass, residual)* | `#405` ported the state table exactly — `Tailscale is stopped.`, `Logged out.` plus the `Log in at:` line, `Machine is not yet approved by tailnet admin.`, and the `unexpected state:` default — and `is_running_or_starting` is called from `resolve_ping_target` and nowhere else. Go gates six: `status` (human path only), `ping`, `nc`, `switch`, `serve` and two `debug` verbs, each exiting 1. So `tnet status` on a stopped node still prints an empty peer table and exits 0. `nc`'s two argument refusals (`usage: tailscale nc <hostname-or-IP> <port>`, `invalid port number %q`) belong to the same call site and are also still missing. |

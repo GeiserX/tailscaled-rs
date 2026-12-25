@@ -19,6 +19,15 @@ node is unknown or gone, the node drops the traffic that belongs to it, as Go do
 - In the library, `Prefs` has a new field `exit_node_id`. Use `Prefs::exit_node_choice` and
   `Prefs::set_exit_node_choice` instead of the single fields.
 
+### A config file locks the node
+
+While `tailnetd` runs with `--config`, users can no longer change the node with `tnet up`, `down`, `login`,
+`logout`, `set`, `serve` or `funnel`. The command fails with "can't reconfigure tailscaled when using a config
+file; config file is locked", as in Go. Before, the change was accepted and the next start undid it.
+
+- To keep the old behaviour, add `"Locked": false` to the config file.
+- To change a locked node, edit the config file and run `tnet reload-config`.
+
 ### `tnet install` installs the daemon
 
 `tnet install` now installs the `tailnetd` that lies in the same directory as `tnet`. Before, it copied
