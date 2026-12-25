@@ -1980,8 +1980,8 @@ and the `clearing_the_nickname_blanks_the_name_and_cannot_restore_a_login_name` 
 ## 43. A c2n request hook — so control can ask this node for something (Go `ipn/ipnlocal/c2n.go`)
 
 **Why:** control-to-node ("c2n") is the mechanism by which an admin console *acts on* a node rather
-than merely reading about it, and a node built on this stack can answer exactly the two paths the
-engine hardcodes. Upstream registers around twenty handlers on it: `/echo`, `POST /logtail/flush`, `POST /sockstats`, the `/debug/*` family and
+than merely reading about it, and a node built on this stack can answer only the paths that the engine
+has a handler for. Upstream registers around twenty handlers on it: `/echo`, `POST /logtail/flush`, `POST /sockstats`, the `/debug/*` family and
 `POST /netfilter-kind` in `ipn/ipnlocal/c2n.go` itself, plus `GET`+`POST /update`
 (`feature/clientupdate/clientupdate.go`), `GET /posture/identity` (`feature/posture/posture.go`),
 `GET /appconnector/routes` (`feature/appconnectors/appconnectors.go`), `POST /wol`
@@ -1990,12 +1990,10 @@ engine hardcodes. Upstream registers around twenty handlers on it: `/echo`, `POS
 `/debug/tka/log` (`feature/tailnetlock/tailnetlock.go`) and `GET /conn25/state`
 (`feature/conn25/conn25.go`).
 
-The absence is already documented here three times, one symptom at a time, without the cause being
-named: `Prefs::posture_checking` (`src/prefs.rs`) records that posture is a c2n *pull* nothing
+The absence is already documented here twice, one symptom at a time, without the cause being named: `Prefs::posture_checking` (`src/prefs.rs`) records that posture is a c2n *pull* nothing
 answers, so the pref's on-the-wire behaviour is byte-for-byte the disabled case;
-`Prefs::auto_update_apply` records that the node advertises `Hostinfo.AllowsUpdate` while nothing
-here acts on a trigger; and ask #39's app-connector readback is the LocalAPI half of a readback
-control performs over `GET /appconnector/routes`. Three reductions, one missing mechanism.
+and `Prefs::auto_update_apply` records that the node advertises `Hostinfo.AllowsUpdate` while nothing
+here acts on a trigger. Two reductions, one missing mechanism.
 
 How the request arrives, at upstream `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8` (v1.102.4):
 
@@ -2008,10 +2006,10 @@ How the request arrives, at upstream `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8` 
    A path it knows under a method it does not gets `405 bad method`; anything else gets
    `400 unknown c2n path`.
 
-Verified at pin `9d847a6e`/v0.43.0: **the engine already does all three steps, and its dispatch table
-is a hardcoded `match` with no way in.** `handle_ping` (`ts_control/src/tokio/ping.rs`) parses the
-c2n payload, answers `/echo` and `GET /vip-services` out of `Config`, returns
-`HTTP/1.1 400 Bad Request` + `unknown c2n path` for everything else, and POSTs the response back;
+**The engine already does all three steps, and its dispatch table is fixed, with no way in.**
+`handle_ping` (`ts_control/src/tokio/ping.rs`) parses the c2n payload, answers the paths under "The
+handlers the engine answers itself" below, returns `HTTP/1.1 400 Bad Request` + `unknown c2n path` for
+everything else, and POSTs the response back;
 `PingType::C2N` and `MapResponse::ping_request` are already modelled in `ts_control_serde`. So this
 is not an ask to build c2n. It is one hole in a dispatcher that already runs.
 
@@ -2075,17 +2073,15 @@ Four things the shape must get right either way:
 - **Not on `Config`.** `ts_control::Config` derives `Clone + Serialize + Deserialize` and the daemon
   persists prefs through it; a handler field breaks all three. The registration belongs on `Device`,
   next to the live-set surface (ask #9).
-- **Carry the method.** The engine matches on `c2n_request.uri().path()` alone today. Go keys on
-  method+path, and the two handlers this fork wants first are `GET /update` and `POST /update` — one
+- **Carry the method.** Go keys on method+path, as the engine does for its own routes, and the two handlers this fork wants first are `GET /update` and `POST /update` — one
   path, two different answers, one of them a mutation. A path-only hook cannot express them.
 - **Never stall the map poll.** `handle_ping` is awaited in the frame loop that feeds the netmap, so
   a wedged handler is a wedged control session. Bound it the way Go does — `C2n-Handler-Timeout`,
   one minute by default, cancelled on expiry — and have the engine answer `500` itself on overrun.
-- **Keep the refusals engine-side, and make them Go's two.** Every unmatched path is
-  `400 unknown c2n path` today; Go distinguishes a known path under an unknown method (`405 bad
-  method`) from an unknown path (`400`). Once the table is dynamic the engine can no longer derive
-  that split on its own, which is what `decline` and `decline_method` above are for. Porting the
-  405 arm at the same time is the error path this ask brings with it.
+- **Keep the refusals engine-side, and keep them Go's two.** Go and the engine distinguish a known path
+  under an unknown method (`405 bad method`) from an unknown path (`400 unknown c2n path`). Once the
+  table is dynamic the engine can no longer derive that split on its own, which is what `decline` and
+  `decline_method` above are for.
 
 ### The handlers this fork would answer first
 
@@ -2125,38 +2121,32 @@ Two, and both turn a pref this daemon already carries into something with a wire
   upstream's words is strictly better than one that advertises it and never answers at all. Running
   an actual update from the trigger is its own piece of work.
 
-`/echo` and `GET /vip-services` need nothing from this ask: the engine answers both already, and
-should keep them — they are engine state, and `/echo` in particular is how control probes which of
-several high-availability subnet routers is alive.
+### The handlers the engine answers itself
 
-### The handlers it declines until they have their own security answer
+These need nothing from this ask, and control can use them on every node that is up:
 
-The `/debug/*` family — `/debug/prefs`, `/debug/metrics`, `/debug/netmap`, `/debug/health`,
-`/debug/goroutines`, `/debug/component-logging`, `/debug/logheap`, `/debug/pprof/heap`,
-`/debug/pprof/allocs`, and `/debug/tka/log` (the Tailnet Lock update log, registered from
-`feature/tailnetlock/tailnetlock.go` behind the same `buildfeatures.HasDebug` gate) — together with
-`POST /sockstats`, is a **remote read of daemon internals by
-the control plane**. This fork should not start answering it on the same day it gains the ability
-to, and the hook does not require it to.
+- `/echo`, with which control probes which of several high-availability subnet routers is alive, and
+  `GET /vip-services`. `GET /appconnector/routes` gives the routes that an app connector learned, and
+  `GET /tls-cert-status` the state of a certificate.
+- `/debug/prefs`, `/debug/netmap`, `/debug/health` and `/debug/metrics`: the settings of the node, its
+  network map, its health messages and its counters.
+- `/debug/component-logging`. No component has a switch here, so the answer is always Go's `unknown
+  component`, and the log level stays the operator's.
+- `POST /logtail/flush`, `POST /sockstats`, `/debug/logheap`, `/debug/pprof/heap` and
+  `/debug/pprof/allocs`. The engine has nothing behind them and answers with Go's error for that case.
 
-Upstream's exposure is a judgement made under upstream's assumptions: the family is behind a build
-feature (`buildfeatures.HasDebug`), the prefs it serves are stripped of key material
-(`LocalBackend.Prefs()` → `sanitizedPrefsLocked` → `stripKeysFromPrefs`), and only two pprof
-profiles are registered, "for security" in the source's own words. This fork's assumptions are
-written down and are weaker: `docs/THREAT_MODEL.md` §3 lists a malicious or compromised control
-plane as adversary **(d)**, and §5.4 records that it is **not** mitigated, because Tailnet Lock is
-inert here. Handing (d) a goroutine dump, a heap profile, the full netmap, or `Prefs` — which
-carries `operator_user`, `taildrop_dir` and `control_url`, an OS account name and local filesystem
-paths — is a new capability for the one adversary this fork cannot refuse, in exchange for no
-feature it has. Each of those paths is therefore its own decision, with its own threat-model
-paragraph, taken after the hook exists rather than bundled into it.
+The `/debug/*` reads are Go's (`ipn/ipnlocal/c2n.go`), and this fork keeps them on, because it follows Go
+and control already knows most of what they return. What control learns from them is in
+`docs/THREAT_MODEL.md` §5.9. A new engine pin that answers another path has to add it here and, for a
+`/debug/*` path, there.
 
-The rest are declined for plainer reasons: `POST /logtail/flush` (no logtail client here),
-`POST /netfilter-kind` (the engine picks the backend itself and has no setting for it),
-`GET /appconnector/routes` (the c2n half of ask #39, and blocked on the route learning that ask
-asks for), `POST /wol`, `/ssh/usernames`, `GET /tls-cert-status`, and `GET /conn25/state` (the
-work-in-progress connectors datapath, which this fork does not have and which upstream itself
-answers `501` outside `envknob.UseWIPCode()`).
+### The handlers nothing answers yet
+
+- `/debug/goroutines`, a dump of the program's state, and `/debug/tka/log`, the Tailnet Lock update log
+  (`feature/tailnetlock/tailnetlock.go`). Each needs its own paragraph in `docs/THREAT_MODEL.md` first.
+- `POST /netfilter-kind`: the engine picks the firewall program itself and has no setting for it.
+- `POST /wol`, `/ssh/usernames`, and `GET /conn25/state` (the work-in-progress connectors datapath, which
+  this fork does not have and which upstream itself answers `501` outside `envknob.UseWIPCode()`).
 
 **Daemon impact once landed:** one `watch_c2n` task in the daemon's IPN layer with a method+path
 dispatch of its own, and the two handlers above, reading prefs the daemon already holds. The
