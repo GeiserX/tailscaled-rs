@@ -823,10 +823,15 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
 
 /// Tear the backend down, and end the task that records a finished login. That task saves while it
 /// holds the backend lock, so taking the lock first lets a save finish, and the task cannot start
-/// another one before it is stopped. It holds the lock for the save only.
+/// another one before it is stopped. It holds the lock for the save only. A save that takes longer
+/// than [`EXIT_BLOCKING_GRACE`] is given up, so a disk that hangs does not keep the engine up.
 async fn shut_down(backend: &Mutex<Backend>, enrolment_task: tokio::task::JoinHandle<()>) {
-    let mut backend = backend.lock().await;
+    let locked = tokio::time::timeout(EXIT_BLOCKING_GRACE, backend.lock()).await;
     enrolment_task.abort();
+    let mut backend = match locked {
+        Ok(backend) => backend,
+        Err(_) => backend.lock().await,
+    };
     backend.shutdown().await;
 }
 
@@ -1853,6 +1858,25 @@ mod tests {
         let stopped = tokio::time::timeout(Duration::from_secs(20), shut_down(&backend, task));
         stopped.await.expect("the task does not hold the daemon up");
         assert!(saved.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A save that never ends, as on a disk that hangs, does not keep the daemon from its teardown.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_gives_up_on_a_login_record_that_cannot_be_saved() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-stalled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (saving, started) = tokio::sync::oneshot::channel();
+        let task_backend = Arc::clone(&backend);
+        let task = tokio::spawn(async move {
+            let _be = task_backend.lock().await;
+            saving.send(()).unwrap();
+            std::future::pending().await
+        });
+        started.await.unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(60), shut_down(&backend, task));
+        stopped.await.expect("the save does not hold the daemon up");
         let _ = std::fs::remove_dir_all(dir);
     }
 
