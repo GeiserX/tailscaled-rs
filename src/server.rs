@@ -2470,8 +2470,23 @@ async fn stream_notify(
         }
 
         let Some(dev) = dev else {
-            // A version that a later device gets from control is news to this watch.
-            seen_version.get_or_insert(None);
+            // A version that a later device gets from control is news to this watch. So is one that the
+            // device that went had, if it went before the watch could tell of it.
+            match &mut seen_version {
+                None => seen_version = Some(None),
+                Some(seen) => {
+                    let known = backend.lock().await.last_client_version();
+                    if *seen != known {
+                        *seen = known.clone();
+                        if emit_client_version_frame(write_half, &mut session, backend, known)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(()); // client hung up
+                        }
+                    }
+                }
+            }
             // No bus to order an owed status snapshot against, so it goes out now. An `up` landing
             // after it still wakes `life`, which was subscribed before the snapshot was taken.
             if std::mem::take(&mut status_pending)
@@ -10015,6 +10030,46 @@ mod tests {
         let first = next_notify_frame(&mut send_line(&backend, line).await.reader).await;
         assert_eq!(first.client_version, version, "on the next node");
         backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A node can hear of a version and stop before a watch looks at it. The version is known then, so
+    /// the watch still tells of it while there is no node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_hears_of_a_version_whose_node_has_gone() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        let (dir, backend) = fg_backend("version-of-gone-node").await;
+        let line = r#"{"cmd":"watch","initial_outgoing_files":true}"#;
+        let mut watch = send_line(&backend, line).await;
+        let first = next_notify_frame(&mut watch.reader).await;
+        assert_eq!(first.client_version, None);
+        for version in ["1.110.0", "1.112.0"] {
+            let version = client_version(version);
+            let answer = tokio::sync::watch::Sender::new(Answer::Accept);
+            let map = serde_json::json!({ "ClientVersion": version });
+            let url = control_with_map(answer.subscribe(), map).await;
+            // The watch cannot look at the node, because that takes the lock.
+            let mut be = backend.lock().await;
+            let dev = be.install_device_for_test(url).await;
+            let mut versions = dev.watch_client_version();
+            let heard = versions.wait_for(|heard| heard.as_ref() == Some(&version));
+            let heard = tokio::time::timeout(std::time::Duration::from_secs(40), heard).await;
+            heard.expect("a version in time").unwrap();
+            be.down(crate::ipn::alwayson::Actor::Operator { reason: None })
+                .await
+                .unwrap();
+            drop(be);
+            let frame = async {
+                loop {
+                    let frame = next_notify_frame(&mut watch.reader).await;
+                    if frame.client_version.is_some() {
+                        return frame.client_version;
+                    }
+                }
+            };
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(20), frame).await;
+            assert_eq!(frame.expect("a version frame"), Some(Box::new(version)));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
