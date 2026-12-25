@@ -14,6 +14,8 @@ fn tnet(socket: &Path, args: &[&str]) -> Output {
         .arg("--socket")
         .arg(socket)
         .args(args)
+        // In a login over a tailnet, `set --ssh` asks for `--accept-risk=lose-ssh` first.
+        .env_remove("SSH_CLIENT")
         .output()
         .expect("run tnet")
 }
