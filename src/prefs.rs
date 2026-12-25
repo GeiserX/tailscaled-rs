@@ -14,10 +14,6 @@ use serde_with::{DefaultOnNull, serde_as};
 /// automatic exit-node expression (Go `ipn.AutoExitNodePrefix`, `ipn/prefs.go:1212`).
 pub const AUTO_EXIT_NODE_PREFIX: &str = "auto:";
 
-/// Default automatic exit-node expression: pick the best permitted exit node automatically
-/// (Go `ipn.AnyExitNode`, `ipn/prefs.go:1192`).
-pub const ANY_EXIT_NODE: &str = "any";
-
 /// Sentinel stable node ID used when `auto_exit_node` is active but no concrete exit node has
 /// been selected yet, so the engine fails closed (blackhole route) until selection completes
 /// (Go `ipn.UnresolvedExitNodeID`, `ipn/prefs.go:1201`).
@@ -191,7 +187,7 @@ pub struct Prefs {
     /// best permitted exit node via `Device::suggest_exit_node_allowed` and re-evaluates on netmap
     /// and policy changes, failing closed with [`UNRESOLVED_EXIT_NODE_ID`] until an exit node is
     /// selected. Mutually exclusive with [`exit_node`](Prefs::exit_node). Unknown non-empty
-    /// expressions fall back to [`ANY_EXIT_NODE`] behaviour, matching Go (`ipn/prefs.go:112-117`).
+    /// expressions act as `any` (Go `ipn.AnyExitNode`), matching Go (`ipn/prefs.go:112-117`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_exit_node: Option<String>,
     /// Advertise this node as an exit node so peers can route their traffic out through it (Go
@@ -256,7 +252,7 @@ pub struct Prefs {
     /// `Some(true)` is accepted only on an installation that can replace its own binary — the same
     /// two conditions `tnet update --yes` refuses on (a package manager owns the binary; this host
     /// has no published release artifact), which together are this fork's
-    /// [`feature::CanAutoUpdate`](crate::ipn::selfupdate::can_auto_update). Go's
+    /// [`feature::CanAutoUpdate`](crate::ipn::selfupdate::auto_update_refusal). Go's
     /// `checkAutoUpdatePrefsLocked` refuses the same opt-in with "Auto-updates are not supported on
     /// this platform."; the rule lives in
     /// [`selfupdate::check_auto_update_pref`](crate::ipn::selfupdate::check_auto_update_pref) and
@@ -909,7 +905,7 @@ mod tests {
 
         // Set round-trips as `"auto_exit_node":"any"` and reports `"auto:any"` via effective helper.
         let mut p = Prefs {
-            auto_exit_node: Some(ANY_EXIT_NODE.to_string()),
+            auto_exit_node: Some("any".to_string()),
             ..Prefs::default()
         };
         assert_eq!(p.effective_exit_node_arg().as_deref(), Some("auto:any"));

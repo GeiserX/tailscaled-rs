@@ -17861,7 +17861,7 @@ mod tests {
         //    it is gone from the netmap, so it routes nothing.
         // 5. Auto mode is turned off (`expr = None`) -> next netmap does not touch `set_exit_node`.
         let tracker = AutoExitNodeState::from(AutoExitNodeTracker {
-            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            expr: Some("any".to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
             link_refresh: None,
         });
@@ -17890,7 +17890,7 @@ mod tests {
     #[tokio::test]
     async fn auto_exit_node_retries_a_pick_the_device_refused() {
         let tracker = AutoExitNodeState::from(AutoExitNodeTracker {
-            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            expr: Some("any".to_string()),
             resolved_id: Some(crate::prefs::UNRESOLVED_EXIT_NODE_ID.to_string()),
             link_refresh: None,
         });
@@ -17915,7 +17915,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_suggestion_loop_gives_way_to_the_backend() {
         let state = AutoExitNodeState::from(AutoExitNodeTracker {
-            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            expr: Some("any".to_string()),
             resolved_id: Some("nExit1".to_string()),
             link_refresh: None,
         });
@@ -18029,7 +18029,7 @@ mod tests {
             baseline: None,
         };
         let mut tracker = AutoExitNodeTracker {
-            expr: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            expr: Some("any".to_string()),
             resolved_id: Some("nExit1".to_string()),
             link_refresh: Some(refresh(second)),
         };
@@ -18701,10 +18701,7 @@ mod tests {
             .await;
         assert_not_refused_for_exit_node(&up, "up --tun --exit-node=auto:any");
         assert!(be.prefs.tun_enabled);
-        assert_eq!(
-            be.prefs.auto_exit_node.as_deref(),
-            Some(crate::prefs::ANY_EXIT_NODE)
-        );
+        assert_eq!(be.prefs.auto_exit_node.as_deref(), Some("any"));
         assert_eq!(
             Backend::desired_engine_exit_node(&be.prefs),
             engine_unresolved()
@@ -18724,10 +18721,7 @@ mod tests {
             .await;
         assert_not_refused_for_exit_node(&up, "up --tun with a saved auto pick");
         assert!(be.prefs.tun_enabled);
-        assert_eq!(
-            be.prefs.auto_exit_node.as_deref(),
-            Some(crate::prefs::ANY_EXIT_NODE)
-        );
+        assert_eq!(be.prefs.auto_exit_node.as_deref(), Some("any"));
 
         // `set --exit-node=auto:any` on a TUN node, and its `check-prefs` dry run.
         be.prefs.auto_exit_node = None;
@@ -18741,10 +18735,7 @@ mod tests {
         })
         .await
         .expect("set --exit-node=auto:any must be accepted in TUN mode");
-        assert_eq!(
-            be.prefs.auto_exit_node.as_deref(),
-            Some(crate::prefs::ANY_EXIT_NODE)
-        );
+        assert_eq!(be.prefs.auto_exit_node.as_deref(), Some("any"));
         assert_eq!(
             Backend::desired_engine_exit_node(&be.prefs),
             engine_unresolved()

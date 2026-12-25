@@ -15536,30 +15536,6 @@ fn to_string_pretty_tabs<T: serde::Serialize>(value: &T) -> Result<String, serde
     Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
 }
 
-/// Format the `tnet ip` output: this node's tailnet addresses, one per line (IPv4 then IPv6), or a
-/// placeholder when the node has no address yet (no netmap received). Pure (returns the string,
-/// including its trailing newline) so the formatting is unit-testable; the caller `print!`s it.
-//
-// `tnet ip` itself renders through `format_ip_filtered` (it always carries an `IpSelect`), so this
-// unfiltered variant now has no production call site — it is retained as the tested baseline
-// renderer (see the `format_ip` unit tests). `allow(dead_code)` only outside `cfg(test)`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn format_ip(ipv4: Option<&str>, ipv6: Option<&str>) -> String {
-    let mut out = String::new();
-    if let Some(v4) = ipv4 {
-        out.push_str(v4);
-        out.push('\n');
-    }
-    if let Some(v6) = ipv6 {
-        out.push_str(v6);
-        out.push('\n');
-    }
-    if out.is_empty() {
-        out.push_str("(no tailnet address yet)\n");
-    }
-    out
-}
-
 /// Address-family / count selection for `tnet ip` (Go `-4`/`-6`/`-1`). `v4`/`v6` are mutually
 /// exclusive (clap enforces). Default = all addresses, both families.
 #[derive(Default, Clone, Copy)]
@@ -19042,9 +19018,8 @@ fn normalize_tcp_serve_target(target: &str) -> String {
 /// Drop every trace of a tailnet port from the serve config: its `TCP[port]` handler, any
 /// `Web[host:port]` body, and any `AllowFunnel[host:port]` key. Used by `serve … off`.
 ///
-/// The `Web`/`AllowFunnel` keys are matched by `:port` suffix across any host, the same rule
-/// `port_is_web_serve` uses (one node has one MagicDNS name, and the stored key
-/// may predate a rename). Returns whether anything was actually removed, so the caller can tell the
+/// The `Web`/`AllowFunnel` keys are matched by `:port` suffix across any host (one node has one
+/// MagicDNS name, and the stored key may predate a rename). Returns whether anything was actually removed, so the caller can tell the
 /// operator that the port was already clear rather than printing a misleading "removed".
 fn remove_serve_port(cfg: &mut tailscaled_rs::localapi::ServeConfig, port: u16) -> bool {
     let suffix = format!(":{port}");
@@ -19988,19 +19963,13 @@ async fn run_serve(
             let (mut cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
             let fwd = normalize_serve_target(&target);
-            cfg.tcp.insert(
-                port.to_string(),
-                tailscaled_rs::localapi::TcpPortHandler {
-                    tcp_forward: fwd.clone(),
-                    ..Default::default()
-                },
-            );
+            tailscaled_rs::ipn::serve::set_tcp_forward(&mut cfg, port, fwd.clone());
             // Repurposing a port from `https`/`http` to a plain TCP forward must also drop any stale
             // `Web[host:port]` entry a prior `serve https <port>` left behind — Go keeps `TCP[port]`
             // and `Web[hostport]` mutually consistent (clearing the paired Web entry), and a lingering
             // orphan would leave a phantom proxy in the persisted config that a Go tool (or a future
-            // Web-consulting path) could act on. Match by `:port` suffix across any host (the same
-            // rule `port_is_web_serve` uses; one node = one MagicDNS name).
+            // Web-consulting path) could act on. Match by `:port` suffix across any host (one
+            // node = one MagicDNS name).
             let suffix = format!(":{port}");
             cfg.web.retain(|k, _| !k.ends_with(&suffix));
             let unpublished = remove_funnel(&mut cfg, port);
@@ -22511,37 +22480,6 @@ mod tests {
             Some(vec!["172.16.0.0/12".to_string()]),
             "an explicit list wins over the clear flag"
         );
-    }
-
-    #[test]
-    fn format_ip_renders_addresses_and_placeholder() {
-        use tailscaled_rs::localapi::Response;
-
-        // Both addresses → IPv4 then IPv6, one per line.
-        assert_eq!(
-            format_ip(Some("100.70.22.12"), Some("fd7a:115c:a1e0::1")),
-            "100.70.22.12\nfd7a:115c:a1e0::1\n"
-        );
-        // IPv4 only (the common case — this fork is IPv4-first).
-        assert_eq!(format_ip(Some("100.70.22.12"), None), "100.70.22.12\n");
-        // No address yet (no netmap received) → a clear placeholder, never empty output.
-        assert_eq!(format_ip(None, None), "(no tailnet address yet)\n");
-
-        // The formatter consumes exactly what the `Response::Ip` arm feeds it (`as_deref()` of the
-        // wire's `Option<String>` fields), so a populated wire reply renders as above.
-        let resp = Response::Ip {
-            ipv4: Some("100.70.22.12".to_string()),
-            ipv6: None,
-        };
-        match resp {
-            Response::Ip { ipv4, ipv6 } => {
-                assert_eq!(
-                    format_ip(ipv4.as_deref(), ipv6.as_deref()),
-                    "100.70.22.12\n"
-                );
-            }
-            _ => unreachable!(),
-        }
     }
 
     #[test]
@@ -27615,12 +27553,13 @@ mod tests {
             let (config, written) = saved.into_inner().unwrap();
             assert!(written, "{argv:?} writes the config");
             let config = serde_json::from_value(config).unwrap();
-            let public_now = tailscaled_rs::ipn::serve::funnel_ports(
+            let public_now = tailscaled_rs::ipn::serve::funnel_host_ports(
                 &tailscaled_rs::ipn::serve::effective(&config),
             );
-            assert_eq!(public_now.contains(&443), public, "{argv:?}: {config:?}");
+            let is_public = |port| public_now.iter().any(|(_, p)| *p == port);
+            assert_eq!(is_public(443), public, "{argv:?}: {config:?}");
             assert_eq!(
-                public_now.contains(&8443),
+                is_public(8443),
                 argv[1] != "reset",
                 "{argv:?} must leave other ports alone"
             );
