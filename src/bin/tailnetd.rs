@@ -4,6 +4,7 @@
 //! the LocalAPI socket until SIGINT/SIGTERM, shutting the engine down cleanly on exit. A SIGHUP is
 //! handled separately — as a *reload*, not a shutdown (see [`sighup_reload_loop`]).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -276,18 +277,9 @@ enum Command {
     Debug(tailscaled_rs::debugmode::DebugArgs),
 }
 
-/// Restore the default `SIGPIPE` disposition (terminate) before any output. The Rust runtime sets
-/// `SIG_IGN`, which turns a write to a closed pipe into `EPIPE` → a `print!` panic; resetting to
-/// `SIG_DFL` makes a broken output pipe (e.g. `tailnetd --version | head`) terminate cleanly instead,
-/// the Unix-idiomatic behavior (same as the `tnet` CLI; see its `reset_sigpipe`). Output-only — does
-/// not affect the LocalAPI socket I/O.
-fn reset_sigpipe() {
-    // SAFETY: `signal(SIGPIPE, SIG_DFL)` is async-signal-safe, no preconditions; called once at the
-    // very start of `main` before any threads/output. The `unsafe` is only the `libc::signal` FFI.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+/// Print a line to stderr. `eprintln!` panics if nobody reads stderr, and the exit code is then wrong.
+fn complain(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// The process entry point — and deliberately **not** the async one: the tokio runtime is built by
@@ -301,9 +293,11 @@ fn reset_sigpipe() {
 /// `tailscaled`'s `main`, ahead of flag registration, so every later environment read — including
 /// the ones inside flag defaults — sees the file.
 fn main() -> Result<()> {
-    // Restore default SIGPIPE before any output (a broken `--version`/`--help` pipe should terminate
-    // cleanly, not panic the print). Must run before clap, which prints help/version.
-    reset_sigpipe();
+    // SIGPIPE stays ignored, as the Rust runtime sets it before `main` and as Go's `tailscaled` does
+    // (`startIPNServer`): the daemon writes to sockets and pipes whose other end can close at any time,
+    // and that must be an error of one write, not the end of the process. Programs that it starts get
+    // the default action back from `Command`. What prints to a pipe here must expect the error: clap
+    // does, and so do [`complain`] and `tailscaled_rs::debugmode`.
 
     // The operator env file (Go `envknob.ApplyDiskConfig`): on macOS, `/etc/tailnetd/tailnetd-env.txt`
     // is where an operator sets the administrative envknobs this daemon reads — `TS_DISABLE_SSH_SERVER`,
@@ -366,7 +360,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // Bare message + exit 1 on failure mirrors Go's `log.SetFlags(0)` + `log.Fatal(err)`.
     if let Some(Command::Debug(debug_args)) = &args.command {
         if let Err(e) = tailscaled_rs::debugmode::run(debug_args) {
-            eprintln!("{e}");
+            complain(format_args!("{e}"));
             std::process::exit(1);
         }
         return Ok(());
@@ -379,7 +373,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // Bare message + exit 1 mirrors Go's `log.SetFlags(0)` + `log.Fatalf`. See `bird_socket_refusal`
     // for the reasoning and for the empty-path carve-out.
     if let Some(message) = bird_socket_refusal(args.bird_socket.as_deref()) {
-        eprintln!("{message}");
+        complain(format_args!("{message}"));
         std::process::exit(1);
     }
 
@@ -393,7 +387,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     if let Some(message) =
         explicit_tpm_flag_refusal(args.encrypt_state, args.hardware_attestation, goos())
     {
-        eprintln!("{message}");
+        complain(format_args!("{message}"));
         std::process::exit(1);
     }
 
@@ -415,14 +409,14 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     if let Some(line) = tun_value.and_then(|value| {
         tailscaled_rs::tunflag::darwin_root_refusal(value, goos(), tailscaled_rs::tunflag::euid())
     }) {
-        eprintln!("{line}");
+        complain(format_args!("{line}"));
         std::process::exit(1);
     }
     let tun_transport = match tun_value {
         Some(value) => match tailscaled_rs::tunflag::resolve(value, goos()) {
             Ok(transport) => Some(transport),
             Err(e) => {
-                eprintln!("error: {e}");
+                complain(format_args!("error: {e}"));
                 std::process::exit(1);
             }
         },
@@ -437,7 +431,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // chance to print help. stderr rather than `tracing`, because the log filter is not built until
     // after the experiment gate below and this must not be held back behind either.
     for problem in &applied_env.problems {
-        eprintln!("error reading environment config: {problem}");
+        complain(format_args!("error reading environment config: {problem}"));
     }
 
     // `--cleanup` (Go `tailscaled --cleanup`): reclaim OS-level network state from a previous run,
@@ -466,13 +460,13 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // single stderr line and exit(1) (matching `tnet`'s error path) rather than logging + returning
     // an Err, which would otherwise print the same refusal across stdout and stderr.
     if !experiment_gate_ok(std::env::var(EXPERIMENT_VAR).ok().as_deref()) {
-        eprintln!(
+        complain(format_args!(
             "error: {EXPERIMENT_VAR} is not set to `{REQUIRED_EXPERIMENT_VALUE}`.\n\
              The underlying engine is experimental and unaudited; it refuses to run without an \
              explicit opt-in.\n\
              To run tailnetd, set `{EXPERIMENT_VAR}={REQUIRED_EXPERIMENT_VALUE}` in the environment \
              (the packaged systemd/launchd units already do this for you)."
-        );
+        ));
         std::process::exit(1);
     }
 
@@ -856,8 +850,10 @@ async fn shut_down(backend: &Mutex<Backend>, enrolment_task: tokio::task::JoinHa
 /// re-created by a restart/SIGHUP). No key/pref/data loss is possible. Go is stricter-than-us nowhere
 /// here: it does not probe at all and operates unconditionally, so this probe is a safety addition.
 async fn run_cleanup(socket_path: &Path) -> i32 {
+    // `writeln!`, because `println!` panics if nobody reads the output.
     if !socket_path.exists() {
-        println!(
+        let _ = writeln!(
+            std::io::stdout(),
             "cleanup: nothing to do (no socket at {})",
             socket_path.display()
         );
@@ -877,7 +873,8 @@ async fn run_cleanup(socket_path: &Path) -> i32 {
         Ok(Ok(_))
     );
     if live {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "cleanup: a tailnetd appears to be running on {} — refusing to remove a live socket; \
              stop the daemon first",
             socket_path.display()
@@ -891,19 +888,25 @@ async fn run_cleanup(socket_path: &Path) -> i32 {
     // the liveness probe above gates this unlink. The asymmetry is intentional — do not "harmonize".
     match tokio::fs::remove_file(socket_path).await {
         Ok(()) => {
-            println!("cleanup: removed stale socket {}", socket_path.display());
+            let _ = writeln!(
+                std::io::stdout(),
+                "cleanup: removed stale socket {}",
+                socket_path.display()
+            );
             0
         }
         // A race where the socket vanished between the probe and the unlink is still success.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!(
+            let _ = writeln!(
+                std::io::stdout(),
                 "cleanup: nothing to do (no socket at {})",
                 socket_path.display()
             );
             0
         }
         Err(e) => {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "cleanup: failed to remove stale socket {}: {e}",
                 socket_path.display()
             );
