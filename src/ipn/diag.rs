@@ -530,6 +530,16 @@ pub(super) async fn netcheck(
     dev: &tailscale::Device,
     bind: tailscale::ProbeBindConfig,
 ) -> Response {
+    // As the engine's own probes: a node that uses no IPv6 sends none.
+    let enable_ipv6 = tailscale::Config::default().enable_ipv6;
+    if let Some(address) = bind.bind_address.filter(|a| a.is_ipv6() && !enable_ipv6) {
+        return Response::Error {
+            message: format!(
+                "netcheck: cannot probe from {address}: this node does not use IPv6; bind an IPv4 \
+                 address"
+            ),
+        };
+    }
     // One at a time: each report opens its own sockets.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
@@ -559,8 +569,7 @@ pub(super) async fn netcheck(
             let config = tailscale::NetcheckReportConfig {
                 bind,
                 only_tcp_443,
-                // As the engine's own probes: a node that uses no IPv6 sends none.
-                enable_ipv6: tailscale::Config::default().enable_ipv6,
+                enable_ipv6,
                 port_map: dev
                     .port_map_status()
                     .map(|status| tailscale::PortMapProbeResult {
