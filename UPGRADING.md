@@ -58,6 +58,27 @@ the identity headers of Serve name a tailnet user only.
   reached the backend.
 - If the backend does not answer, a public client gets `502 Bad Gateway`. Before, the connection closed.
 
+### Connections and SSH sessions stay open while they are allowed
+
+Serve, Funnel and Services no longer end a connection that is 10 minutes old, and a quiet Tailscale SSH
+session no longer ends after 10 minutes.
+
+Turning Funnel off for a port now closes the open public connections of that port. Before, they stayed
+open. The same happens to the open connections of a Funnel port, a plain TCP port or a Service port when
+you remove it or change its target or handlers. The connections of all other ports stay open, and
+`tnet serve drain` still lets the connections of a Service finish. Open tailnet connections to a web port
+or a TLS-terminated port of the node also run on after a change, as before. `tnet down` ends them.
+
+- To end quiet SSH sessions, set `TS_SSH_IDLE_TIMEOUT` for the daemon, for example to `30m`. A number
+  without a unit means seconds.
+- Change a port when a break is acceptable, because its clients must connect again.
+- An HTTP connection of Funnel or a Service that waits a minute for its next request ends. Before, it was
+  10 minutes. A request that is in progress and an open WebSocket have no limit.
+- A connection that one side has closed ends when the other side does not use it for 10 minutes.
+- The connections of a Funnel, plain TCP or Service port are now shared fairly between its clients. For
+  Funnel, all clients behind one public IPv4 address or in one IPv6 /64 network count as one client. If
+  many of your users share an address, some of their connections can be refused at busy times.
+
 ### Linux nodes in TUN mode manage the firewall
 
 The node now writes the firewall rules that Go's `tailscaled` writes, in chains whose names start with
