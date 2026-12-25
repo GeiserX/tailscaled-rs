@@ -44,6 +44,15 @@ A node in TUN mode now serves and advertises its PeerAPI, as in netstack mode. P
 - It answers on one TCP port of the tailnet address, between 32768 and 65535. Peers do not reach a program of
   the host that listens on that port of the tailnet address.
 
+### A subnet router forwards traffic
+
+A node with `--advertise-routes` now forwards TCP and UDP to those routes, on every port. Before, it advertised
+the routes and dropped the traffic.
+
+- Look at the routes that your nodes advertise (`tnet get advertise-routes`). Peers can now reach these networks
+  if the routes are approved and the access rules of the tailnet allow it.
+- An exit node still forwards no internet traffic for its peers.
+
 ### `tnet install` installs the daemon
 
 `tnet install` now installs the `tailnetd` that lies in the same directory as `tnet`. Before, it copied
