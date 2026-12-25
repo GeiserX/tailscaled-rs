@@ -14773,6 +14773,11 @@ mod tests {
                 [true, true, true],
             ),
             (
+                "another spelling of the port",
+                json!({"TCP": {"05432": {"TCPForward": a}}, "Services": service(a)}),
+                [true, true, true],
+            ),
+            (
                 "another target",
                 json!({"TCP": tcp(b), "Services": service(a)}),
                 [false, true, true],
