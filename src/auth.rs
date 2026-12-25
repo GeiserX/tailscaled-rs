@@ -80,25 +80,29 @@ impl AuthPolicy {
         peer_uid == 0 || (self.owner_euid != 0 && peer_uid == self.owner_euid)
     }
 
-    /// Pure access decision given already-resolved inputs. Unit-testable without OS user/group
-    /// databases or environment variables.
+    /// The one access decision, with the account lookups passed in, so that tests run the same rules
+    /// as the server. The bool reports whether the peer matched the operator. Each lookup runs only
+    /// when the rules before it did not settle the answer, because a lookup can block.
     ///
     /// Mirrors Go `ConnIdentity.IsReadonlyConn` (`ipn/ipnauth/ipnauth.go:166-208`) and
     /// `actor.CanFetchCerts` (`ipn/ipnserver/server.go:390-401`).
-    #[cfg(test)]
-    pub(crate) fn access_for_uid_resolved(
+    fn resolve_uid(
         &self,
         peer_uid: u32,
-        operator_uid: Option<u32>,
-        permit_cert_uid: Option<u32>,
-        is_admin: bool,
-    ) -> Access {
-        if self.is_root_or_owner(peer_uid) || operator_uid == Some(peer_uid) || is_admin {
-            Access::ReadWrite
-        } else if permit_cert_uid == Some(peer_uid) {
-            Access::ReadAndCert
+        operator_uid: impl FnOnce() -> Option<u32>,
+        is_admin: impl FnOnce() -> bool,
+        permit_cert_uid: impl FnOnce() -> Option<u32>,
+    ) -> (Access, bool) {
+        if self.is_root_or_owner(peer_uid) {
+            (Access::ReadWrite, false)
+        } else if operator_uid() == Some(peer_uid) {
+            (Access::ReadWrite, true)
+        } else if is_admin() {
+            (Access::ReadWrite, false)
+        } else if permit_cert_uid() == Some(peer_uid) {
+            (Access::ReadAndCert, false)
         } else {
-            Access::ReadOnly
+            (Access::ReadOnly, false)
         }
     }
 
@@ -113,21 +117,12 @@ impl AuthPolicy {
         peer_uid: u32,
         operator_user: Option<&str>,
     ) -> (Access, bool) {
-        if self.is_root_or_owner(peer_uid) {
-            return (Access::ReadWrite, false);
-        }
-        let operator_uid = operator_user.and_then(operator_uid_from_name);
-        if operator_uid == Some(peer_uid) {
-            return (Access::ReadWrite, true);
-        }
-        if is_local_admin(peer_uid) {
-            return (Access::ReadWrite, false);
-        }
-        let permit_cert_uid = permit_cert_uid_from_env();
-        if permit_cert_uid == Some(peer_uid) {
-            return (Access::ReadAndCert, false);
-        }
-        (Access::ReadOnly, false)
+        self.resolve_uid(
+            peer_uid,
+            || operator_user.and_then(operator_uid_from_name),
+            || is_local_admin(peer_uid),
+            permit_cert_uid_from_env,
+        )
     }
 
     /// Decide a peer's [`Access`] from its uid under this policy with live OS lookups for
@@ -137,24 +132,6 @@ impl AuthPolicy {
     /// `ipn/ipnserver/server.go:218-219`.
     pub(crate) fn access_for_uid_live(&self, peer_uid: u32, operator_user: Option<&str>) -> Access {
         self.resolve_uid_live(peer_uid, operator_user).0
-    }
-
-    /// Decide a peer's [`Access`] from its uid alone (no operator, no cert uid, no admin group).
-    #[cfg(test)]
-    pub(crate) fn access_for_uid(&self, peer_uid: u32) -> Access {
-        self.access_for_uid_resolved(peer_uid, None, None, false)
-    }
-
-    /// Resolve the [`Access`] for a connected LocalAPI peer, plus its uid for logging.
-    ///
-    /// Reads the peer's uid via `stream.peer_cred()` **once** and evaluates it against the live
-    /// policy with no operator user. Prefer [`peer_uid`] + [`Self::access_for_uid_live`] in the
-    /// server so `--operator` changes take effect per request without reconnecting.
-    pub fn for_peer(&self, stream: &tokio::net::UnixStream) -> (Access, Option<u32>) {
-        match peer_uid(stream) {
-            Some(uid) => (self.access_for_uid_live(uid, None), Some(uid)),
-            None => (Access::ReadOnly, None),
-        }
     }
 }
 
@@ -695,23 +672,35 @@ mod tests {
         }
     }
 
+    /// The server's decision for a peer, with the account lookups answered here.
+    fn access(
+        p: &AuthPolicy,
+        peer_uid: u32,
+        operator_uid: Option<u32>,
+        is_admin: bool,
+        permit_cert_uid: Option<u32>,
+    ) -> Access {
+        p.resolve_uid(peer_uid, || operator_uid, || is_admin, || permit_cert_uid)
+            .0
+    }
+
     #[test]
     fn root_gets_write() {
         let p = AuthPolicy::with_owner_euid(1000);
-        assert_eq!(p.access_for_uid(0), Access::ReadWrite);
+        assert_eq!(access(&p, 0, None, false, None), Access::ReadWrite);
     }
 
     #[test]
     fn owner_uid_gets_write() {
         let p = AuthPolicy::with_owner_euid(1000);
-        assert_eq!(p.access_for_uid(1000), Access::ReadWrite);
+        assert_eq!(access(&p, 1000, None, false, None), Access::ReadWrite);
     }
 
     #[test]
     fn other_uid_is_read_only() {
         let p = AuthPolicy::with_owner_euid(1000);
-        assert_eq!(p.access_for_uid(1001), Access::ReadOnly);
-        assert!(!p.access_for_uid(1001).can_write());
+        assert_eq!(access(&p, 1001, None, false, None), Access::ReadOnly);
+        assert!(!access(&p, 1001, None, false, None).can_write());
     }
 
     #[test]
@@ -1452,13 +1441,42 @@ mod tests {
     fn operator_uid_grants_write_access_and_other_uids_stay_read_only() {
         // Mirrors Go `ipn/ipnauth/ipnauth.go:195-198`.
         let p = AuthPolicy::with_owner_euid(0);
+        assert_eq!(access(&p, 2000, Some(2000), false, None), Access::ReadWrite);
+        assert_eq!(access(&p, 2001, Some(2000), false, None), Access::ReadOnly);
+    }
+
+    #[test]
+    fn a_grant_names_the_operator_and_stops_the_later_lookups() {
+        let p = AuthPolicy::with_owner_euid(1000);
+        // Root and the owner need no account lookup, and are not "the operator".
+        for uid in [0, 1000] {
+            assert_eq!(
+                p.resolve_uid(
+                    uid,
+                    || panic!("operator lookup"),
+                    || panic!("admin lookup"),
+                    || panic!("cert lookup"),
+                ),
+                (Access::ReadWrite, false)
+            );
+        }
         assert_eq!(
-            p.access_for_uid_resolved(2000, Some(2000), None, false),
-            Access::ReadWrite
+            p.resolve_uid(
+                2000,
+                || Some(2000),
+                || panic!("admin lookup"),
+                || panic!("cert lookup"),
+            ),
+            (Access::ReadWrite, true)
+        );
+        // An admin gets write access as an admin, even when the cert uid names them too.
+        assert_eq!(
+            p.resolve_uid(501, || Some(2000), || true, || panic!("cert lookup")),
+            (Access::ReadWrite, false)
         );
         assert_eq!(
-            p.access_for_uid_resolved(2001, Some(2000), None, false),
-            Access::ReadOnly
+            p.resolve_uid(998, || None, || false, || Some(998)),
+            (Access::ReadAndCert, false)
         );
     }
 
@@ -1466,14 +1484,8 @@ mod tests {
     fn local_admin_grants_write_access() {
         // Mirrors Go `ipn/ipnauth/ipnauth.go:199-205` (darwin `admin` group).
         let p = AuthPolicy::with_owner_euid(0);
-        assert_eq!(
-            p.access_for_uid_resolved(501, None, None, true),
-            Access::ReadWrite
-        );
-        assert_eq!(
-            p.access_for_uid_resolved(501, None, None, false),
-            Access::ReadOnly
-        );
+        assert_eq!(access(&p, 501, None, true, None), Access::ReadWrite);
+        assert_eq!(access(&p, 501, None, false, None), Access::ReadOnly);
     }
 
     #[test]
@@ -1482,7 +1494,7 @@ mod tests {
         // `TS_PERMIT_CERT_UID` lets a non-root web server fetch certs, and NOTHING else that
         // requires write permission.
         let p = AuthPolicy::with_owner_euid(0);
-        let access = p.access_for_uid_resolved(998, None, Some(998), false);
+        let access = access(&p, 998, None, false, Some(998));
         assert_eq!(access, Access::ReadAndCert);
         assert!(!access.can_write());
         assert!(access.can_cert());

@@ -349,9 +349,7 @@ mod tests {
             ("accept_dns", |p| p.accept_dns = false),
             ("shields_up", |p| p.shields_up = true),
             ("exit_node", |p| p.exit_node = Some("100.64.0.9".into())),
-            ("exit_node", |p| {
-                p.auto_exit_node = Some(crate::prefs::ANY_EXIT_NODE.into())
-            }),
+            ("exit_node", |p| p.auto_exit_node = Some("any".into())),
             ("advertise_exit_node", |p| p.advertise_exit_node = true),
             ("advertise_routes", |p| {
                 p.advertise_routes = vec!["10.0.0.0/8".into()]

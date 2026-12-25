@@ -1391,7 +1391,7 @@ mod tests {
         // fail-closed (`UnresolvedExitNodeID = "auto:any"`) so traffic cannot leak to the local
         // network before the suggestion loop picks an actual exit node.
         let cfg = config_for_prefs(&Prefs {
-            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            auto_exit_node: Some("any".to_string()),
             ..Prefs::default()
         })
         .await;
@@ -1417,14 +1417,14 @@ mod tests {
             if !(super::super::captive::goos() == "darwin" && crate::tunflag::euid() != 0) {
                 let tun = Prefs {
                     tun_enabled: true,
-                    auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+                    auto_exit_node: Some("any".to_string()),
                     ..Prefs::default()
                 };
                 assert_eq!(config_for_prefs(&tun).await.exit_node, sentinel);
             }
         }
         let netstack = Prefs {
-            auto_exit_node: Some(crate::prefs::ANY_EXIT_NODE.to_string()),
+            auto_exit_node: Some("any".to_string()),
             ..Prefs::default()
         };
         assert_eq!(config_for_prefs(&netstack).await.exit_node, sentinel);

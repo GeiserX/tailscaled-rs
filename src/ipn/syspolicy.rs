@@ -1492,10 +1492,10 @@ pub struct PolicyApplication {
     pub refused: Vec<PolicyRefusal>,
 }
 
+#[cfg(test)]
 impl PolicyApplication {
-    /// Whether the policy neither changed nor refused anything — the usual case, and the one the
-    /// caller stays quiet about.
-    pub fn is_quiet(&self) -> bool {
+    /// Whether the policy neither changed nor refused anything.
+    fn is_quiet(&self) -> bool {
         self.changed.is_empty() && self.refused.is_empty()
     }
 }

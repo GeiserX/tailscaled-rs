@@ -213,9 +213,10 @@ accidental-log** bug classes and shortens the in-memory lifetime.
 ### 4.4 Fail-closed authorization — adversary (a)
 
 If the peer-credential lookup fails for any reason, the caller is treated as `ReadOnly` with no UID
-— an **unidentifiable caller never gets write** (`AuthPolicy::for_peer`, `src/auth.rs:99-103`). The
-deny path is unit-tested directly so it cannot be silently deleted or inverted
-(`read_only_caller_is_denied_writes`, `src/auth.rs:193`).
+— an **unidentifiable caller never gets write** (`auth::peer_uid`, and `ConnAuth::resolve` and
+`resolve_under_profile_hold` in `src/server.rs`). The deny path is unit-tested directly so it cannot
+be silently deleted or inverted (`read_only_caller_is_denied_writes` in `src/auth.rs`,
+`a_caller_without_a_uid_is_read_only` in `src/server.rs`).
 
 ### 4.5 Request line-length cap — adversary (a), DoS
 

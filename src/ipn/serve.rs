@@ -41,29 +41,12 @@ pub use crate::localapi::{
 /// `TerminateTLS` entry, **judging the handler alone**: it carries a *legacy* web aspect — an
 /// `https`/`http` proxy (a non-empty `tcp_forward`), a fixed `text` body, a `redirect`, or path
 /// `mounts`. NOTE: a Go-shaped web port keeps its target in the top-level `Web` map (the per-port
-/// handler is just `HTTPS:true` with no `tcp_forward`), so this handler-only predicate misses it —
-/// use [`port_is_web_serve`] when the [`ServeConfig`] is available (LANE dispatch / `has_web`).
+/// handler is just `HTTPS:true` with no `tcp_forward`), so this handler-only predicate misses it.
 pub fn is_web_serve(h: &TcpPortHandler) -> bool {
     ((h.https || h.http) && !h.tcp_forward.is_empty())
         || h.text.is_some()
         || h.redirect.is_some()
         || !h.mounts.is_empty()
-}
-
-/// Whether the port keyed `port_str` is a servable web entry, judged against the WHOLE
-/// [`ServeConfig`] (so it sees the top-level `Web` map, unlike the handler-only [`is_web_serve`]). A
-/// port is a web serve if its handler carries a legacy web aspect ([`is_web_serve`]) OR it has an
-/// `HTTPS`/`HTTP` flag set AND a matching `Web[host:port]` entry exists (any `host`, matched by the
-/// `:port` suffix — the LANE dispatch doesn't resolve the node FQDN, and only checks for presence).
-pub fn port_is_web_serve(cfg: &ServeConfig, port_str: &str, h: &TcpPortHandler) -> bool {
-    if is_web_serve(h) {
-        return true;
-    }
-    if h.https || h.http {
-        let suffix = format!(":{port_str}");
-        return cfg.web.keys().any(|k| k.ends_with(&suffix));
-    }
-    false
 }
 
 /// Group and match Web entries using the same port spelling as Go's lookup
@@ -796,17 +779,10 @@ fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
     false
 }
 
-/// The set of tailnet ports with Funnel enabled, parsed from the `host:port` keys of
-/// [`allow_funnel`](crate::localapi::ServeConfig::allow_funnel) whose value is `true`. The port is the
-/// substring after the LAST `:` (a MagicDNS host has no colon, so this is unambiguous). A
-/// non-numeric/zero port key is skipped.
-pub fn funnel_ports(cfg: &ServeConfig) -> std::collections::BTreeSet<u16> {
-    cfg.allow_funnel
-        .iter()
-        .filter(|(_, on)| **on)
-        .filter_map(|(hp, _)| hp.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
-        .filter(|&p| p != 0)
-        .collect()
+/// The ports of [`funnel_host_ports`].
+#[cfg(test)]
+pub(crate) fn funnel_ports(cfg: &ServeConfig) -> std::collections::BTreeSet<u16> {
+    funnel_host_ports(cfg).into_iter().map(|(_, p)| p).collect()
 }
 
 /// The `(host, port)` pairs with Funnel enabled, split from each `true` `host:port` key (port after
@@ -2841,29 +2817,6 @@ mod tests {
             engine_web(&built.state, "h.ts.net", 443).get("/"),
             Some(&engine_proxy("127.0.0.1:3000"))
         );
-    }
-
-    #[test]
-    fn port_is_web_serve_consults_the_web_map() {
-        // A Go-shaped port (HTTPS flag, target only in Web) has a handler that is_web_serve misses,
-        // but port_is_web_serve sees via the Web map.
-        let cfg: ServeConfig = serde_json::from_str(
-            r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"h:443":{"Handlers":{"/":{"Text":"hi"}}}}}"#,
-        )
-        .unwrap();
-        let h = &cfg.tcp["443"];
-        assert!(
-            !is_web_serve(h),
-            "handler-only predicate misses the Web map"
-        );
-        assert!(
-            port_is_web_serve(&cfg, "443", h),
-            "config-aware predicate must see the Web[h:443] entry"
-        );
-        // A flag-set port with NO matching Web entry is not a web serve (nothing to serve).
-        let orphan: ServeConfig =
-            serde_json::from_str(r#"{"TCP":{"8443":{"HTTPS":true}}}"#).unwrap();
-        assert!(!port_is_web_serve(&orphan, "8443", &orphan.tcp["8443"]));
     }
 
     #[test]

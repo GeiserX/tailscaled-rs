@@ -121,18 +121,13 @@ pub fn auto_update_refusal_for(
 }
 
 /// [`auto_update_refusal_for`] applied to *this* process's host and binary. `None` = this
-/// installation can replace its own binary.
+/// installation can replace its own binary (Go `feature.CanAutoUpdate()`).
 pub fn auto_update_refusal() -> Option<String> {
     auto_update_refusal_for(
         running_binary_homebrew_formula().as_deref(),
         host_release_triple(),
         &format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
     )
-}
-
-/// Go `feature.CanAutoUpdate()` as the bool its callers read.
-pub fn can_auto_update() -> bool {
-    auto_update_refusal().is_none()
 }
 
 /// The way out of an auto-update refusal, spelled for the ingress that is refusing — the `remedy`
@@ -360,6 +355,5 @@ mod tests {
             &format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         );
         assert_eq!(auto_update_refusal(), expected);
-        assert_eq!(can_auto_update(), expected.is_none());
     }
 }

@@ -12006,6 +12006,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_caller_without_a_uid_is_read_only() {
+        let (dir, backend) = fg_backend("no-uid").await;
+        let policy = ConnAuth::Policy(auth::AuthPolicy::with_owner_euid(auth::current_euid()));
+        assert_eq!(policy.resolve(None, &backend).await, Access::ReadOnly);
+        for req in [
+            Request::Down { reason: None },
+            Request::SwitchToEmptyProfile,
+        ] {
+            let resolved = resolve_under_profile_hold(policy, None, &backend, &req).await;
+            assert_eq!(resolved.access, Access::ReadOnly, "{req:?}");
+            assert!(resolved.hold.is_none(), "{req:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn cross_uid_writer_cannot_invoke_path_taking_verbs() {
         let dir = std::env::temp_dir().join(format!(
             "tailnetd-path-guard-{}-{}",
