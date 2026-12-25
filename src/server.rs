@@ -10755,6 +10755,16 @@ mod tests {
             "{text}"
         );
 
+        // The node uses no IPv6, so nothing can go out from an IPv6 address.
+        for bind_port in [None, Some(0)] {
+            let request = Request::Netcheck {
+                bind_address: Some("::1".parse().unwrap()),
+                bind_port,
+            };
+            let text = error(dispatch(request, Access::ReadWrite, None, &backend).await);
+            assert!(text.contains("::1") && text.contains("IPv6"), "{text}");
+        }
+
         // Control does not switch the background check on, so only a probe makes a report. No
         // router answers.
         assert_eq!(route_check(false).await, None);
