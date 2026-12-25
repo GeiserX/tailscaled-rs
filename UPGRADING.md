@@ -35,6 +35,16 @@ change.
 warning and left them out. Look at the list that `tnet get` shows, and remove the prefixes that you do
 not want. In TUN mode the host must also forward IPv6 (`net.ipv6.conf.all.forwarding=1`).
 
+### Moving a running node to another control server
+
+`tnet up` compares the control server that the node uses now with the one that it would use after the
+command. It takes `TS_CONTROL_URL` into account, which counts when no server is saved. If the two differ,
+a running node refuses the command without `--force-reauth`. That is new in two cases:
+
+- `tnet up --reset` on a node with a saved `--login-server`. Name the server again to keep it.
+- `tnet up --login-server=https://controlplane.tailscale.com` on a node whose server comes from
+  `TS_CONTROL_URL`.
+
 ### Exit nodes
 
 - `--exit-node=auto:any` and `tnet exit-node suggest` pick a node only if it offers both `0.0.0.0/0` and
