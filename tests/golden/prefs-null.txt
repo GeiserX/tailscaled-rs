@@ -5,6 +5,7 @@ auto_exit_node = null
 auto_update_apply = null
 control_url = null
 exit_node = null
+exit_node_id = null
 hostname = null
 node_nickname = null
 operator_user = null

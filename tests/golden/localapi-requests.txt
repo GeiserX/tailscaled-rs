@@ -161,6 +161,7 @@ check_prefs .prefs.control_url = "https://control.example"  optional, then null
 check_prefs .prefs.ephemeral = true  optional, then false
 check_prefs .prefs.exit_node = "100.64.0.9"  optional, then null
 check_prefs .prefs.exit_node_allow_lan_access = true  optional, then false
+check_prefs .prefs.exit_node_id = "nStable"  optional
 check_prefs .prefs.has_logged_in = true  optional, then false
 check_prefs .prefs.hostname = "host"  optional, then null
 check_prefs .prefs.logged_out = true  optional, then false

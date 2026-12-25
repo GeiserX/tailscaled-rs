@@ -5,6 +5,20 @@ What to do before or after an upgrade, newest version first. Every change is in
 
 ## 0.73.0
 
+### The system policy can require an exit node by its ID
+
+`ExitNodeID` in the policy file is now in force. The node sends its traffic through the exit node with that
+stable node ID, and `auto:any` picks the best one that `AllowedSuggestedExitNodes` permits. While that exit
+node is unknown or gone, the node drops the traffic that belongs to it, as Go does.
+
+- If a policy file already has `ExitNodeID`, check that the exit node exists and is approved before you
+  upgrade. Without it the node has no internet access through the tunnel.
+- `tnet up` and `tnet set` now refuse `--exit-node` when the policy has `ExitNodeID` or `ExitNodeIP` with any
+  value. Set `ExitNode.AllowOverride` to let users choose another exit node.
+- `exitNode` in the config file now also takes a stable node ID. Names and addresses work as before.
+- In the library, `Prefs` has a new field `exit_node_id`. Use `Prefs::exit_node_choice` and
+  `Prefs::set_exit_node_choice` instead of the single fields.
+
 ### `tnet install` installs the daemon
 
 `tnet install` now installs the `tailnetd` that lies in the same directory as `tnet`. Before, it copied

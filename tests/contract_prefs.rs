@@ -29,6 +29,7 @@ fn every_setting() -> Prefs {
         shields_up: true,
         exit_node: Some("100.64.0.9".into()),
         auto_exit_node: Some("any".into()),
+        exit_node_id: Some("nStable".into()),
         advertise_exit_node: true,
         advertise_routes: vec!["192.0.2.0/24".into()],
         advertise_tags: vec!["tag:web".into()],

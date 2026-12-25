@@ -306,7 +306,45 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
          own permitted choice"
     );
 
+    // ---------------------------------------------------------------------------------------
+    // 4. `ExitNodeID` wins over the `ExitNodeIP` that is still configured, at boot and on every
+    //    write, and it locks the exit node the same way.
+    // ---------------------------------------------------------------------------------------
+    register_policy(
+        "id",
+        r#"{"ExitNodeID": "nADMINCNTRL", "ExitNode.AllowOverride": false}"#,
+    );
+    let dir = temp_dir("id");
+    let be = fresh_backend(&dir).await;
+    assert_eq!(
+        be.lock().await.prefs_view().effective_exit_node(),
+        Some("nADMINCNTRL".to_string()),
+        "the policy is in force from the first moment"
+    );
+    be.lock()
+        .await
+        .begin_up(UpOptions::default(), None)
+        .await
+        .expect("a pinned ID must not stop the node");
+    let raw = tokio::fs::read_to_string(dir.join("prefs.json"))
+        .await
+        .expect("`up` saves the preferences");
+    let saved: serde_json::Value = serde_json::from_str(&raw).expect("prefs should be JSON");
+    assert_eq!(saved["exit_node_id"], "nADMINCNTRL");
+    assert!(saved["exit_node"].is_null(), "an ID is not a name: {raw}");
+    let err = drive_set(
+        &be,
+        SetOptions {
+            exit_node: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("a pinned ID is not the operator's to clear");
+    assert_eq!(format!("{err:#}"), MANAGED);
+
     let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::remove_dir_all(&temp_dir("connect")).await;
     let _ = tokio::fs::remove_dir_all(&temp_dir("pinned")).await;
     let _ = tokio::fs::remove_dir_all(&temp_dir("override")).await;
 }
