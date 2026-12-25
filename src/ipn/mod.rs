@@ -2141,8 +2141,8 @@ const FUNNEL_LISTEN: ts_control::FunnelOptions = ts_control::FunnelOptions { fun
 ///
 /// [`serve::funnel_routes`] decides what is public. For each route this calls the engine's
 /// `listen_funnel` (fail-closed: gates on node-attr + funnel-port cap + cert) and, because funnel
-/// hands back RAW TLS-terminated streams, splices each public connection to the backend of the exact
-/// `host:port` it came for. The public relay requires a Funnel-enabled SaaS tailnet. If a port fails
+/// hands back RAW TLS-terminated streams, proxies the requests of each public connection
+/// ([`serve::funnel_connection`]) to the backend of the exact `host:port` it came for. The public relay requires a Funnel-enabled SaaS tailnet. If a port fails
 /// to arm, the other ports and lanes keep running.
 async fn arm_funnel_lane<E: WebEngine>(
     device: &E,
@@ -2196,7 +2196,7 @@ async fn arm_funnel_lane<E: WebEngine>(
     }
 }
 
-/// Serve one armed Funnel port: splice each public connection for `target` to `backend`. It owns the
+/// Serve one armed Funnel port: proxy each public connection for `target` to `backend`. It owns the
 /// listener for as long as it runs, because dropping the listener withdraws the port.
 async fn funnel_accept_loop(
     mut listener: Box<dyn PublicListener>,
@@ -2230,27 +2230,17 @@ async fn funnel_accept_loop(
                 %backend,
                 "funnel: proxying public ingress to local backend"
             );
-            let mut stream = accepted.stream;
-            match tokio::net::TcpStream::connect(&backend).await {
-                Ok(mut local) => {
-                    // Bounded by SPLICE_TIMEOUT so an abandoned public peer can't pin
-                    // the task/permit/fds forever; on elapse, drop.
-                    match tokio::time::timeout(
-                        SPLICE_TIMEOUT,
-                        tokio::io::copy_bidirectional(&mut stream, &mut local),
-                    )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(_) => tracing::debug!(
-                            %backend,
-                            "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
-                        ),
-                    }
+            let client = accepted.src.parse::<std::net::SocketAddr>().ok();
+            let served =
+                serve::funnel_connection(accepted.stream, &backend, client.map(|addr| addr.ip()));
+            match tokio::time::timeout(SPLICE_TIMEOUT, served).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%backend, %error, "funnel: public connection ended");
                 }
-                Err(e) => tracing::warn!(
-                    error = %e, %backend,
-                    "funnel: dial to local backend failed"
+                Err(_) => tracing::debug!(
+                    %backend,
+                    "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
                 ),
             }
         });
@@ -14224,7 +14214,7 @@ mod tests {
             }
         }
 
-        /// Connect to `target` as a public client and return all that the answering backend says.
+        /// Connect to `target` as a public client and return what the answering backend calls itself.
         /// `None` when nothing listens or the connection is dropped without an answer.
         async fn public_client(&self, target: &str) -> Option<String> {
             self.public_client_at(target, target).await
@@ -14232,9 +14222,17 @@ mod tests {
 
         /// [`public_client`](Self::public_client), handed to the listener of `listener`.
         async fn public_client_at(&self, listener: &str, target: &str) -> Option<String> {
-            use tokio::io::AsyncReadExt as _;
+            let client = self.connect(listener, target).await?;
+            let request = b"GET / HTTP/1.1\r\nHost: host.ts.net\r\nConnection: close\r\n\r\n";
+            let said = exchange(client, request).await;
+            let (_, body) = said.split_once("\r\n\r\n")?;
+            Some(body.into())
+        }
+
+        /// The client side of a public connection to `target`, handed to the listener of `listener`.
+        async fn connect(&self, listener: &str, target: &str) -> Option<tokio::io::DuplexStream> {
             let queue = self.public.lock().unwrap().get(listener).cloned()?;
-            let (mut client, server) = tokio::io::duplex(1024);
+            let (client, server) = tokio::io::duplex(1024);
             queue
                 .send(PublicConn {
                     target: target.into(),
@@ -14243,13 +14241,31 @@ mod tests {
                 })
                 .await
                 .ok()?;
-            let mut said = String::new();
-            tokio::time::timeout(Duration::from_secs(10), client.read_to_string(&mut said))
-                .await
-                .expect("the connection is answered or dropped")
-                .unwrap();
-            (!said.is_empty()).then_some(said)
+            Some(client)
         }
+    }
+
+    /// Send `request` and return everything that comes back until the connection ends.
+    async fn exchange(mut client: tokio::io::DuplexStream, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // A connection that is dropped at once breaks the write; the read then finds the end.
+        let _ = client.write_all(request).await;
+        let mut said = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut said))
+            .await
+            .expect("the connection is answered or dropped")
+            .unwrap();
+        String::from_utf8(said).unwrap()
+    }
+
+    /// Read one request head, or `None` at the end of the connection.
+    async fn read_head(conn: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+        use tokio::io::AsyncReadExt as _;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.ok()?);
+        }
+        Some(String::from_utf8(head).unwrap())
     }
 
     impl WebEngine for FakeEngine {
@@ -14309,17 +14325,245 @@ mod tests {
         }
     }
 
-    /// A local backend that greets every connection with `name` and closes it.
+    /// A local backend that answers every connection with `name` and closes it.
     async fn greeting_backend(name: &'static str) -> String {
         use tokio::io::AsyncWriteExt as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
             while let Ok((mut conn, _)) = listener.accept().await {
-                conn.write_all(name.as_bytes()).await.unwrap();
+                if read_head(&mut conn).await.is_some() {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{name}",
+                        name.len()
+                    );
+                    conn.write_all(answer.as_bytes()).await.unwrap();
+                }
             }
         });
         addr
+    }
+
+    /// A local web server that answers every request on every connection, and the requests as it got
+    /// them: from the head to the end of the body.
+    async fn recording_backend() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    while let Some(mut request) = read_head(&mut conn).await {
+                        let head = request.to_ascii_lowercase();
+                        if head.contains("transfer-encoding: chunked") {
+                            while !request.ends_with("\r\n0\r\n\r\n") {
+                                match conn.read_u8().await {
+                                    Ok(byte) => request.push(byte.into()),
+                                    Err(_) => break,
+                                }
+                            }
+                        } else if let Some(length) = header(&head, "content-length").first() {
+                            let mut body = vec![0; length.parse().unwrap()];
+                            conn.read_exact(&mut body).await.unwrap();
+                            request.push_str(std::str::from_utf8(&body).unwrap());
+                        }
+                        let _ = tx.send(request);
+                        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if conn.write_all(ok).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Every value of `name` in a request, in any letter case.
+    fn header<'a>(request: &'a str, name: &str) -> Vec<&'a str> {
+        let head = request.split("\r\n\r\n").next().unwrap();
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_public_request_reaches_the_backend_as_a_public_request() {
+        // Go ipn/ipnlocal/serve.go:1149-1186,1191-1209: for each request, the identity headers of
+        // the client go and the ones of the proxy come in their place.
+        let (backend, mut got) = recording_backend().await;
+        let engine = FakeEngine::new();
+        let _loops = arm(&engine, stored_funnel(&backend)).await;
+        let target = "host.ts.net:443";
+        let forged = "Tailscale-User-Login: forged\r\n\
+             tailscale-user-login: forged\r\n\
+             TAILSCALE-USER-NAME: forged\r\n\
+             Tailscale_User_Login: forged\r\n\
+             tailscale-User_Profile-pic: forged\r\n\
+             Tailscale-Headers-Info: forged\r\n\
+             Tailscale-App-Capabilities: forged\r\n\
+             Tailscale-Funnel-Request: forged\r\n\
+             Forwarded: for=forged\r\n\
+             X-Forwarded-For: forged\r\n\
+             X_Forwarded_For: forged\r\n\
+             x-forwarded-host: forged\r\n\
+             X-Forwarded-Proto: forged\r\n";
+        let request = format!(
+            "GET /a%2Fb/../c?q=1 HTTP/1.1\r\nHost: host.ts.net\r\n{forged}X-Mine: kept\r\n\
+             X-Forwarded-Port: 8443\r\n\r\n\
+             POST /two HTTP/1.1\r\nHost: host.ts.net\r\nContent-Length: 4\r\n{forged}\r\nbody\
+             POST /three HTTP/1.1\r\nHost: host.ts.net\r\nContent-Length: 1\r\n\
+             Transfer-Encoding: chunked\r\nTrailer: X-Mine\r\n{forged}\r\n\
+             4\r\nbody\r\n0\r\n{forged}\r\n\
+             GET http://host.ts.net/four HTTP/1.1\r\nHost: other\r\n\
+             Connection: close, Tailscale-Funnel-Request, X-Forwarded-For\r\n{forged}\r\n",
+        );
+        let client = engine.connect(target, target).await.unwrap();
+        let said = tokio::spawn(async move { exchange(client, request.as_bytes()).await });
+        for line in [
+            "GET /a%2Fb/../c?q=1 HTTP/1.1",
+            "POST /two HTTP/1.1",
+            "POST /three HTTP/1.1",
+            "GET /four HTTP/1.1",
+        ] {
+            let request = got.recv().await.unwrap();
+            assert_eq!(request.lines().next(), Some(line), "{request}");
+            assert!(!request.contains("forged"), "{request}");
+            for (name, want) in [
+                ("Tailscale-Funnel-Request", "?1"),
+                ("X-Forwarded-For", "203.0.113.9"),
+                ("X-Forwarded-Host", "host.ts.net"),
+                ("X-Forwarded-Proto", "https"),
+                ("Host", "host.ts.net"),
+            ] {
+                assert_eq!(header(&request, name), [want], "{name}: {request}");
+            }
+            assert!(header(&request, "Tailscale-User-Login").is_empty());
+            match line.split(' ').nth(1).unwrap() {
+                "/two" => assert!(request.ends_with("\r\n\r\nbody"), "{request}"),
+                "/three" => {
+                    assert!(header(&request, "Content-Length").is_empty(), "{request}");
+                    assert!(request.ends_with("4\r\nbody\r\n0\r\n\r\n"), "{request}");
+                }
+                "/four" => {}
+                _ => {
+                    assert_eq!(header(&request, "X-Mine"), ["kept"]);
+                    assert_eq!(header(&request, "X-Forwarded-Port"), ["8443"]);
+                }
+            }
+        }
+        let said = said.await.unwrap();
+        assert_eq!(said.matches("HTTP/1.1 200 OK").count(), 4, "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_public_request_that_go_refuses_does_not_reach_the_backend() {
+        let (backend, mut got) = recording_backend().await;
+        let engine = FakeEngine::new();
+        let _loops = arm(&engine, stored_funnel(&backend)).await;
+        let target = "host.ts.net:443";
+        for (request, status) in [
+            // The start of an HTTP/2 connection. The listener offers no HTTP/2, so as in Go it is not
+            // spoken, and its frames could carry any header past an HTTP/1.1 parser.
+            ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", ""),
+            ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", "400"),
+            ("GET / HTTP/1.1\r\nConnection: close\r\n\r\n", "400"),
+            (
+                "GET / HTTP/1.1\r\nHost: a\r\nTailscale-User-Login : x\r\n\r\n",
+                "400",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+                "400",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, x\r\n\r\n0\r\n\r\n",
+                "400",
+            ),
+            (
+                "OPTIONS * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                "404",
+            ),
+            (
+                "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\nConnection: close\r\n\r\n",
+                "404",
+            ),
+        ] {
+            use tokio::io::AsyncWriteExt as _;
+            let mut client = engine.connect(target, target).await.unwrap();
+            let _ = client.write_all(request.as_bytes()).await;
+            let said = read_head(&mut client).await.unwrap_or_default();
+            let got_status = said.split(' ').nth(1).unwrap_or_default();
+            assert!(got_status.starts_with(status), "{request}: {said}");
+            assert!(got.try_recv().is_err(), "{request} reached the backend");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_public_websocket_opens_only_when_the_backend_agrees() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = FakeEngine::new();
+        let backend = listener.local_addr().unwrap().to_string();
+        let _loops = arm(&engine, stored_funnel(&backend)).await;
+        let target = "host.ts.net:443";
+        let ask = |upgrade: &str| {
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: host.ts.net\r\nConnection: keep-alive, Upgrade\r\n\
+                 Upgrade: {upgrade}\r\nTailscale-User-Login: forged\r\n\r\n"
+            )
+        };
+        let switch =
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut client = engine.connect(target, target).await.unwrap();
+            client.write_all(ask("websocket").as_bytes()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut server).await.unwrap();
+            assert_eq!(header(&head, "Upgrade"), ["websocket"], "{head}");
+            assert_eq!(header(&head, "Connection"), ["Upgrade"], "{head}");
+            assert_eq!(header(&head, "Tailscale-Funnel-Request"), ["?1"], "{head}");
+            assert!(!head.contains("forged"), "{head}");
+            // The first bytes of the new protocol can come with the answer.
+            server
+                .write_all(format!("{switch}\r\nhi").as_bytes())
+                .await
+                .unwrap();
+            let answer = read_head(&mut client).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+            assert_eq!(header(&answer, "Upgrade"), ["websocket"], "{answer}");
+            let mut bytes = [0; 2];
+            client.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"hi");
+            client.write_all(b"yo").await.unwrap();
+            server.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"yo");
+            drop(server);
+            assert_eq!(client.read(&mut bytes).await.unwrap(), 0);
+
+            // Another version of HTTP is not a protocol to switch to: its requests would pass
+            // unread. The request itself is served.
+            for http in ["h2c", "websocket, H2C", "HTTP/2.0"] {
+                let mut client = engine.connect(target, target).await.unwrap();
+                client.write_all(ask(http).as_bytes()).await.unwrap();
+                let (mut server, _) = listener.accept().await.unwrap();
+                let head = read_head(&mut server).await.unwrap();
+                assert!(header(&head, "Upgrade").is_empty(), "{head}");
+                // A switch that nobody asked for is not passed on.
+                server
+                    .write_all(format!("{switch}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let answer = read_head(&mut client).await.unwrap();
+                assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// Arm the web and Funnel lanes for a config in Go's JSON form.
@@ -14384,7 +14628,7 @@ mod tests {
                 None,
             ),
             (
-                "with a second mount, a byte splice cannot follow Serve",
+                "with a second mount, one backend cannot answer for Serve",
                 serde_json::json!({"HTTPS": true}),
                 serde_json::json!({"host.ts.net:443": {"Handlers": {
                     "/": {"Proxy": current},

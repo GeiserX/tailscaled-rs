@@ -45,6 +45,19 @@ The SSH server starts each session as the user that logs in. If the daemon canno
 - If a script runs `tnet serve` to change the target of a public port, use `tnet funnel` there. If it runs
   `tnet funnel <port> on` before `tnet serve`, change the order.
 
+### Funnel requests are marked as public
+
+For a public Funnel port, the backend now gets the same headers as with Go. Each request carries
+`Tailscale-Funnel-Request: ?1` and `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`. The
+`Tailscale-*` headers and these `X-Forwarded-*` headers of a public client no longer reach the backend, so
+the identity headers of Serve name a tailnet user only.
+
+- Upgrade and restart the daemon if a backend on a Funnel port uses the `Tailscale-User-*` headers to
+  decide who a user is.
+- A web port that has Funnel on now carries HTTP/1.1 and WebSocket only. Before, any protocol inside TLS
+  reached the backend.
+- If the backend does not answer, a public client gets `502 Bad Gateway`. Before, the connection closed.
+
 ### Linux nodes in TUN mode manage the firewall
 
 The node now writes the firewall rules that Go's `tailscaled` writes, in chains whose names start with
