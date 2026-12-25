@@ -263,23 +263,34 @@ pub fn is_local_admin(uid: u32) -> bool {
     let Some(admin_gid) = lookup_gid_by_name("admin") else {
         return false;
     };
-    let mut ngroups: libc::c_int = 64;
-    let mut groups = vec![0 as libc::c_int; ngroups as usize];
-    // SAFETY: `username` is a valid NUL-terminated C string; `groups` holds `ngroups` elements.
-    let rc = unsafe {
-        libc::getgrouplist(
-            username.as_ptr(),
-            base_gid,
-            groups.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
-    if rc == -1 && ngroups > 0 && (ngroups as usize) > groups.len() {
-        let needed = (ngroups as usize).min(4096);
-        groups.resize(needed, 0);
-        ngroups = needed as libc::c_int;
-        // SAFETY: `groups` now has length `ngroups`.
-        let rc2 = unsafe {
+    // 256 is Go's start size (`os/user/cgo_listgroups_unix.go`).
+    groups_of(&username, base_gid, 256).is_some_and(|groups| groups.contains(&admin_gid))
+}
+
+/// The most groups [`groups_of`] reads.
+#[cfg(target_os = "macos")]
+const MAX_GROUPS: usize = 4096;
+
+/// All groups of the user, read into a buffer that starts at `size` entries, or `None` when there are
+/// more than [`MAX_GROUPS`].
+///
+/// macOS cuts a list that does not fit and does not say how long it is, so the buffer doubles until
+/// the list fits. Go tries again with the same size and then reports an error, so there a user in
+/// more than 256 groups is never an admin.
+#[cfg(target_os = "macos")]
+fn groups_of(
+    username: &std::ffi::CStr,
+    base_gid: libc::c_int,
+    size: usize,
+) -> Option<Vec<libc::c_int>> {
+    // Twice 0 is 0, so the buffer would never grow.
+    let mut size = size.max(1);
+    loop {
+        let mut groups = vec![0 as libc::c_int; size];
+        let mut ngroups = libc::c_int::try_from(size).ok()?;
+        // SAFETY: `username` is a valid NUL-terminated C string, and `groups` holds `ngroups`
+        // elements.
+        let rc = unsafe {
             libc::getgrouplist(
                 username.as_ptr(),
                 base_gid,
@@ -287,12 +298,15 @@ pub fn is_local_admin(uid: u32) -> bool {
                 &mut ngroups,
             )
         };
-        if rc2 == -1 {
-            return false;
+        if rc != -1 {
+            groups.truncate(usize::try_from(ngroups).ok()?);
+            return Some(groups);
         }
+        if size >= MAX_GROUPS {
+            return None;
+        }
+        size = (size * 2).min(MAX_GROUPS);
     }
-    let count = (ngroups.max(0) as usize).min(groups.len());
-    groups[..count].contains(&admin_gid)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1526,6 +1540,20 @@ mod tests {
         );
         #[cfg(unix)]
         assert_eq!(operator_uid_from_name("root"), Some(0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_group_of_a_user_is_read_when_the_list_does_not_fit() {
+        let (root, base_gid) = lookup_user_by_uid(0).unwrap();
+        let all = groups_of(&root, base_gid, 256).unwrap();
+        // Root is in `admin` on macOS, after other groups.
+        let admin = lookup_gid_by_name("admin").unwrap();
+        assert!(all.iter().position(|g| *g == admin).unwrap() > 1, "{all:?}");
+        assert!(is_local_admin(0));
+        for start in [0, 1, 2, all.len() - 1, all.len(), MAX_GROUPS] {
+            assert_eq!(groups_of(&root, base_gid, start).unwrap(), all, "{start}");
+        }
     }
 
     #[test]
