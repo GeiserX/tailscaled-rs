@@ -1839,6 +1839,9 @@ enum Command {
     /// a documented superset. `redirect` exists only here: Go's CLI has no redirect verb at
     /// v1.100.0, though the engine serves one.
     ///
+    /// A serve is for the tailnet only: `serve` on a port that has Funnel on switches the Funnel off,
+    /// as in Go. Use `tnet funnel` for a public port.
+    ///
     /// `serve status`/`serve reset` work under both. Like Go, a flag-grammar serve runs in the
     /// FOREGROUND by default and is removed when this command ends; pass `--bg` to persist it and
     /// exit.
@@ -1861,7 +1864,7 @@ enum Command {
     /// `funnel status`/`funnel reset` and the legacy `funnel <port> on|off` toggle this fork
     /// shipped first. A funnel needs a serve to expose: the flag grammar configures both in one
     /// call, while `funnel <port> on` only flips the switch and warns when the port has no proxy
-    /// backend yet.
+    /// backend yet. Run it after `serve`: as in Go, `serve` on a port switches its Funnel off.
     ///
     /// The node must have Funnel enabled for the tailnet (the `https` + `funnel` node attributes)
     /// and the port must be Funnel-allowed; the public ingress path needs a real Tailscale SaaS
@@ -19011,9 +19014,31 @@ fn remove_serve_port(cfg: &mut tailscaled_rs::localapi::ServeConfig, port: u16) 
     let had_tcp = cfg.tcp.remove(&port.to_string()).is_some();
     let web_before = cfg.web.len();
     cfg.web.retain(|k, _| !k.ends_with(&suffix));
-    let funnel_before = cfg.allow_funnel.len();
-    cfg.allow_funnel.retain(|k, _| !k.ends_with(&suffix));
-    had_tcp || cfg.web.len() != web_before || cfg.allow_funnel.len() != funnel_before
+    let had_funnel = !remove_funnel(cfg, port).is_empty();
+    had_tcp || cfg.web.len() != web_before || had_funnel
+}
+
+/// Take Funnel off a port, so that only the tailnet reaches it (Go `applyFunnel`,
+/// `cmd/tailscale/cli/serve_v2.go:1370-1384`). Takes the key of every host name, because the node can
+/// have had another name before. Returns the keys that were there, for [`print_removed_funnel`].
+fn remove_funnel(cfg: &mut tailscaled_rs::localapi::ServeConfig, port: u16) -> Vec<String> {
+    let suffix = format!(":{port}");
+    let mut removed = Vec::new();
+    cfg.allow_funnel.retain(|key, _| {
+        let keep = !key.ends_with(&suffix);
+        if !keep {
+            removed.push(key.clone());
+        }
+        keep
+    });
+    removed
+}
+
+/// Go's line for each key that [`remove_funnel`] took out, once the daemon has saved the config.
+fn print_removed_funnel(removed: &[String]) {
+    for key in removed {
+        eprintln!("Removing Funnel for {}", sanitize_for_terminal(key));
+    }
 }
 
 /// Whether a running foreground `serve`/`funnel` holds a tailnet port: a `Foreground` entry with
@@ -19223,7 +19248,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         if funnel {
             // Funnel-off leaves the serve alone; it only withdraws the public ingress.
             let host = serve_host(socket).await?;
-            tailscaled_rs::ipn::serve::set_funnel(&mut cfg, &host, port, false);
+            remove_funnel(&mut cfg, port);
             send_ok_or_die(
                 socket,
                 Request::SetServeConfig {
@@ -19362,12 +19387,19 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
         let host = host.as_deref().expect("funnel resolved a host above");
         tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, true);
     }
-    let config = match (&session, parent) {
+    let mut config = match (&session, parent) {
         (Some(session), Some(mut parent)) => {
             parent.foreground.insert(session.id.clone(), cfg);
             parent
         }
         _ => cfg,
+    };
+    // Judged on the stored config, also for a foreground serve: `funnel PORT on` can leave a key
+    // for a port that nothing serves yet, and that key would make this serve public.
+    let unpublished = if funnel {
+        Vec::new()
+    } else {
+        remove_funnel(&mut config, port)
     };
     // Judged before the config leaves this process, with the function the daemon arms from.
     let funnel = funnel.then(|| {
@@ -19395,6 +19427,7 @@ async fn run_serve_v2(socket: &std::path::Path, flags: ServeFlags, funnel: bool)
             "the daemon did not retain the foreground serve (was it reset, or does the daemon need an upgrade?)"
         );
     }
+    print_removed_funnel(&unpublished);
     println!("serving {what}");
     if let Some((line, warning)) = funnel {
         println!("{line}");
@@ -19933,6 +19966,7 @@ async fn run_serve(
             // rule `port_is_web_serve` uses; one node = one MagicDNS name).
             let suffix = format!(":{port}");
             cfg.web.retain(|k, _| !k.ends_with(&suffix));
+            let unpublished = remove_funnel(&mut cfg, port);
             send_ok_or_die(
                 socket,
                 Request::SetServeConfig {
@@ -19942,6 +19976,7 @@ async fn run_serve(
                 },
             )
             .await?;
+            print_removed_funnel(&unpublished);
             println!("serving tailnet :{port} -> {fwd}");
             Ok(())
         }
@@ -19955,7 +19990,8 @@ async fn run_serve(
             let host = serve_host(socket).await?;
             let (cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
-            let cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), true)?;
+            let mut cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), true)?;
+            let unpublished = remove_funnel(&mut cfg, port);
             send_ok_or_die(
                 socket,
                 Request::SetServeConfig {
@@ -19965,6 +20001,7 @@ async fn run_serve(
                 },
             )
             .await?;
+            print_removed_funnel(&unpublished);
             println!(
                 "serving https://{host}:{port}{} -> {target}",
                 mount_suffix(&set_path)
@@ -19980,7 +20017,8 @@ async fn run_serve(
             let host = serve_host(socket).await?;
             let (cfg, etag) = get_cfg().await?;
             let if_match = serve_tag(&cfg, etag);
-            let cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), false)?;
+            let mut cfg = build_web_serve(cfg, &host, port, &target, set_path.as_deref(), false)?;
+            let unpublished = remove_funnel(&mut cfg, port);
             send_ok_or_die(
                 socket,
                 Request::SetServeConfig {
@@ -19990,6 +20028,7 @@ async fn run_serve(
                 },
             )
             .await?;
+            print_removed_funnel(&unpublished);
             println!(
                 "serving http://{host}:{port}{} -> {target}",
                 mount_suffix(&set_path)
@@ -20036,6 +20075,7 @@ async fn run_serve(
                 format!("{host}:{port}"),
                 tailscaled_rs::localapi::WebServerConfig { handlers },
             );
+            let unpublished = remove_funnel(&mut cfg, port);
             send_ok_or_die(
                 socket,
                 Request::SetServeConfig {
@@ -20045,6 +20085,7 @@ async fn run_serve(
                 },
             )
             .await?;
+            print_removed_funnel(&unpublished);
             println!("serving https://{host}:{port} -> redirect {status} -> {to}");
             Ok(())
         }
@@ -20129,7 +20170,11 @@ async fn run_funnel_toggle(socket: &std::path::Path, port: u16, on: bool) -> Res
     let (mut cfg, etag) = get_serve_config_with_etag(socket).await?;
     let if_match = serve_tag(&cfg, etag);
     let held = !on && foreground_holds_port(&cfg, port, true);
-    tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, on);
+    if on {
+        tailscaled_rs::ipn::serve::set_funnel(&mut cfg, host, port, true);
+    } else {
+        remove_funnel(&mut cfg, port);
+    }
 
     let (line, warning) = funnel_on_report(&cfg, host, port);
     send_ok_or_die(
@@ -27268,6 +27313,151 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(result.is_ok(), retained, "{result:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn serve_makes_a_funnel_port_tailnet_only_again() {
+        // Go cmd/tailscale/cli/serve_v2.go:1047,1379-1383: `serve` and `funnel` both set the
+        // Funnel key of the port they write, `serve` to off.
+        use serde_json::{Value, json};
+        const KEY: &str = "host.example.ts.net:443";
+        const OLD_NAME: &str = "old-name.example.ts.net:443";
+        const OTHER: &str = "host.example.ts.net:8443";
+        let dir = std::env::temp_dir().join(format!("tnet-serve-funnel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let web = json!({"HTTPS": true});
+        let tcp = json!({"TCPForward": "127.0.0.1:3000"});
+        let tls = json!({"TCPForward": "127.0.0.1:3000", "TerminateTLS": "host.example.ts.net"});
+        for (n, (argv, port, public)) in [
+            // The flag grammar, in the background.
+            (vec!["serve", "--bg", "4000"], Some(&web), false),
+            (
+                vec!["serve", "--bg", "--set-path=/x", "4000"],
+                Some(&web),
+                false,
+            ),
+            (vec!["serve", "--bg", "text:hi"], Some(&web), false),
+            (
+                vec!["serve", "--bg", "--tcp=443", "4000"],
+                Some(&tcp),
+                false,
+            ),
+            (
+                vec!["serve", "--bg", "--tls-terminated-tcp=443", "4000"],
+                Some(&tls),
+                false,
+            ),
+            (vec!["serve", "--https=443", "off"], Some(&web), false),
+            (vec!["serve", "reset"], Some(&web), false),
+            (vec!["funnel", "--bg", "4000"], Some(&web), true),
+            (vec!["funnel", "--https=443", "off"], Some(&web), false),
+            (vec!["funnel", "443", "off"], Some(&web), false),
+            // In the foreground the daemon takes only a free port, and there a key can be left
+            // over from `funnel 443 on`.
+            (vec!["serve", "4000"], None, false),
+            (vec!["serve", "--tcp=443", "4000"], None, false),
+            (vec!["funnel", "4000"], None, true),
+            // The positional sub-verbs.
+            (vec!["serve", "https", "443", "4000"], Some(&web), false),
+            (vec!["serve", "http", "443", "4000"], None, false),
+            (vec!["serve", "tcp", "443", "4000"], Some(&tcp), false),
+            (
+                vec!["serve", "redirect", "443", "https://example.com/"],
+                Some(&web),
+                false,
+            ),
+            // A service has its own ports, so the node's port stays as it is.
+            (
+                vec!["serve", "--service=svc:db", "--tcp=443", "4000"],
+                Some(&web),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut stored = json!({"AllowFunnel": {KEY: true, OLD_NAME: true, OTHER: true}});
+            if let Some(port) = port {
+                stored["TCP"] = json!({"443": port});
+            }
+            if port == Some(&web) {
+                stored["Web"] = json!({KEY: {"Handlers": {"/": {"Proxy": "127.0.0.1:3000"}}}});
+            }
+            let socket = dir.join(format!("{n}"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            // A daemon that keeps what it is sent and ends a foreground session once it is saved.
+            let saved = std::sync::Mutex::new((stored, false));
+            let daemon = async {
+                let mut watch = None;
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let mut ask: Value = serde_json::from_str(&line).unwrap();
+                    let answer = {
+                        let mut saved = saved.lock().unwrap();
+                        match ask["cmd"].as_str().unwrap() {
+                            "status" => json!({"kind": "status", "state": "Running",
+                                "self_name": "host.example.ts.net", "peers": []}),
+                            "watch" => json!({"kind": "notify", "session_id": "abc"}),
+                            "set_serve_config" => {
+                                *saved = (ask["config"].take(), true);
+                                json!({"kind": "ok", "message": "saved"})
+                            }
+                            "get_serve_config" => {
+                                let mut answer = saved.0.clone();
+                                answer["kind"] = "serve_config".into();
+                                if saved.1 {
+                                    drop(watch.take());
+                                }
+                                answer
+                            }
+                            other => panic!("unexpected request {other}"),
+                        }
+                    };
+                    let answer = format!("{answer}\n");
+                    stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+                    if ask["cmd"] == "watch" {
+                        watch = Some(stream);
+                    }
+                }
+            };
+            let cli = async {
+                match argv[0] {
+                    "serve" => {
+                        let (cmd, flags) = parse_serve(&argv[1..]);
+                        run_serve(&socket, cmd, flags).await
+                    }
+                    _ => {
+                        let (cmd, flags) = parse_funnel(&argv[1..]);
+                        run_funnel(&socket, cmd, flags).await
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::select! {
+                    result = cli => result.unwrap(),
+                    () = daemon => {}
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{argv:?} must finish"));
+            let (config, written) = saved.into_inner().unwrap();
+            assert!(written, "{argv:?} writes the config");
+            let config = serde_json::from_value(config).unwrap();
+            let public_now = tailscaled_rs::ipn::serve::funnel_ports(
+                &tailscaled_rs::ipn::serve::effective(&config),
+            );
+            assert_eq!(public_now.contains(&443), public, "{argv:?}: {config:?}");
+            assert_eq!(
+                public_now.contains(&8443),
+                argv[1] != "reset",
+                "{argv:?} must leave other ports alone"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
