@@ -1083,7 +1083,9 @@ trait SuggestionHost {
     type Bus: NotifySource;
     /// A new bus watch, or `None` when the device is gone.
     async fn watch(&mut self) -> Option<Self::Bus>;
-    async fn recompute(&mut self, trigger: SuggestionTrigger);
+    /// `false` when the backend wanted to change the exit node itself, so the answer was not used and
+    /// `trigger` is still due.
+    async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool;
     /// Completes when auto mode wants a [`SuggestionTrigger::NetInfo`] recompute. Dropped and
     /// re-made on every other trigger, so it keeps its state in `self`. Never, by default.
     async fn refresh_due(&mut self) {
@@ -1120,7 +1122,7 @@ impl SuggestionHost for EngineSuggestions {
         }
     }
 
-    async fn recompute(&mut self, trigger: SuggestionTrigger) {
+    async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool {
         let accepted_refresh = self.fired_refresh.take();
         let computed = diag::recompute_exit_node_suggestion(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
@@ -1141,14 +1143,14 @@ impl SuggestionHost for EngineSuggestions {
             )
             .await;
             if !used {
-                // The backend can still fail to set an exit node, so take the same report again.
-                self.last_fired = None;
-                return;
+                self.fired_refresh = accepted_refresh;
+                return false;
             }
             if trigger == SuggestionTrigger::NetInfo {
                 consume_link_refresh(&mut *self.auto_tracker.lock().await, accepted_refresh);
             }
         }
+        true
     }
 
     async fn refresh_due(&mut self) {
@@ -1226,7 +1228,9 @@ async fn drive_suggestions(
             () = host.refresh_due() => Ok(SuggestionTrigger::NetInfo),
         };
         match next {
-            Ok(trigger) => host.recompute(trigger).await,
+            // The backend can still fail to set an exit node, and no other trigger may come. The next
+            // pass waits until the backend is done, and does nothing if automatic mode is off then.
+            Ok(trigger) => while !host.recompute(trigger).await {},
             Err(BusEnd::Lagged) => {
                 tracing::debug!(
                     "exit-node suggestion: engine bus watcher fell behind; re-watching"
@@ -12029,6 +12033,8 @@ mod tests {
         watches: std::collections::VecDeque<ScriptedBus>,
         watched: usize,
         triggers: Vec<SuggestionTrigger>,
+        /// How many recomputes give way to the backend.
+        give_way: usize,
     }
 
     impl SuggestionHost for ScriptedHost {
@@ -12039,8 +12045,11 @@ mod tests {
             self.watches.pop_front()
         }
 
-        async fn recompute(&mut self, trigger: SuggestionTrigger) {
+        async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool {
             self.triggers.push(trigger);
+            let used = self.give_way == 0;
+            self.give_way = self.give_way.saturating_sub(1);
+            used
         }
     }
 
@@ -12077,6 +12086,19 @@ mod tests {
         );
     }
 
+    /// The pick of a pass that gave way to the backend is lost if the backend then fails to set an exit
+    /// node. No later notification has to come, so the loop must take the same trigger again.
+    #[tokio::test]
+    async fn a_pass_that_gave_way_to_the_backend_runs_again() {
+        let mut host = ScriptedHost {
+            watches: vec![scripted(vec![netmap_notify()], BusEnd::Closed)].into(),
+            give_way: 1,
+            ..ScriptedHost::default()
+        };
+        drive_suggestions(&mut host, None, || None).await;
+        assert_eq!(host.triggers, [SuggestionTrigger::NetMap; 2]);
+    }
+
     /// A device whose bus stays open until auto mode has asked for `refreshes` netcheck recomputes,
     /// then closes, as the engine closes its bus when the device goes away.
     struct RefreshHost {
@@ -12093,8 +12115,9 @@ mod tests {
             self.bus.take()
         }
 
-        async fn recompute(&mut self, trigger: SuggestionTrigger) {
+        async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool {
             self.triggers.push(trigger);
+            true
         }
 
         async fn refresh_due(&mut self) {
