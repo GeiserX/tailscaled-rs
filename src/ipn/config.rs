@@ -943,20 +943,17 @@ pub(super) fn build_config_with_key(
         false
     };
     if has_exit_node {
-        // LEAK-SAFETY POSTURE (tsd-iqq.3). Only netstack mode reaches this point while TUN mode
-        // is kept from the exit node above:
-        //
-        // - Netstack mode (default, no TUN): the OS default route and resolver are UNTOUCHED, so
-        //   exit-node selection only affects traffic that apps send *through the daemon* (via
-        //   LocalAPI/loopback). It is NOT OS-wide and has no OS-level DNS-leak surface — but an
-        //   operator expecting "all my machine's traffic now exits residential" will NOT get
-        //   that without TUN. Warn so the expectation gap is visible, not silent.
+        // LEAK-SAFETY POSTURE (tsd-iqq.3). In TUN mode the engine sends the traffic of the whole
+        // host to the exit node. In netstack mode (the default) the OS default route and resolver
+        // are UNTOUCHED, so an exit node only affects traffic that apps send *through the daemon*
+        // (via LocalAPI/loopback). It is NOT OS-wide and has no OS-level DNS-leak surface — but an
+        // operator expecting "all my machine's traffic now exits residential" will NOT get that
+        // without TUN. Warn so the expectation gap is visible, not silent.
         if !prefs.tun_enabled {
             tracing::warn!(
                 "config: exit node configured in netstack mode (TUN off): only traffic routed THROUGH \
                  this daemon uses the exit — the OS default route and resolver are untouched, \
-                 so this is NOT machine-wide egress. An exit node in TUN mode is not \
-                 supported yet."
+                 so this is NOT machine-wide egress. Run the daemon in TUN mode for that."
             );
         }
     }
