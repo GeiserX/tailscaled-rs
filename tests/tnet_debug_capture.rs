@@ -151,3 +151,28 @@ fn without_dash_o_wireshark_gets_the_stream() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// A Wireshark that is closed while packets still come must not end `tnet` before it has cleaned up.
+#[test]
+fn closing_wireshark_is_not_the_end_of_tnet() {
+    let dir = Dir::new();
+    let fake = dir.0.join("wireshark");
+    std::fs::write(&fake, "#!/bin/sh\nexec 0<&-\n/bin/sleep 2\nexit 3\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // About a second of packets, so most of them meet the closed pipe.
+    const PARTS: &[&[u8]] = &{
+        let mut parts = [PCAP; 20];
+        parts[0] = ACK;
+        parts
+    };
+    let out = capture(&dir, &[], PARTS);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("wireshark: exit status: 3"), "{out:?}");
+    let script = |e: std::io::Result<std::fs::DirEntry>| {
+        let name = e.unwrap().file_name();
+        name.to_string_lossy().starts_with("ts-dissector")
+    };
+    assert!(!std::fs::read_dir(&dir.0).unwrap().any(script));
+}

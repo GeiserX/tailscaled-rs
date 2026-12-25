@@ -499,12 +499,12 @@ pub struct Applied {
 /// Nothing here is fatal — see the module docs on why a typo in an optional file must not be the
 /// reason a node does not come back up.
 ///
-/// # Safety / ordering
+/// # Safety
 ///
 /// This mutates the process environment, so it must run **before any other thread exists** —
 /// `tailnetd` calls it from a synchronous `main`, before the tokio runtime is built. Calling it from
 /// a running daemon would race every `std::env::var` in the process.
-pub fn apply_disk_config() -> Applied {
+pub unsafe fn apply_disk_config() -> Applied {
     let explicit = explicit_env_file(std::env::var_os(TS_DEBUG_ENV_FILE));
     let config = load_disk_config(
         explicit.as_deref(),
@@ -512,10 +512,8 @@ pub fn apply_disk_config() -> Applied {
     );
     let keys = config.assignments.iter().map(|a| a.key.clone()).collect();
     for Assignment { key, value } in config.assignments {
-        // SAFETY: called from `main` before the tokio runtime (and so any other thread) exists,
-        // which is the documented contract above. `key` is non-empty, contains no `=` (the line
-        // was cut at the first one) and neither half contains a NUL — `parse_key_value_env` drops
-        // all three, which are exactly `set_var`'s panic conditions.
+        // SAFETY: the caller promises that no other thread exists. (`set_var` cannot panic either:
+        // `parse_key_value_env` drops an empty key, a key with a `=` and a NUL in either half.)
         unsafe { std::env::set_var(&key, os_value(value)) };
     }
     Applied {

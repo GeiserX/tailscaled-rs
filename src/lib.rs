@@ -40,6 +40,7 @@
 //!   counterpart, a 4via6 prefix must decode — are asked once, for every path that writes prefs.
 //! - [`spooldir`] — where root puts a file for a daemon that runs as another user: the directory of
 //!   the daemon's socket, checked so that no third user can redirect the file.
+//! - `sys` — safe functions over the system calls that need `unsafe` code, for this crate only.
 //!
 //! Two binaries consume it: `tailnetd` (the daemon) and `tnet` (the thin CLI client).
 
@@ -67,6 +68,9 @@ pub mod routes;
 pub mod server;
 pub mod socks5;
 pub mod spooldir;
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod sys;
 pub mod tunflag;
 
 use std::path::PathBuf;
