@@ -1,0 +1,342 @@
+# One line for each message, by its tag, and one for each key with an example.
+# required: the reader refuses the message without it. optional: the writer leaves it out if it has
+# nothing to say. optional, then X: the reader takes X without it, and the writer always sends it.
+status
+status .peers = false  optional
+watch
+watch .engine_updates = true  optional
+watch .health_actions = true  optional
+watch .initial_client_version = true  optional
+watch .initial_drive_shares = true  optional
+watch .initial_health = true  optional
+watch .initial_netmap = true  optional
+watch .initial_outgoing_files = true  optional
+watch .initial_state = true  optional
+watch .initial_status = true  optional
+watch .peer_changes = true  optional
+watch .peer_patches = true  optional
+watch .peer_wireguard_state = true  optional
+watch .policy = true  optional
+watch .prefs = true  optional
+watch .suggested_exit_node = true  optional
+watch .suspend_when_behind = true  optional
+resume_ipn_bus
+resume_ipn_bus .session = "s1"  required
+up
+up .accept_dns = true  optional, then null
+up .accept_routes = true  optional, then null
+up .advertise_connector = true  optional, then null
+up .advertise_exit_node = true  optional, then null
+up .advertise_routes  optional, then null
+up .advertise_routes[0] = "192.0.2.0/24"
+up .advertise_tags  optional, then null
+up .advertise_tags[0] = "tag:web"
+up .audience = "audience"  optional
+up .auth_exchange_attempts = 3  optional
+up .authkey = "key"  optional, then null
+up .client_id = "id"  optional
+up .client_secret = "secret"  optional
+up .control_url = "https://control.example"  optional, then null
+up .ephemeral = true  optional, then null
+up .exit_node = "100.64.0.9"  optional, null is another value
+up .exit_node_allow_lan_access = true  optional, then null
+up .expected_profile = "work"  optional
+up .force_reauth = true  optional, then false
+up .hostname = "host"  optional, then null
+up .id_token = "token"  optional
+up .linux_netfilter  optional
+up .linux_netfilter.netfilter_mode = "nodivert"  optional
+up .linux_netfilter.snat_subnet_routes = true  optional
+up .linux_netfilter.stateful_filtering = true  optional
+up .operator = "alice"  optional, null is another value
+up .report_posture = true  optional, then null
+up .reset = true  optional, then false
+up .shields_up = true  optional, then null
+up .ssh = true  optional, then null
+up .tun = true  optional, then null
+up .tun_mtu = 1400  optional, then null
+up .tun_name = "tun9"  optional, then null
+set
+set .accept_dns = true  optional, then null
+set .accept_routes = true  optional, then null
+set .advertise_connector = true  optional, then null
+set .advertise_exit_node = true  optional, then null
+set .advertise_routes  optional, then null
+set .advertise_routes[0] = "192.0.2.0/24"
+set .advertise_tags  optional, then null
+set .advertise_tags[0] = "tag:web"
+set .auto_update = true  optional, then null
+set .exit_node = "100.64.0.9"  optional, null is another value
+set .exit_node_allow_lan_access = true  optional, then null
+set .expected_profile = "work"  optional
+set .hostname = "host"  optional, then null
+set .linux_netfilter  optional
+set .linux_netfilter.netfilter_mode = "nodivert"  optional
+set .linux_netfilter.snat_subnet_routes = true  optional
+set .linux_netfilter.stateful_filtering = true  optional
+set .nickname = "nick"  optional, null is another value
+set .operator = "alice"  optional, null is another value
+set .report_posture = true  optional, then null
+set .shields_up = true  optional, then null
+set .ssh = true  optional, then null
+set .update_check = true  optional, then null
+set .webclient = true  optional, then null
+version
+get_prefs
+profile_list
+metrics
+lock_status
+lock_log
+lock_log .limit = 50  required
+lock_init
+lock_init .disablement_values  required
+lock_init .disablement_values[0] = "aa"
+lock_init .support_disablement = "bb"  optional
+lock_init .trusted_keys  required
+lock_init .trusted_keys[0]
+lock_init .trusted_keys[0].key = "tlpub:1"  optional, then ""
+lock_init .trusted_keys[0].metadata  optional
+lock_init .trusted_keys[0].metadata.name = "key"  optional
+lock_init .trusted_keys[0].votes = 1  optional, then 0
+lock_modify
+lock_modify .add  optional, then []
+lock_modify .add[0]
+lock_modify .add[0].key = "tlpub:1"  optional, then ""
+lock_modify .add[0].metadata  optional
+lock_modify .add[0].metadata.name = "key"  optional
+lock_modify .add[0].votes = 1  optional, then 0
+lock_modify .remove  optional, then []
+lock_modify .remove[0] = "tlpub:2"
+lock_affected_sigs
+lock_affected_sigs .key = "tlpub:1"  required
+lock_sign
+lock_sign .node_key = "nodekey:1"  required
+lock_sign .rotation_key = "tlpub:1"  optional
+lock_sign_auth_key
+lock_sign_auth_key .auth_key = "key"  required
+lock_recovery_start
+lock_recovery_start .fork_from = "AUM"  optional
+lock_recovery_start .remove  required
+lock_recovery_start .remove[0] = "tlpub:2"
+lock_recovery_cosign
+lock_recovery_cosign .recovery = "aa"  required
+lock_recovery_finish
+lock_recovery_finish .recovery = "aa"  required
+lock_disable
+lock_disable .secret_hex = "aa"  required
+lock_local_disable
+dns_status
+dns_query
+dns_query .name = "a.example"  required
+dns_query .qtype = 28  required
+dns_os_config
+netcheck
+netcheck .bind_address = "192.0.2.1"  optional
+netcheck .bind_port = 4000  optional
+suggest_exit_node
+services
+syspolicy_list
+syspolicy_reload
+check_ip_forwarding
+check_prefs
+check_prefs .advertise_exit_node = true  optional, then null
+check_prefs .advertise_routes  optional, then null
+check_prefs .advertise_routes[0] = "192.0.2.0/24"
+check_prefs .auto_update = true  optional, then null
+check_prefs .exit_node = "100.64.0.9"  optional, null is another value
+check_prefs .prefs  optional
+check_prefs .prefs.accept_dns = false  optional, then true
+check_prefs .prefs.accept_routes = true  optional, then false
+check_prefs .prefs.advertise_app_connector = true  optional, then false
+check_prefs .prefs.advertise_exit_node = true  optional, then false
+check_prefs .prefs.advertise_routes  optional, then []
+check_prefs .prefs.advertise_routes[0] = "192.0.2.0/24"
+check_prefs .prefs.advertise_tags  optional, then []
+check_prefs .prefs.advertise_tags[0] = "tag:web"
+check_prefs .prefs.auto_exit_node = "any"  optional
+check_prefs .prefs.auto_update_apply = true  optional, then null
+check_prefs .prefs.auto_update_check = false  optional, then true
+check_prefs .prefs.control_url = "https://control.example"  optional, then null
+check_prefs .prefs.ephemeral = true  optional, then false
+check_prefs .prefs.exit_node = "100.64.0.9"  optional, then null
+check_prefs .prefs.exit_node_allow_lan_access = true  optional, then false
+check_prefs .prefs.has_logged_in = true  optional, then false
+check_prefs .prefs.hostname = "host"  optional, then null
+check_prefs .prefs.logged_out = true  optional, then false
+check_prefs .prefs.netfilter_mode = "nodivert"  optional, then "on"
+check_prefs .prefs.node_nickname = "nick"  optional, then null
+check_prefs .prefs.operator_user = "alice"  optional, then null
+check_prefs .prefs.posture_checking = true  optional, then false
+check_prefs .prefs.run_web_client = true  optional, then false
+check_prefs .prefs.shields_up = true  optional, then false
+check_prefs .prefs.snat_subnet_routes = false  optional, then true
+check_prefs .prefs.ssh_enabled = true  optional, then false
+check_prefs .prefs.stateful_filtering = true  optional, then false
+check_prefs .prefs.taildrop_dir = "/var/taildrop"  optional, then null
+check_prefs .prefs.tun_enabled = true  optional, then false
+check_prefs .prefs.tun_mtu = 1400  optional, then null
+check_prefs .prefs.tun_name = "tun9"  optional, then null
+check_prefs .prefs.want_running = true  optional, then false
+check_prefs .ssh = true  optional, then null
+cert
+cert .domain = "a.example"  required
+cert .min_validity_secs = 60  optional
+bug_report
+bug_report .diagnose = true  optional
+bug_report .note = "note"  optional
+get_serve_config
+set_serve_config
+set_serve_config .config  required
+set_serve_config .config.AllowFunnel  optional
+set_serve_config .config.AllowFunnel."a.example:443" = true  optional
+set_serve_config .config.DrainedServices  optional
+set_serve_config .config.DrainedServices[0] = "svc:b"
+set_serve_config .config.Foreground  optional
+set_serve_config .config.Foreground.session  optional
+set_serve_config .config.Foreground.session.AllowFunnel  optional
+set_serve_config .config.Foreground.session.AllowFunnel."a.example:443" = true  optional
+set_serve_config .config.Services  optional
+set_serve_config .config.Services."svc:a"  optional
+set_serve_config .config.Services."svc:a".TCP  optional
+set_serve_config .config.Services."svc:a".TCP.443  optional
+set_serve_config .config.Services."svc:a".TCP.443.HTTP = true  optional
+set_serve_config .config.Services."svc:a".TCP.443.HTTPS = true  optional
+set_serve_config .config.Services."svc:a".TCP.443.Mounts  optional
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/proxy"  optional
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/proxy".kind = "proxy"  required
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/proxy".to = "3000"  required
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/redirect"  optional
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/redirect".kind = "redirect"  required
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/redirect".status = 302  required
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/redirect".to = "https://b.example"  required
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/text"  optional
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/text".body = "text"  required
+set_serve_config .config.Services."svc:a".TCP.443.Mounts."/text".kind = "text"  required
+set_serve_config .config.Services."svc:a".TCP.443.ProxyProtocol = 2  optional
+set_serve_config .config.Services."svc:a".TCP.443.Redirect  optional
+set_serve_config .config.Services."svc:a".TCP.443.Redirect.Status = 301  required
+set_serve_config .config.Services."svc:a".TCP.443.Redirect.To = "https://b.example"  required
+set_serve_config .config.Services."svc:a".TCP.443.TCPForward = "127.0.0.1:80"  optional
+set_serve_config .config.Services."svc:a".TCP.443.TerminateTLS = "a.example"  optional
+set_serve_config .config.Services."svc:a".TCP.443.Text = "text"  optional
+set_serve_config .config.Services."svc:a".Tun = true  optional
+set_serve_config .config.Services."svc:a".Web  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443"  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443".Handlers  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443".Handlers."/"  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443".Handlers."/".Path = "/srv"  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443".Handlers."/".Proxy = "http://127.0.0.1:80"  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443".Handlers."/".Redirect = "https://b.example"  optional
+set_serve_config .config.Services."svc:a".Web."a.example:443".Handlers."/".Text = "text"  optional
+set_serve_config .config.TCP  optional
+set_serve_config .config.TCP.443  optional
+set_serve_config .config.TCP.443.HTTP = true  optional
+set_serve_config .config.TCP.443.HTTPS = true  optional
+set_serve_config .config.TCP.443.Mounts  optional
+set_serve_config .config.TCP.443.Mounts."/proxy"  optional
+set_serve_config .config.TCP.443.Mounts."/proxy".kind = "proxy"  required
+set_serve_config .config.TCP.443.Mounts."/proxy".to = "3000"  required
+set_serve_config .config.TCP.443.Mounts."/redirect"  optional
+set_serve_config .config.TCP.443.Mounts."/redirect".kind = "redirect"  required
+set_serve_config .config.TCP.443.Mounts."/redirect".status = 302  required
+set_serve_config .config.TCP.443.Mounts."/redirect".to = "https://b.example"  required
+set_serve_config .config.TCP.443.Mounts."/text"  optional
+set_serve_config .config.TCP.443.Mounts."/text".body = "text"  required
+set_serve_config .config.TCP.443.Mounts."/text".kind = "text"  required
+set_serve_config .config.TCP.443.ProxyProtocol = 2  optional
+set_serve_config .config.TCP.443.Redirect  optional
+set_serve_config .config.TCP.443.Redirect.Status = 301  required
+set_serve_config .config.TCP.443.Redirect.To = "https://b.example"  required
+set_serve_config .config.TCP.443.TCPForward = "127.0.0.1:80"  optional
+set_serve_config .config.TCP.443.TerminateTLS = "a.example"  optional
+set_serve_config .config.TCP.443.Text = "text"  optional
+set_serve_config .config.Web  optional
+set_serve_config .config.Web."a.example:443"  optional
+set_serve_config .config.Web."a.example:443".Handlers  optional
+set_serve_config .config.Web."a.example:443".Handlers."/"  optional
+set_serve_config .config.Web."a.example:443".Handlers."/".Path = "/srv"  optional
+set_serve_config .config.Web."a.example:443".Handlers."/".Proxy = "http://127.0.0.1:80"  optional
+set_serve_config .config.Web."a.example:443".Handlers."/".Redirect = "https://b.example"  optional
+set_serve_config .config.Web."a.example:443".Handlers."/".Text = "text"  optional
+set_serve_config .if_match = "etag"  optional
+set_serve_config .knows_services = true  optional
+switch_profile
+switch_profile .target = "work"  required
+create_profile
+create_profile .id = "work"  required
+switch_to_empty_profile
+delete_profile
+delete_profile .target = "work"  required
+nc
+nc .host = "peer"  required
+nc .port = 22  required
+down
+down .reason = "lunch"  optional
+logout
+logout .reason = "lunch"  optional
+ip
+whois
+whois .ip = "100.64.0.9"  required
+whois .port = 22  optional
+whois .proto = "udp"  optional
+id_token
+id_token .audience = "audience"  required
+ping
+ping .ip = "100.64.0.9"  required
+ping .size = 100  optional
+ping .timeout_ms = 1000  optional, then null
+ping .type = "disco"  optional
+file_cp
+file_cp .name = "a"  optional, then null
+file_cp .path = "/tmp/a"  required
+file_cp .peer = "peer"  required
+file_cp .progress = true  optional
+file_cp .stable_id = "n1"  optional
+file_cp .target_only = true  optional
+file_list
+file_list .wait_sec = 5  optional
+file_get
+file_get .delete_after = true  optional, then false
+file_get .dest = "/tmp/a"  required
+file_get .name = "a"  required
+file_get_dir
+file_get_dir .conflict = "rename"  optional, then "skip"
+file_get_dir .dir = "/tmp"  required
+file_targets
+debug_capture
+debug_capture .path = "/tmp/a"  required
+debug_capture .seconds = 5  optional, then null
+debug_capture_stream
+debug_rebind
+debug_re_stun
+debug_state_dir
+debug_portmap
+debug_portmap .duration_ms = 1000  required
+debug_portmap .gateway_and_self = "192.0.2.1/192.0.2.2"  optional
+debug_portmap .log_http = true  optional, then false
+debug_portmap .ty = "pmp"  optional, then ""
+reload_config
+shutdown
+set_dns
+set_dns .name = "a.example"  required
+set_dns .value = "text"  required
+cert_domains
+debug_optional_features
+derp_map
+user_profile
+user_profile .id = 7  required
+cert_status
+cert_status .domain = "a.example"  required
+debug_netmap
+debug_control_knobs
+route_check
+route_check .probe = true  optional
+route_check .timeout_ms = 1000  optional
+file_get_dir .conflict can be "skip"
+file_get_dir .conflict can be "overwrite"
+file_get_dir .conflict can be "rename"
+whois .proto can be "tcp"
+whois .proto can be "udp"
+up .linux_netfilter.netfilter_mode can be "off"
+up .linux_netfilter.netfilter_mode can be "nodivert"
+up .linux_netfilter.netfilter_mode can be "on"

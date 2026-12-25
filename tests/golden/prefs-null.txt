@@ -1,0 +1,13 @@
+# What a key gives that is null. Any other key: the whole file does not load.
+advertise_routes = []
+advertise_tags = []
+auto_exit_node = null
+auto_update_apply = null
+control_url = null
+exit_node = null
+hostname = null
+node_nickname = null
+operator_user = null
+taildrop_dir = null
+tun_mtu = null
+tun_name = null

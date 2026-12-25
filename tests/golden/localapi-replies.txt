@@ -1,0 +1,686 @@
+# One line for each message, by its tag, and one for each key with an example.
+# required: the reader refuses the message without it. optional: the writer leaves it out if it has
+# nothing to say. optional, then X: the reader takes X without it, and the writer always sends it.
+status
+status .active_exit_node = "peer"  optional
+status .active_exit_node_id = "n1"  optional
+status .auth_url = "https://login.example"  optional
+status .error = "error"  optional
+status .have_node_key = true  optional, then false
+status .health  optional
+status .health[0] = "warning"
+status .login  optional
+status .login.error = "error"  optional
+status .login.finished = true  optional, then false
+status .magic_dns_suffix = "tail.example"  optional
+status .peers  optional, then []
+status .peers[0]
+status .peers[0].active = true  optional
+status .peers[0].allowed_routes  optional
+status .peers[0].allowed_routes[0] = "192.0.2.0/24"
+status .peers[0].cur_addr = "192.0.2.1:41641"  optional
+status .peers[0].ipv4 = "100.64.0.9"  required
+status .peers[0].ipv6 = "fd7a::9"  optional
+status .peers[0].is_exit_node = true  required
+status .peers[0].last_seen = "2026-01-02T03:04:05Z"  optional
+status .peers[0].location  optional
+status .peers[0].location.City = "Frankfurt"  optional
+status .peers[0].location.CityCode = "FRA"  optional
+status .peers[0].location.Country = "Germany"  optional
+status .peers[0].location.CountryCode = "DE"  optional
+status .peers[0].location.Latitude = 50.5  optional
+status .peers[0].location.Longitude = 8.5  optional
+status .peers[0].location.Priority = 1  optional
+status .peers[0].name = "peer"  required
+status .peers[0].online = true  optional
+status .peers[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+status .peers[0].relay = "fra"  optional
+status .peers[0].ssh_host_keys  optional
+status .peers[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
+status .peers[0].stable_id = "n1"  optional
+status .peers[0].suggest_exit_node = true  optional
+status .prefs  optional, then {"accept_dns":false,"accept_routes":false,"advertise_connector":false,"advertise_exit_node":false,"exit_node_allow_lan_access":false,"netfilter_mode":"off","report_posture":false,"shields_up":false,"snat_subnet_routes":false,"ssh":false,"ssh_running":false,"stateful_filtering":false,"tun":false,"update_check":false,"webclient":false}
+status .prefs.accept_dns = true  optional, then false
+status .prefs.accept_routes = true  optional, then false
+status .prefs.advertise_connector = true  optional, then false
+status .prefs.advertise_exit_node = true  optional, then false
+status .prefs.advertise_routes  optional
+status .prefs.advertise_routes[0] = "192.0.2.0/24"
+status .prefs.advertise_tags  optional
+status .prefs.advertise_tags[0] = "tag:web"
+status .prefs.auto_exit_node = "any"  optional
+status .prefs.auto_update = true  optional
+status .prefs.exit_node = "100.64.0.9"  optional
+status .prefs.exit_node_allow_lan_access = true  optional, then false
+status .prefs.hostname = "host"  optional
+status .prefs.netfilter_mode = "nodivert"  optional, then "off"
+status .prefs.nickname = "nick"  optional
+status .prefs.operator = "alice"  optional
+status .prefs.report_posture = true  optional, then false
+status .prefs.shields_up = true  optional, then false
+status .prefs.snat_subnet_routes = true  optional, then false
+status .prefs.ssh = true  optional, then false
+status .prefs.ssh_running = true  optional, then false
+status .prefs.stateful_filtering = true  optional, then false
+status .prefs.tun = true  optional, then false
+status .prefs.update_check = true  optional, then false
+status .prefs.webclient = true  optional, then false
+status .self_ipv4 = "100.64.0.1"  optional, then null
+status .self_ipv6 = "fd7a::1"  optional
+status .self_name = "host"  optional, then null
+status .state = "Running"  optional, then ""
+status .version = "1.2.3"  optional
+status .want_running = true  optional, then false
+notify
+notify .browse_to_url = "https://login.example"  optional
+notify .client_version  optional
+notify .client_version.LatestVersion = "1.2.3"  optional
+notify .client_version.Notify = true  optional
+notify .client_version.NotifyText = "text"  optional
+notify .client_version.NotifyURL = "https://a.example"  optional
+notify .client_version.RunningLatest = true  optional
+notify .client_version.UrgentSecurityUpdate = true  optional
+notify .engine  optional
+notify .engine.live_derps = 4  optional, then 0
+notify .engine.live_peers  optional, then {}
+notify .engine.live_peers."nodekey:1"  optional
+notify .engine.live_peers."nodekey:1".last_handshake = "2026-01-02T03:04:05Z"  optional, then ""
+notify .engine.live_peers."nodekey:1".node_key = "nodekey:1"  optional, then ""
+notify .engine.live_peers."nodekey:1".rx_bytes = 2  optional, then 0
+notify .engine.live_peers."nodekey:1".tx_bytes = 1  optional, then 0
+notify .engine.num_live = 3  optional, then 0
+notify .engine.r_bytes = 1  optional, then 0
+notify .engine.w_bytes = 2  optional, then 0
+notify .error = "error"  optional
+notify .health  optional
+notify .health.Warnings  optional, then null
+notify .health.Warnings.code  optional
+notify .health.Warnings.code.Args  optional
+notify .health.Warnings.code.Args.error = "e"  optional
+notify .health.Warnings.code.BrokenSince = "2026-01-02T03:04:05Z"  optional
+notify .health.Warnings.code.DependsOn  optional
+notify .health.Warnings.code.DependsOn[0] = "other"
+notify .health.Warnings.code.ETag = "etag"  optional
+notify .health.Warnings.code.ImpactsConnectivity = true  optional
+notify .health.Warnings.code.PrimaryAction  optional
+notify .health.Warnings.code.PrimaryAction.Label = "label"  required
+notify .health.Warnings.code.PrimaryAction.URL = "https://a.example"  required
+notify .health.Warnings.code.Severity = "high"  required
+notify .health.Warnings.code.Text = "text"  required
+notify .health.Warnings.code.Title = "title"  required
+notify .health.Warnings.code.WarnableCode = "code"  required
+notify .initial_status  optional
+notify .initial_status.active_exit_node = "peer"  optional
+notify .initial_status.active_exit_node_id = "n1"  optional
+notify .initial_status.auth_url = "https://login.example"  optional
+notify .initial_status.error = "error"  optional
+notify .initial_status.have_node_key = true  optional, then false
+notify .initial_status.health  optional
+notify .initial_status.health[0] = "warning"
+notify .initial_status.login  optional
+notify .initial_status.login.error = "error"  optional
+notify .initial_status.login.finished = true  optional, then false
+notify .initial_status.magic_dns_suffix = "tail.example"  optional
+notify .initial_status.peers  optional, then []
+notify .initial_status.peers[0]
+notify .initial_status.peers[0].active = true  optional
+notify .initial_status.peers[0].allowed_routes  optional
+notify .initial_status.peers[0].allowed_routes[0] = "192.0.2.0/24"
+notify .initial_status.peers[0].cur_addr = "192.0.2.1:41641"  optional
+notify .initial_status.peers[0].ipv4 = "100.64.0.9"  required
+notify .initial_status.peers[0].ipv6 = "fd7a::9"  optional
+notify .initial_status.peers[0].is_exit_node = true  required
+notify .initial_status.peers[0].last_seen = "2026-01-02T03:04:05Z"  optional
+notify .initial_status.peers[0].location  optional
+notify .initial_status.peers[0].location.City = "Frankfurt"  optional
+notify .initial_status.peers[0].location.CityCode = "FRA"  optional
+notify .initial_status.peers[0].location.Country = "Germany"  optional
+notify .initial_status.peers[0].location.CountryCode = "DE"  optional
+notify .initial_status.peers[0].location.Latitude = 50.5  optional
+notify .initial_status.peers[0].location.Longitude = 8.5  optional
+notify .initial_status.peers[0].location.Priority = 1  optional
+notify .initial_status.peers[0].name = "peer"  required
+notify .initial_status.peers[0].online = true  optional
+notify .initial_status.peers[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+notify .initial_status.peers[0].relay = "fra"  optional
+notify .initial_status.peers[0].ssh_host_keys  optional
+notify .initial_status.peers[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
+notify .initial_status.peers[0].stable_id = "n1"  optional
+notify .initial_status.peers[0].suggest_exit_node = true  optional
+notify .initial_status.prefs  optional, then {"accept_dns":false,"accept_routes":false,"advertise_connector":false,"advertise_exit_node":false,"exit_node_allow_lan_access":false,"netfilter_mode":"off","report_posture":false,"shields_up":false,"snat_subnet_routes":false,"ssh":false,"ssh_running":false,"stateful_filtering":false,"tun":false,"update_check":false,"webclient":false}
+notify .initial_status.prefs.accept_dns = true  optional, then false
+notify .initial_status.prefs.accept_routes = true  optional, then false
+notify .initial_status.prefs.advertise_connector = true  optional, then false
+notify .initial_status.prefs.advertise_exit_node = true  optional, then false
+notify .initial_status.prefs.advertise_routes  optional
+notify .initial_status.prefs.advertise_routes[0] = "192.0.2.0/24"
+notify .initial_status.prefs.advertise_tags  optional
+notify .initial_status.prefs.advertise_tags[0] = "tag:web"
+notify .initial_status.prefs.auto_exit_node = "any"  optional
+notify .initial_status.prefs.auto_update = true  optional
+notify .initial_status.prefs.exit_node = "100.64.0.9"  optional
+notify .initial_status.prefs.exit_node_allow_lan_access = true  optional, then false
+notify .initial_status.prefs.hostname = "host"  optional
+notify .initial_status.prefs.netfilter_mode = "nodivert"  optional, then "off"
+notify .initial_status.prefs.nickname = "nick"  optional
+notify .initial_status.prefs.operator = "alice"  optional
+notify .initial_status.prefs.report_posture = true  optional, then false
+notify .initial_status.prefs.shields_up = true  optional, then false
+notify .initial_status.prefs.snat_subnet_routes = true  optional, then false
+notify .initial_status.prefs.ssh = true  optional, then false
+notify .initial_status.prefs.ssh_running = true  optional, then false
+notify .initial_status.prefs.stateful_filtering = true  optional, then false
+notify .initial_status.prefs.tun = true  optional, then false
+notify .initial_status.prefs.update_check = true  optional, then false
+notify .initial_status.prefs.webclient = true  optional, then false
+notify .initial_status.self_ipv4 = "100.64.0.1"  optional, then null
+notify .initial_status.self_ipv6 = "fd7a::1"  optional
+notify .initial_status.self_name = "host"  optional, then null
+notify .initial_status.state = "Running"  optional, then ""
+notify .initial_status.version = "1.2.3"  optional
+notify .initial_status.want_running = true  optional, then false
+notify .net_map  optional
+notify .net_map[0]
+notify .net_map[0].active = true  optional
+notify .net_map[0].allowed_routes  optional
+notify .net_map[0].allowed_routes[0] = "192.0.2.0/24"
+notify .net_map[0].cur_addr = "192.0.2.1:41641"  optional
+notify .net_map[0].ipv4 = "100.64.0.9"  required
+notify .net_map[0].ipv6 = "fd7a::9"  optional
+notify .net_map[0].is_exit_node = true  required
+notify .net_map[0].last_seen = "2026-01-02T03:04:05Z"  optional
+notify .net_map[0].location  optional
+notify .net_map[0].location.City = "Frankfurt"  optional
+notify .net_map[0].location.CityCode = "FRA"  optional
+notify .net_map[0].location.Country = "Germany"  optional
+notify .net_map[0].location.CountryCode = "DE"  optional
+notify .net_map[0].location.Latitude = 50.5  optional
+notify .net_map[0].location.Longitude = 8.5  optional
+notify .net_map[0].location.Priority = 1  optional
+notify .net_map[0].name = "peer"  required
+notify .net_map[0].online = true  optional
+notify .net_map[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+notify .net_map[0].relay = "fra"  optional
+notify .net_map[0].ssh_host_keys  optional
+notify .net_map[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
+notify .net_map[0].stable_id = "n1"  optional
+notify .net_map[0].suggest_exit_node = true  optional
+notify .outgoing_files  optional
+notify .outgoing_files[0]
+notify .outgoing_files[0].declared_size = 10  optional, then 0
+notify .outgoing_files[0].finished = true  optional, then false
+notify .outgoing_files[0].id = "f1"  optional, then ""
+notify .outgoing_files[0].name = "a"  optional, then ""
+notify .outgoing_files[0].peer_id = "n1"  optional, then ""
+notify .outgoing_files[0].sent = 5  optional, then 0
+notify .outgoing_files[0].started = "2026-01-02T03:04:05Z"  optional, then ""
+notify .outgoing_files[0].succeeded = true  optional, then false
+notify .peer_changed_patch  optional
+notify .peer_changed_patch[0]
+notify .peer_changed_patch[0].last_seen = "2026-01-02T03:04:05Z"  optional, null is another value
+notify .peer_changed_patch[0].online = true  optional, null is another value
+notify .peer_changed_patch[0].stable_id = "n1"  optional, then ""
+notify .peer_state  optional
+notify .peer_state.n1  optional
+notify .peer_state.n1.peer_wireguard_state = "active"  optional, then ""
+notify .peer_state.n1.peer_wireguard_state_at = "2026-01-02T03:04:05Z"  optional, then ""
+notify .peers_changed  optional
+notify .peers_changed[0]
+notify .peers_changed[0].active = true  optional
+notify .peers_changed[0].allowed_routes  optional
+notify .peers_changed[0].allowed_routes[0] = "192.0.2.0/24"
+notify .peers_changed[0].cur_addr = "192.0.2.1:41641"  optional
+notify .peers_changed[0].ipv4 = "100.64.0.9"  required
+notify .peers_changed[0].ipv6 = "fd7a::9"  optional
+notify .peers_changed[0].is_exit_node = true  required
+notify .peers_changed[0].last_seen = "2026-01-02T03:04:05Z"  optional
+notify .peers_changed[0].location  optional
+notify .peers_changed[0].location.City = "Frankfurt"  optional
+notify .peers_changed[0].location.CityCode = "FRA"  optional
+notify .peers_changed[0].location.Country = "Germany"  optional
+notify .peers_changed[0].location.CountryCode = "DE"  optional
+notify .peers_changed[0].location.Latitude = 50.5  optional
+notify .peers_changed[0].location.Longitude = 8.5  optional
+notify .peers_changed[0].location.Priority = 1  optional
+notify .peers_changed[0].name = "peer"  required
+notify .peers_changed[0].online = true  optional
+notify .peers_changed[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+notify .peers_changed[0].relay = "fra"  optional
+notify .peers_changed[0].ssh_host_keys  optional
+notify .peers_changed[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
+notify .peers_changed[0].stable_id = "n1"  optional
+notify .peers_changed[0].suggest_exit_node = true  optional
+notify .peers_removed  optional
+notify .peers_removed[0] = "n2"
+notify .policy  optional
+notify .policy.scope = "Device"  required
+notify .policy.settings  optional
+notify .policy.settings[0]
+notify .policy.settings[0].error = "error"  optional
+notify .policy.settings[0].key = "Hostname"  required
+notify .policy.settings[0].origin = "file"  optional
+notify .policy.settings[0].value = "host"  optional
+notify .prefs  optional
+notify .prefs.accept_dns = true  optional, then false
+notify .prefs.accept_routes = true  optional, then false
+notify .prefs.advertise_connector = true  optional, then false
+notify .prefs.advertise_exit_node = true  optional, then false
+notify .prefs.advertise_routes  optional
+notify .prefs.advertise_routes[0] = "192.0.2.0/24"
+notify .prefs.advertise_tags  optional
+notify .prefs.advertise_tags[0] = "tag:web"
+notify .prefs.auto_exit_node = "any"  optional
+notify .prefs.auto_update = true  optional
+notify .prefs.exit_node = "100.64.0.9"  optional
+notify .prefs.exit_node_allow_lan_access = true  optional, then false
+notify .prefs.hostname = "host"  optional
+notify .prefs.netfilter_mode = "nodivert"  optional, then "off"
+notify .prefs.nickname = "nick"  optional
+notify .prefs.operator = "alice"  optional
+notify .prefs.report_posture = true  optional, then false
+notify .prefs.shields_up = true  optional, then false
+notify .prefs.snat_subnet_routes = true  optional, then false
+notify .prefs.ssh = true  optional, then false
+notify .prefs.ssh_running = true  optional, then false
+notify .prefs.stateful_filtering = true  optional, then false
+notify .prefs.tun = true  optional, then false
+notify .prefs.update_check = true  optional, then false
+notify .prefs.webclient = true  optional, then false
+notify .self_change  optional
+notify .self_change.ipv4 = "100.64.0.1"  optional, then ""
+notify .self_change.ipv6 = "fd7a::1"  optional, then ""
+notify .self_change.key_expiry = "2026-01-02T03:04:05Z"  optional
+notify .self_change.name = "host"  optional, then ""
+notify .self_change.stable_id = "n0"  optional, then ""
+notify .session_id = "s1"  optional
+notify .state = "Running"  optional
+notify .suggested_exit_node = "n1"  optional
+notify .suspended = true  optional
+notify .version = "1.2.3"  optional
+ip
+ip .ipv4 = "100.64.0.1"  optional
+ip .ipv6 = "fd7a::1"  optional
+whois
+whois .cap_map  optional
+whois .cap_map.cap  optional
+whois .cap_map.cap[0] = "value"
+whois .capabilities  optional
+whois .capabilities[0] = "cap"
+whois .found = true  required
+whois .last_seen = "2026-01-02T03:04:05Z"  optional
+whois .node_ipv4 = "100.64.0.9"  optional
+whois .node_key_expiry = "2026-01-02T03:04:05Z"  optional
+whois .node_name = "peer"  optional
+whois .online = true  optional
+whois .tags  optional
+whois .tags[0] = "tag:web"
+whois .user = "alice@example.com"  optional
+ping
+ping .derp_region_code = "fra"  optional
+ping .derp_region_id = 1  optional
+ping .endpoint = "192.0.2.1:41641"  optional, then null
+ping .ip = "100.64.0.9"  required
+ping .node_ip = "100.64.0.9"  optional
+ping .node_name = "peer"  optional
+ping .peer_relay = "192.0.2.2:4000:vni:1"  optional
+ping .peerapi_port = 4000  optional
+ping .peerapi_url = "http://100.64.0.9:4000"  optional
+ping .rtt_ms = 1.5  required
+ping_unanswered
+ping_unanswered .ip = "100.64.0.9"  required
+ping_unanswered .message = "message"  required
+ping_unanswered .reason = "no_path"  required
+files
+files .files  required
+files .files[0]
+files .files[0].name = "a"  required
+files .files[0].size = 10  required
+files_got
+files_got .results  required
+files_got .results[0]
+files_got .results[0].error = "error"  optional
+files_got .results[0].name = "a"  required
+files_got .results[0].size = 10  optional, then 0
+files_got .results[0].written = "/tmp/a"  optional
+file_targets
+file_targets .targets  required
+file_targets .targets[0]
+file_targets .targets[0].ip = "100.64.0.9"  required
+file_targets .targets[0].name = "peer"  required
+file_targets .targets[0].online = true  optional
+version
+version .version = "1.2.3"  required
+state_dir
+state_dir .dir = "/var/lib/tailnetd"  required
+id_token
+id_token .token = "token"  required
+prefs
+prefs .accept_dns = true  optional, then false
+prefs .accept_routes = true  optional, then false
+prefs .advertise_connector = true  optional, then false
+prefs .advertise_exit_node = true  optional, then false
+prefs .advertise_routes  optional
+prefs .advertise_routes[0] = "192.0.2.0/24"
+prefs .advertise_tags  optional
+prefs .advertise_tags[0] = "tag:web"
+prefs .auto_exit_node = "any"  optional
+prefs .auto_update = true  optional
+prefs .exit_node = "100.64.0.9"  optional
+prefs .exit_node_allow_lan_access = true  optional, then false
+prefs .hostname = "host"  optional
+prefs .netfilter_mode = "nodivert"  optional, then "off"
+prefs .nickname = "nick"  optional
+prefs .operator = "alice"  optional
+prefs .report_posture = true  optional, then false
+prefs .shields_up = true  optional, then false
+prefs .snat_subnet_routes = true  optional, then false
+prefs .ssh = true  optional, then false
+prefs .ssh_running = true  optional, then false
+prefs .stateful_filtering = true  optional, then false
+prefs .tun = true  optional, then false
+prefs .update_check = true  optional, then false
+prefs .webclient = true  optional, then false
+profiles
+profiles .profiles  required
+profiles .profiles[0]
+profiles .profiles[0].current = true  required
+profiles .profiles[0].id = "work"  required
+profiles .profiles[0].name = "Work"  required
+metrics
+metrics .text = "text"  required
+lock
+lock .disabled = true  optional, then false
+lock .enabled = true  optional, then false
+lock .head = "AUM"  optional
+lock .node_key = "nodekey:1"  optional
+lock .node_key_signature = "aa"  optional
+lock .node_key_signed = true  optional, then false
+lock .public_key = "tlpub:1"  optional
+lock .state_id = 9  optional, then 0
+lock .trusted_keys  optional
+lock .trusted_keys[0]
+lock .trusted_keys[0].key = "tlpub:1"  optional, then ""
+lock .trusted_keys[0].metadata  optional
+lock .trusted_keys[0].metadata.name = "key"  optional
+lock .trusted_keys[0].votes = 1  optional, then 0
+lock_sigs
+lock_sigs .signatures  required
+lock_sigs .signatures[0] = "aa"
+lock_auth_key
+lock_auth_key .auth_key = "key"  required
+lock_recovery
+lock_recovery .recovery = "aa"  required
+lock_log
+lock_log .enabled = true  optional, then false
+lock_log .entries  optional
+lock_log .entries[0]
+lock_log .entries[0].change = "add-key"  optional, then ""
+lock_log .entries[0].hash = "AUM"  optional, then ""
+lock_log .entries[0].raw = "bb"  optional
+lock_log .entries[0].signer_key_ids  optional
+lock_log .entries[0].signer_key_ids[0] = "aa"
+dns_status
+dns_status .cert_domains  optional
+dns_status .cert_domains[0] = "a.example"
+dns_status .exit_node_filtered_set  optional
+dns_status .exit_node_filtered_set[0] = ".local"
+dns_status .extra_records  optional
+dns_status .extra_records[0]
+dns_status .extra_records[0][0] = "a.example"
+dns_status .extra_records[0][1] = "192.0.2.1"
+dns_status .fallback_resolvers  optional
+dns_status .fallback_resolvers[0] = "192.0.2.55"
+dns_status .magic_dns = true  optional, then false
+dns_status .resolvers  optional
+dns_status .resolvers[0] = "192.0.2.53"
+dns_status .routes  optional
+dns_status .routes."corp.example"  optional
+dns_status .routes."corp.example"[0] = "192.0.2.54"
+dns_status .search_domains  optional
+dns_status .search_domains[0] = "tail.example"
+dns_query
+dns_query .name = "a.example"  optional, then ""
+dns_query .qtype = 28  optional, then 0
+dns_query .rcode = 3  optional, then 0
+dns_query .resolvers_consulted  optional
+dns_query .resolvers_consulted[0] = "192.0.2.53"
+dns_query .response_hex = "aa"  optional
+dns_os_config
+dns_os_config .match_domains  optional, then []
+dns_os_config .match_domains[0] = "corp.example"
+dns_os_config .nameservers  optional, then []
+dns_os_config .nameservers[0] = "192.0.2.53"
+dns_os_config .search_domains  optional, then []
+dns_os_config .search_domains[0] = "tail.example"
+netcheck
+netcheck .CaptivePortal = true  optional, then null
+netcheck .GlobalV4 = "192.0.2.1:41641"  required
+netcheck .GlobalV4Counters  optional, then null
+netcheck .GlobalV4Counters."192.0.2.1:41641" = 1  optional
+netcheck .GlobalV6 = "[2001:db8::1]:41641"  required
+netcheck .GlobalV6Counters  optional, then null
+netcheck .GlobalV6Counters."[2001:db8::1]:41641" = 1  optional
+netcheck .ICMPv4 = true  required
+netcheck .IPv4 = true  required
+netcheck .IPv4CanSend = true  required
+netcheck .IPv6 = true  required
+netcheck .IPv6CanSend = true  required
+netcheck .MappingVariesByDestIP = true  optional, then null
+netcheck .Now = "2026-01-02T03:04:05Z"  required
+netcheck .OSHasIPv6 = true  required
+netcheck .PCP = true  optional, then null
+netcheck .PMP = true  optional, then null
+netcheck .PreferredDERP = 1  required
+netcheck .RegionLatency  required
+netcheck .RegionLatency.1 = 10  optional
+netcheck .RegionV4Latency  required
+netcheck .RegionV4Latency.1 = 10  optional
+netcheck .RegionV6Latency  required
+netcheck .RegionV6Latency.1 = 10  optional
+netcheck .UDP = true  required
+netcheck .UPnP = true  optional, then null
+exit_node_suggestion
+exit_node_suggestion .suggestion  optional
+exit_node_suggestion .suggestion.id = "n1"  required
+exit_node_suggestion .suggestion.name = "peer"  required
+services
+services .services  required
+services .services[0]
+services .services[0].actions  optional
+services .services[0].actions[0]
+services .services[0].actions[0].action_type = "http"  optional, then ""
+services .services[0].actions[0].attributes  optional
+services .services[0].actions[0].attributes.path = "/"  optional, null is another value
+services .services[0].actions[0].display_name = "Open"  optional
+services .services[0].actions[0].port = 443  optional, then 0
+services .services[0].addrs  optional
+services .services[0].addrs[0] = "100.100.0.1"
+services .services[0].display_name = "A"  optional
+services .services[0].name = "svc:a"  optional, then ""
+services .services[0].ports  optional
+services .services[0].ports[0]
+services .services[0].ports[0].first = 443  optional, then 0
+services .services[0].ports[0].last = 444  optional, then 0
+services .services[0].ports[0].proto = 6  optional, then 0
+policy
+policy .scope = "Device"  required
+policy .settings  optional
+policy .settings[0]
+policy .settings[0].error = "error"  optional
+policy .settings[0].key = "Hostname"  required
+policy .settings[0].origin = "file"  optional
+policy .settings[0].value = "host"  optional
+ip_forwarding_check
+ip_forwarding_check .warning = "warning"  required
+cert
+cert .cert_pem = "cert"  required
+cert .key_pem = "key"  required
+bug_report
+bug_report .checks  optional
+bug_report .checks[0] = "check"
+bug_report .marker = "BUG-1"  required
+serve_config
+serve_config .AllowFunnel  optional
+serve_config .AllowFunnel."a.example:443" = true  optional
+serve_config .DrainedServices  optional
+serve_config .DrainedServices[0] = "svc:b"
+serve_config .Foreground  optional
+serve_config .Foreground.session  optional
+serve_config .Foreground.session.AllowFunnel  optional
+serve_config .Foreground.session.AllowFunnel."a.example:443" = true  optional
+serve_config .Services  optional
+serve_config .Services."svc:a"  optional
+serve_config .Services."svc:a".TCP  optional
+serve_config .Services."svc:a".TCP.443  optional
+serve_config .Services."svc:a".TCP.443.HTTP = true  optional
+serve_config .Services."svc:a".TCP.443.HTTPS = true  optional
+serve_config .Services."svc:a".TCP.443.Mounts  optional
+serve_config .Services."svc:a".TCP.443.Mounts."/proxy"  optional
+serve_config .Services."svc:a".TCP.443.Mounts."/proxy".kind = "proxy"  required
+serve_config .Services."svc:a".TCP.443.Mounts."/proxy".to = "3000"  required
+serve_config .Services."svc:a".TCP.443.Mounts."/redirect"  optional
+serve_config .Services."svc:a".TCP.443.Mounts."/redirect".kind = "redirect"  required
+serve_config .Services."svc:a".TCP.443.Mounts."/redirect".status = 302  required
+serve_config .Services."svc:a".TCP.443.Mounts."/redirect".to = "https://b.example"  required
+serve_config .Services."svc:a".TCP.443.Mounts."/text"  optional
+serve_config .Services."svc:a".TCP.443.Mounts."/text".body = "text"  required
+serve_config .Services."svc:a".TCP.443.Mounts."/text".kind = "text"  required
+serve_config .Services."svc:a".TCP.443.ProxyProtocol = 2  optional
+serve_config .Services."svc:a".TCP.443.Redirect  optional
+serve_config .Services."svc:a".TCP.443.Redirect.Status = 301  required
+serve_config .Services."svc:a".TCP.443.Redirect.To = "https://b.example"  required
+serve_config .Services."svc:a".TCP.443.TCPForward = "127.0.0.1:80"  optional
+serve_config .Services."svc:a".TCP.443.TerminateTLS = "a.example"  optional
+serve_config .Services."svc:a".TCP.443.Text = "text"  optional
+serve_config .Services."svc:a".Tun = true  optional
+serve_config .Services."svc:a".Web  optional
+serve_config .Services."svc:a".Web."a.example:443"  optional
+serve_config .Services."svc:a".Web."a.example:443".Handlers  optional
+serve_config .Services."svc:a".Web."a.example:443".Handlers."/"  optional
+serve_config .Services."svc:a".Web."a.example:443".Handlers."/".Path = "/srv"  optional
+serve_config .Services."svc:a".Web."a.example:443".Handlers."/".Proxy = "http://127.0.0.1:80"  optional
+serve_config .Services."svc:a".Web."a.example:443".Handlers."/".Redirect = "https://b.example"  optional
+serve_config .Services."svc:a".Web."a.example:443".Handlers."/".Text = "text"  optional
+serve_config .TCP  optional
+serve_config .TCP.443  optional
+serve_config .TCP.443.HTTP = true  optional
+serve_config .TCP.443.HTTPS = true  optional
+serve_config .TCP.443.Mounts  optional
+serve_config .TCP.443.Mounts."/proxy"  optional
+serve_config .TCP.443.Mounts."/proxy".kind = "proxy"  required
+serve_config .TCP.443.Mounts."/proxy".to = "3000"  required
+serve_config .TCP.443.Mounts."/redirect"  optional
+serve_config .TCP.443.Mounts."/redirect".kind = "redirect"  required
+serve_config .TCP.443.Mounts."/redirect".status = 302  required
+serve_config .TCP.443.Mounts."/redirect".to = "https://b.example"  required
+serve_config .TCP.443.Mounts."/text"  optional
+serve_config .TCP.443.Mounts."/text".body = "text"  required
+serve_config .TCP.443.Mounts."/text".kind = "text"  required
+serve_config .TCP.443.ProxyProtocol = 2  optional
+serve_config .TCP.443.Redirect  optional
+serve_config .TCP.443.Redirect.Status = 301  required
+serve_config .TCP.443.Redirect.To = "https://b.example"  required
+serve_config .TCP.443.TCPForward = "127.0.0.1:80"  optional
+serve_config .TCP.443.TerminateTLS = "a.example"  optional
+serve_config .TCP.443.Text = "text"  optional
+serve_config .Web  optional
+serve_config .Web."a.example:443"  optional
+serve_config .Web."a.example:443".Handlers  optional
+serve_config .Web."a.example:443".Handlers."/"  optional
+serve_config .Web."a.example:443".Handlers."/".Path = "/srv"  optional
+serve_config .Web."a.example:443".Handlers."/".Proxy = "http://127.0.0.1:80"  optional
+serve_config .Web."a.example:443".Handlers."/".Redirect = "https://b.example"  optional
+serve_config .Web."a.example:443".Handlers."/".Text = "text"  optional
+serve_config .etag = "etag"  optional
+reload_config
+reload_config .reloaded = true  required
+portmap_log
+portmap_log .line = "line"  required
+file_cp_target
+file_cp_target .stable_id = "n1"  required
+file_cp_started
+file_cp_started .ip = "100.64.0.9"  required
+file_cp_started .name = "a"  required
+file_cp_started .offline = true  required
+file_cp_started .size = 10  required
+file_cp_started .stable_id = "n1"  required
+file_cp_progress
+file_cp_progress .sent = 5  required
+ok
+ok .message = "message"  required
+revert_guard
+revert_guard .reverts  required
+revert_guard .reverts[0]
+revert_guard .reverts[0].key = "ssh"  required
+revert_guard .reverts[0].value = "true"  required
+cert_domains
+cert_domains .domains  required
+cert_domains .domains[0] = "a.example"
+optional_features
+optional_features .disabled  optional
+optional_features .disabled[0] = "ssh"
+optional_features .features  required
+optional_features .features.ssh = true  optional
+derp_map
+derp_map .derp_map  optional, then null
+derp_map .derp_map.HomeParams  optional
+derp_map .derp_map.HomeParams.RegionScore  optional
+derp_map .derp_map.HomeParams.RegionScore.1 = 0.5  optional
+derp_map .derp_map.Regions  optional, then null
+derp_map .derp_map.Regions.1  optional
+derp_map .derp_map.Regions.1.Avoid = true  optional
+derp_map .derp_map.Regions.1.Latitude = 50.5  optional
+derp_map .derp_map.Regions.1.Longitude = 8.5  optional
+derp_map .derp_map.Regions.1.NoMeasureNoHome = true  optional
+derp_map .derp_map.Regions.1.Nodes  optional, then []
+derp_map .derp_map.Regions.1.Nodes[0]
+derp_map .derp_map.Regions.1.Nodes[0].CanPort80 = true  optional
+derp_map .derp_map.Regions.1.Nodes[0].CertName = "cert.example"  optional
+derp_map .derp_map.Regions.1.Nodes[0].DERPPort = 443  optional
+derp_map .derp_map.Regions.1.Nodes[0].HostName = "derp.example"  optional, then ""
+derp_map .derp_map.Regions.1.Nodes[0].IPv4 = "192.0.2.1"  optional
+derp_map .derp_map.Regions.1.Nodes[0].IPv6 = "2001:db8::1"  optional
+derp_map .derp_map.Regions.1.Nodes[0].InsecureForTests = true  optional
+derp_map .derp_map.Regions.1.Nodes[0].Name = "1a"  optional, then ""
+derp_map .derp_map.Regions.1.Nodes[0].RegionID = 1  optional, then 0
+derp_map .derp_map.Regions.1.Nodes[0].STUNOnly = true  optional
+derp_map .derp_map.Regions.1.Nodes[0].STUNPort = 3478  optional
+derp_map .derp_map.Regions.1.Nodes[0].STUNTestIP = "192.0.2.2"  optional
+derp_map .derp_map.Regions.1.RegionCode = "fra"  optional, then ""
+derp_map .derp_map.Regions.1.RegionID = 1  optional, then 0
+derp_map .derp_map.Regions.1.RegionName = "Frankfurt"  optional, then ""
+derp_map .derp_map.omitDefaultRegions = true  optional
+user_profile
+user_profile .DisplayName = "Alice"  optional, then ""
+user_profile .Groups  optional
+user_profile .Groups[0] = "group:a"
+user_profile .ID = 7  optional, then 0
+user_profile .LoginName = "alice@example.com"  optional, then ""
+user_profile .ProfilePicURL = "https://a.example/a.png"  optional
+cert_status
+cert_status .Error = "error"  optional
+cert_status .Expired = true  optional
+cert_status .Missing = true  optional
+cert_status .NotAfter = "2026-04-02T03:04:05Z"  optional
+cert_status .NotBefore = "2026-01-02T03:04:05Z"  optional
+cert_status .Valid = true  optional
+netmap
+netmap .netmap = "anything"  required
+control_knobs
+control_knobs .knobs  required
+control_knobs .knobs.Knob = true  optional, null is another value
+route_check
+route_check .report  optional, then null
+route_check .report.done = "2026-01-02T03:04:05Z"  required
+route_check .report.reachable  required
+route_check .report.reachable[0]
+route_check .report.reachable[0].addr = "100.64.0.9"  required
+route_check .report.reachable[0].id = 7  required
+route_check .report.reachable[0].name = "router"  required
+route_check .report.reachable[0].routes  required
+route_check .report.reachable[0].routes[0] = "192.0.2.0/24"
+error
+error .message = "message"  required
+ping_unanswered .reason can be "timed_out"
+ping_unanswered .reason can be "no_path"
+ping_unanswered .reason can be "local_ip"

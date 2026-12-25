@@ -1803,6 +1803,17 @@ fn verbose_to_level(level: u8) -> &'static str {
     }
 }
 
+/// The command line that users and scripts type, held in `tests/golden/cli-tailnetd.txt`.
+#[cfg(test)]
+#[path = "../../tests/support/clap_tree.rs"]
+mod clap_tree;
+
+#[cfg(test)]
+#[test]
+fn golden_command_line() {
+    clap_tree::check(<Args as clap::CommandFactory>::command());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

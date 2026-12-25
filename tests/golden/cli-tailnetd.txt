@@ -1,0 +1,27 @@
+# Every command, flag and argument. `hidden`: not in --help. `bare`: the value of a flag
+# without one. `repeats`: the flag can be given again. `replaces`: the flag makes an earlier
+# other flag void. `splits`: one value is a list. Each command also takes -h, --help.
+tailnetd
+tailnetd --bird-socket  type=text  shown=PATH
+tailnetd --cleanup  switch
+tailnetd --config  type=text  shown=SOURCE
+tailnetd --debug  type=text  shown=[HOST:]PORT
+tailnetd --encrypt-state  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals
+tailnetd --hardware-attestation  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals
+tailnetd --no-logs-no-support  switch
+tailnetd --outbound-http-proxy-listen  type=text  shown=[HOST:]PORT
+tailnetd --port  type=u16  shown=PORT
+tailnetd --socket  type=path  shown=PATH
+tailnetd --socks5-server  type=text  shown=[HOST:]PORT
+tailnetd --statedir  type=path  shown=DIR
+tailnetd --syspolicy-file  type=text  shown=PATH  default=/etc/tailscale/syspolicy.json
+tailnetd --tun  type=text  shown=NAME
+tailnetd --verbose -v  type=u8  shown=LEVEL
+tailnetd --version -V  switch  action=Version  repeats
+tailnetd debug
+tailnetd debug #1 <ARG>  type=text  values=1..  action=Append  hidden
+tailnetd debug --derp  type=text  shown=REGION
+tailnetd debug --get-url  type=text  shown=URL
+tailnetd debug --ifconfig  switch
+tailnetd debug --monitor  switch
+tailnetd debug --portmap  switch

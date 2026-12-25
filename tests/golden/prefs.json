@@ -1,0 +1,36 @@
+{
+  "want_running": true,
+  "logged_out": true,
+  "control_url": "https://control.example",
+  "hostname": "host",
+  "ephemeral": true,
+  "accept_routes": true,
+  "accept_dns": false,
+  "shields_up": true,
+  "exit_node": "100.64.0.9",
+  "auto_exit_node": "any",
+  "advertise_exit_node": true,
+  "advertise_routes": [
+    "192.0.2.0/24"
+  ],
+  "advertise_tags": [
+    "tag:web"
+  ],
+  "ssh_enabled": true,
+  "advertise_app_connector": true,
+  "auto_update_apply": true,
+  "auto_update_check": false,
+  "operator_user": "alice",
+  "node_nickname": "nick",
+  "posture_checking": true,
+  "run_web_client": true,
+  "exit_node_allow_lan_access": true,
+  "snat_subnet_routes": false,
+  "stateful_filtering": true,
+  "netfilter_mode": "nodivert",
+  "taildrop_dir": "/var/taildrop",
+  "tun_enabled": true,
+  "tun_name": "tun9",
+  "tun_mtu": 1400,
+  "has_logged_in": true
+}
