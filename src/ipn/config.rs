@@ -910,7 +910,7 @@ pub(super) fn build_config_with_key(
     // auth key — `tailnetd`'s auto-start logging surfaces that honestly. Either way it is a
     // registration-time *intent* carried verbatim from prefs, never flipped silently by the daemon.
     config.ephemeral = prefs.ephemeral;
-    // On Windows in TUN mode, the engine refuses exit nodes and accepted subnet routes. Refuse
+    // On Windows in TUN mode, this daemon supports no exit nodes and accepted subnet routes yet. Refuse
     // saved prefs here with the clear way out before building an engine Config.
     super::check_windows_tun_prefs(prefs, std::env::consts::OS)?;
     config.accept_routes = prefs.accept_routes;
@@ -962,9 +962,8 @@ pub(super) fn build_config_with_key(
     // A malformed CIDR FAILS LOUDLY (mirroring the `control_url` parse above) rather than being
     // silently dropped — naming the bad value — because an operator who asked to advertise a
     // route and instead got it silently discarded would have a confusing, hard-to-notice gap.
-    // (The engine advertises only IPv4 routes: it drops any IPv6 prefix internally after this point, so a
-    // v6 CIDR is *accepted and parsed* here, then dropped by the engine with no error — we do
-    // NOT pre-filter v6, matching the engine's "accept-then-drop" contract.)
+    // (The engine advertises IPv4, IPv6 and 4via6 prefixes. It logs and leaves out one that it would
+    // never forward to, such as a link-local one.)
     let advertise_routes = prefs
         .advertise_routes
         .iter()
@@ -1134,8 +1133,7 @@ pub(super) fn build_config_with_key(
     // that picks this node as its exit node sends its DNS to a PeerAPI DoH URL that does not exist
     // (`local.go:8359-8372,8400-8416`), and peers cannot send it files. It is not tied to
     // `taildrop_dir`: Go serves PeerAPI with or without a Taildrop store. Netstack mode only: the
-    // engine serves PeerAPI on its userspace netstack and has no listener in TUN mode, so a port
-    // there would advertise a service nobody answers (newer engines refuse that combination).
+    // engine can serve it in TUN mode since v0.70.0, and this daemon does not use that yet.
     set_peerapi_port(&mut config, serve)?;
     Ok(config)
 }
@@ -1546,7 +1544,7 @@ mod tests {
             );
             assert_eq!(
                 cfg.peerapi_port, None,
-                "the engine has no PeerAPI listener in TUN mode, so no port may be advertised"
+                "this daemon does not serve the PeerAPI in TUN mode yet"
             );
         }
     }
@@ -1672,8 +1670,8 @@ mod tests {
         );
     }
 
-    /// Whatever the host allows, a TUN config never carries a PeerAPI port: the engine has no
-    /// listener there (and newer engines refuse the combination at start).
+    /// Whatever the host allows, a TUN config never carries a PeerAPI port: this daemon does not
+    /// serve the PeerAPI there yet.
     #[cfg(feature = "tun")]
     #[test]
     fn tun_mode_never_sets_a_peerapi_port() {

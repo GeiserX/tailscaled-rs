@@ -595,7 +595,7 @@ parity only; the daemon documents the gap. Mirrors Go `tailssh`'s `evaluatePolic
 
 ## 8. Exit-node DNS path for forwarded clients — advertise side (engine bead `tsr-c39`)
 
-> **Marked closed on 2026-10-14.** The engine half is closed: `004b1b2` (engine 0.5.9) added the peerAPI DoH server an exit node runs for its clients, bound when `Config::peerapi_port` is set (engine `ts_control/src/config.rs:296-305` at the pin), and engine v0.66.0 (#829) binds it before registration. The daemon now sets `peerapi_port` in netstack mode (`src/ipn/config.rs`): Go's hashed port over the node key, derived on every start and kept off serve ports. TUN mode leaves it unset until the engine has a PeerAPI listener on the TUN device.
+> **Marked closed on 2026-10-14.** The engine half is closed: `004b1b2` (engine 0.5.9) added the peerAPI DoH server an exit node runs for its clients, bound when `Config::peerapi_port` is set (engine `ts_control/src/config.rs:296-305` at the pin), and engine v0.66.0 (#829) binds it before registration. The daemon now sets `peerapi_port` in netstack mode (`src/ipn/config.rs`): Go's hashed port over the node key, derived on every start and kept off serve ports. The engine can serve the PeerAPI in TUN mode since v0.70.0; the daemon still leaves it unset there.
 
 When THIS node advertises itself as an exit node (`advertise_exit_node`, shipped daemon v0.4.0) and
 egress is enabled, traffic forwarded **through** it has no DNS handling — the overlay router only
