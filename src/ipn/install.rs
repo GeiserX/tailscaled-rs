@@ -320,6 +320,22 @@ mod tests {
         assert_eq!(p.unit_content, expected);
     }
 
+    /// What the firewall needs from the sandbox: legacy `iptables` cannot work without its lock file, and
+    /// a node that cannot read `/proc/sys` takes the host for one without IPv6.
+    #[test]
+    fn the_tun_unit_lets_the_node_set_its_firewall_rules() {
+        let unit = include_str!("../../packaging/systemd/tailnetd-tun.service");
+        let active: Vec<&str> = unit.lines().filter(|l| !l.starts_with('#')).collect();
+        let at = |line: &str| {
+            let found = active.iter().position(|l| *l == line);
+            found.unwrap_or_else(|| panic!("the unit needs `{line}`"))
+        };
+        let made = at("ExecStartPre=-+/bin/sh -c ': >> /run/xtables.lock'");
+        assert!(made < at("ExecStart=/usr/local/bin/tailnetd"));
+        at("ReadWritePaths=-/run/xtables.lock");
+        assert!(!active.iter().any(|l| l.starts_with("ProcSubset=")));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_tun_unit_is_selected_and_relaxed_under_tun_feature() {

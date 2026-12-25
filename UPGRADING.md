@@ -22,8 +22,14 @@ change.
 - The config file of `--config` now applies `NetfilterMode`, `DisableSNAT` and `NoStatefulFiltering`.
   Before, the node logged a warning and ignored them. A `NetfilterMode` other than `on`, `nodivert`,
   `off` or an empty value now stops the config from loading, so check the file before you upgrade.
-- If you use a systemd unit of your own, copy the capabilities and the `ExecStartPre` lines from
-  `packaging/systemd/tailnetd-tun.service`.
+- If you use a systemd unit of your own, copy the capabilities, the `ExecStartPre` lines and
+  `ReadWritePaths=-/run/xtables.lock` from `packaging/systemd/tailnetd-tun.service`. Without the lock file,
+  the legacy variant of `iptables` can fail and the node then has no firewall rules. `tnet status` shows
+  that as a health message.
+- Remove `ProcSubset=pid` from your own TUN unit, as the shipped unit does now. With it, the node has no
+  IPv6 address and no IPv6 routes.
+- The shipped unit sets `net.ipv4.conf.all.src_valid_mark=1` and does not change it back when the service
+  stops, because another VPN on the host can need it. To undo it, set it to 0 or restart the host.
 - Do not run this daemon and Go's `tailscaled` on one host at the same time. Both use the same chains.
 - With `--netfilter-mode=off` the node removes only the chains that it knows to be its own. If a node in
   `nodivert` mode crashed, its chains can stay. Start the node once with `--netfilter-mode=on`, or remove
