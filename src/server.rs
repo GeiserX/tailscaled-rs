@@ -2456,7 +2456,10 @@ async fn stream_notify(
         let this_dev = dev.as_ref().map(Arc::downgrade).unwrap_or_default();
         if !this_dev.ptr_eq(&last_dev) {
             last_dev = this_dev;
-            if let Some(gone) = session.end_peer_states() {
+            // While the first frame is put together, [`send_front_load`] does it.
+            if !session.is_collecting()
+                && let Some(gone) = session.end_peer_states()
+            {
                 // No device handle is held over a socket write.
                 drop(dev);
                 if write_notify(write_half, &mut session, gone).await.is_err() {
@@ -3351,11 +3354,11 @@ impl NotifySession {
 
     /// Owe the session id again: a resumed session's replayed initial frame carries it, as Go's
     /// `buildInitialNotifyLocked` sets `SessionID` on every initial notify
-    /// (`ipn/ipnlocal/local.go:4109-4110,4205`).
+    /// (`ipn/ipnlocal/local.go:4109-4110,4205`). The peer states that went out before stay known: the
+    /// client keeps them until it hears otherwise, so the replayed frame ends those that are over
+    /// ([`send_front_load`]).
     fn replay(&mut self) {
         self.pending_id = self.id.clone();
-        // The replayed states replace all that went out before.
-        self.peer_states.clear();
     }
 
     /// Hold back what is emitted from now on, for one first frame.
@@ -3638,7 +3641,12 @@ async fn send_front_load(
     if policy {
         emit_policy_frame(write_half, session).await?;
     }
-    let view = *session.front_load.take().unwrap_or_default();
+    let mut view = *session.front_load.take().unwrap_or_default();
+    // A resumed watch can hold peer states that the new first frame does not name: those are over.
+    if let Some(mut states) = session.end_peer_states().and_then(|gone| gone.peer_state) {
+        states.extend(view.peer_state.take().into_iter().flatten());
+        view.peer_state = Some(states);
+    }
     if !initial && view == crate::localapi::NotifyView::default() {
         return Ok(());
     }
@@ -10260,11 +10268,67 @@ mod tests {
             [("nA".into(), "none".into()), ("nC".into(), "none".into())]
         );
         assert_eq!(session.end_peer_states(), None, "said once");
+    }
 
-        // A resumed watch starts over from the states the engine reports then.
-        session.stamp(states(&[("nA", "established")]));
-        session.replay();
-        assert_eq!(session.end_peer_states(), None);
+    /// A client keeps what it heard before it resumes, so the replayed first frame ends the peer
+    /// states that are over, with a device or without one.
+    #[tokio::test]
+    async fn a_resumed_watch_hears_of_the_peer_states_that_are_over() {
+        let states = |of: &[(&str, &str)]| crate::localapi::NotifyView {
+            peer_state: Some(
+                of.iter()
+                    .map(|(id, state)| {
+                        let view = crate::localapi::PeerStateView {
+                            peer_wireguard_state: state.to_string(),
+                            peer_wireguard_state_at: "2026-01-02T03:04:05Z".into(),
+                        };
+                        (id.to_string(), view)
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let (dir, backend) = fg_backend("resumed-peer-states").await;
+        for (snapshot, wanted) in [
+            (None, vec![("nA", "none"), ("nB", "none")]),
+            (
+                Some(states(&[("nB", "handshake"), ("nC", "established")])),
+                vec![("nA", "none"), ("nB", "handshake"), ("nC", "established")],
+            ),
+        ] {
+            let (mut write_half, mut reader, _peer) = probed_socket_pair();
+            let mut session = NotifySession::new(true).unwrap();
+            session.stamp(states(&[("nA", "established"), ("nB", "established")]));
+            session.replay();
+            session.collect_front_load();
+            if let Some(view) = snapshot {
+                write_notify(&mut write_half, &mut session, view)
+                    .await
+                    .unwrap();
+            }
+            send_front_load(
+                &mut write_half,
+                &mut session,
+                &backend,
+                false,
+                false,
+                false,
+                &mut false,
+            )
+            .await
+            .unwrap();
+            let frame = next_notify_frame(&mut reader).await;
+            let got = frame.peer_state.expect("peer states");
+            let got: Vec<_> = got
+                .iter()
+                .map(|(id, state)| (id.as_str(), state.peer_wireguard_state.as_str()))
+                .collect();
+            assert_eq!(got, wanted);
+            let left: Vec<_> = session.peer_states.iter().map(String::as_str).collect();
+            let live = wanted.iter().filter(|(_, state)| *state != "none");
+            assert_eq!(left, live.map(|(id, _)| *id).collect::<Vec<_>>());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The outgoing-file list goes to every masked watch when it changes, and first of all, also when
