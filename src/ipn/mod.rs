@@ -5907,7 +5907,11 @@ impl Backend {
     /// `check_host_setting_caller`), resetting the current unfinished profile in place keeps its TUN
     /// settings, as `up --reset` does for that caller ([`UpOptions::preserve_tun_on_reset`]). A
     /// switch to a new profile is unchanged.
+    ///
+    /// A locked config file refuses this, before anything changes. Go's `NewProfile` does not ask, and
+    /// only the login after it is refused, when the node has already left its profile.
     pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+        self.check_config_unlocked()?;
         self.switch_to_empty_profile_drawing(keep_tun, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
@@ -7561,6 +7565,8 @@ impl Backend {
         // recorded.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
+        // Not on `resume`: when a reload locks the config while an operator's `up` still builds, the
+        // new build keeps that operator origin, but the daemon starts it.
         if origin == UpOrigin::Operator && !resume {
             self.check_config_unlocked()?;
         }
@@ -23820,6 +23826,55 @@ mod tests {
         be.reload_config().await.unwrap_err();
         be.begin_set(hostname("again")).await.unwrap();
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `tnet login` first asks for an empty profile. A locked config file refuses that before
+    /// anything is torn down, reset or written; an unlocked one lets it through.
+    async fn a_locked_config_file_refuses_an_empty_profile(name: &str, enrolled: bool) {
+        let dir = std::env::temp_dir().join(format!("tailnetd-{name}-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let config = use_config(
+            &mut be,
+            &dir,
+            r#"{"version":"alpha0","Hostname":"from-file"}"#,
+        );
+        be.has_node_key = enrolled;
+        be.prefs.has_logged_in = enrolled;
+        be.reload_config().await.unwrap();
+        assert_eq!(be.is_enrolled(), enrolled);
+        let state = |be: &Backend| {
+            (
+                serde_json::to_value(&be.prefs).unwrap(),
+                std::fs::read_to_string(&be.prefs_path).ok(),
+                be.current_profile.clone(),
+                be.generation,
+            )
+        };
+        let before = state(&be);
+        assert!(before.1.is_some(), "the prefs are on disk");
+
+        let refused = be.switch_to_empty_profile_as(false).await;
+        assert_eq!(state(&be), before, "nothing changed: {refused:?}");
+        assert_eq!(format!("{:#}", refused.unwrap_err()), CONFIG_LOCKED);
+
+        std::fs::write(&config, r#"{"version":"alpha0","Locked":false}"#).unwrap();
+        be.reload_config().await.unwrap();
+        let switched = be.switch_to_empty_profile_as(false).await.unwrap();
+        assert!(matches!(switched, SwitchOutcome::Switched { .. }));
+        assert_eq!(be.prefs.hostname, None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_locked_config_file_refuses_a_login_on_a_new_node() {
+        a_locked_config_file_refuses_an_empty_profile("cfg-lock-login-new", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_locked_config_file_refuses_a_login_on_an_enrolled_node() {
+        a_locked_config_file_refuses_an_empty_profile("cfg-lock-login-enrolled", true).await;
     }
 
     #[tokio::test]
