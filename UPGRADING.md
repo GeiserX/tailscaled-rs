@@ -51,6 +51,13 @@ a running node refuses the command without `--force-reauth`. That is new in two 
 - `tnet up --login-server=https://controlplane.tailscale.com` on a node whose server comes from
   `TS_CONTROL_URL`.
 
+### The control server can read more from a node
+
+As with Go's client, the control server can now ask a running node for its settings, its network map and
+its health messages. The answers hold no private keys. They do hold local settings, such as the
+`--operator` user. There is no setting that turns this off, so use a control server that you trust.
+`docs/THREAT_MODEL.md` §5.9 has the list.
+
 ### Exit nodes
 
 - `--exit-node=auto:any` and `tnet exit-node suggest` pick a node only if it offers both `0.0.0.0/0` and

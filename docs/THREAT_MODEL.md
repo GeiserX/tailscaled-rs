@@ -490,6 +490,26 @@ key material when backing up or imaging.
 
 ---
 
+### 5.9 The control server can read this node's settings, network map and health — adversary (d)
+
+As in Go, the control server can send a request to a node that is up, and the node answers it over the
+control connection (c2n). Nobody on the host is asked, and there is no setting that turns it off. These
+requests read the state of the node:
+
+- `/debug/prefs`: the settings the node runs with. Among them are the control server, the hostname, the
+  advertised routes, tags and services, the exit node, the firewall settings, and the `--operator` user,
+  which is an account name on the host.
+- `/debug/netmap`: the network map the node uses, with its peers, and the addresses the node was seen at.
+- `/debug/health`: the health messages.
+- `/debug/metrics`: counters, such as packets and bytes.
+- `/debug/component-logging` asks for more logging. The node refuses it, so the control server cannot
+  change what is logged.
+
+Most of this comes from the control server, or the node reports it anyway. New for it are the local
+settings, such as the `--operator` user, and the health messages. The answers leave out the private keys
+of the node and its Tailnet Lock key. An auth key is not part of the settings. The full list of paths is in
+`docs/ENGINE_ASKS.md`, ask 43, and a test compares it with what the engine answers.
+
 ## 6. The Rust memory-safety thesis — honest version
 
 It is tempting to claim "it's in Rust, so the secrets are safe." That claim is **false** as stated.
@@ -538,6 +558,7 @@ the language; and the privileged-attacker and cold-boot leaks remain unaddressed
 | Keys in swap / hibernation / coredump | (e) | **Best-effort** — `mlockall` + `PR_SET_DUMPABLE=0` + `RLIMIT_CORE=0` when `harden_process()` succeeds | Swap still exposed if `mlockall` is skipped or denied (no `CAP_IPC_LOCK` and a finite `RLIMIT_MEMLOCK`); macOS coredump is rlimit-only; opt-out via `TAILNETD_NO_HARDEN=1`; cold-boot RAM remanence uncovered; root unaffected | §4.7, §5.2; `src/hardening.rs` |
 | Broken handshake / traffic disclosure | (c) | **No** — engine is unaudited | Confidentiality unproven until audited | Engine; `SECURITY.md` |
 | Rogue peer-key injection | (d) | **Only with Tailnet Lock on** | Compromised control plane can add trusted peers | Engine; §5.4, `SECURITY.md` |
+| Control server reads settings, network map and health | (d) | **No** — as in Go | It learns local settings such as the `--operator` user; private keys are left out | Engine; §5.9 |
 | Operator repoints control plane | (b)/operator | **N/A** — by design | A write-authed caller can move the root of trust (authz-gated) | §5.6; `src/ipn/config.rs:118` |
 | Root daemon writes to a caller-named path (`file get`, `debug capture`) | (a)/operator | **Partial** — parent directory resolved + validated, leaf must be absent-or-regular, `O_NOFOLLOW`/`O_EXCL` opens | A write-authed caller still picks the directory, and a symlinked ancestor is followed (its own namespace) — Go's residual too; bounded by the peercred write gate | §4.9, §5.7; `src/ipn/diag.rs` `taildrop_dest_resolved`/`taildrop_dir_resolved` |
 | Keys on disk readable from the raw disk / a backup / an image | (b) | **No** — `0700` dir only, no at-rest encryption | Go's `--encrypt-state` (TPM) and `--hardware-attestation` are declared and refused, not implemented; host-level disk encryption is the operator's to supply | §5.8; `src/bin/tailnetd.rs` `explicit_tpm_flag_refusal` |

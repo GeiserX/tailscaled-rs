@@ -62,6 +62,8 @@ pub(super) struct Tailnet {
     pub(super) lock: super::lock_tests::Lock,
     /// Fields that replace those of every network map.
     map: Value,
+    /// What nodes answered to control's own requests (c2n), by the path of the ping.
+    c2n: HashMap<String, String>,
 }
 
 /// A response body that ends when its sender is gone.
@@ -277,6 +279,12 @@ async fn respond(
 ) -> Result<Response<Reply>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
+    if path.starts_with("/c2n/") {
+        let answer = String::from_utf8(body.to_vec()).unwrap();
+        tailnet.send_modify(|tailnet| drop(tailnet.c2n.insert(path, answer)));
+        let (_, empty) = mpsc::unbounded_channel();
+        return Ok(Response::new(Reply(empty)));
+    }
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     let (reply, reply_body) = mpsc::unbounded_channel();
     if path == "/machine/register" {
@@ -546,4 +554,92 @@ pub(super) async fn a_stopped_device_ends_the_wait(mut be: Backend) {
     device.stop();
     let end = tokio::time::timeout(Duration::from_secs(10), waiting).await;
     assert_eq!(end.expect("the wait ends"), None);
+}
+
+/// Send `request` to the node from control and return the whole HTTP answer. `n` makes the ping new.
+async fn c2n(tailnet: &watch::Sender<Tailnet>, n: usize, request: &str) -> String {
+    let path = format!("/c2n/{n}");
+    let ping = json!({
+        "URL": format!("https://unused.example{path}"), "URLIsNoise": true, "Types": "c2n",
+        "Payload": STANDARD.encode(format!("{request} HTTP/1.1\r\nHost: c2n\r\n\r\n")),
+    });
+    let mut answers = tailnet.subscribe();
+    tailnet.send_modify(|tailnet| tailnet.map["PingRequest"] = ping);
+    let answered = answers.wait_for(|tailnet| tailnet.c2n.contains_key(&path));
+    let answered = tokio::time::timeout(Duration::from_secs(20), answered).await;
+    answered.expect("an answer in time").unwrap().c2n[&path].clone()
+}
+
+/// The c2n paths that `text` names: code spans with a path, after an optional method.
+fn c2n_paths(text: &str) -> std::collections::BTreeSet<&str> {
+    let spans = text.split('`').skip(1).step_by(2);
+    spans
+        .map(|span| span.split_once(' ').map_or(span, |(_, path)| path))
+        .filter(|path| path.starts_with('/') && !path.ends_with('*'))
+        .collect()
+}
+
+/// Control can ask a node for its state (Go `ipn/ipnlocal/c2n.go:40-70`). The engine decides which paths
+/// it answers, so a new engine can open one: each has to be in the documents. No answer holds a secret of
+/// the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_can_read_only_what_the_documents_say() {
+    let asks = include_str!("../../docs/ENGINE_ASKS.md");
+    let (_, ask) = asks.split_once("\n## 43.").unwrap();
+    let ask = ask.split("\n## ").next().unwrap();
+    let heading = "### The handlers the engine answers itself";
+    let (_, answered) = ask.split_once(heading).unwrap();
+    let documented = c2n_paths(answered.split("\n### ").next().unwrap());
+
+    let dir = std::env::temp_dir().join(format!("tailnetd-c2n-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let answer = watch::Sender::new(Answer::Accept);
+    let token = "log-upload-token";
+    let caps = json!({"https://tailscale.com/cap/funnel": [], "log-upload-auth": [token]});
+    let tailnet = watch::Sender::new(Tailnet {
+        map: json!({"Node": {"CapMap": caps}}),
+        ..Tailnet::default()
+    });
+    let mut be = Backend::load(&dir).await.unwrap();
+    be.prefs.control_url = Some(control_for(answer.subscribe(), tailnet.clone()).await);
+    be.prefs.operator_user = Some("the-operator".into());
+    let key_path = be.key_path.clone();
+    let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+    let auth_key = "tskey-auth-kTEST-0123456789abcdef";
+    let options = UpOptions::default();
+    super::drive_up(&be, Some(auth_key.to_owned().into()), None, options)
+        .await
+        .unwrap();
+    // The node, Tailnet Lock and machine keys, without the prefix that names their kind.
+    let saved: Value = serde_json::from_slice(&std::fs::read(key_path).unwrap()).unwrap();
+    let keys = saved["key_state"].as_object().unwrap().values();
+    let mut secrets: Vec<String> = keys
+        .filter_map(|key| Some(key.as_str()?.split_once(':')?.1.to_owned()))
+        .collect();
+    assert_eq!(secrets.len(), 3, "the machine, node and Tailnet Lock keys");
+    secrets.extend([auth_key.to_owned(), token.to_owned()]);
+
+    let paths = c2n_paths(ask);
+    let mut opened = std::collections::BTreeSet::new();
+    let mut answers = HashMap::new();
+    for (n, path) in paths.iter().copied().enumerate() {
+        let answer = c2n(&tailnet, n, &format!("GET {path}")).await;
+        if !answer.contains("unknown c2n path") {
+            opened.insert(path);
+        }
+        for secret in &secrets {
+            assert!(!answer.contains(secret), "{path} gives a secret away");
+        }
+        answers.insert(path, answer);
+    }
+    assert_eq!(opened, documented, "docs/ENGINE_ASKS.md, ask 43");
+    // The node answered from its real state.
+    assert!(answers["/debug/prefs"].contains("the-operator"));
+    assert!(answers["/debug/netmap"].contains("cap/funnel"));
+    let switch = "GET /debug/component-logging?component=magicsock&secs=5";
+    let refused = c2n(&tailnet, paths.len(), switch).await;
+    assert!(refused.contains("unknown component"), "{refused}");
+    be.lock().await.stop_device().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

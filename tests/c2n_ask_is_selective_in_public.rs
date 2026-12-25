@@ -1,23 +1,16 @@
-//! The c2n ask in `docs/ENGINE_ASKS.md` must not quietly promise to answer the control plane's
-//! debug reads.
+//! The c2n ask in `docs/ENGINE_ASKS.md` must say which of control's requests this fork answers.
 //!
-//! Ask #43 asks the engine for one primitive — a way to register a control-to-node handler — and
-//! then does something the other asks do not have to: it says which of upstream's ~20 c2n handlers
-//! this fork would answer with it, and which it would not. That second list is the security
-//! judgement. Upstream's `/debug/*` family is a remote read of daemon internals *by the control
-//! plane*, and `docs/THREAT_MODEL.md` names a compromised control plane as adversary (d) and
-//! records it as unmitigated — so those paths are a decision of their own, taken after the hook
-//! lands, not a rider on it.
+//! Ask #43 asks the engine for one primitive, a way to register a control-to-node handler. It also
+//! sorts upstream's ~20 c2n handlers into three lists: those the daemon would answer with that hook,
+//! those the engine answers itself, and those that nothing answers. The `/debug/*` family is a remote
+//! read of daemon internals *by the control plane*, and `docs/THREAT_MODEL.md` names a compromised
+//! control plane as adversary (d). So each of those paths that is answered is named there too.
 //!
-//! The failure this guards against is a quiet one. An editor extending the "would answer first"
-//! list — `/debug/health` looks harmless next to `/posture/identity`, and `/debug/prefs` reads like
-//! the prefs readback the fork already has over LocalAPI — moves a path across that line without
-//! touching the paragraph that explains why the line is there, and the ask then reads as
-//! pre-approval for something nobody approved. Whoever implements it downstream is reading the
-//! list, not the paragraph.
+//! `control_can_read_only_what_the_documents_say` in `src/ipn/late_start_tests.rs` compares the engine's
+//! list with what the engine really answers.
 //!
-//! So the two lists are checked against each other, and against the two pref doc comments that
-//! point at this ask for their missing behaviour. The paths are parsed out of the document rather
+//! Here the lists are checked against each other, and against the two pref doc comments that point at
+//! this ask for their missing behaviour. The paths are parsed out of the document rather
 //! than written down here: a path this file never heard of is still held to the rule.
 //!
 //! Held with [`include_str!`], the same trick `tests/engine_ask_reason_covers_down.rs` and
@@ -60,19 +53,20 @@ const GO_C2N_HANDLERS: &[(&str, &str)] = &[
     ("/conn25/state", "feature/conn25/conn25.go"),
 ];
 
-/// The two paths the engine already answers itself, which the ask keeps engine-side rather than
-/// listing as answered or declined.
-const ENGINE_ANSWERED: &[&str] = &["/echo", "/vip-services"];
-
 /// The ask, matched by its number so a retitle that keeps the ask intact still resolves.
 const ASK_HEADING_PREFIX: &str = "## 43.";
 
 /// The subsection naming what this fork would answer once the hook exists.
 const ANSWERED_HEADING: &str = "### The handlers this fork would answer first";
 
-/// The subsection naming what it would not, and why not yet.
-const DECLINED_HEADING: &str =
-    "### The handlers it declines until they have their own security answer";
+/// The subsection naming what the engine answers without the hook.
+const ENGINE_HEADING: &str = "### The handlers the engine answers itself";
+
+/// The subsection naming what nothing answers, and why.
+const DECLINED_HEADING: &str = "### The handlers nothing answers yet";
+
+/// The threat-model section on what control can read.
+const THREAT_HEADING: &str = "### 5.9 ";
 
 /// The pref doc comments that record a reduction this ask is the mechanism behind, each paired with
 /// the field's declaration as it is written in `src/prefs.rs`.
@@ -174,54 +168,53 @@ fn pref_doc(field: &str) -> String {
     lines.join(" ")
 }
 
-/// The `/debug/*` family is a remote read of daemon internals, so it belongs on the declined side
-/// of the ask — named there, not merely absent from the other list.
+/// The `/debug/*` family is a remote read of daemon internals: the daemon promises none of it, and the
+/// threat model names each path that returns something.
 #[test]
-fn the_debug_family_is_declined_and_never_promised() {
-    let answered = c2n_paths(subsection(ANSWERED_HEADING));
-    let declined = c2n_paths(subsection(DECLINED_HEADING));
+fn every_debug_read_is_in_the_threat_model() {
+    let promised = c2n_paths(subsection(ANSWERED_HEADING));
+    assert!(
+        !promised.iter().any(|p| p.starts_with("/debug")),
+        "ask #43 lists a `/debug/*` path among the handlers the daemon would add: {promised:?}"
+    );
 
-    let promised_debug: Vec<&String> = answered
-        .iter()
-        .filter(|p| p.starts_with("/debug"))
+    let (_, threat) = THREAT_MODEL
+        .split_once(THREAT_HEADING)
+        .expect("docs/THREAT_MODEL.md should say what control can read");
+    let threat = c2n_paths(threat.split("\n## ").next().unwrap());
+    // The engine has nothing behind these and answers with an error.
+    let empty = ["/debug/logheap", "/debug/pprof/heap", "/debug/pprof/allocs"];
+    let read: Vec<String> = c2n_paths(subsection(ENGINE_HEADING))
+        .into_iter()
+        .filter(|p| p.starts_with("/debug/") && p != "/debug/*" && !empty.contains(&p.as_str()))
         .collect();
-    assert!(
-        promised_debug.is_empty(),
-        "ask #43 lists {promised_debug:?} among the handlers this fork would answer first, but the \
-         `/debug/*` family is a control-plane read of daemon internals: it needs the security \
-         judgement in `{DECLINED_HEADING}`, and THREAT_MODEL §5.4 (a compromised control plane is \
-         not mitigated) before anything answers it"
-    );
-
-    assert!(
-        declined.iter().any(|p| p.starts_with("/debug")),
-        "ask #43 should still name the `/debug/*` paths it declines; a family gestured at but not \
-         enumerated is not a decision an implementer can act on. Declined paths found: {declined:?}"
-    );
+    assert!(!read.is_empty(), "the ask names no debug path");
+    for path in &read {
+        assert!(
+            threat.contains(path),
+            "control can ask for `{path}`, and THREAT_MODEL §5.9 does not say what it returns"
+        );
+    }
 }
 
-/// No path may be on both lists: "we would answer this first" and "we decline this" cannot both be
-/// true of the same handler, and a reader acting on either statement gets the opposite behaviour.
+/// A handler is on one list only: the lists say who answers it.
 #[test]
-fn no_handler_is_both_promised_and_declined() {
-    let answered = c2n_paths(subsection(ANSWERED_HEADING));
-    let declined = c2n_paths(subsection(DECLINED_HEADING));
-
-    let both: Vec<&String> = answered.iter().filter(|p| declined.contains(p)).collect();
-    assert!(
-        both.is_empty(),
-        "ask #43 both promises and declines {both:?}"
-    );
+fn no_handler_is_on_two_lists() {
+    let lists = [ANSWERED_HEADING, ENGINE_HEADING, DECLINED_HEADING].map(subsection);
+    let mut seen = Vec::new();
+    for path in lists.into_iter().flat_map(c2n_paths) {
+        assert!(!seen.contains(&path), "ask #43 has `{path}` on two lists");
+        seen.push(path);
+    }
 }
 
-/// Every threat-model section the declined list leans on has to exist, because the whole weight of
-/// declining rests on that citation being real and findable.
+/// Every threat-model section that the ask cites has to exist.
 #[test]
-fn the_declined_lists_threat_model_citations_resolve() {
-    let declined = subsection(DECLINED_HEADING);
+fn the_asks_threat_model_citations_resolve() {
+    let engine = subsection(ENGINE_HEADING);
 
     let mut cited = Vec::new();
-    let mut rest = declined;
+    let mut rest = engine;
     while let Some(at) = rest.find('§') {
         let after = &rest[at + '§'.len_utf8()..];
         let number: String = after
@@ -237,7 +230,7 @@ fn the_declined_lists_threat_model_citations_resolve() {
 
     assert!(
         !cited.is_empty(),
-        "the declined list should cite the threat model that justifies declining, not just assert it"
+        "the ask should cite the threat model for what control can read"
     );
     for number in &cited {
         assert!(
@@ -295,26 +288,16 @@ fn answered_bullet(path: &str) -> &'static str {
         .unwrap_or_else(|| panic!("ask #43 should still answer `{path}` in its own bullet"))
 }
 
-/// Every upstream c2n handler is accounted for: named in the ask, and — unless the engine already
-/// answers it — placed on one side of the answered/declined line.
+/// Every upstream c2n handler is accounted for: it is on one of the three lists.
 #[test]
 fn the_census_names_every_handler_go_registers() {
-    let named = c2n_paths(ask_section());
-    let answered = c2n_paths(subsection(ANSWERED_HEADING));
-    let declined = c2n_paths(subsection(DECLINED_HEADING));
+    let lists = [ANSWERED_HEADING, ENGINE_HEADING, DECLINED_HEADING].map(subsection);
+    let listed: Vec<String> = lists.into_iter().flat_map(c2n_paths).collect();
 
     for (path, go_file) in GO_C2N_HANDLERS {
         assert!(
-            named.iter().any(|p| p == path),
-            "Go registers c2n `{path}` in `{go_file}`, but ask #43 never names it, so its census \
-             of upstream's handlers is incomplete"
-        );
-        if ENGINE_ANSWERED.contains(path) {
-            continue;
-        }
-        assert!(
-            answered.iter().any(|p| p == path) || declined.iter().any(|p| p == path),
-            "Go registers c2n `{path}` in `{go_file}`, but ask #43 neither answers nor declines it"
+            listed.iter().any(|p| p == path),
+            "Go registers c2n `{path}` in `{go_file}`, but ask #43 does not say who answers it"
         );
     }
 }
