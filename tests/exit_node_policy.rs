@@ -22,8 +22,10 @@
 //! `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tailscaled_rs::ipn::{Backend, SetOptions, UpOptions, syspolicy};
+use tailscaled_rs::ipn::{Backend, SetOptions, UpOptions, drive_set, syspolicy};
+use tokio::sync::Mutex;
 
 /// The node the administrator pins with `ExitNodeIP`, and the one the operator keeps asking for.
 /// Both in the tailnet's own CGNAT range, which is where a real exit node's address lives.
@@ -56,14 +58,15 @@ fn register_policy(tag: &str, json: &str) {
 
 /// A backend on a freshly-created state dir — the daemon's own load path, so the profile-load
 /// reconcile applies the registered policy exactly as it does at boot.
-async fn fresh_backend(dir: &Path) -> Backend {
+async fn fresh_backend(dir: &Path) -> Arc<Mutex<Backend>> {
     let _ = tokio::fs::remove_dir_all(dir).await;
     tokio::fs::create_dir_all(dir)
         .await
         .expect("create the state dir");
-    Backend::load(dir)
+    let be = Backend::load(dir)
         .await
-        .expect("a backend should load from the state dir")
+        .expect("a backend should load from the state dir");
+    Arc::new(Mutex::new(be))
 }
 
 /// The exit node in the PERSISTED prefs, read off disk rather than off the backend: an edit that
@@ -98,15 +101,17 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
     );
 
     let dir = temp_dir("pinned");
-    let mut be = fresh_backend(&dir).await;
+    let be = fresh_backend(&dir).await;
 
-    let err = be
-        .set(SetOptions {
+    let err = drive_set(
+        &be,
+        SetOptions {
             exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
             ..Default::default()
-        })
-        .await
-        .expect_err("a pinned exit node is not the operator's to move");
+        },
+    )
+    .await
+    .expect_err("a pinned exit node is not the operator's to move");
     assert_eq!(
         format!("{err:#}"),
         MANAGED,
@@ -119,19 +124,23 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
     );
 
     // Clearing it is refused for the same reason, with the same message.
-    let err = be
-        .set(SetOptions {
+    let err = drive_set(
+        &be,
+        SetOptions {
             exit_node: Some(None),
             ..Default::default()
-        })
-        .await
-        .expect_err("`--exit-node=` is an exit-node edit too");
+        },
+    )
+    .await
+    .expect_err("`--exit-node=` is an exit-node edit too");
     assert_eq!(format!("{err:#}"), MANAGED);
 
     // And `up` is not the hole in the gate that `set` closed — Go guards every prefs edit, and both
     // roads reach the same check here.
     // (`PendingUp` is not `Debug`, so the refusal is matched rather than `expect_err`'d.)
     let Err(err) = be
+        .lock()
+        .await
         .begin_up(
             UpOptions {
                 exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
@@ -152,10 +161,13 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
 
     // An edit that names no exit node is not an exit-node edit: Go masks on the fields the request
     // actually sets, so a policy pinning the egress must not refuse `set --hostname`.
-    be.set(SetOptions {
-        hostname: Some("documented-node".to_string()),
-        ..Default::default()
-    })
+    drive_set(
+        &be,
+        SetOptions {
+            hostname: Some("documented-node".to_string()),
+            ..Default::default()
+        },
+    )
     .await
     .expect("an unrelated `set` must still go through on a node with a pinned exit node");
     assert_eq!(
@@ -176,11 +188,14 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
     );
 
     let dir = temp_dir("override");
-    let mut be = fresh_backend(&dir).await;
-    be.set(SetOptions {
-        exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
-        ..Default::default()
-    })
+    let be = fresh_backend(&dir).await;
+    drive_set(
+        &be,
+        SetOptions {
+            exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
+            ..Default::default()
+        },
+    )
     .await
     .expect("ExitNode.AllowOverride exists precisely so a user may pick a different node");
     assert_eq!(
@@ -192,10 +207,13 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
 
     // The reconcile point that would otherwise undo it: an unrelated `set`, which applies the
     // effective policy after the caller's own overrides.
-    be.set(SetOptions {
-        hostname: Some("documented-node".to_string()),
-        ..Default::default()
-    })
+    drive_set(
+        &be,
+        SetOptions {
+            hostname: Some("documented-node".to_string()),
+            ..Default::default()
+        },
+    )
     .await
     .expect("an unrelated `set` just persists");
     assert_eq!(
@@ -207,13 +225,15 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
 
     // The bound on the opt-in (Go's `changeDisablesExitNodeLocked`): an override may move the
     // egress, never turn it off.
-    let err = be
-        .set(SetOptions {
+    let err = drive_set(
+        &be,
+        SetOptions {
             exit_node: Some(None),
             ..Default::default()
-        })
-        .await
-        .expect_err("an override may not disable the administrator's exit node");
+        },
+    )
+    .await
+    .expect_err("an override may not disable the administrator's exit node");
     assert_eq!(format!("{err:#}"), MANAGED);
     assert_eq!(
         persisted_exit_node(&dir).await.as_deref(),
@@ -222,10 +242,13 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
 
     // Picking the administrator's own node again ends the override, so the policy applies alone
     // from here on — Go clears the flag when the user switches back to the state it requires.
-    be.set(SetOptions {
-        exit_node: Some(Some(ADMIN_EXIT_NODE.to_string())),
-        ..Default::default()
-    })
+    drive_set(
+        &be,
+        SetOptions {
+            exit_node: Some(Some(ADMIN_EXIT_NODE.to_string())),
+            ..Default::default()
+        },
+    )
     .await
     .expect("returning to the policy's node is always permitted");
     assert_eq!(
@@ -239,18 +262,23 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
     //    permitted, and is not undone by the connect it rode in on.
     // ---------------------------------------------------------------------------------------
     let dir = temp_dir("connect");
-    let mut be = fresh_backend(&dir).await;
-    be.set(SetOptions {
-        exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
-        ..Default::default()
-    })
+    let be = fresh_backend(&dir).await;
+    drive_set(
+        &be,
+        SetOptions {
+            exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
+            ..Default::default()
+        },
+    )
     .await
     .expect("the override is permitted");
 
     // A plain `up` names no exit node: the override it inherited is spent and the pinned node is
     // back in force. Driven through `begin_up` — the prepare-and-persist phase, which is where the
     // connect edge lives — so this test never reaches for a control server it cannot have.
-    be.begin_up(UpOptions::default(), None)
+    be.lock()
+        .await
+        .begin_up(UpOptions::default(), None)
         .await
         .expect("the connect path must prepare cleanly on a device-less backend");
     assert_eq!(
@@ -260,15 +288,17 @@ async fn a_policy_file_decides_who_may_change_the_exit_node() {
     );
 
     // …and an `up` that names one takes its own verdict with it.
-    be.begin_up(
-        UpOptions {
-            exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
-            ..Default::default()
-        },
-        None,
-    )
-    .await
-    .expect("`up --exit-node <other>` is the same permitted override `set` makes");
+    be.lock()
+        .await
+        .begin_up(
+            UpOptions {
+                exit_node: Some(Some(OPERATOR_EXIT_NODE.to_string())),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("`up --exit-node <other>` is the same permitted override `set` makes");
     assert_eq!(
         persisted_exit_node(&dir).await.as_deref(),
         Some(OPERATOR_EXIT_NODE),

@@ -1878,13 +1878,12 @@ fn is_cancellable_file_cp(req: &Request) -> bool {
     )
 }
 
-/// A `file cp` (with or without progress): the same gates as its `dispatch` arm (write access,
-/// then the caller-uid rule for a path the daemon opens, then a running engine), then either
-/// [`Backend::file_cp_with_progress`] or [`Backend::file_cp`]. When `progress` is set, start and
-/// progress lines are written to `write_half` as they come, and the final reply is returned for the
-/// caller to write after them. In both forms, a client that goes away drops the transfer, which
-/// cancels it: a failed write is an error, and a hang-up seen while nothing is written returns
-/// `None`. Both end the connection.
+/// A `file cp` (with or without progress): its gates (write access, then the caller-uid rule for a
+/// path the daemon opens, then a running engine), then either [`Backend::file_cp_with_progress`] or
+/// [`Backend::file_cp`]. When `progress` is set, start and progress lines are written to
+/// `write_half` as they come, and the final reply is returned for the caller to write after them. In
+/// both forms, a client that goes away drops the transfer, which cancels it: a failed write is an
+/// error, and a hang-up seen while nothing is written returns `None`. Both end the connection.
 async fn serve_file_cp(
     req: Request,
     access: Access,
@@ -4663,12 +4662,10 @@ async fn dispatch_with_operator_match(
         }
         // `Watch` (either path — bare status-stream or masked notify-stream) is intercepted in
         // `handle_conn` (it takes over the connection to stream) and never reaches `dispatch`; this
-        // arm exists only for match exhaustiveness. Treat a stray `Watch` here as a single status
-        // snapshot rather than erroring, regardless of its mask.
-        Request::Watch { .. } => {
-            let be = backend.lock().await;
-            Response::Status(be.status().await)
-        }
+        // arm exists only for match exhaustiveness.
+        Request::Watch { .. } => Response::Error {
+            message: "internal error: watch must be handled by the connection loop".into(),
+        },
         // Resume a suspended IPN-bus watch session (Go `serveResumeIPNBus`,
         // `ipn/localapi/localapi.go:931-947`, `ipn/ipnlocal/local.go:4183-4210`).
         Request::ResumeIpnBus { session } => {
@@ -5052,7 +5049,7 @@ async fn dispatch_with_operator_match(
         }
         // `serve tcp|https|http` / `serve reset` (Go SetServeConfig): persist the new config and
         // re-arm the serve runtime live (both lanes — TCP-forward accept loops + engine web serve)
-        // when the node is up; see `Backend::set_serve_config`.
+        // when the node is up; see `Backend::set_serve_config_if_match`.
         Request::SetServeConfig {
             config,
             if_match,
@@ -5549,12 +5546,12 @@ async fn dispatch_with_operator_match(
         // NB: because the transfer runs off-lock holding only an `Arc` clone of the device, a
         // concurrent `down` may land mid-flight. It does not wait for the transfer: it stops the engine,
         // and the transfer ends with an error.
+        //
+        // Only the target check of `file cp` comes here, and it does not open `path`. The connection
+        // loop sends every transfer to `serve_file_cp`.
         Request::FileCp {
-            path,
             peer,
-            name,
-            target_only,
-            stable_id,
+            target_only: true,
             ..
         } => {
             if let Err(message) =
@@ -5566,29 +5563,17 @@ async fn dispatch_with_operator_match(
                 );
                 return Response::Error { message };
             }
-            let (dev, outgoing) = {
-                let be = backend.lock().await;
-                (be.device_handle(), be.outgoing_files())
-            };
+            let dev = { backend.lock().await.device_handle() };
             match dev {
-                // A target check stops after the target rules; `path` is not opened.
-                Some(dev) if target_only => Backend::file_cp_target(&dev, &peer).await,
-                Some(dev) => {
-                    Backend::file_cp(
-                        &dev,
-                        &outgoing,
-                        &path,
-                        &peer,
-                        stable_id.as_deref(),
-                        name.as_deref(),
-                    )
-                    .await
-                }
+                Some(dev) => Backend::file_cp_target(&dev, &peer).await,
                 None => Response::Error {
                     message: "node is not up".into(),
                 },
             }
         }
+        Request::FileCp { .. } => Response::Error {
+            message: "internal error: file cp must be handled by the connection loop".into(),
+        },
         Request::FileList { .. } => {
             let dev = { backend.lock().await.device_handle() };
             match dev {
@@ -6933,15 +6918,15 @@ mod tests {
         let mut funnel = tcp_cfg(443, "127.0.0.1:3000");
         funnel.tcp.get_mut("443").unwrap().https = true;
         crate::ipn::serve::set_funnel(&mut funnel, "host.tail1.ts.net", 443, true);
-        backend
-            .lock()
-            .await
-            .set(crate::ipn::SetOptions {
+        crate::ipn::drive_set(
+            &backend,
+            crate::ipn::SetOptions {
                 shields_up: Some(true),
                 ..Default::default()
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
             tagged_set(&backend, funnel, "stale").await,
             Err("Unable to turn on Funnel while shields-up is enabled".to_string())
@@ -11881,15 +11866,15 @@ mod tests {
         }
 
         // Clear the saved exit node via `set --exit-node=` while the node stays stopped.
-        {
-            let mut be = backend.lock().await;
-            be.set(crate::ipn::SetOptions {
+        crate::ipn::drive_set(
+            &backend,
+            crate::ipn::SetOptions {
                 exit_node: Some(None),
                 ..Default::default()
-            })
-            .await
-            .unwrap();
-        }
+            },
+        )
+        .await
+        .unwrap();
 
         // Frame 2: the open watch stream refreshes promptly without a lifecycle change.
         let second_line =
@@ -12022,6 +12007,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cross_uid_writer_cannot_send_a_file_the_daemon_opens() {
+        // Write access is not enough: the daemon opens the path, so only root and the daemon's own
+        // user may name one. Sent over a connection, because a transfer never reaches `dispatch`.
+        let (dir, backend) = fg_backend("cp-uid").await;
+        let owner = auth::current_euid();
+        let other = if owner == 424_242 { 424_243 } else { 424_242 };
+        for progress in [false, true] {
+            let req = Request::FileCp {
+                path: "/etc/shadow".into(),
+                peer: "peer".into(),
+                name: None,
+                progress,
+                target_only: false,
+                stable_id: None,
+            };
+            for uid in [Some(other), None, Some(0), Some(owner)] {
+                let mut conn = fg_connect_as(&backend, uid);
+                let Response::Error { message } = conn.send(&req).await else {
+                    panic!("{uid:?} progress={progress}: must end in an error");
+                };
+                conn.hang_up().await;
+                if uid == Some(0) || uid == Some(owner) {
+                    assert_eq!(message, "node is not up", "{uid:?} progress={progress}");
+                } else {
+                    assert!(message.contains("refused"), "{uid:?}: {message}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn cross_uid_writer_cannot_invoke_path_taking_verbs() {
         let dir = std::env::temp_dir().join(format!(
             "tailnetd-path-guard-{}-{}",
@@ -12045,7 +12062,7 @@ mod tests {
                 peer: "peer".into(),
                 name: None,
                 progress: false,
-                target_only: false,
+                target_only: true,
                 stable_id: None,
             },
             Request::FileGet {

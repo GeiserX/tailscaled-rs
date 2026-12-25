@@ -871,7 +871,7 @@ pub enum Request {
     /// The daemon persists it and re-arms its serve accept loops to match. A WRITE — gated like
     /// `up`/`down`. May be REFUSED with [`Response::Error`] and nothing persisted: a config that
     /// turns Funnel on while the `shields_up` pref is set, or one that changes the serve type of a
-    /// port already being served (see `Backend::set_serve_config` for both rules).
+    /// port already being served (see `Backend::set_serve_config_if_match` for both rules).
     SetServeConfig {
         /// The new serve config (replaces the current one wholesale).
         config: ServeConfig,

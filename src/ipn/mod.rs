@@ -3770,7 +3770,7 @@ pub enum SetAction {
 /// `set --nickname X --exit-node Y` on a running node would leave `Y` in `prefs.json` (and in what
 /// `tnet get` reports) while the live device kept the OLD exit node — a mismatch that survives until
 /// the next successful `set`/`up`. Instead the reconcile always runs (the live setters inside
-/// `begin_set`; [`SetAction::Rebuild`] in [`drive_set`] / [`Backend::set`]) and the caller returns
+/// `begin_set`; [`SetAction::Rebuild`] in [`drive_set`]) and the caller returns
 /// `rename_error` as the command's error afterwards: the operator still learns the rename failed, but
 /// no already-durable, live-applicable pref is skipped because a `profiles.json` write failed.
 #[derive(Debug)]
@@ -4310,7 +4310,7 @@ impl UpOptions {
     }
 }
 
-/// Prefs to patch via [`Backend::set`] (the `tnet set` path) — the live-mutation analogue of
+/// Prefs to patch via [`drive_set`] (the `tnet set` path) — the live-mutation analogue of
 /// [`UpOptions`]. Same "leave unchanged unless named" sentinel semantics, but a deliberately
 /// narrower field set: `set` never (re)authenticates (no `authkey`), never changes the control
 /// server or TUN transport (those are connection-defining and belong to `up`), and never flips
@@ -4825,7 +4825,7 @@ pub struct Backend {
     /// `down`, so it keeps the name here instead: refreshed from the live device by
     /// [`current_netmap_name`](Backend::current_netmap_name), kept across [`stop_device`](Backend::stop_device),
     /// and cleared on logout and on a profile switch or reset. `None` is Go's nil netmap, and
-    /// [`set_serve_config`](Backend::set_serve_config) refuses a write then, as Go does.
+    /// [`set_serve_config_if_match`](Backend::set_serve_config_if_match) refuses a write then, as Go does.
     netmap_name: Option<String>,
     /// The live IPN-bus watches that carry a session id (Go `b.notifyWatchers`, keyed by
     /// `sessionID`), each with the signal that ends it. Registered by the LocalAPI server before the
@@ -5627,7 +5627,7 @@ impl Backend {
     /// (see [`profile::save_profiles_file`]). An unreadable or malformed map fails the rename and stays
     /// as it is, because it may still name other profiles.
     ///
-    /// A profile [`switch_to_empty_profile`](Backend::switch_to_empty_profile) made that has not
+    /// A profile [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) made that has not
     /// logged in yet is not listed, and a rename does not list it: Go keeps `ProfileName` in the
     /// unsaved profile's prefs until the login saves it. The name waits in `node_nickname`, which the
     /// caller has already persisted, and [`register_current_profile`](Backend::register_current_profile)
@@ -5762,21 +5762,24 @@ impl Backend {
     /// ([`register_current_profile`](Backend::register_current_profile)). A new profile starts empty:
     /// an id that still has files, of an abandoned login or of a saved profile that the list lost, is
     /// not drawn, and a key that is not saved yet is dropped.
-    pub async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
-        self.switch_to_empty_profile_as(false).await
-    }
-
-    /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile) for a caller that may or may
-    /// not change the host TUN settings. With `keep_tun` (a caller that is not root or the daemon
-    /// owner, see `check_host_setting_caller`), resetting the current unfinished profile in place
-    /// keeps its TUN settings, as `up --reset` does for that caller
-    /// ([`UpOptions::preserve_tun_on_reset`]). A switch to a new profile is unchanged.
+    ///
+    /// With `keep_tun` (a caller that is not root or the daemon owner, see
+    /// `check_host_setting_caller`), resetting the current unfinished profile in place keeps its TUN
+    /// settings, as `up --reset` does for that caller ([`UpOptions::preserve_tun_on_reset`]). A
+    /// switch to a new profile is unchanged.
     pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
         self.switch_to_empty_profile_drawing(keep_tun, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
         })
         .await
+    }
+
+    /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) for a caller that may
+    /// change the TUN settings.
+    #[cfg(test)]
+    pub(crate) async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
+        self.switch_to_empty_profile_as(false).await
     }
 
     /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) with the id's random
@@ -5906,8 +5909,9 @@ impl Backend {
 
     /// List the current profile in `profiles.json` once it has logged in — the point where Go saves a
     /// new profile (`profileManager.SetPrefs` gives it an id once `LoginName` is set). A profile
-    /// is unlisted if [`switch_to_empty_profile`](Backend::switch_to_empty_profile) made it, until it
-    /// has logged in, or if `profiles.json` lost it; its name so far waits in `node_nickname` (see
+    /// is unlisted if [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) made it,
+    /// until it has logged in, or if `profiles.json` lost it; its name so far waits in
+    /// `node_nickname` (see
     /// [`rename_current_profile`](Backend::rename_current_profile)) and is carried over here. A no-op
     /// for a profile that is already listed, for `default`, and before the login.
     async fn register_current_profile(&self) -> Result<()> {
@@ -6018,7 +6022,7 @@ impl Backend {
     /// [`create_profile`](Backend::create_profile) validates before calling.
     ///
     /// `register` is false only for a new profile from
-    /// [`switch_to_empty_profile`](Backend::switch_to_empty_profile), which is listed once it has
+    /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as), which is listed once it has
     /// logged in rather than now.
     async fn activate_profile(
         &mut self,
@@ -6449,56 +6453,7 @@ impl Backend {
         Ok(())
     }
 
-    /// Apply a live pref mutation (`tnet set`) in a single call — the simple/owned path for a caller
-    /// that holds a `&mut Backend` and has no concurrency to protect (e.g. tests, or a future
-    /// single-owner caller). It is the `set` analogue of [`up`](Backend::up).
-    ///
-    /// Runs the decision ([`begin_set`](Backend::begin_set)) and, for the rebuild sub-case, the full
-    /// [`begin_up`](Backend::begin_up) → [`build_device`] → [`finish_up`](Backend::finish_up) inline.
-    /// The live setters and the prefs persist are already done by `begin_set`.
-    ///
-    /// For the **concurrent LocalAPI server**, use [`drive_set`] instead, which keeps the rebuild's
-    /// slow `Device::new` handshake **off** the backend lock so a concurrent `status` is not
-    /// head-of-line blocked. See [`drive_set`] for the full live-vs-rebuild rationale and the
-    /// reconnect caveat.
-    ///
-    /// `set` never (re)authenticates (no `authkey`), never touches the control URL / TUN transport
-    /// (those are connection-defining and belong to `up`), and never flips `want_running`.
-    pub async fn set(&mut self, opts: SetOptions) -> Result<()> {
-        let outcome = self.begin_set(opts).await?;
-        match outcome.action {
-            // Node down, or every changed pref applied live under begin_set — nothing further to do.
-            SetAction::PersistedOnly | SetAction::Live(_) => {}
-            // A rebuild-only pref changed on a running node: rebuild from the updated prefs to apply
-            // it (the engine Config is immutable). Brief reconnect; no authkey (resume from the
-            // persisted node key); `want_running` unchanged. Inline three-phase like `up`.
-            SetAction::Rebuild => {
-                // PREFLIGHT before tearing the live device down: `begin_up` → `stop_device` drops
-                // the running engine, but the SSH feature check (and control-URL/route parse)
-                // live in `build_config`, which `begin_up` only reaches AFTER teardown. If that
-                // check fails (e.g. `set --ssh` without the `ssh` feature), a naive
-                // rebuild would leave a healthy node OFFLINE — a `set` that fails must never drop the
-                // tunnel. So validate the rebuilt config FIRST; on error, return it with the live
-                // device untouched. (The pref is already persisted by `begin_set`; it applies on the
-                // next successful `up`/`set` — but the running node stays up now.)
-                self.preflight_config().await?;
-                // A `set`-driven rebuild never (re)authenticates → no WIF creds.
-                let pending = self.begin_rebuild(None, UpOrigin::Daemon).await?;
-                let built = build_device(&pending, None).await;
-                let orphan = self.finish_up(pending, built).await?;
-                shutdown_orphan(orphan).await;
-            }
-        }
-        // The `--nickname` half failed after the prefs were already persisted (see [`SetOutcome`]).
-        // The engine is reconciled by now, so failing the command here reports the rename without
-        // having skipped an already-durable, live-applicable pref.
-        if let Some(e) = outcome.rename_error {
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    /// Phase 1 of a `set` (shared by [`Backend::set`] and [`drive_set`]): apply the [`SetOptions`]
+    /// Phase 1 of a `set` (see [`drive_set`]): apply the [`SetOptions`]
     /// overrides to `self.prefs`, **persist** them, and decide how to reconcile the live engine —
     /// returning a [`SetOutcome`] whose [`SetAction`] the caller carries out (or, for the live
     /// exit-node case, is already carried out here).
@@ -9585,30 +9540,10 @@ impl Backend {
     /// Both sides report every violation, so this is only the order the operator reads them in —
     /// but it is free to match, and an answer that reads like the one upstream gives is one less
     /// diff for anyone comparing the two daemons.
-    pub async fn check_prefs(
-        &self,
-        exit_node: Option<Option<String>>,
-        advertise_exit_node: Option<bool>,
-        advertise_routes: Option<Vec<String>>,
-        ssh: Option<bool>,
-        auto_update: Option<bool>,
-    ) -> Result<()> {
-        self.check_prefs_with_base(
-            None,
-            exit_node,
-            advertise_exit_node,
-            advertise_routes,
-            ssh,
-            auto_update,
-            None,
-        )
-        .await
-    }
-
-    /// Validate a prospective prefs posture, either against an explicit full [`Prefs`] (`Some`, Go
-    /// `serveCheckPrefs`, `ipn/localapi/localapi.go:1060-1081`) or composed as a patch over the
-    /// daemon's current persisted prefs (`None`). `can_change_user` is the answer of
-    /// [`ask_change_user`], if the caller asked.
+    ///
+    /// The posture is either an explicit full [`Prefs`] (`Some`, Go `serveCheckPrefs`,
+    /// `ipn/localapi/localapi.go:1060-1081`) or a patch over the daemon's current persisted prefs
+    /// (`None`). `can_change_user` is the answer of [`ask_change_user`], if the caller asked.
     #[allow(clippy::too_many_arguments)]
     pub async fn check_prefs_with_base(
         &self,
@@ -9646,6 +9581,28 @@ impl Backend {
                 auto_update_gate: auto_update_refusal.as_deref(),
             },
         )
+    }
+
+    /// [`check_prefs_with_base`](Backend::check_prefs_with_base) over the persisted prefs.
+    #[cfg(test)]
+    pub(crate) async fn check_prefs(
+        &self,
+        exit_node: Option<Option<String>>,
+        advertise_exit_node: Option<bool>,
+        advertise_routes: Option<Vec<String>>,
+        ssh: Option<bool>,
+        auto_update: Option<bool>,
+    ) -> Result<()> {
+        self.check_prefs_with_base(
+            None,
+            exit_node,
+            advertise_exit_node,
+            advertise_routes,
+            ssh,
+            auto_update,
+            None,
+        )
+        .await
     }
 
     /// The `AutoUpdate.Apply` a request would LEAVE BEHIND: the value it names, else the one already
@@ -9714,7 +9671,7 @@ impl Backend {
     /// be the way out on a host where the knob arrived after the pref was already persisted.
     ///
     /// The one rule behind both edit paths, so `up` and `set` cannot drift from each other or from
-    /// the [`check_prefs`](Self::check_prefs) dry run that is supposed to predict them.
+    /// the [`check_prefs_with_base`](Self::check_prefs_with_base) dry run that is supposed to predict them.
     fn check_ssh_prefs_gated(
         &self,
         named_ssh: Option<bool>,
@@ -9727,7 +9684,7 @@ impl Backend {
         Ok(())
     }
 
-    /// [`check_prefs`](Self::check_prefs) with the host-derived inputs passed IN rather than read
+    /// [`check_prefs_with_base`](Self::check_prefs_with_base) with the host-derived inputs passed IN rather than read
     /// from the process environment or the engine — see [`CheckPrefsEnv`] for why they are injected.
     #[cfg(test)]
     fn check_prefs_gated(
@@ -10146,7 +10103,8 @@ impl Backend {
 
     /// [`set_serve_config_if_match`](Backend::set_serve_config_if_match) without an ETag: an
     /// unconditional write.
-    pub async fn set_serve_config(&mut self, cfg: &serve::ServeConfig) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) async fn set_serve_config(&mut self, cfg: &serve::ServeConfig) -> Result<()> {
         self.set_serve_config_if_match(cfg, None).await
     }
 
@@ -21364,18 +21322,22 @@ mod tests {
             .expect("default profile is always listed");
         assert_eq!(def.name, profile::DEFAULT_PROFILE_ID);
 
-        // The owned `set` path reports the same failure — but only AFTER carrying the action out, so
-        // the rest of the request still lands.
-        let err = be
-            .set(SetOptions {
+        // The whole `set` reports the same failure — but only AFTER carrying the action out, so the
+        // rest of the request still lands.
+        let prefs_path = be.prefs_path.clone();
+        let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let err = drive_set(
+            &be,
+            SetOptions {
                 nickname: Some(Some("work-laptop".to_string())),
                 hostname: Some("renamed-host".to_string()),
                 ..SetOptions::default()
-            })
-            .await
-            .expect_err("a failed profile rename must still fail the command");
+            },
+        )
+        .await
+        .expect_err("a failed profile rename must still fail the command");
         assert!(format!("{err:#}").contains("renaming profile"));
-        let persisted = crate::prefs::Prefs::load(&be.prefs_path)
+        let persisted = crate::prefs::Prefs::load(&prefs_path)
             .await
             .expect("prefs.json");
         assert_eq!(
@@ -24226,24 +24188,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Owned `Backend::set` rebuild path must fail in preflight without tearing down the device.
-        let err = be
-            .set(SetOptions {
-                shields_up: Some(true),
-                ..SetOptions::default()
-            })
-            .await
-            .expect_err("malformed key file must fail rebuild-only set");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("load key file"), "{msg}");
-        assert!(msg.contains("KeyFileRead"), "{msg}");
-        let after_owned = be
-            .device
-            .as_ref()
-            .expect("working device must stay installed after owned set preflight failure");
-        assert_eq!(std::sync::Arc::as_ptr(after_owned), original_ptr);
-
-        // Concurrent `drive_set` rebuild path must also fail in preflight without teardown.
+        // The rebuild must fail in preflight without teardown.
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
         let err = drive_set(
             &shared,
@@ -24302,16 +24247,20 @@ mod tests {
         tokio::fs::remove_file(&be.key_path).await.unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
 
-        let err = be
-            .set(SetOptions {
+        let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let err = drive_set(
+            &be,
+            SetOptions {
                 shields_up: Some(true),
                 ..SetOptions::default()
-            })
-            .await
-            .expect_err("missing key in 0300 dir must fail rebuild before teardown");
+            },
+        )
+        .await
+        .expect_err("missing key in 0300 dir must fail rebuild before teardown");
         let msg = format!("{err:#}");
         assert!(msg.contains("load key file"), "{msg}");
         assert!(msg.contains("KeyFileWrite"), "{msg}");
+        let mut be = be.lock().await;
         let after = be
             .device
             .as_ref()
@@ -24574,7 +24523,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rebuild_with_stuck_pending_key_save_keeps_device_installed_and_recovers() {
         // When a key save for `self.key_path` is still pending and does not finish within the
-        // bounded deadline, a rebuild (`Backend::set`) must fail WITHOUT tearing down the
+        // bounded deadline, a rebuild (`drive_set`) must fail WITHOUT tearing down the
         // installed device. Once the save lands, a subsequent rebuild/preflight succeeds.
         let dir = writer_dir("preflight-stuck-save-no-teardown").await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -24616,10 +24565,14 @@ mod tests {
             .unwrap();
 
         // Attempt a rebuild-only `set` while the save is stuck past the bounded deadline.
-        let mut set_fut = Box::pin(be.set(SetOptions {
-            shields_up: Some(true),
-            ..SetOptions::default()
-        }));
+        let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let mut set_fut = Box::pin(drive_set(
+            &be,
+            SetOptions {
+                shields_up: Some(true),
+                ..SetOptions::default()
+            },
+        ));
         stays_pending(&mut set_fut).await;
         let err = drive_past_timeout(set_fut)
             .await
@@ -24629,6 +24582,7 @@ mod tests {
             msg.contains("retry"),
             "expected retryable error, got: {msg}"
         );
+        let mut be = be.lock().await;
         let after = be
             .device
             .as_ref()

@@ -279,7 +279,7 @@ pub fn calc_advertise_routes(
 
 /// [`calc_advertise_routes`] with its errors rendered as the one message a caller returns: Go's
 /// wording, one reason per line (the daemon's convention for a multi-rule refusal, as in
-/// `Backend::check_prefs`). `Ok` discards the set — the callers that only need the verdict.
+/// `Backend::check_prefs_with_base`). `Ok` discards the set — the callers that only need the verdict.
 pub fn validate_advertise_routes(
     advertise_routes: &[String],
     advertise_exit_node: bool,
