@@ -688,7 +688,7 @@ const CAP_FOWNER: u32 = 3;
 /// Whether capability `bit` is set in the `CapEff:` line of a Linux `/proc/<pid>/status`.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn status_cap_eff_has_bit(status: &str, bit: u32) -> bool {
+pub(super) fn status_cap_eff_has_bit(status: &str, bit: u32) -> bool {
     bit < u64::BITS
         && status
             .lines()
@@ -1085,15 +1085,15 @@ pub(super) fn build_config_with_key(
     }
     // Tailscale SSH server preflight. Unlike TUN, SSH is NOT an engine `Config` knob — the server
     // is a daemon-spawned task (see `spawn_ssh_task`), so `ssh_enabled` sets NO field on
-    // `config`. It only gates the spawn, plus these three fail-loud preflights mirroring TUN's, so
+    // `config`. It only gates the spawn, plus these two fail-loud preflights mirroring TUN's, so
     // an impossible `--ssh` fails the bring-up here rather than silently doing nothing:
     // (a) the host or its operator has ruled the server out — Go's `featureknob.CanRunTailscaleSSH`,
     //     chiefly `TS_DISABLE_SSH_SERVER`, the administrative off-switch an image build or a
     //     configuration-managed host uses to hold the SSH server down regardless of the prefs;
-    // (b) built without the `ssh` cargo feature → there is no server to spawn; and
-    // (c) running as non-root → the engine's `listen_ssh` must drop privileges to the
-    //     policy-mapped local user, which requires root, so the session would fail closed.
-    // All three fail loudly here (never a silent no-SSH node when SSH was explicitly requested).
+    // (b) built without the `ssh` cargo feature → there is no server to spawn.
+    // Both fail loudly here (never a silent no-SSH node when SSH was explicitly requested). Whether
+    // the daemon can change the user is asked by `up` and `set` (`Backend::ssh_gate`) and again by
+    // `spawn_ssh_task`, which keeps the node up without the server.
     //
     // (a) is checked FIRST, matching Go, where `checkSSHPrefsLocked` calls `CanRunTailscaleSSH()`
     // before anything else: on a host that is administratively barred from running SSH at all, that
@@ -1109,21 +1109,6 @@ pub(super) fn build_config_with_key(
                 "SSH requested (ssh_enabled) but this daemon was built without the `ssh` \
                  feature; rebuild with `cargo build --features ssh` (and run as root) to use it"
             ));
-        }
-        #[cfg(feature = "ssh")]
-        {
-            // Privilege preflight: the engine's `listen_ssh` drops privileges to the
-            // policy-mapped local user and so requires root; surface that here with actionable
-            // context before the handshake starts.
-            #[cfg(unix)]
-            // SAFETY: geteuid() is infallible (no args, no preconditions).
-            if unsafe { libc::geteuid() } != 0 {
-                return Err(anyhow!(
-                    "Tailscale SSH server requires root to drop privileges to the policy-mapped \
-                     local user, but the daemon is not running as root. Run tailnetd as root \
-                     (the packaged systemd/launchd units do) to use --ssh"
-                ));
-            }
         }
     }
     // Taildrop receive directory. `Some(dir)` enables RECEIVING (the engine builds its receive

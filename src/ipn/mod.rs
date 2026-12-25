@@ -38,7 +38,10 @@
 //! - **Opt-in twice — build AND runtime:** the server task is compiled in only with the `ssh` cargo
 //!   feature, and only ever started when the `ssh_enabled` pref is set. [`build_config`](Backend::build_config)
 //!   preflights both requirements and **fails the bring-up loudly** if SSH was requested without the
-//!   feature, or without root (the engine needs root to drop privileges) — never a silent no-SSH node.
+//!   feature.
+//! - **The daemon must be able to change the user:** `up` and `set` refuse `--ssh` where
+//!   [`change_user::check`] fails. A node that already has the pref comes up without the server, and
+//!   its status says why.
 //!
 //! ## Exit-node leak-safety invariant (tsd-iqq.3)
 //!
@@ -71,6 +74,7 @@ use crate::prefs::Prefs;
 
 pub mod alwayson;
 mod captive;
+mod change_user;
 mod config;
 mod control_url;
 mod diag;
@@ -2852,6 +2856,27 @@ pub struct PendingUp {
     /// The caller has an auth key or workload-identity credentials for this build (see
     /// [`Backend::built_with_credentials`]).
     has_credentials: bool,
+    /// The answer of [`ask_change_user`] for this build, if somebody asked.
+    can_change_user: Option<Result<()>>,
+}
+
+/// Ask [`change_user::check`] for prefs that run the SSH server, while the backend is not locked: it
+/// starts a process, and other requests must not wait for that. The prefs are what a request with
+/// `named_ssh` and `reset` makes of `base`, or of the saved prefs. `None` means that they run no SSH
+/// server. If they change before the caller takes the lock, the answer can be missing, and
+/// [`Backend::ssh_gate`] then asks itself.
+pub(crate) async fn ask_change_user(
+    backend: &tokio::sync::Mutex<Backend>,
+    base: Option<&Prefs>,
+    named_ssh: Option<bool>,
+    reset: bool,
+) -> Option<Result<()>> {
+    let check = {
+        let be = backend.lock().await;
+        let runs_ssh = prospective_ssh(named_ssh, base.unwrap_or(&be.prefs), reset);
+        (cfg!(feature = "ssh") && runs_ssh).then_some(be.change_user)?
+    };
+    tokio::task::spawn_blocking(check).await.ok()
 }
 
 /// A superseded device returned by [`Backend::finish_up`] for off-lock teardown by
@@ -3324,7 +3349,7 @@ pub async fn drive_auto_start(
             None => be.policy_auth_key().await,
         };
         let pending = be
-            .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon)
+            .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
             .await?;
         (pending, authkey)
     };
@@ -3346,6 +3371,10 @@ async fn drive_up_as(
     // any device down, so a gate read after it would be reading the state this very `up` created,
     // not the state the node was in when the operator asked.
     let (mut authkey, mut opts) = (authkey, opts);
+    let can_change_user = match origin {
+        UpOrigin::Operator => ask_change_user(backend, None, opts.ssh, opts.reset).await,
+        UpOrigin::Daemon => None,
+    };
     let pending = {
         let mut be = backend.lock().await;
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
@@ -3358,7 +3387,8 @@ async fn drive_up_as(
                 return Ok(());
             }
         }
-        be.begin_up_from(opts, wif.as_ref(), origin).await
+        be.begin_up_from(opts, wif.as_ref(), origin, can_change_user)
+            .await
     }?;
 
     build_until_settled(backend, pending, authkey, wif, origin).await
@@ -3388,6 +3418,7 @@ async fn build_until_settled(
     loop {
         pending.has_credentials |= authkey.is_some();
         let built = build_device(&pending, authkey.as_ref().map(copy_secret)).await;
+        pending.can_change_user = ask_change_user(backend, None, None, false).await;
         let built_generation = pending.generation;
         let (orphan, redo) = {
             let mut be = backend.lock().await;
@@ -3448,9 +3479,9 @@ fn copy_secret(key: &secrecy::SecretString) -> secrecy::SecretString {
 ///
 /// 1. **PREFLIGHT under the brief lock of phase 2** ([`preflight_config`](Backend::preflight_config)) — validate the
 ///    rebuilt config BEFORE tearing the live device down. `begin_up` → `stop_device` drops the running
-///    engine, but the SSH root/feature checks (and the control-URL/route parse) live in `build_config`,
+///    engine, but the SSH feature check (and the control-URL/route parse) live in `build_config`,
 ///    which `begin_up` only reaches AFTER teardown. If that check fails (e.g. `set --ssh`, or a
-///    reloaded config enabling SSH, on a daemon without the `ssh` feature or without root), a naive
+///    reloaded config enabling SSH, on a daemon without the `ssh` feature), a naive
 ///    rebuild would leave a healthy node OFFLINE — a `set`/reload that fails must never drop the
 ///    tunnel. So validate FIRST; on error, return it with the live device untouched. (The caller
 ///    already persisted the prefs, so they apply on the next successful `up`/`set` — but the running
@@ -3564,9 +3595,10 @@ pub async fn drive_set(
     // the live path we ALSO issue the live engine setters here, under the same brief lock: each is a
     // quick actor message (not the off-lock-worthy registration handshake), so we keep them atomic
     // with the prefs-apply rather than hoisting them off-lock via the device's `Arc`.
+    let can_change_user = ask_change_user(backend, None, opts.ssh, false).await;
     let (outcome, decided_at) = {
         let mut be = backend.lock().await;
-        let outcome = be.begin_set(opts).await;
+        let outcome = be.begin_set_asked(opts, can_change_user).await;
         (outcome, be.generation)
     };
     let outcome = outcome?;
@@ -4533,6 +4565,11 @@ pub struct Backend {
     /// [`stop_device`](Backend::stop_device) before the device stops. Only ever populated in a daemon built with the `ssh`
     /// cargo feature; without it, spawning is a no-op and this stays `None`.
     ssh_task: Option<tokio::task::JoinHandle<()>>,
+    /// Whether this daemon can start a session as another user: [`change_user::check`]. A field so
+    /// that tests can choose the answer.
+    change_user: fn() -> Result<()>,
+    /// Why the installed device runs without the SSH server that the prefs ask for.
+    ssh_refused: Option<String>,
     /// The `serve` accept-loop tasks, one per plain-TCP-forward entry in the serve config (Go
     /// `tailscale serve --tcp`). Each holds an [`Arc`](std::sync::Arc) clone of the device and runs a
     /// [`Device::tcp_listen`](tailscale::Device::tcp_listen) accept loop splicing each inbound tailnet
@@ -5069,6 +5106,8 @@ impl Backend {
             listen_port: None,
             device: None,
             ssh_task: None,
+            change_user: change_user::check,
+            ssh_refused: None,
             serve_tasks: Vec::new(),
             monitor_task: None,
             ever_configured,
@@ -6327,7 +6366,9 @@ impl Backend {
         // The single-owner `up` (daemon auto-start / resume at boot) carries no workload-identity
         // creds — it resumes from the persisted node key or a config auth key. WIF registration is
         // driven only through the LocalAPI `up` path (`drive_up`).
-        let mut pending = self.begin_up_from(opts, None, UpOrigin::Daemon).await?;
+        let mut pending = self
+            .begin_up_from(opts, None, UpOrigin::Daemon, None)
+            .await?;
         pending.has_credentials |= authkey.is_some();
         let built = build_device(&pending, authkey).await;
         // Single-owner path: settle the (rare) orphan inline. No external lock is held here, so the
@@ -6363,9 +6404,9 @@ impl Backend {
             // persisted node key); `want_running` unchanged. Inline three-phase like `up`.
             SetAction::Rebuild => {
                 // PREFLIGHT before tearing the live device down: `begin_up` → `stop_device` drops
-                // the running engine, but the SSH root/feature checks (and control-URL/route parse)
+                // the running engine, but the SSH feature check (and control-URL/route parse)
                 // live in `build_config`, which `begin_up` only reaches AFTER teardown. If that
-                // check fails (e.g. `set --ssh` without the `ssh` feature or without root), a naive
+                // check fails (e.g. `set --ssh` without the `ssh` feature), a naive
                 // rebuild would leave a healthy node OFFLINE — a `set` that fails must never drop the
                 // tunnel. So validate the rebuilt config FIRST; on error, return it with the live
                 // device untouched. (The pref is already persisted by `begin_set`; it applies on the
@@ -6431,13 +6472,22 @@ impl Backend {
     /// off-lock job); the only blocking steps here are the quick live setter mailbox round-trips on
     /// the `Live` path.
     pub async fn begin_set(&mut self, opts: SetOptions) -> Result<SetOutcome> {
+        self.begin_set_asked(opts, None).await
+    }
+
+    /// [`begin_set`](Self::begin_set) with the answer of [`ask_change_user`].
+    async fn begin_set_asked(
+        &mut self,
+        opts: SetOptions,
+        can_change_user: Option<Result<()>>,
+    ) -> Result<SetOutcome> {
         let auto_update_gate = selfupdate::auto_update_refusal();
-        self.begin_set_gated(
-            opts,
-            crate::featureknob::can_run_tailscale_ssh(),
-            auto_update_gate.as_deref(),
-        )
-        .await
+        let ssh_gate = self.ssh_gate(
+            prospective_ssh(opts.ssh, &self.prefs, false),
+            can_change_user,
+        );
+        self.begin_set_gated(opts, ssh_gate, auto_update_gate.as_deref())
+            .await
     }
 
     /// [`begin_set`](Self::begin_set) with this host's verdicts passed IN rather than read from the
@@ -7066,24 +7116,30 @@ impl Backend {
     /// this phase is not strictly instantaneous under the lock — only the fresh-up case is. The
     /// common, head-of-line-sensitive case (no prior device) returns immediately.
     pub async fn begin_up(&mut self, opts: UpOptions, wif: Option<&WifCreds>) -> Result<PendingUp> {
-        self.begin_up_from(opts, wif, UpOrigin::Operator).await
+        self.begin_up_from(opts, wif, UpOrigin::Operator, None)
+            .await
     }
 
-    /// [`begin_up`](Self::begin_up) for a bring-up of the given [`UpOrigin`].
+    /// [`begin_up`](Self::begin_up) for a bring-up of the given [`UpOrigin`], with the answer of
+    /// [`ask_change_user`].
     async fn begin_up_from(
         &mut self,
         opts: UpOptions,
         wif: Option<&WifCreds>,
         origin: UpOrigin,
+        can_change_user: Option<Result<()>>,
     ) -> Result<PendingUp> {
-        self.begin_up_checked(
-            opts,
-            wif,
-            crate::featureknob::can_run_tailscale_ssh(),
-            origin,
-            false,
-        )
-        .await
+        // The daemon's own bring-up goes on without the SSH server when it cannot change the user
+        // (see `spawn_ssh_task`): a pref that an older build saved must not keep the node down.
+        let ssh_gate = match origin {
+            UpOrigin::Operator => self.ssh_gate(
+                prospective_ssh(opts.ssh, &self.prefs, opts.reset),
+                can_change_user,
+            ),
+            UpOrigin::Daemon => crate::featureknob::can_run_tailscale_ssh(),
+        };
+        self.begin_up_checked(opts, wif, ssh_gate, origin, false)
+            .await
     }
 
     /// A rebuild from the saved prefs: the rebuild after `set` or `reload-config`, and the new build
@@ -7551,6 +7607,7 @@ impl Backend {
             _in_flight_done: done_tx,
             withhold_credentials,
             has_credentials,
+            can_change_user: None,
         })
     }
 
@@ -7672,6 +7729,7 @@ impl Backend {
             _in_flight_done,
             withhold_credentials,
             has_credentials,
+            can_change_user,
         } = pending;
         if self.building_generation == Some(pending_generation) {
             self.building_generation = None;
@@ -7748,7 +7806,7 @@ impl Backend {
         self.bump_generation();
         // Spawn the SSH server task iff SSH is enabled (and the daemon was built with the `ssh`
         // feature). It outlives this call, running the engine's fail-closed `listen_ssh` accept loop.
-        self.spawn_ssh_task(device.clone());
+        self.spawn_ssh_task(device.clone(), can_change_user);
         // Spawn the link-change monitor (Go `tailscaled`'s netmon → rebind): poll the host's
         // interface addresses and re-bind the engine when the network path changes (Wi-Fi switch /
         // sleep-wake). Bound to the device lifecycle like the SSH task (torn down in `stop_device`).
@@ -7916,13 +7974,27 @@ impl Backend {
     /// here, no task is spawned, and `ssh_task` stays `None`. That is safe because
     /// [`build_config`](Backend::build_config) fails the bring-up loudly when `ssh_enabled` is set
     /// without the feature, so this is never reached with `ssh_enabled` in a feature-less daemon.
-    #[allow(unused_variables)] // `device` is unused when the `ssh` feature is off.
-    fn spawn_ssh_task(&mut self, device: std::sync::Arc<tailscale::Device>) {
+    ///
+    /// `can_change_user` is the answer of [`ask_change_user`]; without one, this asks itself.
+    #[allow(unused_variables)] // The arguments are unused when the `ssh` feature is off.
+    fn spawn_ssh_task(
+        &mut self,
+        device: std::sync::Arc<tailscale::Device>,
+        can_change_user: Option<Result<()>>,
+    ) {
         // The `ssh_enabled` guard lives INSIDE the feature block so the no-`ssh`-feature build has an
         // empty body (no spawn, no dangling `return`); the device is simply dropped here.
         #[cfg(feature = "ssh")]
         {
+            self.ssh_refused = None;
             if !self.prefs.ssh_enabled {
+                return;
+            }
+            // `up` and `set` refuse this. A saved pref, a config file and a profile switch get here:
+            // the node works without the server, and `tnet status` says why there is none.
+            if let Err(e) = can_change_user.unwrap_or_else(self.change_user) {
+                tracing::error!("ssh: SSH server NOT started: {e}");
+                self.ssh_refused = Some(e.to_string());
                 return;
             }
             use tailscale::ssh::russh;
@@ -8779,6 +8851,11 @@ impl Backend {
         if let Some(engine) = engine {
             health.extend(engine_health_texts(engine, want_running));
         }
+        if self.device.is_some()
+            && let Some(why) = &self.ssh_refused
+        {
+            health.push(format!("{TAILSCALE_SSH_ON_BUT}{why}"));
+        }
         health
     }
 
@@ -8793,7 +8870,8 @@ impl Backend {
     /// `TS_DEBUG_SSH_IGNORE_TAILNET_POLICY` is set. This daemon has neither knob, so that branch
     /// cannot happen here.
     async fn ssh_on_but_unusable_health(&self, dev: &tailscale::Device) -> Option<String> {
-        if !cfg!(feature = "ssh") || !self.prefs.ssh_enabled {
+        // Without a running server the policy does not matter; `ssh_refused` has its own line.
+        if !cfg!(feature = "ssh") || !self.prefs.ssh_enabled || self.ssh_refused.is_some() {
             return None;
         }
         let probe = async {
@@ -9407,13 +9485,16 @@ impl Backend {
             advertise_routes,
             ssh,
             auto_update,
+            None,
         )
         .await
     }
 
     /// Validate a prospective prefs posture, either against an explicit full [`Prefs`] (`Some`, Go
     /// `serveCheckPrefs`, `ipn/localapi/localapi.go:1060-1081`) or composed as a patch over the
-    /// daemon's current persisted prefs (`None`).
+    /// daemon's current persisted prefs (`None`). `can_change_user` is the answer of
+    /// [`ask_change_user`], if the caller asked.
+    #[allow(clippy::too_many_arguments)]
     pub async fn check_prefs_with_base(
         &self,
         full_prefs: Option<&Prefs>,
@@ -9422,6 +9503,7 @@ impl Backend {
         advertise_routes: Option<Vec<String>>,
         ssh: Option<bool>,
         auto_update: Option<bool>,
+        can_change_user: Option<Result<()>>,
     ) -> Result<()> {
         // Only pay for the netmap snapshot when the request actually NAMES a selector in
         // `exit_node`. A full `Prefs` carries an already-chosen exit node, which Go's
@@ -9441,7 +9523,10 @@ impl Backend {
             ssh,
             auto_update,
             CheckPrefsEnv {
-                ssh_gate: crate::featureknob::can_run_tailscale_ssh(),
+                ssh_gate: self.ssh_gate(
+                    prospective_ssh(ssh, full_prefs.unwrap_or(&self.prefs), false),
+                    can_change_user,
+                ),
                 exit_node_facts: &facts,
                 auto_update_gate: auto_update_refusal.as_deref(),
             },
@@ -9487,10 +9572,26 @@ impl Backend {
         resolve_exit_node_arg(sel, &self.exit_node_facts().await)
     }
 
+    /// This host's verdict on prefs that an operator asks for: Go's `CanRunTailscaleSSH`, and then
+    /// whether the daemon can change the user. `runs_ssh` is false for prefs without the SSH server,
+    /// which need neither. `can_change_user` is the answer of [`ask_change_user`]; without one, this
+    /// asks itself.
+    fn ssh_gate(&self, runs_ssh: bool, can_change_user: Option<Result<()>>) -> Result<()> {
+        if !runs_ssh {
+            return Ok(());
+        }
+        crate::featureknob::can_run_tailscale_ssh()?;
+        if cfg!(feature = "ssh") {
+            can_change_user
+                .unwrap_or_else(self.change_user)
+                .map_err(|e| anyhow!("--ssh: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Go `checkSSHPrefsLocked`, as `editPrefsLockedOnEntry` asks it: of the prefs the edit would
-    /// LEAVE BEHIND (see [`prospective_ssh`]), never of the edit mask. `ssh_gate` is this host's
-    /// [`featureknob::can_run_tailscale_ssh`](crate::featureknob::can_run_tailscale_ssh) verdict,
-    /// injected so the refusal is testable.
+    /// LEAVE BEHIND (see [`prospective_ssh`]), never of the edit mask. `ssh_gate` is the verdict of
+    /// [`ssh_gate`](Self::ssh_gate), injected so the refusal is testable.
     ///
     /// Consulted only when the resulting prefs actually run SSH — Go's `checkSSHPrefsLocked` is a
     /// no-op on prefs whose `RunSSH` is clear — so an edit that ends with the server off is never
@@ -11560,6 +11661,8 @@ mod tests {
             listen_port: None,
             device: None,
             ssh_task: None,
+            change_user: change_user::check,
+            ssh_refused: None,
             serve_tasks: Vec::new(),
             monitor_task: None,
             ever_configured: false,
@@ -19934,7 +20037,7 @@ mod tests {
             ..be.prefs.clone()
         };
         let dry = be
-            .check_prefs_with_base(Some(&full), None, None, None, None, None)
+            .check_prefs_with_base(Some(&full), None, None, None, None, None, None)
             .await
             .expect_err("check-prefs must report the app connector");
         assert!(
@@ -20723,12 +20826,12 @@ mod tests {
     async fn begin_set_applies_ssh_override_and_persisted_only_when_down() {
         // `begin_set` applies the `ssh` override with the same sentinel and, with NO device up,
         // returns `PersistedOnly` (the persist is the whole job; the toggle takes effect on the next
-        // `up`). `begin_set` does NOT build Config, so this is safe in every feature config (no root
-        // needed). Drives ENABLE → no-op (unchanged) → DISABLE.
+        // `up`). `begin_set` does NOT build Config, so this is safe in every feature config. Drives ENABLE → no-op (unchanged) → DISABLE.
         let dir = std::env::temp_dir().join(format!("tailnetd-set-ssh-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
+        be.change_user = || Ok(());
         assert!(!be.prefs.ssh_enabled);
 
         // ENABLE.
@@ -20804,38 +20907,133 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    #[cfg(all(feature = "ssh", unix))]
+    #[cfg(feature = "ssh")]
     #[tokio::test]
-    async fn build_config_ssh_requires_root() {
-        // With the `ssh` feature on unix, `ssh_enabled` requires root (the engine drops privileges to
-        // the policy-mapped local user). Under a non-root test runner this must FAIL LOUDLY naming
-        // the root requirement; if the runner happens to be root, the preflight passes — assert the
-        // matching outcome for whichever euid the test runs under so it is correct either way.
-        let dir = std::env::temp_dir().join(format!("tailnetd-bc-ssh-root-{}", std::process::id()));
+    async fn an_operator_cannot_turn_on_ssh_where_the_user_cannot_change() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ssh-user-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mut be = backend_for(&dir);
-        be.prefs.ssh_enabled = true;
+        be.change_user = || Err(anyhow!("no other user"));
+        let set = |ssh| SetOptions {
+            ssh,
+            hostname: Some("n".into()),
+            ..SetOptions::default()
+        };
+        let up = |ssh| UpOptions {
+            ssh,
+            ..UpOptions::default()
+        };
+        let refused = |e: anyhow::Error| assert_eq!(e.to_string(), "--ssh: no other user");
 
-        // SAFETY: geteuid() is infallible (no args, no preconditions).
-        let is_root = unsafe { libc::geteuid() } == 0;
-        match be.build_config().await {
-            Ok(_) => assert!(
-                is_root,
-                "build_config may only succeed with ssh_enabled when running as root"
-            ),
-            Err(e) => {
-                assert!(
-                    !is_root,
-                    "as root, the SSH root-preflight must not fail; got error {e:#}"
-                );
-                let msg = format!("{e:#}");
-                assert!(
-                    msg.contains("root"),
-                    "the non-root SSH preflight error must name the root requirement, got {msg:?}"
-                );
+        refused(be.begin_set(set(Some(true))).await.unwrap_err());
+        refused(be.begin_up(up(Some(true)), None).await.err().unwrap());
+        let check = be.check_prefs(None, None, None, Some(true), None);
+        assert!(
+            check
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no other user")
+        );
+        assert!(!be.prefs.ssh_enabled && !be.prefs.want_running && !be.prefs_path.exists());
+
+        // Prefs without the server do not ask, and a saved pref can be turned off.
+        be.begin_set(set(None)).await.unwrap();
+        be.prefs.ssh_enabled = true;
+        refused(be.begin_set(set(None)).await.unwrap_err());
+        refused(be.begin_up(up(None), None).await.err().unwrap());
+        be.begin_set(set(Some(false))).await.unwrap();
+        assert!(!be.prefs.ssh_enabled);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The question can take seconds on a host in trouble. `status` and `down` must not wait for it.
+    #[cfg(feature = "ssh")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_backend_is_free_while_it_asks_about_the_user() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static ANSWERED: AtomicU32 = AtomicU32::new(0);
+        fn slow() -> Result<()> {
+            let nth = ASKED.fetch_add(1, SeqCst) + 1;
+            let start = std::time::Instant::now();
+            while ANSWERED.load(SeqCst) < nth && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
             }
+            Err(anyhow!("no other user"))
         }
+        let dir = std::env::temp_dir().join(format!("tailnetd-ssh-lock-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.change_user = slow;
+        be.prefs.control_url = Some("http://127.0.0.1:9".into());
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        for (nth, what) in (1..).zip(["set", "up", "saved"]) {
+            let shared = backend.clone();
+            if what == "saved" {
+                let mut be = backend.lock().await;
+                (be.prefs.ssh_enabled, be.prefs.want_running) = (true, true);
+            }
+            let request = tokio::spawn(async move {
+                let (set, up) = (SetOptions::default(), UpOptions::default());
+                let ssh = Some(true);
+                match what {
+                    "set" => drive_set(&shared, SetOptions { ssh, ..set }).await,
+                    "up" => drive_up(&shared, None, None, UpOptions { ssh, ..up }).await,
+                    _ => drive_auto_start(&shared, None).await,
+                }
+            });
+            while ASKED.load(SeqCst) < nth {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let lock = tokio::time::timeout(Duration::from_secs(2), backend.lock()).await;
+            let free = lock.is_ok();
+            drop(lock);
+            ANSWERED.store(nth, SeqCst);
+            let result = request.await.unwrap();
+            assert!(free, "{what} holds the backend while it asks");
+            assert_eq!(result.is_ok(), what == "saved", "{what}: {result:?}");
+            // The answer counts, and nobody asks a second time.
+            assert_eq!(ASKED.load(SeqCst), nth, "{what}");
+        }
+        let mut be = backend.lock().await;
+        assert_eq!(be.ssh_refused.as_deref(), Some("no other user"));
+        be.stop_device().await;
+        drop(be);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(feature = "ssh")]
+    #[tokio::test]
+    async fn a_saved_ssh_pref_does_not_keep_the_node_down() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ssh-saved-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        // Nothing listens there: the device exists, and waits for its control server.
+        be.prefs.control_url = Some("http://127.0.0.1:9".into());
+        be.prefs.ssh_enabled = true;
+        let line = |be: &Backend| {
+            let health = be.health_warnings(None);
+            health
+                .iter()
+                .any(|l| l == "Tailscale SSH enabled, but no other user")
+        };
+        for able in [false, true] {
+            be.change_user = if able {
+                || Ok(())
+            } else {
+                || Err(anyhow!("no other user"))
+            };
+            be.up(None, UpOptions::default()).await.unwrap();
+            assert!(be.device.is_some());
+            assert_eq!(be.ssh_task.is_some(), able);
+            assert_eq!(line(&be), !able);
+        }
+        be.stop_device().await;
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

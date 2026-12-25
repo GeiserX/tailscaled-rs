@@ -4917,6 +4917,7 @@ async fn dispatch_with_operator_match(
             auto_update,
             prefs,
         } => {
+            let can_change_user = ipn::ask_change_user(backend, prefs.as_deref(), ssh, false).await;
             let result = {
                 let be = backend.lock().await;
                 be.check_prefs_with_base(
@@ -4926,6 +4927,7 @@ async fn dispatch_with_operator_match(
                     advertise_routes,
                     ssh,
                     auto_update,
+                    can_change_user,
                 )
                 .await
             };
