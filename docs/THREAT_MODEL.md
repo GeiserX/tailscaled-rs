@@ -244,19 +244,20 @@ refusing to start, because losing a defense-in-depth layer is not a reason to ta
   pages are never paged out to swap (`lock_all_memory` in `src/hardening.rs`). It needs
   `CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`. Without them the step is skipped, because under a
   finite limit a later allocation would abort the daemon. That leaves secrets swappable — the warning
-  says so plainly.
+  says so plainly. macOS always refuses the call, whatever the limit is, so nothing is locked there.
 - **No coredump (Linux).** `prctl(PR_SET_DUMPABLE, 0)` clears the dumpable bit, which both suppresses
   coredumps and blocks `ptrace` attach by a **non-root** peer (`set_undumpable`, `src/hardening.rs:99`).
 - **No coredump (portable).** `setrlimit(RLIMIT_CORE, 0)` caps the core size at zero as
   belt-and-suspenders, so no core file is written even if something re-enables the dumpable bit
-  (`zero_core_limit`, `src/hardening.rs:123`). On macOS/BSD there is **no `prctl`**, so coredump
-  suppression there is **rlimit-only** (`set_undumpable` returns `false`, `src/hardening.rs:116`).
+  (`zero_core_limit`, `src/hardening.rs:121`). On macOS/BSD there is **no `prctl`**, so coredump
+  suppression there is **rlimit-only** (`set_undumpable` returns `false`, `src/hardening.rs:114`).
 
 Honest caveats, all reflected in the residual column of §7:
 
 - The `mlockall` step is **only taken with** `CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`;
   otherwise the swap route stays open (logged, non-fatal). Root is not enough by itself: a container
   or a systemd bounding set can take the capability away, and in a user namespace it does not count.
+- On macOS the swap route is **always open**: the system does not offer `mlockall`.
 - macOS coredump suppression is **rlimit-only** (no dumpable-bit clear, no non-root-ptrace block).
 - The whole pass can be **disabled** with `TAILNETD_NO_HARDEN=1` (debugging / noisy containers),
   in which case none of the above applies (`NO_HARDEN_VAR`, `src/hardening.rs:18`).

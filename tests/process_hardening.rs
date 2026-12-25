@@ -11,17 +11,11 @@ fn harden_process_is_best_effort_and_survives_a_memory_limit() {
     // The kernel checks the soft limit. Lowering it needs no privilege.
     #[cfg(unix)]
     {
-        const LIMIT: libc::rlim_t = 1 << 30;
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: both calls get a valid pointer to one initialized `libc::rlimit` and do not keep it.
-        unsafe {
-            assert_eq!(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit), 0);
-            limit.rlim_cur = limit.rlim_max.min(LIMIT);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit), 0);
-        }
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        const LIMIT: u64 = 1 << 30;
+        let mut limit = getrlimit(Resource::Memlock);
+        limit.current = Some(limit.maximum.map_or(LIMIT, |max| max.min(LIMIT)));
+        setrlimit(Resource::Memlock, limit).unwrap();
     }
 
     let report = harden_process().expect("harden_process is always Ok (best-effort, non-fatal)");
@@ -34,8 +28,76 @@ fn harden_process_is_best_effort_and_survives_a_memory_limit() {
     }
     assert!(!report.skipped, "without the opt-out the pass must run");
 
+    // Ask the system, not only the report.
+    #[cfg(unix)]
+    {
+        assert!(report.core_limit_zeroed);
+        let core = rustix::process::getrlimit(rustix::process::Resource::Core);
+        assert_eq!((core.current, core.maximum), (Some(0), Some(0)));
+        assert_eq!(report.dumpable_cleared, cfg!(target_os = "linux"));
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        rustix::process::dumpable_behavior().unwrap(),
+        rustix::process::DumpableBehavior::NotDumpable
+    );
+
     // More than the limit. If the memory is locked and the process is not exempt, this aborts. The
     // kernel checks the limit when it reserves the memory, so nothing has to be written to it.
     let above_the_limit = vec![0_u8; 1200 << 20];
     assert_eq!(std::hint::black_box(&above_the_limit).last(), Some(&0));
+}
+
+/// The opt-out is read from the environment, so this runs the test above in a process that has it.
+#[test]
+fn the_opt_out_skips_the_pass() {
+    let test = "harden_process_is_best_effort_and_survives_a_memory_limit";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(NO_HARDEN_VAR, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{out:?}"
+    );
+}
+
+/// macOS can lock no memory, so a warning at each start asked for something that nobody can do. Its
+/// advice, the opt-out, also takes away what does work there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_start_on_macos_does_not_advise_the_opt_out() {
+    use std::io::BufRead as _;
+    let dir = std::env::temp_dir().join(format!("tailnetd-harden-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_tailnetd"))
+        .arg("--statedir")
+        .arg(&dir)
+        .arg("--socket")
+        .arg(dir.join("s"))
+        .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
+        .env("TAILNETD_LOG", "info")
+        .env_remove(NO_HARDEN_VAR)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut log = Vec::new();
+    for line in std::io::BufReader::new(daemon.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        let last = line.contains("applied best-effort process hardening");
+        log.push(line);
+        if last {
+            break;
+        }
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let log = log.join("\n");
+    assert!(log.contains("applied best-effort"), "{log}");
+    assert!(!log.contains(NO_HARDEN_VAR), "{log}");
+    assert!(log.contains("macOS cannot lock the memory"), "{log}");
 }

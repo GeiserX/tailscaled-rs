@@ -97,16 +97,14 @@ pub fn harden_process() -> anyhow::Result<HardenReport> {
 /// closing the easiest live-memory read of a same-user attacker. Returns whether it succeeded.
 #[cfg(target_os = "linux")]
 fn set_undumpable() -> bool {
-    // SAFETY: `prctl` is variadic in libc; `PR_SET_DUMPABLE` takes a single further `c_ulong`
-    // argument (0 here) and ignores the rest, which we pass as 0. It only reads scalar arguments —
-    // no pointers are dereferenced — so this call cannot violate memory safety.
-    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
-    if rc == 0 {
-        true
-    } else {
-        let err = std::io::Error::last_os_error();
-        tracing::warn!(error = %err, "hardening: prctl(PR_SET_DUMPABLE, 0) failed; coredumps not disabled via prctl");
-        false
+    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+    match set_dumpable_behavior(DumpableBehavior::NotDumpable) {
+        Ok(()) => true,
+        Err(e) => {
+            let err = std::io::Error::from(e);
+            tracing::warn!(error = %err, "hardening: prctl(PR_SET_DUMPABLE, 0) failed; coredumps not disabled via prctl");
+            false
+        }
     }
 }
 
@@ -121,20 +119,18 @@ fn set_undumpable() -> bool {
 /// the dumpable bit is (re-)set. Portable across unix. Returns whether it succeeded.
 #[cfg(unix)]
 fn zero_core_limit() -> bool {
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+    use rustix::process::{Resource, Rlimit, setrlimit};
+    let limit = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
     };
-    // SAFETY: `setrlimit` reads exactly one `struct rlimit` through the supplied pointer; `&limit`
-    // is a valid, initialized, correctly-typed `libc::rlimit` that outlives the call, and the call
-    // does not retain the pointer. `RLIMIT_CORE` carries the correct resource type per platform.
-    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) };
-    if rc == 0 {
-        true
-    } else {
-        let err = std::io::Error::last_os_error();
-        tracing::warn!(error = %err, "hardening: setrlimit(RLIMIT_CORE, 0) failed; a coredump may still be written");
-        false
+    match setrlimit(Resource::Core, limit) {
+        Ok(()) => true,
+        Err(e) => {
+            let err = std::io::Error::from(e);
+            tracing::warn!(error = %err, "hardening: setrlimit(RLIMIT_CORE, 0) failed; a coredump may still be written");
+            false
+        }
     }
 }
 
@@ -143,7 +139,7 @@ fn zero_core_limit() -> bool {
 /// is skipped without them (see [`may_lock_all_memory`]). A skip or a failure is logged at `warn` and
 /// is non-fatal — the daemon runs on, just without swap protection. Returns whether the lock was
 /// actually taken.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn lock_all_memory() -> bool {
     if !may_lock_all_memory(memlock_limit(), has_ipc_lock()) {
         tracing::warn!(
@@ -154,23 +150,29 @@ fn lock_all_memory() -> bool {
         );
         return false;
     }
-    // SAFETY: `mlockall` takes a single `c_int` flag argument and dereferences no pointers; it only
-    // changes this process's page-locking policy. Passing the documented `MCL_CURRENT | MCL_FUTURE`
-    // bitmask is the defined way to invoke it, so the call cannot violate memory safety.
-    let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
-    if rc == 0 {
-        true
-    } else {
-        // Denied (for example by a seccomp filter, or ENOSYS on macOS) — keep running, but say so
-        // plainly: this is the one step whose absence leaves secrets swappable.
-        let err = std::io::Error::last_os_error();
-        tracing::warn!(
-            error = %err,
-            "hardening: mlockall(MCL_CURRENT | MCL_FUTURE) failed; secret pages may be swapped to disk \
-             (set {NO_HARDEN_VAR}=1 to silence)"
-        );
-        false
+    use rustix::mm::{MlockAllFlags, mlockall};
+    match mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE) {
+        Ok(()) => true,
+        Err(e) => {
+            // Denied (for example by a seccomp filter) — keep running, but say so plainly: this is the
+            // one step whose absence leaves secrets swappable.
+            let err = std::io::Error::from(e);
+            tracing::warn!(
+                error = %err,
+                "hardening: mlockall(MCL_CURRENT | MCL_FUTURE) failed; secret pages may be swapped to disk \
+                 (set {NO_HARDEN_VAR}=1 to silence)"
+            );
+            false
+        }
     }
+}
+
+/// macOS has the call but always refuses it (`ENOSYS`), whatever the limit is. Nobody can change that,
+/// so it is not worth a warning at each start.
+#[cfg(target_os = "macos")]
+fn lock_all_memory() -> bool {
+    tracing::info!("hardening: macOS cannot lock the memory of a process, so it can be swapped");
+    false
 }
 
 /// Whether `mlockall(MCL_CURRENT | MCL_FUTURE)` is safe to take: only when nothing can stop a later
@@ -182,13 +184,16 @@ fn lock_all_memory() -> bool {
 /// loaded, so it would protect no secret and still report the memory as locked.
 ///
 /// `limit` is `None` if it could not be read, which counts as finite.
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
 fn may_lock_all_memory(limit: Option<libc::rlim_t>, has_ipc_lock: bool) -> bool {
     has_ipc_lock || limit == Some(libc::RLIM_INFINITY)
 }
 
 /// The soft `RLIMIT_MEMLOCK`, the one that the kernel enforces, or `None` if it cannot be read.
-#[cfg(unix)]
+///
+/// A filter for system calls can refuse the question. `rustix` has no way to say so: its `getrlimit`
+/// returns no error, and what it returns then is not a limit.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn memlock_limit() -> Option<libc::rlim_t> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -214,7 +219,7 @@ fn has_ipc_lock() -> bool {
 }
 
 /// Non-Linux unix has no capabilities to ask for; only an unlimited `RLIMIT_MEMLOCK` counts there.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn has_ipc_lock() -> bool {
     false
 }
@@ -264,23 +269,6 @@ mod tests {
         assert!(!harden_disabled(Some("yes")));
         assert!(!harden_disabled(Some(" 1")));
         assert!(harden_disabled(Some("1")));
-    }
-
-    #[test]
-    fn harden_process_skips_when_disabled() {
-        // Drive the disabled branch directly through the pure predicate the public fn delegates to,
-        // so the test never mutates the process-global environment (which would race other tests).
-        // The actual syscalls are exercised by the on-by-default path below; here we only pin that
-        // the opt-out produces a "skipped, nothing applied" report.
-        assert!(harden_disabled(Some("1")));
-        let report = HardenReport {
-            skipped: true,
-            ..HardenReport::default()
-        };
-        assert!(report.skipped);
-        assert!(!report.dumpable_cleared);
-        assert!(!report.core_limit_zeroed);
-        assert!(!report.memory_locked);
     }
 
     #[cfg(unix)]
