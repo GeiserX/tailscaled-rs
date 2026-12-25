@@ -63,8 +63,8 @@ fn serve_ports(cfg: &ServeConfig, out: &mut BTreeSet<u16>) {
 /// Go `ipn/ipnlocal/peerapi.go:131-150`: try `(32 << 10) | uint16(crc32(seed))` five times, adding
 /// the try number to `seed[0]`, and take the first port that binds; then fall back to an ephemeral
 /// port. Here a port "binds" when the daemon's own listeners do not use it: the engine binds
-/// PeerAPI on a fresh userspace netstack before anything else listens there, so those listeners
-/// are the only possible collision. The fallback walks up from the last try instead of asking the
+/// PeerAPI on a fresh userspace netstack, in TUN mode too, before anything else listens there, so
+/// those listeners are the only possible collision. The fallback walks up from the last try instead of asking the
 /// OS, so the choice stays the same on every start.
 fn pick_peerapi_port(seed: [u8; 3], taken: &BTreeSet<u16>) -> Option<u16> {
     let hashed = |try_idx: u8| {
@@ -1092,19 +1092,10 @@ pub(super) fn build_config_with_key(
     // PeerAPI (Go runs it on every node: `ipn/ipnlocal/local.go:6827-6888`). Without it a Go client
     // that picks this node as its exit node sends its DNS to a PeerAPI DoH URL that does not exist
     // (`local.go:8359-8372,8400-8416`), and peers cannot send it files. It is not tied to
-    // `taildrop_dir`: Go serves PeerAPI with or without a Taildrop store. Netstack mode only: the
-    // engine can serve it in TUN mode since v0.70.0, and this daemon does not use that yet.
-    set_peerapi_port(&mut config, serve)?;
+    // `taildrop_dir`: Go serves PeerAPI with or without a Taildrop store.
+    let node_key = config.key_state.node_key.public_key().to_bytes();
+    config.peerapi_port = Some(peerapi_port(&node_key, serve)?);
     Ok(config)
-}
-
-/// Set `config.peerapi_port` in netstack mode; leave it `None` in TUN mode (see [`build_config`]).
-fn set_peerapi_port(config: &mut tailscale::Config, serve: &ServeConfig) -> Result<()> {
-    if matches!(config.transport_mode, tailscale::TransportMode::Netstack) {
-        let key = config.key_state.node_key.public_key().to_bytes();
-        config.peerapi_port = Some(peerapi_port(&key, serve)?);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1502,10 +1493,7 @@ mod tests {
                 matches!(cfg.transport_mode, tailscale::TransportMode::Tun(_)),
                 "a TUN pref must select the kernel-TUN transport"
             );
-            assert_eq!(
-                cfg.peerapi_port, None,
-                "this daemon does not serve the PeerAPI in TUN mode yet"
-            );
+            assert!(cfg.peerapi_port.is_some(), "PeerAPI is served in TUN mode");
         }
     }
 
@@ -1628,25 +1616,6 @@ mod tests {
             [40001, 40002, 40003, 40100, 40101].into_iter().collect(),
             "a funnel entry switched off holds no port"
         );
-    }
-
-    /// Whatever the host allows, a TUN config never carries a PeerAPI port: this daemon does not
-    /// serve the PeerAPI there yet.
-    #[cfg(feature = "tun")]
-    #[test]
-    fn tun_mode_never_sets_a_peerapi_port() {
-        let mut cfg = tailscale::Config {
-            transport_mode: tailscale::TransportMode::Tun(tailscale::TunConfig {
-                name: None,
-                mtu: None,
-            }),
-            ..Default::default()
-        };
-        set_peerapi_port(&mut cfg, &ServeConfig::default()).unwrap();
-        assert_eq!(cfg.peerapi_port, None);
-        cfg.transport_mode = tailscale::TransportMode::Netstack;
-        set_peerapi_port(&mut cfg, &ServeConfig::default()).unwrap();
-        assert!(cfg.peerapi_port.is_some());
     }
 
     /// A unique throwaway key path; `load_key_file` creates the key on first read.
