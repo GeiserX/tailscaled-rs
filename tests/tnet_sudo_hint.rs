@@ -87,8 +87,7 @@ impl Drop for StubDaemon {
 }
 
 fn is_root() -> bool {
-    // SAFETY: `getuid` has no preconditions and cannot fail.
-    unsafe { libc::getuid() == 0 }
+    rustix::process::getuid().is_root()
 }
 
 #[test]

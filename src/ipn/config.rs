@@ -152,8 +152,7 @@ pub(super) async fn build_config(
 /// same error `build_config` returns.
 pub(super) async fn check_key_file_readable(key_path: &Path) -> Result<()> {
     #[cfg(unix)]
-    // SAFETY: `geteuid` and `getegid` have no preconditions.
-    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (euid, egid) = (crate::sys::euid(), rustix::process::getegid().as_raw());
     let outcome = check_key_file_readable_inner(
         key_path,
         #[cfg(unix)]
@@ -1780,8 +1779,7 @@ mod tests {
     async fn check_key_file_readable_rejects_missing_key_in_uncreatable_dir() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::sys::euid() == 0 {
             return;
         }
 
@@ -1963,8 +1961,7 @@ mod tests {
     async fn check_key_file_readable_checks_state_dir_prep_for_existing_key() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::sys::euid() == 0 {
             return;
         }
 
@@ -2113,8 +2110,7 @@ mod tests {
     async fn check_key_file_readable_allows_repairable_tailscale_and_missing_parent() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::sys::euid() == 0 {
             return;
         }
 
@@ -2311,8 +2307,7 @@ mod tests {
     async fn check_key_file_readable_passes_a_readable_key_on_a_read_only_mount() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::sys::euid() == 0 {
             return;
         }
         let dir = std::env::temp_dir().join(format!(
@@ -2530,8 +2525,7 @@ tmpfs /srv tmpfs rw 0 0
     async fn check_key_file_readable_models_key_file_chmod_repair_and_readonly_dir_warning() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::sys::euid() == 0 {
             return;
         }
 

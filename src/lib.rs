@@ -135,9 +135,9 @@ impl StateDirSource {
 /// [`state_dir`], plus which rule produced it. `state_dir()` is the path-only shim over this, so
 /// there is exactly one copy of the cascade.
 pub fn state_dir_with_source() -> (PathBuf, StateDirSource) {
-    // SAFETY: geteuid() is infallible. Off unix there is no root branch (as before).
+    // Off unix there is no root branch.
     #[cfg(unix)]
-    let is_root = unsafe { libc::geteuid() } == 0;
+    let is_root = sys::euid() == 0;
     #[cfg(not(unix))]
     let is_root = false;
     state_dir_from(|name| std::env::var_os(name), is_root)

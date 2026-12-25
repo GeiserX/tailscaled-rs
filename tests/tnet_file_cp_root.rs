@@ -18,8 +18,7 @@ struct RunDir(PathBuf);
 
 impl RunDir {
     fn new(name: &str, owner: u32) -> Self {
-        // SAFETY: geteuid has no preconditions.
-        assert_eq!(unsafe { libc::geteuid() }, 0, "this test needs root");
+        assert_eq!(tailscaled_rs::sys::euid(), 0, "this test needs root");
         let dir = PathBuf::from(format!("/run/tnet-cp-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();

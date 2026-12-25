@@ -149,10 +149,9 @@ pub fn reap_stale_host_state() -> ReapReport {
 
     let mut report = ReapReport::default();
 
-    // Every mutation below requires root, and the read side is pointless without it. A non-root daemon runs in userspace-netstack mode and
-    // never programmed the host in the first place. SAFETY: `geteuid` takes no arguments,
-    // dereferences no pointers and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
+    // Every mutation below requires root, and the read side is pointless without it. A non-root daemon
+    // runs in userspace-netstack mode and never programmed the host in the first place.
+    if crate::sys::euid() != 0 {
         tracing::debug!("host-reap: not root; skipping stale route/DNS reap");
         report.skipped = true;
         return report;

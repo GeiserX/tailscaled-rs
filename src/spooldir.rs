@@ -318,8 +318,7 @@ mod tests {
                 chmod(&root.join(dir), 0o755);
             }
             let listener = UnixListener::bind(root.join("run/daemon/s")).unwrap();
-            // SAFETY: geteuid has no preconditions.
-            let me = unsafe { libc::geteuid() };
+            let me = crate::sys::euid();
             Self {
                 root,
                 me,

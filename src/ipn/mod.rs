@@ -24219,8 +24219,7 @@ mod tests {
     async fn rebuild_set_with_missing_key_in_unreadable_dir_keeps_device_installed() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::sys::euid() == 0 {
             return;
         }
 

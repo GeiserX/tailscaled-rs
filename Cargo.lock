@@ -4930,6 +4930,7 @@ dependencies = [
  "noise-rust-crypto",
  "qrcode",
  "rand 0.10.5",
+ "rustix",
  "rustls",
  "secrecy",
  "serde",
