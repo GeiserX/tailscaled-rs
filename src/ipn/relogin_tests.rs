@@ -129,6 +129,10 @@ pub(super) async fn in_place(be: Backend) {
     })
     .await;
     assert!(Arc::ptr_eq(&first, &device(&be).await));
+    // The next login on this device waits for a key of its own: the one above does not count.
+    let saved = be.lock().await.key_saved(&first).expect("a key writer");
+    let next = tokio::time::timeout(Duration::from_millis(200), saved.new_key_written());
+    assert!(next.await.is_err(), "no new key yet");
     drop(first);
     be.lock().await.stop_device().await;
 }

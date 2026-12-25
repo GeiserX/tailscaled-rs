@@ -7880,7 +7880,8 @@ impl Backend {
         };
     }
 
-    /// The [`KeySaved`] of the live `device`. `None` without a key writer, which a live device has.
+    /// The [`KeySaved`] of the live `device`, for a login that starts after this: a key that the
+    /// device got before is not new. `None` without a key writer, which a live device has.
     fn key_saved(&self, device: &tailscale::Device) -> Option<KeySaved> {
         let KeyWriter::Running {
             pending_saves,
@@ -7890,13 +7891,15 @@ impl Backend {
         else {
             return None;
         };
-        Some(KeySaved {
+        let mut saved = KeySaved {
             keys: device.watch_key_state(),
             path: self.key_path.clone(),
             feeds: feeds.clone(),
             pending_saves: pending_saves.clone(),
             unsaved_keys: self.unsaved_keys.clone(),
-        })
+        };
+        saved.mark_key_seen();
+        Some(saved)
     }
 
     /// Spawn the long-lived Tailscale SSH server task for a freshly-installed `device`, iff
