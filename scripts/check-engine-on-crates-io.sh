@@ -2,11 +2,12 @@
 # Check that every engine crate this daemon links is published on crates.io at the exact version
 # `Cargo.lock` resolves.
 #
-# Why this exists: `cargo publish` refuses a crate that has a `git` dependency, so `tailscaled-rs`
-# can only be published once the whole engine (`tailscale-rs`, published under the `geiserx_*`
-# namespace) is on crates.io. That is an upstream property that changes underneath us — every
-# engine bump re-opens the question for whatever versions the new pin resolves to. This script
-# answers it from the lockfile, so the answer is never a stale claim in a doc.
+# Why this exists: `cargo publish` refuses a dependency without a version requirement, and the engine
+# is pinned by `git` and `rev` only. So `tailscaled-rs` can only be published once the whole engine
+# (`tailscale-rs`, published under the `geiserx_*` namespace) is on crates.io. That is an upstream
+# property that changes underneath us — every engine bump re-opens the question for whatever versions
+# the new pin resolves to. This script answers it from the lockfile, so the answer is never a stale
+# claim in a doc.
 #
 # It reads `Cargo.lock` (not `Cargo.toml`), so it covers the full resolved graph: the transitive
 # engine crates and the ones only an optional feature (`tun`, `ssh`, `acme`, …) pulls in.
@@ -97,5 +98,5 @@ if [ "$missing" -eq 0 ]; then
   exit 0
 fi
 echo "$missing of $checked engine crates are not usable from crates.io at the locked version."
-echo "Until that is 0, tailscaled-rs cannot be published (cargo publish rejects a git dependency)."
+echo "Until that is 0, tailscaled-rs cannot be published (cargo publish needs a version of each engine crate)."
 exit 1

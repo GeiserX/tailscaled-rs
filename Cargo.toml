@@ -30,6 +30,9 @@ exclude = [
     "/Cross.toml",
     "/AGENTS.md",
     "/CLAUDE.md",
+    # These two tests read files that are left out above, so they cannot compile from the package.
+    "/tests/homebrew_formula.rs",
+    "/tests/markdown_table_cells.rs",
     # Referenced only by the GitHub repository's social-preview setting, never by the docs.
     "/docs/images/social-preview.png",
 ]
@@ -96,21 +99,21 @@ path = "src/bin/tnet.rs"
 # v0.70.0 it advertises IPv6 subnet routes, drops what a peer sends from a loopback address, and says
 # when the host refuses the routes of an exit node. After v0.70.0 it takes over the firewall rules of
 # an earlier run without a gap and leaves the chains of other programs alone. Moving to a `version = "..."` registry dependency is a deliberate engine-version change, gated on the bump
-# discipline in `docs/ENGINE.md` — and it is what publishing the daemon needs, since
-# `cargo publish` rejects a git dependency.
+# discipline in `docs/ENGINE.md`. Publishing the daemon needs a version requirement on each engine
+# dependency, which can also stand next to `git` and `rev` (`docs/ENGINE.md`, section 3).
 #
 # Local engine iteration (optional): a *gitignored* `.cargo/config.toml` with
 #   paths = ["/path/to/your/tailscale-rs/checkout"]
 # transparently overrides this git dep when the local checkout's version matches the pin —
-# so you can edit the engine and rebuild the daemon with no manifest change. See README.
+# so you can edit the engine and rebuild the daemon with no manifest change. See docs/development.md.
 tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 # The engine's control crate, pinned to the SAME rev as `tailscale` above (Cargo unifies it to the
 # identical crate instance, so its types ARE the ones the `tailscale` facade's signatures use). We
 # need it directly only to NAME `ts_control::FunnelOptions` for `Device::listen_funnel`: the engine
 # facade re-exports `ServeConfig`/`ServeState`/`ServeTarget`/`CertError` at its root but (at this rev)
 # NOT `FunnelOptions`/`FunnelError`, so the funnel listener is otherwise uncallable from outside the
-# engine crate. Keep this rev in lockstep with `tailscale`'s. (TODO: drop this dep once the engine
-# re-exports the Funnel types at its root — coordinated upstream.)
+# engine crate. Keep this rev in lockstep with `tailscale`'s. Not needed once the engine re-exports the
+# Funnel types at its root.
 ts_control = { package = "geiserx_ts_control", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 
 # The engine's capability-version constant (`CapabilityVersion::CURRENT`), needed to report `cap` in
@@ -171,8 +174,8 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 # (no generator, no distributions), and `getrandom` is what the tree's crypto crates already use for
 # it — so this is a dependency EDGE, not a new crate. The `rand` crate below stays optional/ssh-only.
 getrandom = "0.3"
-# Peer-process euid for the same-user LocalAPI write policy. libc is already in the tree
-# (transitively via the engine); used only for geteuid() on unix.
+# The system calls that std has no API for: user ids, account and group lookups, process hardening,
+# network interfaces and routes. Already in the tree through the engine.
 libc = "0.2"
 # Parse a control-server URL string (from prefs / CLI) into the engine's `url::Url` Config field.
 # Pinned to the same 2.x the engine resolves.
@@ -215,15 +218,14 @@ qrcode = { version = "0.14", default-features = false }
 base64 = "0.22"
 # `tnet cert --serve-demo`: terminate TLS with the certificate the daemon just issued, so the
 # operator can see it work in a browser instead of reading PEM off disk (Go serves the same demo page
-# on :443). All three crates are already in this build's graph — rustls via ureq (the update client)
-# and via the engine's TLS stack, tokio-rustls and rustls-pemfile via the engine's `ts_control` — so
-# naming them here adds a dependency EDGE, not a crate. `default-features = false` + `ring` keeps the crypto
-# provider the one the rest of the tree already uses: rustls' default features would pull in a SECOND
-# provider (aws-lc-rs, with its C build), and with two compiled in, picking one becomes a runtime
-# decision that panics when it is not made.
+# on :443). Both crates are already in this build's graph — rustls via ureq (the update client) and
+# via the engine's TLS stack, tokio-rustls via the engine's `ts_control` — so naming them here adds a
+# dependency EDGE, not a crate. `default-features = false` + `ring` keeps the crypto provider the one
+# the rest of the tree already uses: rustls' default features would pull in a SECOND provider
+# (aws-lc-rs, with its C build), and with two compiled in, picking one becomes a runtime decision that
+# panics when it is not made.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls-pemfile = "2"
 
 # HTTP/1 service endpoints on the engine's VIP streams.
 hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
@@ -239,10 +241,9 @@ webpki-roots = "1"
 # a direct `regex` dependency for one pattern, would add five (regex, regex-automata with its
 # Unicode tables, regex-syntax, aho-corasick, memchr).
 icu_properties = "2"
-# RNG for generating the Tailscale SSH server's host key (`russh::keys::PrivateKey::random`). Must
-# be `rand 0.10` — russh 0.61's `ssh-key` bounds `random` on `rand_core 0.10`'s `CryptoRng`, which
-# `rand 0.9`'s `ThreadRng` does NOT implement (verified: build fails with a CryptoRng trait-bound
-# error on 0.9). Only pulled in with the `ssh` feature; optional so the default build never links it.
+# RNG for generating the Tailscale SSH server's host key (`russh::keys::PrivateKey::random`). It must
+# be the `rand` line whose `CryptoRng` the engine's russh takes (0.10 since russh 0.61); with 0.9 the
+# build fails. Optional, so that only the `ssh` feature links it.
 rand = { version = "0.10", optional = true }
 # Enumerate the host's network interfaces. Two uses, both unix: (1) on macOS, pick a free `utunN`
 # for TUN mode (the engine's default `tailscale0` is Linux-only and tun-rs needs an explicit free

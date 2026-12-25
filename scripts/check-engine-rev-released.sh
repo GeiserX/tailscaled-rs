@@ -1,8 +1,8 @@
 #!/bin/sh
 # Check whether the engine commit this daemon pins was ever cut as a crates.io release.
 #
-# Why this exists: `cargo publish` refuses a crate with a `git` dependency, and this daemon pins the
-# engine by `git` + `rev`. Cargo does accept a `version` ALONGSIDE `git` + `rev` — the git source
+# Why this exists: `cargo publish` refuses a dependency without a version requirement, and this daemon
+# pins the engine by `git` + `rev` only. Cargo does accept a `version` ALONGSIDE `git` + `rev` — the git source
 # still wins for our builds, while the published manifest carries the registry version — which is
 # the one edit that would unblock publishing without changing what this repository builds. But it is
 # only honest if the release named by that version was cut from the pinned commit. Otherwise every

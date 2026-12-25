@@ -4931,7 +4931,6 @@ dependencies = [
  "qrcode",
  "rand 0.10.5",
  "rustls",
- "rustls-pemfile",
  "secrecy",
  "serde",
  "serde_json",

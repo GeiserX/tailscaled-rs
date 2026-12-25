@@ -6,9 +6,8 @@ coverage:
   round: down
   range: "70...100"
   status:
-    # 90% is the coverage TARGET. The bins currently have little unit coverage,
-    # so the project is below 90% today. `informational: true` makes Codecov
-    # COMMENT the coverage delta but NOT fail the check — the gate stays
+    # 90% is the coverage TARGET. The project is below it today. `informational: true`
+    # makes Codecov COMMENT the coverage delta but NOT fail the check — the gate stays
     # non-blocking until coverage is raised (tracked as a separate effort).
     # Flip these back to `informational: false` (or remove the line) to enforce.
     project:
@@ -32,4 +31,3 @@ comment:
 ignore:
   - "target/**"
   - "docs/**"
-  - "src/bin/**"
