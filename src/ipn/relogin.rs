@@ -118,10 +118,15 @@ impl Relogin {
                 finished: true,
                 error: None,
             },
-            Progress::Failed(reason) => LoginReport {
-                finished: true,
-                error: Some(reason.clone()),
-            },
+            Progress::Failed(reason) => {
+                // Control can repeat a key or a URL with credentials, and any local user can read
+                // this.
+                let reason = crate::prefs::redact_url_credentials_in_text(reason);
+                LoginReport {
+                    finished: true,
+                    error: Some(crate::prefs::mask_tskey_in_output(&reason)),
+                }
+            }
         }
     }
 }
@@ -341,5 +346,22 @@ mod tests {
                 assert_eq!(*progress.borrow(), Progress::Finished);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_reported_without_what_it_repeats_of_a_secret() {
+        let login = Relogin::spawn(async |out: watch::Sender<Progress>| {
+            out.send_replace(Progress::Failed(
+                "tskey-auth-kABC-SECRET is not valid at https://bob:hunter2@control.example/a"
+                    .into(),
+            ));
+        });
+        login.progress.clone().changed().await.unwrap();
+        let error = login.report().error.expect("a reason");
+        assert!(error.contains("is not valid at https://"), "{error}");
+        assert!(
+            !error.contains("SECRET") && !error.contains("hunter2"),
+            "{error}"
+        );
     }
 }
