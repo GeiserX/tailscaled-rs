@@ -795,13 +795,11 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
         }
     };
     // The daemon is exiting: stop reporting on a backend that is about to be torn down, and stop any
-    // armed reconnect from bringing it back up mid-shutdown. Aborting before `shutdown` also
-    // guarantees that no loop is holding the backend lock we need next. An outstanding reconnect is
+    // armed reconnect from bringing it back up mid-shutdown. An outstanding reconnect is
     // in-memory and dies here with the process: on the next start, an `AlwaysOn.Enabled` node is
     // reconciled back up at profile load (earlier than the deadline, never later), and a node whose
     // administrator set only `ReconnectAfter` stays down until someone brings it up.
     captive_portal_task.abort();
-    enrolment_task.abort();
     reconnect_task.abort();
 
     // Tear the backend down BEFORE the error (if any) propagates, and unconditionally. Go's
@@ -811,7 +809,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // `serve` now ends with `server::StoppedByLocalApi` on the LocalAPI `shutdown` verb, and that is
     // the *normal* stop: skipping teardown on it would leave the engine, the state file and any live
     // device to the process death, which is exactly what the verb exists to avoid.
-    backend.lock().await.shutdown().await;
+    shut_down(&backend, enrolment_task).await;
 
     // Then the exit status. `serve` returns `StoppedByLocalApi` when the LocalAPI `shutdown` verb
     // stopped the daemon, and `?` turns that into a non-zero exit — upstream's behaviour (its
@@ -821,6 +819,15 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // exits 0, matching the one case Go maps to nil (`errors.Is(err, context.Canceled)`).
     serve_result?;
     Ok(())
+}
+
+/// Tear the backend down, and end the task that records a finished login. That task saves while it
+/// holds the backend lock, so taking the lock first lets a save finish, and the task cannot start
+/// another one before it is stopped. It holds the lock for the save only.
+async fn shut_down(backend: &Mutex<Backend>, enrolment_task: tokio::task::JoinHandle<()>) {
+    let mut backend = backend.lock().await;
+    enrolment_task.abort();
+    backend.shutdown().await;
 }
 
 /// `--cleanup` body: reclaim the OS-level state a previous run may have left, then return the
@@ -1821,6 +1828,32 @@ mod tests {
         be.shutdown().await;
         drop(be);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The login record that is being saved when the daemon stops is still written, and a task that
+    /// waits for something else does not hold the daemon up.
+    #[tokio::test]
+    async fn shutdown_lets_the_login_record_be_saved() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (saving, started) = tokio::sync::oneshot::channel();
+        let saved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_task = Arc::clone(&saved);
+        let task_backend = Arc::clone(&backend);
+        let task = tokio::spawn(async move {
+            let be = task_backend.lock().await;
+            saving.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            in_task.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(be);
+            std::future::pending().await
+        });
+        started.await.unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(20), shut_down(&backend, task));
+        stopped.await.expect("the task does not hold the daemon up");
+        assert!(saved.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A blocking job stuck at exit (a save stalled in `fsync`) must not hold the process: the
