@@ -27,9 +27,9 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::ipn::Backend;
@@ -51,43 +51,19 @@ pub async fn serve(
     backend: Arc<Mutex<Backend>>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let listener = TcpListener::bind(listen_addr)
-        .await
-        .with_context(|| format!("binding debug HTTP listener {listen_addr}"))?;
-    let bound = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| listen_addr.to_string());
+    let (listener, bound) = crate::accept::bind("debug HTTP", listen_addr).await?;
     tracing::info!(addr = %bound, "debug HTTP server listening (GET /debug/metrics)");
-
-    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-    let mut conns: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, peer)) => {
-                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                            tracing::warn!("debug: connection cap reached; dropping connection");
-                            continue;
-                        };
-                        let backend = Arc::clone(&backend);
-                        conns.spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = handle_connection(stream, &backend).await {
-                                tracing::debug!(error = %e, %peer, "debug: connection ended");
-                            }
-                        });
-                    }
-                    Err(e) => tracing::warn!(error = %e, "debug: accept failed"),
-                }
-            }
-        }
-    }
-    conns.shutdown().await;
+    crate::accept::serve(
+        listener,
+        "debug",
+        MAX_CONNECTIONS,
+        shutdown,
+        move |client| {
+            let backend = Arc::clone(&backend);
+            async move { handle_connection(client, &backend).await }
+        },
+    )
+    .await;
     tracing::info!("debug HTTP server stopped");
     Ok(())
 }

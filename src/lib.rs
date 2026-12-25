@@ -43,6 +43,7 @@
 //!
 //! Two binaries consume it: `tailnetd` (the daemon) and `tnet` (the thin CLI client).
 
+pub(crate) mod accept;
 pub(crate) mod atomicfile;
 pub mod auth;
 pub(crate) mod capture;
