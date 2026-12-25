@@ -216,6 +216,18 @@ pub async fn ensure_state_dir_secure(dir: &std::path::Path) -> std::io::Result<(
     Ok(())
 }
 
+/// Make a write to a closed pipe or socket an error for the rest of this process, instead of its end by
+/// SIGPIPE. For a command of `tnet` that must outlive its peer: `tnet` takes the default action of
+/// SIGPIPE at its start, so that `tnet status | head` ends quietly. A handler that does nothing does the
+/// same as ignoring the signal, and programs that this one starts get the default action back.
+///
+/// Call it inside a Tokio runtime. After it, print with `writeln!`: `println!` panics on a closed pipe.
+#[cfg(unix)]
+pub fn survive_sigpipe() -> std::io::Result<()> {
+    // Tokio keeps the handler after the stream is dropped.
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::pipe()).map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

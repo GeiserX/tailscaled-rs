@@ -3533,6 +3533,13 @@ async fn refuse_ssh_toggle_risk_if_needed(
     }
 }
 
+/// Print a line to stderr in a command that serves until Ctrl-C. `eprintln!` panics if nobody reads
+/// stderr, and that would end the server.
+fn complain(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Restore the default `SIGPIPE` disposition (terminate) before doing any output.
 ///
 /// The Rust runtime installs `SIG_IGN` for `SIGPIPE` before `main`, which turns a write to a closed
@@ -3540,8 +3547,9 @@ async fn refuse_ssh_toggle_risk_if_needed(
 /// exit 101). For a Unix CLI that is wrong: piping a large output into `head`, or any reader that
 /// exits early, should make the writer terminate *silently* on the broken pipe, exactly as Go's
 /// `tailscale` (and every well-behaved CLI) does. Resetting to `SIG_DFL` here restores that: a broken
-/// pipe kills the process with `SIGPIPE` (exit 141) instead of an ugly Rust panic. Output-only — no
-/// effect on the daemon's socket I/O (the daemon binary does the same for symmetry).
+/// pipe kills the process with `SIGPIPE` (exit 141) instead of an ugly Rust panic. The commands that
+/// serve until Ctrl-C undo this with [`tailscaled_rs::survive_sigpipe`] and print with [`complain`]. The
+/// daemon keeps `SIGPIPE` ignored.
 fn reset_sigpipe() {
     // SAFETY: `signal` with `SIG_DFL` for `SIGPIPE` is async-signal-safe and has no preconditions; we
     // call it once at the very start of `main`, before any threads/output. This is the standard CLI
@@ -10991,6 +10999,8 @@ async fn run_cert_serve_demo(socket: &std::path::Path, listen: &str) -> Result<(
         .local_addr()
         .context("resolving the listen address")?;
     println!("running TLS server on {addr} ... (Ctrl-C to stop)");
+    // A browser that closes its connection must not end the server.
+    tailscaled_rs::survive_sigpipe().context("handling SIGPIPE")?;
 
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CERT_DEMO_CONNECTIONS));
     let certs: CertDemoCerts = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -10999,12 +11009,14 @@ async fn run_cert_serve_demo(socket: &std::path::Path, listen: &str) -> Result<(
         let (conn, _peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("cert --serve-demo: accept failed: {e}");
+                complain(format_args!("cert --serve-demo: accept failed: {e}"));
                 continue;
             }
         };
         let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-            eprintln!("cert --serve-demo: connection cap reached; dropping connection");
+            complain(format_args!(
+                "cert --serve-demo: connection cap reached; dropping connection"
+            ));
             continue;
         };
         let socket = socket.to_path_buf();
@@ -17600,9 +17612,9 @@ async fn run_web(
     // the pref as Go leaves it: on, for `tnet set --webclient=false` to clear.
     let on_interrupt = async {
         if stop_web_client {
-            eprintln!("stopping tailscaled web client");
+            complain(format_args!("stopping tailscaled web client"));
             if let Err(e) = set_run_web_client(socket, false).await {
-                eprintln!("stopping tailscaled web client: {e:#}");
+                complain(format_args!("stopping tailscaled web client: {e:#}"));
             }
         }
     };
@@ -17801,6 +17813,8 @@ async fn run_status_web(
     // The browseable URL includes the path prefix (so `--prefix /foo` opens `http://addr/foo`).
     let url = web_ui_url(&addr.to_string(), &served_path);
     println!("Serving Tailscale status at {url} ... (Ctrl-C to stop)");
+    // A browser that closes its connection must not end the server.
+    tailscaled_rs::survive_sigpipe().context("handling SIGPIPE")?;
     if browser {
         open_browser_best_effort(&url);
     }
@@ -17812,14 +17826,16 @@ async fn run_status_web(
         let (conn, _peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("status --web: accept failed: {e}");
+                complain(format_args!("status --web: accept failed: {e}"));
                 continue;
             }
         };
         // Acquire a handler permit BEFORE spawning; if the cap is exhausted, drop the connection
         // (closing it) rather than spawning unboundedly. Moved into the task, released when it ends.
         let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned() else {
-            eprintln!("status --web: connection cap reached; dropping connection");
+            complain(format_args!(
+                "status --web: connection cap reached; dropping connection"
+            ));
             continue;
         };
         // Handle each connection on its own task. Go's `http.Serve` is goroutine-per-connection, so a
@@ -17887,7 +17903,7 @@ async fn serve_status_connection(
             // cause first so the failure isn't swallowed (the page itself stays generic).
             other => {
                 if let Err(e) = other {
-                    eprintln!("status --web: status fetch failed: {e}");
+                    complain(format_args!("status --web: status fetch failed: {e}"));
                 }
                 (
                     "500 Internal Server Error",
@@ -17913,7 +17929,9 @@ fn open_browser_best_effort(url: &str) {
     #[cfg(not(target_os = "macos"))]
     let prog = "xdg-open";
     if let Err(e) = std::process::Command::new(prog).arg(url).spawn() {
-        eprintln!("(could not open a browser via `{prog}`: {e} — open {url} manually)");
+        complain(format_args!(
+            "(could not open a browser via `{prog}`: {e} — open {url} manually)"
+        ));
     }
 }
 

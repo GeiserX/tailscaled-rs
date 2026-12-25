@@ -44,7 +44,7 @@
 //! than `tracing`: this subcommand runs before the daemon's log subscriber is installed, and Go's
 //! are equally plain (its `log` output, minus Go's timestamp prefix).
 
-use std::io::Write as _;
+use std::io::Write;
 use std::net::ToSocketAddrs as _;
 use std::time::{Duration, Instant};
 
@@ -178,6 +178,34 @@ pub fn run(args: &DebugArgs) -> Result<()> {
     }
 }
 
+/// The output of these commands. Go's `tailscaled debug` ends on SIGPIPE when nobody reads it any more
+/// (`tailnetd debug --monitor 2>&1 | head`). This process ignores SIGPIPE, so the failed write ends it
+/// here, as quietly and with the exit code that a shell shows for SIGPIPE.
+struct Terminal<W>(W);
+
+impl<W> Terminal<W> {
+    const SIGPIPE_EXIT: i32 = 128 + 13;
+
+    fn check<T>(result: std::io::Result<T>) -> std::io::Result<T> {
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                std::process::exit(Self::SIGPIPE_EXIT)
+            }
+            other => other,
+        }
+    }
+}
+
+impl<W: Write> Write for Terminal<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Self::check(self.0.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Self::check(self.0.flush())
+    }
+}
+
 /// `--ifconfig` (`follow = false`) and `--monitor` (`follow = true`) — the port of Go's `runMonitor`,
 /// including its progress lines and the order it prints them in.
 ///
@@ -191,21 +219,22 @@ pub fn run(args: &DebugArgs) -> Result<()> {
 /// The change decision is [`NetworkState::path_changed`], i.e. the *same* comparison the running
 /// daemon rebinds on, so what this prints is what the daemon would have acted on.
 fn run_monitor(follow: bool) -> Result<()> {
+    let mut err = Terminal(std::io::stderr());
     if follow {
-        eprintln!("Starting link change monitor; initial state:");
+        writeln!(err, "Starting link change monitor; initial state:")?;
     }
     let mut last = NetworkState::current();
-    dump(&last);
+    dump(&mut err, &last)?;
     if !follow {
         return Ok(());
     }
-    eprintln!("Started link change monitor; waiting...");
+    writeln!(err, "Started link change monitor; waiting...")?;
     loop {
         std::thread::sleep(linkmon::POLL_INTERVAL);
         let now = NetworkState::current();
         if last.path_changed(&now) {
-            eprintln!("Network monitor fired. New state:");
-            dump(&now);
+            writeln!(err, "Network monitor fired. New state:")?;
+            dump(&mut err, &now)?;
             last = now;
         }
     }
@@ -216,8 +245,8 @@ fn run_monitor(follow: bool) -> Result<()> {
 /// Go writes the JSON with no trailing newline, which runs the next log line onto the closing brace;
 /// one newline is added here so a follow-on `Network monitor fired.` line starts at a column 0 and a
 /// piped dump ends the way every other line-oriented tool ends.
-fn dump(state: &NetworkState) {
-    eprintln!("{}", state.to_json());
+fn dump(err: &mut impl Write, state: &NetworkState) -> std::io::Result<()> {
+    writeln!(err, "{}", state.to_json())
 }
 
 /// `--get-url <url>` — the port of Go's `getURL`.
@@ -238,32 +267,35 @@ fn get_url(raw: &str) -> Result<()> {
     let url = resolve_url(raw);
     let parsed = url::Url::parse(&url).with_context(|| format!("parse URL {url:?}"))?;
     let (host, port) = host_port(&parsed)?;
+    let mut out = Terminal(std::io::stdout());
 
     // Go: `log.Printf("GetConn(%q)", hostPort)`. `host` keeps the brackets an IPv6 literal is
     // written with, which is what Go's `net.JoinHostPort` puts in that hook's argument too.
-    println!("GetConn(\"{host}:{port}\")");
+    writeln!(out, "GetConn(\"{host}:{port}\")")?;
     // The resolver half wants the address bare, and so does Go's `DNSStartInfo.Host`.
     let lookup = lookup_host(&host);
-    println!("DNSStart: {{Host:{lookup}}}");
+    writeln!(out, "DNSStart: {{Host:{lookup}}}")?;
     let started = Instant::now();
     match (lookup, port).to_socket_addrs() {
         Ok(addrs) => {
             let addrs: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
-            println!(
+            writeln!(
+                out,
                 "DNSDone: addrs={addrs:?} in {:?} (a separate lookup, for visibility)",
                 started.elapsed()
-            );
+            )?;
         }
         // Not fatal on its own: report it and still attempt the request, so the client's own error
         // (which may differ — a proxy resolves the name itself) is the one that decides.
-        Err(e) => println!("DNSDone: err={e} in {:?}", started.elapsed()),
+        Err(e) => writeln!(out, "DNSDone: err={e} in {:?}", started.elapsed())?,
     }
     // Go: `log.Printf("proxy: %v", proxyURL)`, printing `<nil>` when there is none.
-    println!(
+    writeln!(
+        out,
         "proxy: {}",
         proxy_env_note(parsed.scheme(), |name| std::env::var(name).ok())
             .unwrap_or_else(|| "<nil>".to_string())
-    );
+    )?;
 
     let started = Instant::now();
     let mut response = crate::httpclient::agent()
@@ -277,16 +309,15 @@ fn get_url(raw: &str) -> Result<()> {
         .build()
         .call()
         .with_context(|| format!("HTTP GET {url}"))?;
-    println!("Response in {:?}", started.elapsed());
+    writeln!(out, "Response in {:?}", started.elapsed())?;
 
     let head = format_response_head(response.version(), response.status(), response.headers());
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(head.as_bytes())?;
+    out.write_all(head.as_bytes())?;
     // Unbounded, like Go's `res.Write`: the body goes straight to the terminal or the pipe the
     // operator aimed it at, so there is nothing to exhaust by streaming it.
-    std::io::copy(&mut response.body_mut().as_reader(), &mut stdout)
+    std::io::copy(&mut response.body_mut().as_reader(), &mut out)
         .with_context(|| format!("reading response body from {url}"))?;
-    stdout.flush()?;
+    out.flush()?;
     Ok(())
 }
 
