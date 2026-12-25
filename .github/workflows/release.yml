@@ -101,6 +101,7 @@ jobs:
     name: reminder to refresh the homebrew formula
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     steps:
       - name: Say how to refresh the formula
