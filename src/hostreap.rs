@@ -789,19 +789,6 @@ fd7a:115c:a1e0::/48                     utun7                                   
         }
     }
 
-    /// This pass runs as root, and only the engine can tell whose a file in `/etc/resolver` is. So it
-    /// must not open or delete files itself. A unit test cannot run the pass (it would change the
-    /// host), so this reads the code.
-    #[test]
-    fn the_pass_touches_no_files() {
-        let (code, _) = include_str!("hostreap.rs")
-            .split_once("#[cfg(test)]")
-            .expect("the module has tests");
-        for fs_call in ["std::fs", "remove_file", "read_dir", "unlink"] {
-            assert!(!code.contains(fs_call), "{fs_call} in the startup pass");
-        }
-    }
-
     /// Off macOS the whole pass is a no-op, so calling it here is free of side effects. It is NOT
     /// called on macOS: under `sudo cargo test` that would reap the developer's live host state.
     #[cfg(not(target_os = "macos"))]

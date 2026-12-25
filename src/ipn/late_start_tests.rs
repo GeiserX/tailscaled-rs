@@ -742,7 +742,7 @@ fn c2n_paths(text: &str) -> std::collections::BTreeSet<&str> {
 /// the node.
 #[tokio::test(flavor = "multi_thread")]
 async fn control_can_read_only_what_the_documents_say() {
-    let asks = include_str!("../../docs/ENGINE_ASKS.md");
+    let asks = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/ENGINE_ASKS.md"));
     let (_, ask) = asks.split_once("\n## 43.").unwrap();
     let ask = ask.split("\n## ").next().unwrap();
     let heading = "### The handlers the engine answers itself";

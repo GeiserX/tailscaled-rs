@@ -1987,8 +1987,9 @@ has a handler for. Upstream registers around twenty handlers on it: `/echo`, `PO
 `GET /appconnector/routes` (`feature/appconnectors/appconnectors.go`), `POST /wol`
 (`feature/wakeonlan/wakeonlan.go`), `GET /vip-services` (`ipn/ipnlocal/serve.go`),
 `GET /tls-cert-status` (`ipn/ipnlocal/cert.go`), `/ssh/usernames` (`ssh/tailssh/tailssh.go`),
-`/debug/tka/log` (`feature/tailnetlock/tailnetlock.go`) and `GET /conn25/state`
-(`feature/conn25/conn25.go`).
+`/debug/tka/log` (`feature/tailnetlock/tailnetlock.go`), `GET /debug/rejects`
+(`feature/connreject/connreject.go`), `GET /conn25/state` (`feature/conn25/conn25.go`) and every path
+below `/remoteapi/localapi/` (`feature/remoteconfig/remoteconfig.go`).
 
 The absence is already documented here twice, one symptom at a time, without the cause being named: `Prefs::posture_checking` (`src/prefs.rs`) records that posture is a c2n *pull* nothing
 answers, so the pref's on-the-wire behaviour is byte-for-byte the disabled case;
@@ -2142,11 +2143,14 @@ and control already knows most of what they return. What control learns from the
 
 ### The handlers nothing answers yet
 
-- `/debug/goroutines`, a dump of the program's state, and `/debug/tka/log`, the Tailnet Lock update log
-  (`feature/tailnetlock/tailnetlock.go`). Each needs its own paragraph in `docs/THREAT_MODEL.md` first.
+- `/debug/goroutines`, a dump of the program's state, `/debug/tka/log`, the Tailnet Lock update log
+  (`feature/tailnetlock/tailnetlock.go`), and `GET /debug/rejects`, the connections that the node refused
+  lately (`feature/connreject/connreject.go`). Each needs its own paragraph in `docs/THREAT_MODEL.md` first.
 - `POST /netfilter-kind`: the engine picks the firewall program itself and has no setting for it.
 - `POST /wol`, `/ssh/usernames`, and `GET /conn25/state` (the work-in-progress connectors datapath, which
   this fork does not have and which upstream itself answers `501` outside `envknob.UseWIPCode()`).
+- Every path below `/remoteapi/localapi/`, with which control uses the LocalAPI of the node after
+  `--remote-config`. The engine can pass these on, but the daemon does not take them.
 
 **Daemon impact once landed:** one `watch_c2n` task in the daemon's IPN layer with a method+path
 dispatch of its own, and the two handlers above, reading prefs the daemon already holds. The

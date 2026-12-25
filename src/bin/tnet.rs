@@ -35530,7 +35530,8 @@ users:
     /// right side of it. Both the vocabulary and the glosses are parsed out of the document, so
     /// rewording either is free and reassigning a field's provenance is not.
     mod engine_asks_39 {
-        const ASKS: &str = include_str!("../../docs/ENGINE_ASKS.md");
+        const ASKS: &str =
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/ENGINE_ASKS.md"));
 
         const HEADING: &str = "## 39.";
 
@@ -35648,7 +35649,8 @@ users:
     mod engine_asks_21 {
         use super::*;
 
-        const ASKS: &str = include_str!("../../docs/ENGINE_ASKS.md");
+        const ASKS: &str =
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/ENGINE_ASKS.md"));
 
         const HEADING: &str = "## 21.";
         const LIST_INTRO: &str = "**Ask — add the engine `Config` fields";
