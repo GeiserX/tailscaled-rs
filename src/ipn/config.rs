@@ -961,6 +961,12 @@ pub(super) fn build_config_with_key(
         })
         .collect::<Result<Vec<ipnet::IpNet>>>()?;
     config.advertise_routes = advertise_routes;
+    // Forward every port of the advertised routes. The engine forwards in user space in both transport
+    // modes, as Go does where it does not leave it to the kernel (`handleSubnetsInNetstack`,
+    // `cmd/tailscaled/tailscaled.go:831-845,881,950`), and forwards nothing without this. Always set:
+    // it has no runtime setter, and `set --advertise-routes` does not rebuild the device. An exit
+    // node's traffic is not a subnet route: that still needs `forward_exit_egress`.
+    config.forward_all_ports = true;
     // ACL tags requested at registration (Go `--advertise-tags`). Stored as raw `tag:<name>` strings
     // in prefs (validated at the `up`/`set` boundary), mapped verbatim to the engine's
     // `requested_tags`. Empty = a user-owned node.
@@ -1494,6 +1500,7 @@ mod tests {
                 "a TUN pref must select the kernel-TUN transport"
             );
             assert!(cfg.peerapi_port.is_some(), "PeerAPI is served in TUN mode");
+            assert!(cfg.forward_all_ports, "subnet routes are forwarded");
         }
     }
 
@@ -1616,6 +1623,21 @@ mod tests {
             [40001, 40002, 40003, 40100, 40101].into_iter().collect(),
             "a funnel entry switched off holds no port"
         );
+    }
+
+    /// A node forwards what it advertises. The flag is set without routes too, because they can come
+    /// later without a new device. Internet traffic of peers stays refused.
+    #[tokio::test]
+    async fn advertised_routes_are_forwarded() {
+        for advertise_routes in [vec![], vec!["10.0.0.0/24".to_string()]] {
+            let cfg = config_for_prefs(&Prefs {
+                advertise_routes,
+                ..Default::default()
+            })
+            .await;
+            assert!(cfg.forward_all_ports);
+            assert!(!cfg.forward_exit_egress);
+        }
     }
 
     /// A unique throwaway key path; `load_key_file` creates the key on first read.

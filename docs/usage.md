@@ -202,6 +202,9 @@ there. Without this the engine's selector parse accepts *every* string, so a typ
 address, or a peer that offers no exit was stored as a working pref and then routed nothing, with no
 command saying why.
 
+A node forwards TCP, UDP and ping to the routes it advertises, once the tailnet admin approves them. This
+needs no root and no IP forwarding in the kernel, because the node makes the connections itself.
+
 `--advertise-routes` is validated as a **set**, together with `--advertise-exit-node`, the way Go's
 `netutil.CalcAdvertiseRoutes` validates the two (on `up`, `set`, `check-prefs` and a `--config` file
 alike). Besides the long-standing masking rule ("route … has non-address bits set; expected …"), a
