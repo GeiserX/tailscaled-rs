@@ -162,7 +162,7 @@ otherwise. The CLI audit rated severity as high, medium, low or none.
 | low | `nc` | nc.go:20 | :1259 | the isRunningOrStarting gate and Go's two usage refusals (the port is a clap u16) | §4.5 |
 | low | `funnel` | serve_v2.go:204 | :1328 | complete grammar; the same foreground caveat as `serve` | `tsd-z40` |
 | low | `exit-node list` / `suggest` | | :1129, :2043-2079 | the country and city rows and `--filter` are shipped; `suggest --force-probe` is refused by name; `connect`/`disconnect` sit behind a work-in-progress envknob upstream (exitnode.go:55-72) | ask #40 |
-| low | `wait` | wait.go | :838 | `--timeout` takes integer seconds (:841) | none |
+| low | `wait` | wait.go | `wait` | **Shipped**: `--timeout` takes a Go duration. | none |
 | low | `completion` | ffcomplete | `completion` | **Shipped**: `bash`, `zsh`, `fish` and `powershell`. | none |
 | low | root `--json-docs` | cli.go:261 (hidden) | absent | the whole flag | none |
 | none | `configure` | | :1364 | kubeconfig, sysext and mac-vpn are present; synology, synology-cert, jetkvm, flash-appliance and pve-appliance are out of scope (`docs/CONFIGURE_SCOPE.md`) | none |
@@ -282,18 +282,14 @@ The CLI and IPN audits both found these rows still open. They were not re-rated.
 
 | Row | Evidence |
 | --- | --- |
-| `--hostname` is not validated | no `ValidHostname` port anywhere in `src` |
-| One-dash long flags fail, and `-hostname` exits 0 with help | no argv pre-pass (`src/bin/tnet.rs:2738`) |
-| `--posture-checking` is an unknown argument | |
 | The `mac-app-connector` risk is absent | |
 | `--config`'s `Locked` is not enforced | `src/conffile.rs:101-106` parses it and only warns |
 | `set --shields-up` is accepted while Funnel is on | only the serve-side half exists (`src/ipn/mod.rs:8659`) |
 | A duplicate `--nickname` is accepted | `rename_current_profile` (`src/ipn/mod.rs:3199`) checks no uniqueness |
-| The isRunningOrStarting gate covers `ping` only | `src/bin/tnet.rs:6953` |
+| The isRunningOrStarting gate covers `ping` and `status` only | `is_running_or_starting` in `src/bin/tnet.rs` |
 | No warnOnAdvertiseRoutes on `up`/`set` | |
-| Four integer duration flags | `src/bin/tnet.rs:253, 841, 933, 1114` |
-| No health tracker | `NotifyView` has no Health field (`src/localapi.rs:2510-2664`). #513 added ip-forwarding-off as a captive-detection trigger (`src/ipn/mod.rs:395`, `src/ipforward.rs`), but `health_warnings` still emits only the captive line (`src/ipn/mod.rs:5372-5378`). |
-| `file cp` gaps A to D | `run_file_cp` has no system-DNS fallback, no FileTargets pre-check and no stdin (`src/bin/tnet.rs:9274-9358`); see [`FILE_CP_PARITY.md`](FILE_CP_PARITY.md) |
+| No health tracker of the daemon's own | `status` and the watch carry the health texts of the engine and a few that `Backend::health_warnings` adds (`src/ipn/mod.rs`), not Go's about 30 `Warnable`s |
+| `file cp` gap A | no system-DNS fallback for a target that is not a peer; B to D are closed, see [`FILE_CP_PARITY.md`](FILE_CP_PARITY.md) |
 | The `file get` same-uid trust note | `tsd-k97` is closed although the note is not written |
 
 ### Stale claims in code, not changed by this docs-only pass
