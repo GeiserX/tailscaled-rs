@@ -56,7 +56,10 @@ the identity headers of Serve name a tailnet user only.
   decide who a user is.
 - A web port that has Funnel on now carries HTTP/1.1 and WebSocket only. Before, any protocol inside TLS
   reached the backend.
-- If the backend does not answer, a public client gets `502 Bad Gateway`. Before, the connection closed.
+- If the daemon cannot reach the backend, a public client gets `502 Bad Gateway`. Before, the connection
+  closed.
+- The backend of a Service now also gets other `X-Forwarded-*` headers that the client sends, such as
+  `X-Forwarded-Port`. Do not trust them.
 
 ### Connections and SSH sessions stay open while they are allowed
 
