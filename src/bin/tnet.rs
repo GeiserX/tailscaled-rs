@@ -18080,6 +18080,7 @@ async fn run_ssh(
     } else {
         peer.name.clone()
     };
+    let destination = ssh_destination(user.as_deref(), &ssh_host)?;
     let known_hosts_path =
         write_ssh_known_hosts(peer).context("writing the pinned ssh_known_hosts file")?;
 
@@ -18088,25 +18089,12 @@ async fn run_ssh(
     let ssh_bin = find_ssh().context("locating the system `ssh` binary")?;
 
     // 5. The ProxyCommand tunnels the TCP stream over the tailnet via our OWN binary's `nc`
-    //    subcommand. `%h`/`%p` are ssh's host/port tokens. Re-pass `--socket` only when the user set a
-    //    non-default one (so the tunnel hits the same daemon), matching Go's conditional `socketArg`.
+    //    subcommand. Re-pass `--socket` only when the user set a non-default one (so the tunnel hits
+    //    the same daemon), matching Go's conditional `socketArg`.
     let self_exe =
         std::env::current_exe().context("resolving the running `tnet` executable path")?;
-    let self_exe = self_exe.to_string_lossy();
-    let proxy_command = match explicit_socket {
-        // Bind the socket value to the flag with `=` (Go's `--socket=%q` form) so it is a SINGLE shell
-        // token after ssh splits the ProxyCommand — the value can never be seen as a separate
-        // argument, even before the inner `tnet` re-parses it. (The value is also `shell_quote`d, so
-        // this is belt-and-suspenders.)
-        Some(s) => format!(
-            "ProxyCommand {} --socket={} nc %h %p",
-            shell_quote(&self_exe),
-            shell_quote(&s.to_string_lossy())
-        ),
-        None => format!("ProxyCommand {} nc %h %p", shell_quote(&self_exe)),
-    };
+    let proxy_command = ssh_proxy_command(&self_exe, explicit_socket);
 
-    // 6. Build the ssh argv (Go's exact `-o` set) and exec.
     let mut cmd = std::process::Command::new(&ssh_bin);
     cmd.arg("-o").arg("UpdateHostKeys no");
     cmd.arg("-o").arg("StrictHostKeyChecking yes");
@@ -18114,9 +18102,9 @@ async fn run_ssh(
     // turn it into something the known_hosts line is not keyed by.
     cmd.arg("-o").arg("CanonicalizeHostname no");
     cmd.arg("-o")
-        .arg(format!("UserKnownHostsFile {}", known_hosts_path.display()));
+        .arg(ssh_known_hosts_option(&known_hosts_path)?);
     cmd.arg("-o").arg(proxy_command);
-    cmd.arg(ssh_destination(user.as_deref(), &ssh_host));
+    cmd.arg(destination);
     cmd.args(extra_args);
 
     // exec replaces this process; it only returns on failure (e.g. ssh binary vanished between the
@@ -18153,8 +18141,8 @@ fn split_ssh_target(target: &str) -> Result<(Option<String>, String)> {
         // (getopt flag injection — e.g. `-oProxyCommand=…@host` overrides the tunnel), and
         // whitespace/`@` would split or malform the destination. That half is argv the caller controls,
         // so guard it. Reject rather than sanitize — a `-`-leading or whitespace username is operator
-        // error, and silently rewriting it would surprise. (The host half cannot lead with `-` because
-        // `user@` is always prefixed; it is resolved against the netmap, not taken raw.)
+        // error, and silently rewriting it would surprise. (The host half only
+        // selects a peer. `ssh_destination` checks the name of that peer.)
         if user.starts_with('-') || user.contains([' ', '\t', '\n', '\r', '@']) {
             anyhow::bail!(
                 "ssh: refusing unsafe username {user:?} (leads with '-' or contains whitespace/@) — \
@@ -18167,20 +18155,69 @@ fn split_ssh_target(target: &str) -> Result<(Option<String>, String)> {
 
 /// The `ssh` destination argv element: `user@host` when the target supplied a username, else the bare
 /// host so `ssh` resolves the user from the caller's `ssh_config` (upstream v1.102.3).
-fn ssh_destination(user: Option<&str>, ssh_host: &str) -> String {
-    match user {
+///
+/// SECURITY: `ssh_host` is the name of the peer, as the control server sent it. `ssh` reads a bare host
+/// that starts with `-` as an option, and it puts the host into the shell command of `ProxyCommand`
+/// (`%h`). So only the characters of a DNS name or an IP address pass.
+fn ssh_destination(user: Option<&str>, ssh_host: &str) -> Result<String> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || "-._:".contains(c);
+    if ssh_host.is_empty() || ssh_host.starts_with('-') || !ssh_host.chars().all(is_name) {
+        anyhow::bail!("ssh: refusing the peer name {ssh_host:?}, it is not a DNS name or an IP");
+    }
+    Ok(match user {
         Some(u) => format!("{u}@{ssh_host}"),
         None => ssh_host.to_string(),
-    }
+    })
 }
 
-/// Locate the system `ssh` binary by scanning `$PATH` (Go's `findSSH` via `exec.LookPath`). Returns the
-/// first executable `ssh` found, else an error naming the miss so the operator can install/adjust PATH.
+/// The `-o` value that makes `ssh` read the pinned host keys at `path`. `ssh` splits the value on
+/// spaces, except in double quotes, and expands `%` tokens in it. It also expands `${VAR}` and drops
+/// what is after a line break, and has no way to quote those two, so such a path is an error.
+fn ssh_known_hosts_option(path: &std::path::Path) -> Result<String> {
+    let path = path.to_string_lossy();
+    if path.contains("${") || path.contains(['\n', '\r']) {
+        anyhow::bail!(
+            "ssh cannot read the known hosts file {path:?}: its path must not contain `${{` or a \
+             line break. Use another config directory"
+        );
+    }
+    let path = path
+        .replace('\\', r"\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    Ok(format!("UserKnownHostsFile \"{path}\""))
+}
+
+/// The `-o` value that makes `ssh` connect through `tnet nc`. `%h` and `%p` are the host and port
+/// tokens of `ssh`, so a `%` in a path is doubled.
+fn ssh_proxy_command(tnet: &std::path::Path, socket: Option<&std::path::Path>) -> String {
+    let quote = |path: &std::path::Path| shell_quote(&path.to_string_lossy()).replace('%', "%%");
+    // One word (Go's `--socket=%q`), so that the path is never read as another argument.
+    let socket = socket.map_or_else(String::new, |s| format!(" --socket={}", quote(s)));
+    format!("ProxyCommand {}{socket} nc %h %p", quote(tnet))
+}
+
+/// Locate the system `ssh` binary on `$PATH` (Go's `findSSH` via `exec.LookPath`).
 fn find_ssh() -> Result<std::path::PathBuf> {
-    let path = std::env::var_os("PATH").context("PATH is not set, cannot locate `ssh`")?;
-    for dir in std::env::split_paths(&path) {
+    find_ssh_in(&std::env::var_os("PATH").context("PATH is not set, cannot locate `ssh`")?)
+}
+
+/// The first executable `ssh` in the directories of `path`. As in Go, it is an error when that one is in
+/// a directory that is relative to the current one: anybody can have put it there.
+fn find_ssh_in(path: &std::ffi::OsStr) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in std::env::split_paths(path) {
         let candidate = dir.join("ssh");
-        if candidate.is_file() {
+        let runs = candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+        if runs && !candidate.is_absolute() {
+            anyhow::bail!(
+                "refusing to run `ssh` from the current directory (PATH has the entry {:?})",
+                dir.display().to_string()
+            );
+        }
+        if runs {
             return Ok(candidate);
         }
     }
@@ -21731,7 +21768,7 @@ mod tests {
         assert_eq!(user, None);
         assert_eq!(host, "laptop");
         assert_eq!(
-            ssh_destination(user.as_deref(), "laptop.example.ts.net"),
+            ssh_destination(user.as_deref(), "laptop.example.ts.net").unwrap(),
             "laptop.example.ts.net"
         );
     }
@@ -21742,7 +21779,7 @@ mod tests {
         assert_eq!(user.as_deref(), Some("alice"));
         assert_eq!(host, "laptop");
         assert_eq!(
-            ssh_destination(user.as_deref(), "laptop.example.ts.net"),
+            ssh_destination(user.as_deref(), "laptop.example.ts.net").unwrap(),
             "alice@laptop.example.ts.net"
         );
     }
@@ -21771,6 +21808,91 @@ mod tests {
         assert!(err.contains("empty user"), "{err}");
         let err = split_ssh_target("alice@").unwrap_err().to_string();
         assert!(err.contains("empty host"), "{err}");
+    }
+
+    #[test]
+    fn ssh_gets_only_a_dns_name_or_an_ip_as_the_host() {
+        for user in [None, Some("alice")] {
+            for bad in [
+                "-oX", "-", "", "a b", "a\tb", "a\nb", "a;b", "$(a)", "a@b", "ssh://a", "é",
+            ] {
+                assert!(ssh_destination(user, bad).is_err(), "{user:?} {bad:?}");
+            }
+            for good in [
+                "box",
+                "my-box_1.example.ts.net",
+                "100.64.0.7",
+                "fd7a:115c:a1e0::7",
+            ] {
+                let destination = ssh_destination(user, good).unwrap();
+                assert_eq!(
+                    destination.strip_prefix("alice@").unwrap_or(&destination),
+                    good
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_options_carry_a_path_with_special_characters() {
+        let path = std::path::Path::new(r#"/a b/100%h/"q"\"#);
+        assert_eq!(
+            ssh_known_hosts_option(path).unwrap(),
+            r#"UserKnownHostsFile "/a b/100%%h/\"q\"\\""#
+        );
+        // `ssh` expands only the form with braces.
+        let dollar = ssh_known_hosts_option(std::path::Path::new("/$HOME/{a}/kh")).unwrap();
+        assert_eq!(dollar, r#"UserKnownHostsFile "/$HOME/{a}/kh""#);
+        for bad in ["/a/${HOME}/kh", "/a/${/kh", "/a\nb/kh", "/a\rb/kh"] {
+            let error = ssh_known_hosts_option(std::path::Path::new(bad)).unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains("must not contain `${` or a line break"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            ssh_proxy_command(path, Some(path)),
+            r#"ProxyCommand '/a b/100%%h/"q"\' --socket='/a b/100%%h/"q"\' nc %h %p"#
+        );
+        let tnet = std::path::Path::new("/usr/bin/tnet");
+        assert_eq!(
+            ssh_proxy_command(tnet, None),
+            "ProxyCommand '/usr/bin/tnet' nc %h %p"
+        );
+    }
+
+    #[test]
+    fn ssh_is_an_executable_outside_the_current_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("tnet-find-ssh-{}", std::process::id()));
+        for (name, mode) in [("data", 0o644), ("bin", 0o755)] {
+            let ssh = dir.join(name).join("ssh");
+            std::fs::create_dir_all(ssh.parent().unwrap()).unwrap();
+            std::fs::write(&ssh, "").unwrap();
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("folder/ssh")).unwrap();
+        // The same place, from the current directory.
+        let up = std::env::current_dir().unwrap();
+        let up = up.components().skip(1).map(|_| "..");
+        let relative = up
+            .collect::<std::path::PathBuf>()
+            .join(dir.strip_prefix("/").unwrap());
+        assert!(relative.join("bin/ssh").is_file());
+        let find = |dirs: &[std::path::PathBuf]| find_ssh_in(&std::env::join_paths(dirs).unwrap());
+        let [data, folder, bin] = ["data", "folder", "bin"].map(|name| dir.join(name));
+        let here = relative.join("bin");
+        assert_eq!(
+            find(&[data.clone(), folder.clone(), bin.clone(), here.clone()]).unwrap(),
+            bin.join("ssh"),
+            "only an executable file counts"
+        );
+        assert!(find(&[data, folder]).is_err());
+        // Go os/exec returns ErrDot for the first hit, it does not look further.
+        let error = find(&[here, bin]).unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.contains("current directory"), "{error}");
     }
 
     #[test]
