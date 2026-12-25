@@ -13,8 +13,10 @@ What to do before or after an upgrade, newest version first. Every change is in
 - If you used `tnet install` before, run it again from a directory that holds both programs.
 - It now restarts a service that already runs, so a node loses its connections for a moment.
 - The `tailnetd` beside `tnet` must belong to root or to the owner of `tnet`, and other users must not be
-  able to change it or its directory. If another user could replace the installed program later, for
-  example the owner of a Homebrew directory, the install prints a warning.
+  able to change it or its directory. If a group can, the install stops and prints the `chmod g-w` command
+  that repairs it. Root's group, the group `admin` on macOS and the private group of the owner are allowed.
+  If another user could replace the installed program later, for example the owner of a Homebrew directory,
+  the install prints a warning.
 - On Linux it needs `systemctl` in `/usr/bin` or `/bin`. On NixOS, declare the service in the configuration
   of the system.
 - `tnet uninstall` now also removes `/usr/local/bin/tailnetd`, as Go does on macOS. It leaves a link in

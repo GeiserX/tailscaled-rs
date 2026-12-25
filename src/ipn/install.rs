@@ -147,10 +147,10 @@ fn linux_plan(systemctl: &str) -> InstallPlan {
     // a kernel TUN interface and would fail closed under the userspace unit's sandbox (which hides
     // /dev/net/tun, strips CAP_NET_ADMIN, and blocks the interface-config syscalls); a userspace
     // build needs none of those grants and is better off fully locked down. The unit is chosen at
-    // compile time (`cfg!`) — the installed daemon binary and its unit always agree, so an
-    // operator never gets a TUN binary under a sandbox that silently breaks it (or a userspace
-    // binary needlessly granted CAP_NET_ADMIN). Both units are embedded so neither path needs the
-    // packaging tree at install time.
+    // compile time (`cfg!`) from the features of `tnet`, so `tnet` and `tailnetd` must be built with
+    // the same ones, as docs/getting-started.md says. Then an operator never gets a TUN binary under
+    // a sandbox that silently breaks it (or a userspace binary needlessly granted CAP_NET_ADMIN).
+    // Both units are embedded so neither path needs the packaging tree at install time.
     let unit_content: &str = if cfg!(feature = "tun") {
         include_str!("../../packaging/systemd/tailnetd-tun.service")
     } else {
@@ -236,9 +236,15 @@ fn wait_until_stopped(plan: &InstallPlan) -> Result<()> {
     Ok(())
 }
 
-/// Whether every user may write there.
-fn writable_by_all(meta: &std::fs::Metadata) -> bool {
-    meta.mode() & 0o002 != 0
+/// Whether a group with more power than it should have may write to a file or directory with this
+/// mode, owner and group. Three groups give nobody new power, and usual installs have them:
+/// - group 0 is root's own;
+/// - on macOS, the members of `admin` can use `sudo`, and Homebrew lets them write to its directories;
+/// - the private group of the owner has only the owner in it. Ubuntu and Fedora make one for each user,
+///   and let it write to every new file.
+fn writable_by_a_group(mode: u32, uid: u32, gid: u32, macos: bool) -> bool {
+    const MACOS_ADMIN: u32 = 80;
+    mode & 0o020 != 0 && gid != 0 && gid != uid && !(macos && gid == MACOS_ADMIN)
 }
 
 /// Open the `tailnetd` that was built or unpacked together with the program at `exe`.
@@ -247,7 +253,8 @@ fn writable_by_all(meta: &std::fs::Metadata) -> bool {
 /// `/usr/local/bin/tnet` is followed first: beside the link can lie an older `tailnetd`.
 ///
 /// Root will run this program, so it must come from root or from the owner of `tnet`, and not from a
-/// place where every user can write. The checks look at the open file, and the caller installs from it.
+/// place where every user or a group of users can write ([`writable_by_a_group`]). The checks look at the
+/// open file, and the caller installs from it.
 fn daemon_beside(exe: &Path) -> Result<(PathBuf, File)> {
     let real = exe.canonicalize().ok();
     for exe in real.as_deref().into_iter().chain([exe]) {
@@ -278,10 +285,24 @@ fn daemon_beside(exe: &Path) -> Result<(PathBuf, File)> {
         let dir = path.parent().unwrap_or(Path::new("/"));
         let dir_meta =
             std::fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
-        if writable_by_all(&meta) || writable_by_all(&dir_meta) {
+        if (meta.mode() | dir_meta.mode()) & 0o002 != 0 {
             bail!(
                 "every user can change {shown}. Build or unpack both programs into a directory that \
                  only you can write to"
+            );
+        }
+        let shared: Vec<String> = [(path.as_path(), &meta), (dir, &dir_meta)]
+            .into_iter()
+            .filter(|(_, m)| {
+                writable_by_a_group(m.mode(), m.uid(), m.gid(), cfg!(target_os = "macos"))
+            })
+            .map(|(place, _)| format!("'{}'", place.display()))
+            .collect();
+        if !shared.is_empty() {
+            bail!(
+                "a group of users can change {shown}, and root would run it. Run `chmod g-w {}`, and \
+                 then install again",
+                shared.join(" ")
             );
         }
         return Ok((path, file));
@@ -915,6 +936,9 @@ mod tests {
             for sub in ["build", "bin", "units", "log"] {
                 std::fs::create_dir_all(dir.join(sub)).unwrap();
             }
+            // Whatever the umask is.
+            std::fs::set_permissions(dir.join("build"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
             let owner = std::fs::metadata(&dir).unwrap();
             let sh = |line: &str| {
                 let line = format!("cd {} && {line}", quoted(&dir));
@@ -1314,6 +1338,82 @@ mod tests {
             assert!(err.contains("every user can change"), "{name}: {err}");
             host.assert_old_version_runs();
         }
+    }
+
+    #[test]
+    fn only_groups_that_give_nobody_new_power_may_write() {
+        const DIR: u32 = libc::S_IFDIR as u32;
+        const FILE: u32 = libc::S_IFREG as u32;
+        for kind in [DIR, FILE] {
+            for (who, uid, gid, refused_on_linux, refused_on_macos) in [
+                ("root or wheel", 501, 0, false, false),
+                ("wheel, and root owns it", 0, 0, false, false),
+                ("admin on macOS", 501, 80, true, false),
+                ("admin on macOS, and root owns it", 0, 80, true, false),
+                ("the private group of the owner", 1000, 1000, false, false),
+                ("the private group of somebody else", 1000, 1001, true, true),
+                ("a private group, and root owns it", 0, 1000, true, true),
+                ("staff, with every local user", 501, 20, true, true),
+                ("another group", 1000, 100, true, true),
+            ] {
+                let may = |mode, macos| writable_by_a_group(kind | mode, uid, gid, macos);
+                assert_eq!(may(0o775, false), refused_on_linux, "{who}, Linux");
+                assert_eq!(may(0o775, true), refused_on_macos, "{who}, macOS");
+                assert!(!may(0o755, false) && !may(0o755, true), "{who}, 755");
+            }
+        }
+    }
+
+    /// What `cargo build` makes with umask 002.
+    #[test]
+    fn a_program_that_a_group_can_change_is_refused() {
+        for shared in [
+            &["build/tailnetd"][..],
+            &["build"],
+            &["build/tailnetd", "build"],
+        ] {
+            let host = Host::new("group");
+            for name in shared {
+                host.set_mode(name, 0o775);
+            }
+            let (uid, gid) = host.plan.owner;
+            let allowed = [0, uid, if cfg!(target_os = "macos") { 80 } else { 0 }];
+            if !allowed.contains(&gid) {
+                let err = host.install().unwrap_err().to_string();
+                let real = host.dir.canonicalize().unwrap();
+                let places = shared
+                    .iter()
+                    .map(|n| format!(" '{}'", real.join(n).display()));
+                let command = format!("`chmod g-w{}`", places.collect::<String>());
+                assert!(err.contains(&command), "{err}");
+                assert_eq!(host.read("bin/tailnetd"), None);
+                for name in shared {
+                    host.set_mode(name, 0o755);
+                }
+            }
+            host.install().unwrap();
+            assert_eq!(host.read("running").as_deref(), Some("NEW DAEMON"));
+        }
+    }
+
+    /// Homebrew links `bin/tnet` into its cellar, and the group `admin` may write to both.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_install_from_homebrew_works() {
+        let host = Host::new("brew");
+        std::fs::create_dir(host.dir.join("brew")).unwrap();
+        std::os::unix::fs::symlink("../build/tnet", host.dir.join("brew/tnet")).unwrap();
+        std::os::unix::fs::symlink("../build/tailnetd", host.dir.join("brew/tailnetd")).unwrap();
+        host.set_mode("build/tailnetd", 0o555);
+        for name in ["brew", "build"] {
+            if std::os::unix::fs::chown(host.dir.join(name), None, Some(80)).is_err() {
+                eprintln!("skipping: this user is not in the group admin");
+                return;
+            }
+            host.set_mode(name, 0o775);
+        }
+        host.install_from("brew/tnet").unwrap();
+        assert_eq!(host.read("running").as_deref(), Some("NEW DAEMON"));
     }
 
     #[test]
