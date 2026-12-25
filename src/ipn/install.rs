@@ -1054,13 +1054,26 @@ mod tests {
         use std::io::BufRead as _;
         let host = Host::new("busy");
         std::fs::copy(std::env::current_exe().unwrap(), &host.plan.bin_dest).unwrap();
-        let mut old = std::process::Command::new(&host.plan.bin_dest)
+        let mut program = std::process::Command::new(&host.plan.bin_dest);
+        program
             .args(["--ignored", "--nocapture", "--exact"])
             .arg("ipn::install::tests::a_program_that_runs")
             .env("TNET_INSTALL_TEST_RUNS", "1")
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(std::process::Stdio::piped());
+        // A process that another test starts during the copy has the copy open until its own program
+        // runs, and Linux does not run a file that is open for writing.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut old = loop {
+            match program.spawn() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                old => break old.unwrap(),
+            }
+        };
         let out = std::io::BufReader::new(old.stdout.take().unwrap());
         let runs = out.lines().any(|line| line.unwrap().contains("runs"));
         let result = host.install();
