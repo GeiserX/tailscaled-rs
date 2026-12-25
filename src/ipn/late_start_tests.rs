@@ -448,9 +448,10 @@ pub(super) async fn everything_starts_when_the_node_comes_up_late(mut be: Backen
     serve::save(&cfg, &be.state_dir, &be.current_profile)
         .await
         .unwrap();
-    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
-    // Only now, because `begin_up` refuses SSH without root. The listener itself needs no root.
     be.prefs.ssh_enabled = cfg!(feature = "ssh");
+    // The listener itself needs no root, only its sessions do.
+    be.change_user = || Ok(());
+    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
     let built = build_device(&pending, None).await.unwrap();
     let mut state = built.watch_state();
     let mut refusals = refusals(state.clone());

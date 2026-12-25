@@ -72,6 +72,28 @@ Check it came up:
 systemctl status tailnetd
 ```
 
+### Tailscale SSH
+
+The SSH server starts each session as the user that logs in. Both units take the capabilities for that
+away from the daemon, so with them `tnet up --ssh` and `tnet set --ssh` are refused. If you want the
+SSH server, run `sudo systemctl edit tailnetd`, add this, and restart the service:
+
+```ini
+[Service]
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_DAC_READ_SEARCH
+SystemCallFilter=@setuid
+ProtectHome=false
+ReadWritePaths=-/home
+```
+
+- This gives the daemon, which reads data from the network, the right to become any user and to read any
+  file on the host. Do it only on a node that needs the SSH server.
+- `CAP_KILL` lets the daemon end a session, for example at the time limit that the tailnet sets.
+- `CAP_DAC_READ_SEARCH` lets the daemon enter a home directory that only its user can read.
+- A session has the other limits of the unit too. `sudo` does not work in it, the system directories are
+  read-only, and `/tmp` is not the `/tmp` of the host. For a session without these limits, run the daemon
+  from a unit of your own.
+
 ## 2b. macOS (launchd)
 
 ### Scripted install (macOS)

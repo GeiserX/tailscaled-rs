@@ -215,7 +215,7 @@ struct UpLoginFlags {
     #[arg(long)]
     no_shields_up: bool,
     /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
-    /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
+    /// the control SSH policy). Requires a daemon built with the `ssh` feature that can change the user.
     /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
     #[arg(
         long,
@@ -879,7 +879,7 @@ struct SetArgs {
     #[arg(long = "clear-advertise-tags")]
     advertise_tags_clear: bool,
     /// Run the Tailscale SSH server on this node (accept tailnet SSH on port 22, authorized by
-    /// the control SSH policy). Requires a daemon built with the `ssh` feature and run as root.
+    /// the control SSH policy). Requires a daemon built with the `ssh` feature that can change the user.
     /// Mutually exclusive with `--no-ssh`; omitting both leaves the setting unchanged.
     #[arg(
         long,

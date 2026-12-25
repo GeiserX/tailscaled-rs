@@ -294,6 +294,17 @@ jobs:
           sudo "$(cat root-cp-test-bin)" --ignored --nocapture --test-threads=1 2>&1 | tee root-cp.log
           grep -q 'test result: ok. 4 passed; 0 failed' root-cp.log
 
+      # `--ssh` against the shipped systemd units, with the drop-in of packaging/README.md, and for a
+      # daemon of another user.
+      - name: Run the SSH service test as root
+        run: |
+          cargo test --features tun,ssh --test ssh_change_user --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "ssh_change_user" and .executable != null) | .executable' \
+            > ssh-test-bin
+          test -x "$(cat ssh-test-bin)" || { echo "no ssh_change_user test binary was built"; exit 1; }
+          sudo "$(cat ssh-test-bin)" --ignored --nocapture --test-threads=1 2>&1 | tee ssh-service.log
+          grep -q 'test result: ok. 2 passed; 0 failed' ssh-service.log
+
       - name: Host and Headscale state
         if: failure()
         run: |

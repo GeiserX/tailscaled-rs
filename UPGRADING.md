@@ -20,6 +20,18 @@ What to do before or after an upgrade, newest version first. Every change is in
 - `tnet uninstall` now also removes `/usr/local/bin/tailnetd`, as Go does on macOS. It leaves a link in
   place. If that file is your only copy of the daemon, save it first.
 
+### `--ssh` is refused where the daemon cannot change the user
+
+The SSH server starts each session as the user that logs in. If the daemon cannot do that, `tnet up` and
+`tnet set` now refuse `--ssh` and say why. Before, a daemon under the shipped systemd units accepted
+`--ssh`, and then no session started.
+
+- If you want the SSH server with a shipped systemd unit, change the unit as "Tailscale SSH" in
+  [packaging/README.md](packaging/README.md) describes.
+- A node with a saved `--ssh` still connects, without the SSH server, and `tnet status` says why. On such
+  a node `tnet up` and `tnet set` refuse every change until you change the unit or run
+  `tnet set --no-ssh`.
+
 ### Linux nodes in TUN mode manage the firewall
 
 The node now writes the firewall rules that Go's `tailscaled` writes, in chains whose names start with
