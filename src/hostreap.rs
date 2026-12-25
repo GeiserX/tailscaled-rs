@@ -295,7 +295,11 @@ fn parse_netstat(output: &str) -> Vec<FibEntry> {
     for line in output.lines() {
         match line.trim_end() {
             "Internet:" => family = Family::V4,
-            "Internet6:" => family = Family::V6,
+            "Internet6:" => {
+                family = Family::V6;
+                // The width of the IPv4 table says nothing about this one.
+                width = 0;
+            }
             _ => {}
         }
         let mut fields = line.split_whitespace();
@@ -617,6 +621,10 @@ fd7a:115c:a1e0::/48                     utun7                                   
             .map(|l| format!("{l}\n"))
             .collect();
         assert!(destinations(&headless).is_empty());
+        // Nor does the header of an IPv4 table before it count.
+        let after_v4 = "Internet:\nDestination        Gateway            Flags   Netif Expire\n\
+                        Internet6:\nfd7a:115c::/32     utun7              USc     utun7\n";
+        assert!(destinations(after_v4).is_empty());
     }
 
     #[test]
