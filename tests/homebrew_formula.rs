@@ -267,6 +267,10 @@ fn run_refresh_script(
     args: &[&str],
 ) -> (Option<i32>, String, String) {
     use std::os::unix::fs::PermissionsExt as _;
+    // One run at a time. A process that another test starts while a script is written has the script
+    // open for a moment, and Linux does not run a file that is open for writing.
+    static ONE_RUN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_run = ONE_RUN.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("tnet-formula-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for sub in ["scripts", "bin", "packaging/homebrew"] {
