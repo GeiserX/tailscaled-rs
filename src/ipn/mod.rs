@@ -1183,7 +1183,7 @@ impl SuggestionHost for EngineSuggestions {
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool {
         let accepted_refresh = self.fired_refresh.take();
-        let computed = diag::recompute_exit_node_suggestion(&self.device).await;
+        let computed = diag::suggest_exit_node(&self.device).await;
         tracing::trace!(?trigger, "exit-node suggestion recomputed");
         publish_suggested_exit_node_if_current(&self.cell, &computed, syspolicy::policy_generation);
         let allow_list = syspolicy::allowed_suggested_exit_nodes();
@@ -9395,7 +9395,7 @@ impl Backend {
             return computed.response;
         }
         drop(guard);
-        // Policy reloaded after `compute_suggestion` returned and before we took the lock;
+        // Policy reloaded after `diag::suggest_exit_node` returned and before we took the lock;
         // recompute once more under the current policy so neither caller nor watchers see a
         // superseded suggestion.
         let fresh = diag::suggest_exit_node(dev).await;

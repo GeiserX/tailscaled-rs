@@ -250,8 +250,7 @@ fn fqdn_without_trailing_dot(s: &str) -> Result<String, String> {
 }
 
 /// Decode a lowercase/uppercase hex string into bytes; `None` on any non-hex char or an odd length.
-/// A tiny local helper so the crate takes no `hex` dependency for this one use (mirrors the
-/// `hex_encode` on the CLI side).
+/// A tiny local helper so the crate takes no `hex` dependency. The inverse of [`encode_hex`].
 pub(super) fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
@@ -344,7 +343,7 @@ pub(super) async fn dns_query(dev: &tailscale::Device, name: &str, qtype: u16) -
                 .iter()
                 .map(|a| a.to_string())
                 .collect(),
-            response_hex: hex_encode(&result.response),
+            response_hex: encode_hex(&result.response),
         }),
         Err(e) => Response::Error {
             message: format!("dns query failed: {e:?}"),
@@ -458,17 +457,6 @@ pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
         .unwrap_or_default();
     domains.sort();
     Response::CertDomains { domains }
-}
-
-/// Lowercase-hex-encode a byte slice (for carrying the raw DNS response datagram on the JSON wire).
-/// A tiny local helper so the crate takes no `hex` dependency for this one use.
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 /// Provision (or fetch) a TLS cert+key for `domain` via the tailnet ACME flow (the `tnet cert` / Go
@@ -631,31 +619,11 @@ fn netcheck_report(r: &tailscale::FullNetcheckReport) -> crate::localapi::Netche
     }
 }
 
-/// Suggest the best available exit node (the `tnet exit-node suggest` / Go `tailscale exit-node
-/// suggest` → `LocalClient.SuggestExitNode` path). Reads `AllowedSuggestedExitNodes` once and
-/// passes it to `Device::suggest_exit_node_allowed`, so the engine filters candidates before
-/// ranking (Go `ipn/ipnlocal/local.go:9286-9299,9353-9364`). Maps the engine's answer:
-/// `Ok(Some(s))` → [`Response::ExitNodeSuggestion`] carrying the node's stable id + display name
-/// (the CLI prints it with a `--exit-node=<id>` hint); `Ok(None)` → `ExitNodeSuggestion {
-/// suggestion: None }`, an **honest empty result** (no eligible permitted candidate — mirroring Go
-/// returning an empty response, NOT an error); an engine error (e.g. no netcheck report yet → no
-/// measured preferred DERP region for the latency ranking) → a clear [`Response::Error`]. Read-only
-/// — it computes a suggestion, mutates nothing (engaging the node is a separate `set --exit-node`).
 /// An exit-node suggestion paired with the policy generation it was computed under, so callers
 /// can verify the policy did not change before publishing it to watchers.
 pub(super) struct ComputedSuggestion {
     pub(super) response: Response,
     pub(super) policy_generation: u64,
-}
-
-pub(super) async fn suggest_exit_node(dev: &tailscale::Device) -> ComputedSuggestion {
-    compute_suggestion(dev).await
-}
-
-/// The same computation as [`suggest_exit_node`], for the daemon's own recomputes: the ones Go runs
-/// on every netmap and on an `AllowedSuggestedExitNodes` change, with nobody asking.
-pub(super) async fn recompute_exit_node_suggestion(dev: &tailscale::Device) -> ComputedSuggestion {
-    compute_suggestion(dev).await
 }
 
 /// Convert the daemon's `AllowedSuggestedExitNodes` policy set into the engine's
@@ -673,7 +641,7 @@ pub(super) fn allowed_exit_node_ids(
 /// Maximum recomputes when system policy reloads concurrently with an in-flight engine call.
 const MAX_SUGGESTION_POLICY_RETRIES: usize = 8;
 
-/// Pure core of [`compute_suggestion`]: snapshots the policy generation and allow-list before
+/// Pure core of [`suggest_exit_node`]: snapshots the policy generation and allow-list before
 /// querying the engine, then rechecks the generation after. If the policy reloaded during the
 /// engine call, the stale result is discarded and recomputed under the new policy.
 async fn compute_suggestion_with<F, Fut>(
@@ -711,10 +679,20 @@ where
     }
 }
 
-/// The body of [`suggest_exit_node`] and [`recompute_exit_node_suggestion`]. Reads the
-/// `AllowedSuggestedExitNodes` policy and generation before calling
-/// `Device::suggest_exit_node_allowed`, and recomputes if the policy reloaded during the call.
-async fn compute_suggestion(dev: &tailscale::Device) -> ComputedSuggestion {
+/// Suggest the best available exit node (the `tnet exit-node suggest` / Go `tailscale exit-node
+/// suggest` → `LocalClient.SuggestExitNode` path). Reads `AllowedSuggestedExitNodes` once and
+/// passes it to `Device::suggest_exit_node_allowed`, so the engine filters candidates before
+/// ranking (Go `ipn/ipnlocal/local.go:9286-9299,9353-9364`). Maps the engine's answer:
+/// `Ok(Some(s))` → [`Response::ExitNodeSuggestion`] carrying the node's stable id + display name
+/// (the CLI prints it with a `--exit-node=<id>` hint); `Ok(None)` → `ExitNodeSuggestion {
+/// suggestion: None }`, an **honest empty result** (no eligible permitted candidate — mirroring Go
+/// returning an empty response, NOT an error); an engine error (e.g. no netcheck report yet → no
+/// measured preferred DERP region for the latency ranking) → a clear [`Response::Error`]. Read-only
+/// — it computes a suggestion, mutates nothing (engaging the node is a separate `set --exit-node`).
+///
+/// The daemon also calls this with nobody asking, as Go does on every netmap and on an
+/// `AllowedSuggestedExitNodes` change. If the policy reloads during the call, it computes again.
+pub(super) async fn suggest_exit_node(dev: &tailscale::Device) -> ComputedSuggestion {
     compute_suggestion_with(
         super::syspolicy::policy_generation,
         super::syspolicy::allowed_suggested_exit_nodes,

@@ -2160,7 +2160,7 @@ what retire when it does; until then they point here. Consumed via a pin bump. â
 ## 44. An allow-list argument on `suggest_exit_node()` (or candidate enumeration) â€” so `AllowedSuggestedExitNodes` can pick the best *permitted* node
 
 > **Marked closed on 2026-12-13.** Engine #844 shipped `Device::suggest_exit_node_allowed` in v0.66.0.
-> `diag::compute_suggestion` in `src/ipn/diag.rs` (used by both `tnet exit-node suggest` and the
+> `diag::suggest_exit_node` in `src/ipn/diag.rs` (used by both `tnet exit-node suggest` and the
 > background `suggested_exit_node_loop`) now reads `syspolicy::allowed_suggested_exit_nodes()` once
 > per call, converts it to `Option<HashSet<StableNodeId>>`, and passes it straight into
 > `dev.suggest_exit_node_allowed`. The post-ranking `permitted_suggestion` filter, the
