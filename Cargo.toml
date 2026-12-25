@@ -254,7 +254,7 @@ rand = { version = "0.10", optional = true }
 if-addrs = "0.15"
 # System calls as safe functions, so that this crate needs less `unsafe` code. Already in the tree
 # through `tar`. What it does not have, or where it cannot report an error, is in `src/sys.rs`.
-rustix = { version = "1.1", features = ["process", "system"] }
+rustix = { version = "1.1", features = ["fs", "process", "system"] }
 
 [features]
 # TUN-mode data path (Phase 3). Off by default so the standard build stays lean and unprivileged

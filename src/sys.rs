@@ -122,6 +122,34 @@ fn gid_by_name(name: &str, size: usize) -> Option<c_int> {
     )
 }
 
+/// Whether the open directory `dir` has an ACL, inherited entries included.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_acl(dir: &std::os::fd::OwnedFd) -> std::io::Result<bool> {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd as _;
+    // `sys/acl.h`; neither `libc` nor `rustix` has these.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    // SAFETY: the signatures of `sys/acl.h`. An `acl_t` is a pointer and an `acl_type_t` an enum of
+    // the size of an int.
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    // SAFETY: the call takes no pointer, and `dir` is open.
+    let acl = unsafe { acl_get_fd_np(dir.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let e = std::io::Error::last_os_error();
+        // No ACL, or a filesystem without ACLs.
+        return match e.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(e),
+        };
+    }
+    // SAFETY: `acl` is not null, came from `acl_get_fd_np`, and is not used again.
+    unsafe { acl_free(acl) };
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
