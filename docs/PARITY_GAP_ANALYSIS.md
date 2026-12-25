@@ -12,6 +12,10 @@
 > `exit-node list` by country and city, the ping types, the full `netcheck` report, the derpmap,
 > user-profile and cert-status reads, three more watch feeds, and `--auth-exchange-attempts`.
 
+> **2026-12-24:** updated again, for the Linux firewall flags and rules, IPv6 in TUN mode, `lock add`,
+> `remove` and `revoke-keys`, the `serve` service verbs, `completion`, `status --header`, `file get --wait`
+> and `--loop`, `--exit-node=auto:any`, and the write access of `--operator` and `TS_PERMIT_CERT_UID`.
+
 > **2026-10-14: the code factory that drove this repo stopped.** The state at that point, the gaps by
 > area, the open backlog and how to resume are in
 > [Wind-down audit, 2026-10-14](#wind-down-audit-2026-10-14). The rest of this document is the
@@ -100,8 +104,8 @@ are at the pin, readable with `git show eabd2cf2:<path>` in the engine repo.
   work across `tnet` — including `tnet set --accept-dns=false`, `up --ssh=false`, `status
   --peers=false`, and re-pasting `tnet get --set-flags` into `tnet set`. `tnet up` and `tnet login`
   share one flag set (with `login`-only `--nickname`), and empty `--exit-node=` / `--advertise-*=`
-  clear those values on `up`, `login`, and `set`. Remaining flag gaps on those three are the
-  Linux/Windows router/unattended flags. `ping --size` and `exit-node suggest --force-probe` are
+  clear those values on `up`, `login`, and `set`. The one flag those three still miss is
+  `--unattended`, which only Go's Windows client has. `ping --size` and `exit-node suggest --force-probe` are
   refused by name.
 - **IPN state, prefs, the notify bus and LocalAPI.** The notify bus moved the most. Five of the six
   bus rows filed on 2026-09-13 closed. The sixth, the lag disconnect, closed on 2026-12-13 (ask #45). Prefs,
@@ -109,17 +113,15 @@ are at the pin, readable with `git show eabd2cf2:<path>` in the engine repo.
   policy keys are registered in `src/ipn/syspolicy.rs`. The config file honours 17 of Go's 27 settable
   keys and warns on the other 10 (`src/conffile.rs:34-45`). The LocalAPI is the thinnest part: it
   covers 36 of Go's 89 paths, 3 more in part, and misses 50. Most of the missing paths are debug, GUI,
-  mobile or engine-gated. The largest real gap is the permission model. Only root and the owner uid may
-  write (`src/auth.rs:78-84`), so neither `--operator` nor `TS_PERMIT_CERT_UID` grants anything, and a
-  web server running as its own user cannot fetch certs the way Go lets it. Nothing here blocks daily
+  mobile or engine-gated. The permission model is Go's: root, the owner uid, the `--operator` user and a
+  macOS admin may write, and the uid in `TS_PERMIT_CERT_UID` may also fetch certs
+  (`src/auth.rs`, `resolve_uid_live`). Nothing here blocks daily
   single-owner use of `tailnetd` and `tnet`.
 - **Daemon and OS integration.** On Linux the daemon is a solid userspace-netstack node: a hardened
   systemd unit with `Type=notify`, `--cleanup`, `--port`, `--config`, `--tun` in Go's grammar, SOCKS5
-  and HTTP CONNECT proxies, and a metrics debug server. TUN mode is much thinner than Go's. The engine
-  only runs `ip -4 route replace` in the main table and programs DNS only through `resolvectl` (engine
-  `ts_host_net/src/linux.rs:28-36, 148-204, 227-232`). There is no policy routing, no netfilter, no
-  IPv6 and no other DNS backend. macOS has the same shape and no release binary
-  (`.github/workflows/release.yml:42-43`). Windows does not exist. Someone moving a node off Go hits
+  and HTTP CONNECT proxies, and a metrics debug server. TUN mode has Go's policy routing in table 52, Go's
+  `ts-*` firewall chains, and IPv6. It programs DNS only through `resolvectl`, and has no other DNS
+  backend. macOS has no release binary (`.github/workflows/release.yml:42-43`). Windows does not exist. Someone moving a node off Go hits
   four things first:
   1. Go's own systemd and openrc command lines exit 2, because there is no `--state` flag.
   2. `--advertise-exit-node` advertises an exit node that drops all exit traffic.
@@ -139,22 +141,21 @@ otherwise. The CLI audit rated severity as high, medium, low or none.
 
 | Severity | Command or gap | Go | This fork | What is missing | Tracked by |
 | --- | --- | --- | --- | --- | --- |
-| high | `up` | up.go:48 | :52 | Linux `--snat-subnet-routes`/`--stateful-filtering`/`--netfilter-mode`, Windows `--unattended` (up.go:128-132), and the `mac-app-connector` risk. (`--flag=true/false`, Go duration `--timeout`, `--posture-checking`, one-dash flags, `--exit-node=auto:any`, `--auth-exchange-attempts`, and DNS hostname validation are shipped.) | ask #21, §4.5 |
-| high | `login` | login.go:16 | :330 | Shares `UpLoginFlags` with `up` plus `login`-only `--nickname` (Go `up.go:90-141`, `login.go:21-23`); only the Linux/Windows router/unattended flags remain. | none |
-| high | `set` | set.go:33 | :350 | the four router flags (set.go:117-121); shields-up accepted while Funnel is on; a duplicate `--nickname`; relay, sync and remote-config refused by name. (The bool `=value` spelling and DNS hostname validation are shipped.) | ask #21, #34, §4.5 |
+| high | `up` | up.go:48 | :52 | Windows `--unattended` (up.go:132), and the `mac-app-connector` risk. (`--snat-subnet-routes`, `--stateful-filtering`, `--netfilter-mode`, `--flag=true/false`, Go duration `--timeout`, `--posture-checking`, one-dash flags, `--exit-node=auto:any`, `--auth-exchange-attempts`, and DNS hostname validation are shipped.) | ask #21, §4.5 |
+| high | `login` | login.go:16 | :330 | Shares `UpLoginFlags` with `up` plus `login`-only `--nickname` (Go `up.go:90-141`, `login.go:21-23`); only Windows `--unattended` remains. | none |
+| high | `set` | set.go:33 | :350 | Windows `--unattended`; shields-up accepted while Funnel is on; a duplicate `--nickname`; relay, sync and remote-config refused by name. (The bool `=value` spelling and DNS hostname validation are shipped.) | ask #21, #34, §4.5 |
 | high | `get --set-flags` | get.go:47 | :10538-10544 | **Shipped**: prints `--accept-dns=false --accept-routes=true ...` and round-trips cleanly into `tnet set`. | none |
 | high | `--flag=true\|false` on every plain bool | `BoolVar` at up.go:109-121, set.go:78-91, status.go:54-55 | `normalize_go_argv` in `src/bin/tnet.rs` | **Shipped**: Go bool spellings (`true`/`false`/`1`/`0`/`t`/`f`) and short bools work across `tnet`. | none |
 | medium | `routecheck` | routecheck.go:33 | `run_routecheck` | **Shipped**: `--probe`, `--format` and `--json`. | none |
-| medium | `status` | status.go:30 | :790 | `--header` (status.go:58); `--peers=false`/`--self=false` (status.go:54-55), where the fork offers `--no-*` only (:804-808); the isRunningOrStarting gate | §4.5 |
+| medium | `status` | status.go:30 | :790 | the isRunningOrStarting gate. (`--header` and `--peers=false`/`--self=false` are shipped.) | §4.5 |
 | medium | `ping` | ping.go:26 | `run_ping` | `--size` is refused by name. Everything else is shipped. | ask #38 |
-| medium | `serve` | serve_v2.go:196 | :1309, :1777-1870 | all 11 flags are present; `drain`/`clear`/`advertise`/`get-config`/`set-config` (serve_v2.go:276-316) exit 2 at the parser; foreground teardown is owned by the CLI (:14107) | `tsd-z40` |
-| medium | `file cp` / `file get` | file.go:51 | :985, :2151-2203 | cp `--verbose`, `--update-interval` (file.go:80, 82) and stdin; get `--wait`/`--loop` (file.go:620-621) | ask #20, `tsd-1hr` |
-| medium | `lock` | tailnet-lock.go:39 | :1084, :1912-1997 | `add`/`remove`/`revoke-keys` (tailnet-lock.go:305, 316, 794) exit 2 at the parser; `sign` takes one argument (:1973-1976) where Go also takes `sign <node-key> <rotation-key>` and `sign <auth-key>` (tailnet-lock.go:475) | ask #25, #27, `tsd-nee` |
+| medium | `serve` | serve_v2.go:196 | :1309, :1777-1870 | all 11 flags and the service verbs `drain`/`clear`/`advertise`/`get-config`/`set-config` are present; foreground teardown is owned by the CLI (:14107) | `tsd-z40` |
+| medium | `file cp` / `file get` | file.go:51 | :985, :2151-2203 | **Shipped**: cp `--verbose` and `--update-interval`, get `--wait` and `--loop`. For the rest of `cp` see [`FILE_CP_PARITY.md`](FILE_CP_PARITY.md). | none |
+| medium | `lock` | tailnet-lock.go:39 | `LockCmd` | **Shipped**: `add`, `remove`, `revoke-keys`, and `sign` with a rotation key or an auth key. | none |
 | medium | `debug` verbs | debug.go:63 | :1348, :1475-1680 | 16 verbs against Go's 45 or so. No counterpart for clear-netmap-cache (debug-cachenetmap.go:18), component-logs (debug.go:84), daemon-goroutines (:95), daemon-logs (:101), dev-store-set (:332), derp (:343), localapi (:171), reload-config (:243), test-risk (:391) or peer-relay-sessions (debug-peer-relay.go:26). `debug`'s own `--file`, `--cpu-profile`, `--mem-profile` and `--profile-seconds` (debug.go:70-73) are missing. | none |
 | medium | `debug watch-ipn` | debug.go:272-284 | `run_debug_watch_ipn` | **Shipped**: Go's flags, and one first frame with all that was asked for. `--initial-drive-shares` is refused (no Taildrive). Each line is this daemon's own compact JSON with snake_case names, not Go's `ipn.Notify`. | `tsd-eka` |
 | medium | `debug prefs --pretty`, `debug metrics --watch` | debug.go:261, debug.go:142 | :1486, :1497 | neither verb takes a flag | none |
 | medium | `drive` | drive.go:31 | absent | share, rename, unshare, list | `tsd-eka` |
-| medium | absent verbs fail as clap errors | | | `serve drain/clear/advertise/get-config/set-config` and `lock add/remove/revoke-keys` exit 2 at the parser instead of a by-name refusal. The engine-gated ping and serve flags, by contrast, parse and are refused by name (#337, `tsd-z40`). | none |
 | low | `down` / `logout` | | :573 / :605 | complete; `--reason` is recorded locally only | ask #41 |
 | low | `switch` (+`remove`) | | :707, :2126 | complete; the Tailnet and Account columns are empty | ask #42 |
 | low | `netcheck` | netcheck.go:44 | `run_netcheck` | **Shipped**: `--format`, `--every` as a Go duration, `--verbose`, `--bind-address` and `--bind-port`. | none |
@@ -162,7 +163,7 @@ otherwise. The CLI audit rated severity as high, medium, low or none.
 | low | `funnel` | serve_v2.go:204 | :1328 | complete grammar; the same foreground caveat as `serve` | `tsd-z40` |
 | low | `exit-node list` / `suggest` | | :1129, :2043-2079 | the country and city rows and `--filter` are shipped; `suggest --force-probe` is refused by name; `connect`/`disconnect` sit behind a work-in-progress envknob upstream (exitnode.go:55-72) | ask #40 |
 | low | `wait` | wait.go | :838 | `--timeout` takes integer seconds (:841) | none |
-| low | `completion` | ffcomplete | absent | no `clap_complete` in `Cargo.toml` | none |
+| low | `completion` | ffcomplete | `completion` | **Shipped**: `bash`, `zsh`, `fish` and `powershell`. | none |
 | low | root `--json-docs` | cli.go:261 (hidden) | absent | the whole flag | none |
 | none | `configure` | | :1364 | kubeconfig, sysext and mac-vpn are present; synology, synology-cert, jetkvm, flash-appliance and pve-appliance are out of scope (`docs/CONFIGURE_SCOPE.md`) | none |
 | none | `configure-host` | configure-synology.go:27 | absent | a Synology-only alias, out of scope | none |
@@ -213,7 +214,7 @@ already in §4 and are still open.
 | Severity | Go behaviour | This fork | Note |
 | --- | --- | --- | --- |
 | blocks-parity | `tailscale metrics` reads the `usermetrics` handler (`cmd/tailscale/cli/metrics.go:69, 83`; `ipn/localapi/localapi.go:133, 696-699`), which has no PermitWrite check and serves the `tailscaled_*` series | `tnet metrics` sends `Request::Metrics` (`src/bin/tnet.rs:7061-7062`), Go's write-gated debug `metrics` handler (`src/auth.rs:200`). `grep -rhoE 'tailscaled_[a-z_]+' src` finds no `tailscaled_*` series. | A different series under Go's command name, and a non-owner is refused where Go answers. |
-| blocks-parity | `TS_PERMIT_CERT_UID` lets one named non-root uid fetch certs (`ipn/ipnserver/server.go:385-399, 219`; `ipn/localapi/cert.go:24-25`) | not found: `grep -rn 'PERMIT_CERT\|CanFetchCerts\|can_fetch_certs' src docs` is empty. Cert is write-only (`src/auth.rs:230`). | Go's documented setup for caddy or nginx running as www-data fails. Daemon-buildable: one uid check in `src/auth.rs`. |
+| closed | `TS_PERMIT_CERT_UID` lets one named non-root uid fetch certs (`ipn/ipnserver/server.go:385-399, 219`; `ipn/localapi/cert.go:24-25`) | `src/auth.rs` (`permit_cert_uid_from_env`, `Access::ReadAndCert`) | Shipped after the audit. |
 | closed | The lagging-watcher disconnect | `src/server.rs` (`stream_notify`): on engine `WatchError::Lagged`, drops the watcher, sends one terminal `NotifyView { error: Some("IPN bus consumer fell behind; closing watch"), .. }` frame, closes the stream, and probes the retiring watcher once on lifecycle turnover | Ask #45 closed (engine #817, v0.65.0+). |
 | open (§4) | LocalAPI `peer-by-id` | no verb in `Request` (`src/localapi.rs:35-1040`) | `tsd-iqq.15`, engine-gated. |
 | open (§4) | LocalAPI `set-expiry-sooner` and `reset-auth` | no verb; `grep -rniF` for each is empty | `tsd-iqq.12`, engine-gated. |
@@ -281,20 +282,17 @@ The CLI and IPN audits both found these rows still open. They were not re-rated.
 
 | Row | Evidence |
 | --- | --- |
-| `--operator` grants nothing | `src/auth.rs:78-84` admits root and the owner only; `src/prefs.rs:158-161` records the intent |
 | `--hostname` is not validated | no `ValidHostname` port anywhere in `src` |
 | One-dash long flags fail, and `-hostname` exits 0 with help | no argv pre-pass (`src/bin/tnet.rs:2738`) |
 | `--posture-checking` is an unknown argument | |
 | The `mac-app-connector` risk is absent | |
-| `--exit-node=auto:any` is refused | `src/ipn/mod.rs:972-986` |
 | `--config`'s `Locked` is not enforced | `src/conffile.rs:101-106` parses it and only warns |
 | `set --shields-up` is accepted while Funnel is on | only the serve-side half exists (`src/ipn/mod.rs:8659`) |
 | A duplicate `--nickname` is accepted | `rename_current_profile` (`src/ipn/mod.rs:3199`) checks no uniqueness |
 | The isRunningOrStarting gate covers `ping` only | `src/bin/tnet.rs:6953` |
-| No `completion` command, no warnOnAdvertiseRoutes on `up`/`set` | |
+| No warnOnAdvertiseRoutes on `up`/`set` | |
 | Four integer duration flags | `src/bin/tnet.rs:253, 841, 933, 1114` |
 | No health tracker | `NotifyView` has no Health field (`src/localapi.rs:2510-2664`). #513 added ip-forwarding-off as a captive-detection trigger (`src/ipn/mod.rs:395`, `src/ipforward.rs`), but `health_warnings` still emits only the captive line (`src/ipn/mod.rs:5372-5378`). |
-| `status --header` | `tsd-dru` is closed although this is open |
 | `file cp` gaps A to D | `run_file_cp` has no system-DNS fallback, no FileTargets pre-check and no stdin (`src/bin/tnet.rs:9274-9358`); see [`FILE_CP_PARITY.md`](FILE_CP_PARITY.md) |
 | The `file get` same-uid trust note | `tsd-k97` is closed although the note is not written |
 
@@ -697,7 +695,6 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | LocalAPI `set-expiry-sooner` + `reset-auth` | `tsd-iqq.12` | — | Engine-gated lifecycle verbs. |
 | Incremental peer deltas on the notify bus (`PeerChangedPatch`/`PeersChanged`/`PeersRemoved`) | `tsd-iqq.11` (Phase 3) | **#28** (shipped) | **Shipped**: a watch that sets `peer_changes` or `peer_patches` gets the changes instead of the full peer set. |
 | Mutating web UI (Go `ManageServerMode`) | `tsd-bvc` (in progress since 2026-06-15) | **#29** | Needs a control-backed web-client session-auth flow + owner identity on whois. The read-only loopback UI ships; mutation would *exceed* Go without this. |
-| `file get --wait` / `--loop` | `tsd-1hr` | **#20** | Needs a Taildrop file-arrival bus signal; the engine exposes only a `waiting_files()` poll. Busy-polling would be a CPU-spin facsimile. |
 | `tnet drive` (Taildrive) | `tsd-eka` | — | Needs a whole engine WebDAV / virtual-disk subsystem; none exists. |
 | `debug hostinfo` (the local `Hostinfo` this node advertises to control) | `tsd-b15` | **#32** (shipped) | **Shipped**: `tnet` prints what the engine's `HostInfoData::detect()` finds, without the daemon, as Go does. |
 | The magicsock knobs of `debug` (`rotate-disco-key`, `derp-set-on-demand`, `derp-unset-on-demand`, `pick-new-derp`, `force-prefer-derp`, `break-*-conns`, `force-netmap-update`, `peer-endpoint-changes`, `set-expire`, `ts2021`, `dial-types`, `peer-relay-servers`) + the event-bus reads (`daemon-bus-events`/`-graph`/`-queues`) | `tsd-b15` | — | Each needs an engine accessor, a magicsock knob or an event bus. The list was read at pin `9d847a6e`. `debug netmap`, `debug derp-map` and `debug control-knobs` shipped. `debug portmap` left this row when the port mapper shipped; every other pure-local cherry-pick is already shipped. |
@@ -708,7 +705,7 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | `whois --proto`'s flow lookup (the response half) | `tsd-efv` (residual) | **#35** | The request half shipped (`#327`): `whois --proto=tcp <ip>:<port>` parses and reaches the daemon. The engine resolves a bare address only, so the proxied-flow distinction Go's `WhoIsProto` exists for is not yet honoured. |
 | `down --reason` / `logout --reason` reaching control | — | **#41** (shipped in the engine) | Both flags ship and the reason is recorded locally, but Go submits it as a client audit log to control. The engine has `Device::send_audit_log`; the daemon does not call it yet. |
 | `switch --list`'s `Tailnet`/`Account` columns, and Go's `--nickname=` login-name restore | `tsd-91w` (residual) | **#42** (shipped in the engine) | The engine has the self node's user and its profile. The daemon does not store the login name with the profile yet, so a cleared nickname falls back to the profile id where Go restores the login name. |
-| The control-to-node (**c2n**) RPC channel — control can ask this node for nothing | *(previous pass)* | **#43** | Upstream registers ~20 handlers on an HTTP surface the control plane reaches over the existing noise session: `ipn/ipnlocal/c2n.go` (`RegisterC2N`/`handleC2N`, the `/debug/*` family, `/echo`, logtail flush, sockstats, netfilter-kind) plus `GET`+`POST /update`, `GET /posture/identity`, `GET /appconnector/routes`, `POST /wol`, `GET /vip-services`, `GET /tls-cert-status` and `/ssh/usernames`. The engine already runs the c2n dispatcher and answers `/echo` and `GET /vip-services` itself; what is missing is a way IN, so no daemon-side handler can be reached until the engine offers one. That is ask **#43** (`#425`). It is the missing mechanism behind three reductions this fork already documents one at a time: `--report-posture` is a carried pref because nothing answers the posture pull — and with it the two policy keys that pull reads, `PostureChecking` (which overrides the pref) and `DeviceSerialNumber` — `--auto-update` advertises `Hostinfo.AllowsUpdate` while nothing acts on a trigger, and ask #39's app-connector readback is the LocalAPI half of a readback control performs here. |
+| The control-to-node (**c2n**) RPC channel — the daemon cannot add a handler | *(previous pass)* | **#43** | Upstream registers ~20 handlers on an HTTP surface the control plane reaches over the existing noise session: `ipn/ipnlocal/c2n.go` (`RegisterC2N`/`handleC2N`, the `/debug/*` family, `/echo`, logtail flush, sockstats, netfilter-kind) plus `GET`+`POST /update`, `GET /posture/identity`, `GET /appconnector/routes`, `POST /wol`, `GET /vip-services`, `GET /tls-cert-status` and `/ssh/usernames`. The engine already runs the c2n dispatcher and answers fourteen paths itself (ask #43 lists them, and `docs/THREAT_MODEL.md` §5.9 says what control can read); what is missing is a way IN, so no daemon-side handler can be reached until the engine offers one. That is ask **#43** (`#425`). It is the missing mechanism behind two reductions this fork already documents one at a time: `--report-posture` is a carried pref because nothing answers the posture pull — and with it the two policy keys that pull reads, `PostureChecking` (which overrides the pref) and `DeviceSerialNumber` — and `--auto-update` advertises `Hostinfo.AllowsUpdate` while nothing acts on a trigger. |
 
 ### 4.2 Large multi-day subsystems (daemon-buildable, but each is a significant project)
 
@@ -756,7 +753,6 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Every long flag dies unless it is spelled with two dashes | *(previous pass, shipped)* | **Shipped.** `normalize_go_argv` in `src/bin/tnet.rs` normalizes single-dash long flags (`-hostname`, `-accept-dns=false`) before clap. |
 | `--posture-checking` is an unknown argument, not the old spelling of `--report-posture` | *(previous pass, shipped)* | **Shipped.** `normalize_go_argv` rewrites `--posture-checking` and `-posture-checking` (with or without `=val`) to `--report-posture`, matching Go `CleanUpArgs`. |
 | The `mac-app-connector` risk has no counterpart, so macOS app-connector setup never warns | *(previous pass, filed)* | `risks.go` registers exactly two real risk types, `lose-ssh` and `mac-app-connector` (plus `all`). Both `up` and `set` present the second one when `goos == "darwin"` and `--advertise-connector` is set, with a specific message: macOS app connectors are not officially supported and should not carry anything mission-critical. This fork ports `lose-ssh` and `all` and ships `--advertise-connector` on both commands, and this daemon builds and runs on macOS — so the one platform Go warns about is the one where the warning is missing. |
-| `--exit-node=auto:any` is refused by name where Go re-resolves it continuously | *(previous pass, filed)* | Go's `ipn.Prefs.AutoExitNode` holds an expression (`any` today); `resolveAutoExitNodeLocked` turns it into a concrete `ExitNodeID` from the current suggestion and re-runs it whenever a netcheck report or a rebind suggests the pick has gone stale. This fork rejects the `auto:` prefix up front (honestly — the alternative was a silent match against a peer named `auto:any`), but the primitive it would need is already consumed: `exit-node suggest` ships over `Device::suggest_exit_node()`. |
 | `tailnetd --config`'s `Locked` defaults to **true** upstream and is enforced; here it is neither | *(previous pass, filed)* | Go's `ipn.ConfigVAlpha.Locked` is an `opt.Bool` documented as defaulting to true, and `isConfigLocked_Locked()` reads it as locked *unless* explicitly false — so with any config file in use, `checkPrefsLocked` refuses every prefs edit with "can't reconfigure tailscaled when using a config file; config file is locked". `src/conffile.rs` parses the field, warns only when it is explicitly `true`, and enforces nothing — so a config-driven node accepts `tnet set` silently, and the code comment asserting "absent is the default (no lock)" has the default backwards. |
 | `set --shields-up` is accepted while Funnel is running | *(previous pass, filed)* | `checkFunnelEnabledLocked` refuses "Cannot enable shields-up when Funnel is enabled." — shields-up drops the inbound connections Funnel exists to accept, so the pair is a silent outage. Both halves are already modelled here: `shields_up` is a pref and `serve::funnel_ports` is the exact "is Funnel on" signal, so this is one check on the `up`/`set` path. The serve-side half of the same exclusion shipped (`#433`), so this is the remaining direction: today a node can still reach the bad state by enabling shields-up *after* Funnel. |
 | A `--nickname` another profile already holds is accepted | *(previous pass, filed)* | `checkProfileNameLocked` refuses `profile name %q already in use` when the name resolves to a different profile, which is what keeps Go's name→profile lookup unambiguous. `rename_current_profile` writes the name unconditionally, so two profiles can share one — and `switch <name>` then resolves to whichever comes first, a behaviour this fork documents as "first-hit matching" but which Go makes unreachable. |
@@ -766,7 +762,6 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Four duration flags take bare integers where Go takes a duration string | *(previous pass, shipped)* | **Shipped.** `up --timeout`, `wait --timeout` and `ping --timeout` now parse Go durations through `src/goduration.rs` (`time.ParseDuration`), so a bare non-zero number is refused as in Go and `ping --timeout 5` can no longer mean 5ms. `netcheck --every` takes a Go duration and still accepts whole seconds. |
 | There is no health tracker, so `status` Health can only carry the captive-portal line | *(previous pass)* | Go's `health` package registers ~30 `Warnable`s and `Tracker.Strings()` fills `ipnstate.Status.Health`. The renderer is ported; what is missing is everything that would put a line in it. Split it honestly: ipn-state, login-state, warming-up, apply-disk-config, ip-forwarding and the two update warnables are daemon-buildable today; every DERP/magicsock/map-poll/packet-filter warnable is engine-gated. |
 | `tnet configure kubeconfig` merging into an existing `~/.kube/config` | `tsd-k47` (closed) | **Shipped** in `#296` (2026-08-30). `configure kubeconfig` merges into the first existing `$KUBECONFIG` entry, else `~/.kube/config`, as Go does (`src/bin/tnet.rs:1391-1395`, `update_kubeconfig` at `src/bin/tnet.rs:15032`). It adds or replaces this peer's cluster, context and user and leaves the rest of the file alone. |
-| Small flag/grammar batch (`status --header`, …) | `tsd-dru` | Residual: `status --header` (column headers in table format) is unclaimed and cheap. `netcheck --bind-address`/`--bind-port` shipped. |
 | `file cp` residual Go-fidelity gaps (stdin streaming, rich pre-send errors, offline-warning, system-DNS fallback, `--verbose`/`--update-interval` progress) | `tsd-52k` | Mapped item-by-item in [`FILE_CP_PARITY.md`](FILE_CP_PARITY.md). The system-DNS fallback is daemon-buildable; the pre-send errors and the offline warning are half daemon-buildable; **stdin is engine-gated** — the blocker is the engine's required `content_length: u64` on `Device::send_file`, which cannot express Go's chunked `-1` push (ask #31). |
 | Taildrop `file get` same-uid trust doc | `tsd-k97` (residual) | The destination-directory resolve+vet shipped (`#286`): the parent is resolved and stat'd, not just the leaf. What is left is the trust-model note — the write is `SO_PEERCRED` same-uid-gated, so a symlinked ancestor is the caller's own-namespace concern (matching Go's residual). |
 
@@ -866,8 +861,6 @@ not silently weaker than Go. They are surfaced to the user where relevant.
   (`nodekey:…`).
 - **Versioned `--json=<version>`** reports `SchemaVersion: "tailscaled-rs.1"`, not Go's schema 1: the
   envelope grammar is ported, the payload inside it is this fork's shape and says so (`#403`).
-- **`--exit-node auto:any`** is **refused by name**, not silently read as a peer called `auto:any`.
-  §4.5 tracks implementing it over the `exit-node suggest` primitive that already ships.
 - **Captive-portal detection** probes only the two endpoints Go always appends, not the live DERP
   map's `CanPort80` nodes (ask #33), and does not re-probe once per interface.
 - **web UI** is **read-only** (status + a login link); the mutating `ManageServerMode` is not shipped
