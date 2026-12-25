@@ -2423,6 +2423,10 @@ fn apply_exit_node_override(prefs: &mut Prefs, en: Option<&str>) {
     prefs.set_exit_node_choice(en.map(ExitNodeChoice::from_arg));
 }
 
+/// Go's refusal of a change while the config file is locked (`ipn/ipnlocal/local.go:5414`).
+const CONFIG_LOCKED: &str =
+    "can't reconfigure tailscaled when using a config file; config file is locked";
+
 /// Go's refusal for prefs that both use and advertise an exit node (`checkExitNodePrefsLocked`,
 /// `ipn/ipnlocal/local.go:5430-5432`).
 const EXIT_NODE_ADVERTISE_CONFLICT: &str =
@@ -4589,6 +4593,10 @@ pub struct Backend {
     /// `--config`-less restart has no config to reload), and it is deliberately profile-independent: a
     /// `switch` does not change which `--config` source the daemon was launched with.
     config_source: Option<crate::conffile::ConfigSource>,
+    /// Whether the config file in use locks the preferences and the serve config (Go
+    /// `isConfigLocked_Locked`, `ipn/ipnlocal/local.go:5403-5410`). From the config that was applied
+    /// last, so a reload can lock and unlock.
+    config_locked: bool,
     /// The WireGuard/disco UDP listen port (Go `tailscaled --port` / `PORT`), or `None` for an
     /// OS-chosen ephemeral port (the default). Set once from `tailnetd`'s `main()` via
     /// [`set_listen_port`](Backend::set_listen_port) right after [`load`](Backend::load) when `--port`
@@ -5222,6 +5230,7 @@ impl Backend {
             // No `--config` by default; `tailnetd`'s `main()` calls `set_config_source` right after
             // this when a `--config` source actually loaded, so `reload_config` can later re-read it.
             config_source: None,
+            config_locked: false,
             // No fixed listen port by default (ephemeral, OS-chosen — Go's port 0); `tailnetd`'s
             // `main()` calls `set_listen_port` right after this when `--port`/`PORT` was given.
             listen_port: None,
@@ -6747,6 +6756,7 @@ impl Backend {
         // back, and the command reported success.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
+        self.check_config_unlocked()?;
         // And RESOLVE a named `--exit-node` before persisting: the netmap-backed checks Go runs on
         // the CLI argument (`exitNodeIPOfArg`), skipped for an `auto:` selector. Same reason as
         // in `begin_up` — the engine's selector parse is infallible, so an unusable value persists
@@ -7350,6 +7360,17 @@ impl Backend {
             .await
     }
 
+    /// Refuse a change by a user while the config file is locked (Go `checkPrefsLocked`,
+    /// `ipn/ipnlocal/local.go:5412-5415`, and `setServeConfigLocked`, `ipn/ipnlocal/serve.go:361-363`).
+    /// The daemon's own changes do not come here: a reload of the config file, the start at boot and a
+    /// rebuild.
+    fn check_config_unlocked(&self) -> Result<()> {
+        if self.config_locked {
+            return Err(anyhow!(CONFIG_LOCKED));
+        }
+        Ok(())
+    }
+
     /// Refuse an `up` or `set` whose caller named an `expected_profile` that is no longer active.
     pub fn check_expected_profile(&self, expected: Option<&str>) -> Result<()> {
         if let Some(expected) = expected
@@ -7385,6 +7406,7 @@ impl Backend {
     async fn login_in_place(&mut self, opts: &UpOptions) -> Result<bool> {
         use tailscale::LoginError;
         self.check_expected_profile(opts.expected_profile.as_deref())?;
+        self.check_config_unlocked()?;
         let Some(device) = self.device.clone() else {
             return Ok(false);
         };
@@ -7539,6 +7561,9 @@ impl Backend {
         // recorded.
         let exit_node_edit =
             self.check_exit_node_policy(opts.exit_node.as_ref().map(Option::as_deref))?;
+        if origin == UpOrigin::Operator && !resume {
+            self.check_config_unlocked()?;
+        }
         // And RESOLVE a named `--exit-node` before teardown/persist: check the value against the
         // netmap the way Go resolves the CLI argument before writing the pref (`exitNodeIPOfArg`);
         // an `auto:` selector skips this, as in Go. It matters because the engine's selector parse
@@ -8518,6 +8543,9 @@ impl Backend {
     /// was.
     pub async fn down(&mut self, actor: alwayson::Actor<'_>) -> Result<()> {
         self.check_disconnect_policy(actor).await?;
+        if matches!(actor, alwayson::Actor::Operator { .. }) {
+            self.check_config_unlocked()?;
+        }
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
         // before the flip below. A `down` on an already-down node is not a disconnect.
@@ -8687,6 +8715,11 @@ impl Backend {
         // `WantRunning:false`, so the same `ipnauth.Disconnect` check applies), and a refusal must
         // leave the registration intact.
         self.check_disconnect_policy(actor).await?;
+        // Go answers a logout without a node key with success before it checks the lock
+        // (`ipn/ipnlocal/local.go:7602-7626`).
+        if self.has_node_key {
+            self.check_config_unlocked()?;
+        }
         // Read the pre-edit intent for the same transition guard `down` uses: Go routes a logout
         // through the same `WantRunning:false` edit, so `onEditPrefsLocked` fires for it too.
         let was_running = self.prefs.want_running;
@@ -9682,9 +9715,9 @@ impl Backend {
     /// [`selfupdate::auto_update_refusal`]); (5) the advertised-route SET is one Go would send: every
     /// entry a masked CIDR, every 4via6 prefix decodable, and a default route present in both
     /// families or in neither (Go `netutil.CalcAdvertiseRoutes`, via [`crate::routes`]); (6) no app
-    /// connector, which the engine refuses to build ([`APP_CONNECTOR_REFUSAL`]). Go's
-    /// operator/profile-name/config-lock/Funnel-shields rules reference prefs this fork does not
-    /// model, so they are correctly N/A.
+    /// connector, which the engine refuses to build ([`APP_CONNECTOR_REFUSAL`]). While the config
+    /// file is locked, that is the only answer, as in Go. Go's operator/profile-name/Funnel-shields
+    /// rules reference prefs this fork does not model, so they are correctly N/A.
     ///
     /// The last two are in that order because Go's is: `checkPrefsLocked` accumulates with
     /// `errors.Join` in a fixed sequence that ends `checkAutoUpdatePrefsLocked` then
@@ -9870,6 +9903,7 @@ impl Backend {
         auto_update: Option<bool>,
         env: CheckPrefsEnv<'_>,
     ) -> Result<()> {
+        self.check_config_unlocked()?;
         let base = full_prefs.unwrap_or(&self.prefs);
         // Compose the prospective posture: the named override wins, else the base pref (either the
         // caller-supplied full `Prefs` or the daemon's current persisted prefs).
@@ -10272,7 +10306,8 @@ impl Backend {
     /// **Refuses** (before persisting, leaving the live serve untouched), in Go's order:
     ///
     /// 1. an incoming config that turns Funnel on while `shields_up` is set — Go
-    ///    `setServeConfigLocked`'s first statement (`config.IsFunnelOn() && prefs.ShieldsUp()`);
+    ///    `setServeConfigLocked`'s first statement (`config.IsFunnelOn() && prefs.ShieldsUp()`), and
+    ///    then any write while the config file is locked;
     /// 2. any write while the node has no netmap, with Go's `netMap is nil`. Go's
     ///    `setServeConfigLocked` refuses it before it validates anything, and it has a netmap
     ///    whenever the node has been up since the daemon started on this profile, including while
@@ -10306,6 +10341,7 @@ impl Backend {
         if self.prefs.shields_up && serve::is_funnel_on(cfg) {
             anyhow::bail!("Unable to turn on Funnel while shields-up is enabled");
         }
+        self.check_config_unlocked()?;
         // Go refuses a write when it has no netmap, next, before the ETag and the serve-type check
         // (`setServeConfigLocked`: "netMap is nil"). Go's netmap outlives a stop, so a write while
         // the node is merely down goes through; one before the node has ever come up on this
@@ -10974,13 +11010,10 @@ impl Backend {
             .context("config")?;
         }
         self.prefs = merged;
+        self.config_locked = config.parsed.is_locked();
         self.ever_configured = true;
         // System policy is applied AFTER the config merge, so a declarative config cannot outrank an
-        // administrator's policy either. This is also the answer to the config's `Locked` field,
-        // which this fork parses and warns about but does not honour (see `conffile`): `Locked` asks
-        // for the config to be immune to out-of-band `tnet set`, which is a weaker claim than the one
-        // policy already makes — and if it is ever honoured it must be honoured BELOW policy, not
-        // above it.
+        // administrator's policy either, locked or not.
         self.reconcile_sys_policy("config apply");
         self.persist_prefs().await?;
         Ok(authkey)
@@ -11878,6 +11911,7 @@ mod tests {
             // No `--config` by default; the reload-config tests set this explicitly when exercising
             // the re-read path (`set_config_source`).
             config_source: None,
+            config_locked: false,
             // No fixed listen port by default (ephemeral); tests that exercise it set it explicitly.
             listen_port: None,
             device: None,
@@ -23713,6 +23747,75 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// Go locks the node while a config file without `"Locked": false` is in use: every change by a
+    /// user is refused, and the daemon's own ones go through.
+    #[tokio::test]
+    async fn a_locked_config_file_refuses_changes_by_users() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-cfg-lock-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("cfg.json");
+        let write = |body: &str| std::fs::write(&path, body).unwrap();
+        let mut be = backend_for(&dir);
+        be.set_config_source(crate::conffile::ConfigSource::File(path.clone()));
+        be.has_node_key = true;
+        let operator = || alwayson::Actor::Operator { reason: None };
+        let hostname = |h: &str| SetOptions {
+            hostname: Some(h.into()),
+            ..Default::default()
+        };
+        let named = |be: &Backend| be.prefs.hostname.clone();
+
+        // Go's default is locked.
+        for body in [
+            r#"{"version":"alpha0","Hostname":"from-file"}"#,
+            r#"{"version":"alpha0","Hostname":"from-file","Locked":true}"#,
+        ] {
+            write(body);
+            be.reload_config().await.unwrap();
+            let refused = [
+                be.begin_set(hostname("typed")).await.err(),
+                be.begin_up(UpOptions::default(), None).await.err(),
+                be.login_in_place(&UpOptions::default()).await.err(),
+                be.down(operator()).await.err(),
+                be.logout(operator()).await.err(),
+                be.set_serve_config_if_match(&Default::default(), None)
+                    .await
+                    .err(),
+                be.check_prefs_with_base(None, None, None, None, None, None, None)
+                    .await
+                    .err(),
+            ];
+            for (i, err) in refused.into_iter().enumerate() {
+                let err = err.unwrap_or_else(|| panic!("{body}: change {i} was accepted"));
+                assert_eq!(format!("{err:#}"), CONFIG_LOCKED, "{body}: change {i}");
+            }
+            assert_eq!(named(&be).as_deref(), Some("from-file"));
+            assert!(be.prefs.want_running && !be.prefs.logged_out);
+        }
+        // The daemon still starts the node, and a reload still stops it.
+        assert!(
+            be.begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
+                .await
+                .is_ok()
+        );
+        write(r#"{"version":"alpha0","Enabled":false}"#);
+        be.reload_config().await.unwrap();
+        assert!(!be.prefs.want_running);
+        // Go: a logout without a node key has nothing to do, locked or not.
+        be.has_node_key = false;
+        be.logout(operator()).await.unwrap();
+
+        // A reload also unlocks. A file that cannot be read changes nothing.
+        write(r#"{"version":"alpha0","Locked":false}"#);
+        be.reload_config().await.unwrap();
+        be.begin_set(hostname("typed")).await.unwrap();
+        assert_eq!(named(&be).as_deref(), Some("typed"));
+        write("{");
+        be.reload_config().await.unwrap_err();
+        be.begin_set(hostname("again")).await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn reload_config_without_config_source_refuses_without_erroring() {
         // `reload_config` re-reads the `--config` file the daemon was started with. A daemon launched
@@ -27203,13 +27306,17 @@ mod tests {
     #[tokio::test]
     async fn an_up_racing_a_disabling_reload_stays_up() {
         let (mut be, dir, control) = racing_backend("up-racing-disabling-reload").await;
-        let config = use_config(&mut be, &dir, r#"{"version":"alpha0"}"#);
+        let config = use_config(&mut be, &dir, r#"{"version":"alpha0","Locked":false}"#);
         let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
         drive_up(&backend, None, None, UpOptions::default())
             .await
             .expect("up");
         assert!(backend.lock().await.device.is_some());
-        std::fs::write(&config, r#"{"version":"alpha0","Enabled":false}"#).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"version":"alpha0","Locked":false,"Enabled":false}"#,
+        )
+        .unwrap();
 
         // The lock is fair: queue the reload, then the `up`, behind a held guard. The `up` then
         // runs between the reload's decision and its teardown.

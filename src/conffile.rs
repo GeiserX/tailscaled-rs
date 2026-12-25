@@ -31,7 +31,7 @@
 //! `53a0d659afa51835dd7a9283873cca44261454f8` (upstream v1.102.3), and [`ConfigVAlpha`] declares its
 //! fields in Go's own declaration order so the next re-derivation is a straight read-down.
 //!
-//! **Honored** (20 of Go's 27 settable keys): `Enabled` → `want_running`, `ServerURL` →
+//! **Honored** (21 of Go's 27 settable keys): `Enabled` → `want_running`, `ServerURL` →
 //! `control_url`, `OperatorUser` → `operator_user`, `Hostname`, `acceptDNS` → `accept_dns`,
 //! `acceptRoutes` → `accept_routes`, `exitNode` → `exit_node`, `allowLANWhileUsingExitNode` →
 //! `exit_node_allow_lan_access`, `AdvertiseRoutes`, `AdvertiseExitNode` → `advertise_exit_node`,
@@ -40,10 +40,11 @@
 //! `AppConnector.Advertise` → `advertise_app_connector`, `PostureChecking` → `posture_checking`,
 //! `RunSSHServer` → `ssh_enabled`, `RunWebClient` → `run_web_client`, `ShieldsUp` → `shields_up`,
 //! `AutoUpdate.Check`/`.Apply` → `auto_update_check`/`auto_update_apply`. `AuthKey` is returned
-//! separately (it is a registration credential, not a persisted pref).
+//! separately (it is a registration credential, not a persisted pref), and `Locked` decides whether
+//! `tnet` may change anything while the config is in use.
 //!
-//! **Parsed but not honored** (warned by `unmapped_fields`): `Locked`,
-//! `AdvertiseServices`, `RemoteConfig`, `ServeConfigTemp`, `StaticEndpoints`, `RelayServerPort`, `RelayServerStaticEndpoints`.
+//! **Parsed but not honored** (warned by `unmapped_fields`): `AdvertiseServices`, `RemoteConfig`,
+//! `ServeConfigTemp`, `StaticEndpoints`, `RelayServerPort`, `RelayServerStaticEndpoints`.
 //!
 //! The drift runs both ways, so the two lists together must cover **every** Go field: a Go field in
 //! neither is a silent drop (what `AdvertiseExitNode`, `RemoteConfig`, `RelayServerPort` and
@@ -99,11 +100,8 @@ pub struct ConfigVAlpha {
     // found in the first place.
     /// Schema version; `"alpha0"` today. Gated in [`load`] before this struct is decoded.
     pub version: String,
-    /// WARNED. Go `Locked`: whether the config is locked from out-of-band `tnet set` mutations. NOT
-    /// enforced by this fork (`tnet set` remains free to mutate prefs), so it is surfaced by
-    /// `unmapped_fields` rather than silently dropped — an operator who set `"Locked": true`
-    /// (expecting `set` to be refused) must see that it is not honored. Parsing it explicitly (vs
-    /// relying on the unknown-key catch-all) keeps that honest-omission contract intact.
+    /// HONORED → [`is_locked`](ConfigVAlpha::is_locked). Whether users may not change the node with
+    /// `tnet` while this config is in use. Go default `true`.
     pub locked: Option<bool>,
     /// HONORED → [`Prefs::control_url`]. Control server URL; `None` → the engine/`TS_CONTROL_URL`
     /// default.
@@ -345,6 +343,14 @@ pub struct ConfigFlag {
     pub optional: bool,
     /// The source, with any `optional:` prefix stripped.
     pub source: ConfigSource,
+}
+
+impl ConfigVAlpha {
+    /// Whether the config refuses changes by users: unless `Locked` is `false`, as in Go
+    /// (`isConfigLocked_Locked`, `ipn/ipnlocal/local.go:5403-5410`).
+    pub fn is_locked(&self) -> bool {
+        self.locked != Some(false)
+    }
 }
 
 impl ConfigFlag {
@@ -877,12 +883,6 @@ fn resolve_auth_key(value: &str) -> Result<SecretString> {
 /// `opt.Bool`.
 fn unmapped_fields(c: &ConfigVAlpha) -> Vec<&'static str> {
     let mut unmapped: Vec<&'static str> = Vec::new();
-    // `Locked: true` is an operator intent (refuse out-of-band `tnet set`) this fork does not enforce;
-    // warn so it is never silently ignored. `Locked: false`/absent is the default (no lock), so only
-    // a true value is worth surfacing.
-    if c.locked == Some(true) {
-        unmapped.push("Locked");
-    }
     if !c.advertise_services.is_empty() {
         unmapped.push("AdvertiseServices");
     }
@@ -1457,8 +1457,7 @@ mod tests {
     fn go_config_fields_without_a_pref_parse_and_are_not_applied() {
         // Go's ConfigVAlpha carries fields this fork has no pref for — AdvertiseServices,
         // ServeConfigTemp, StaticEndpoints, RemoteConfig, RelayServerPort,
-        // RelayServerStaticEndpoints, Locked. A real
-        // Go config that sets them MUST parse (no error) and MUST NOT mutate prefs — they are
+        // RelayServerStaticEndpoints. A real Go config that sets them MUST parse (no error) and MUST NOT mutate prefs — they are
         // surfaced by `unmapped_fields` (honest omission), never silently applied. Critically, Go has
         // NO tags field in the config (tags ride the auth key), so there is no AdvertiseTags mapping
         // to leave a pref set.
@@ -1853,7 +1852,8 @@ mod tests {
         // reading that from the runner would pin this contract on only half the world's CI.
         let key = c.apply_to_prefs_gated(&mut p, None).unwrap();
 
-        // HONORED — 19 keys onto prefs, plus AuthKey returned as a credential.
+        // HONORED — 19 keys onto prefs, plus AuthKey returned as a credential and Locked.
+        assert!(c.parsed.is_locked());
         assert_eq!(key_str(key).as_deref(), Some("tskey-abc123"));
         assert!(p.want_running);
         assert_eq!(p.control_url.as_deref(), Some("https://hs.example.com"));
@@ -1877,13 +1877,12 @@ mod tests {
         assert!(p.auto_update_check);
         assert_eq!(p.auto_update_apply, Some(true));
 
-        // WARNED — the remaining 7, in Go's declaration order. An exact match (not `contains`) is
+        // WARNED — the remaining 6, in Go's declaration order. An exact match (not `contains`) is
         // the point: it fails both when a Go field goes unreported AND when a field lingers here
         // after its pref shipped.
         assert_eq!(
             unmapped_fields(&c.parsed),
             vec![
-                "Locked",
                 "AdvertiseServices",
                 "RemoteConfig",
                 "ServeConfigTemp",

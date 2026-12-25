@@ -28,6 +28,8 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 #                        {"version":"alpha0","Enabled":true,"Hostname":"node-a",
 #                         "AuthKey":"file:/run/secrets/ts-authkey","acceptRoutes":true}
 #                      AuthKey may be a literal or "file:<path>". Merged over persisted prefs.
+#                      While a config is in use, `tnet up/down/login/logout/set/serve` are refused,
+#                      as in Go. Add "Locked":false to the config to allow them.
 #                      <source> is a path, or "vm:user-data" (the VM's user-data via the cloud
 #                      instance metadata service — recognized, but this build has no metadata
 #                      client, so it reports the source as absent). Prefix either with
