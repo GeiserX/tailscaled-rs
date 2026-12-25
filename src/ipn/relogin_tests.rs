@@ -123,18 +123,12 @@ pub(super) async fn in_place(be: Backend) {
     answer.send_replace(Answer::Accept);
     let done = status(&be, "logged in", ended).await;
     assert_eq!(done.login.unwrap().error, None);
+    assert_ne!(key(&be).await, k1, "the new key is saved first");
     status(&be, "up again", |s| {
         s.state == "Running" && s.auth_url.is_none()
     })
     .await;
     assert!(Arc::ptr_eq(&first, &device(&be).await));
-    let saved = async {
-        while key(&be).await == k1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
-    saved.expect("the new key is saved");
     drop(first);
     be.lock().await.stop_device().await;
 }

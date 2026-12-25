@@ -496,6 +496,50 @@ enum KeyWriter {
     },
 }
 
+/// Tells when the live device's key writer has saved the keys the engine accepted.
+#[derive(Clone)]
+struct KeySaved {
+    keys: tokio::sync::watch::Receiver<tailscale::keys::PersistState>,
+    path: PathBuf,
+    /// Those of [`KeyWriter::Running`].
+    feeds: tokio::sync::watch::Receiver<Vec<KeyWriterFeed>>,
+    pending_saves: tokio::sync::watch::Receiver<Vec<PathBuf>>,
+}
+
+impl KeySaved {
+    /// Count only a key the engine accepts from now on as new.
+    fn mark_key_seen(&mut self) {
+        self.keys.mark_unchanged();
+    }
+
+    /// Whether no accepted key waits for its save. In the order of
+    /// [`has_pending_key_write`](Backend::has_pending_key_write).
+    fn is_written(&self) -> bool {
+        !(self.feeds.borrow().iter()).any(|f| f.path == self.path && f.has_unread_update())
+            && !self.pending_saves.borrow().contains(&self.path)
+    }
+
+    /// Wait until every accepted key is on disk. `false` when that takes more than
+    /// [`SHUTDOWN_TIMEOUT`].
+    async fn written(self) -> bool {
+        let written = async {
+            while !self.is_written() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, written)
+            .await
+            .is_ok()
+    }
+
+    /// Wait for a new key, which the engine publishes a moment after it reports the login, and then
+    /// until it is on disk. `false` when either takes more than [`SHUTDOWN_TIMEOUT`].
+    async fn new_key_written(mut self) -> bool {
+        let new = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.keys.changed()).await;
+        new.is_ok() && self.written().await
+    }
+}
+
 /// The teardown error when the node-key writer missed its deadline because the engine still shuts
 /// down: its key feed is open, not necessarily a save. The key file must still not be deleted, since
 /// the engine could accept a key until the feed closes.
@@ -7120,10 +7164,13 @@ impl Backend {
         {
             return Ok(false);
         }
+        let Some(saved) = self.key_saved(&device) else {
+            return Ok(false);
+        };
         let login = tokio::time::timeout(STATUS_QUERY_TIMEOUT, device.start_login_interactive());
         match login.await {
             Ok(Ok(login)) => {
-                self.relogin = Some(Relogin::follow(&device, login));
+                self.relogin = Some(Relogin::follow(&device, login, saved));
                 Ok(true)
             }
             Ok(Err(LoginError::TailnetLocked)) => {
@@ -7705,12 +7752,14 @@ impl Backend {
         // device lifecycle like the link monitor (torn down in `stop_device`).
         self.spawn_suggestion_task(device.clone());
         self.built_with_credentials = has_credentials && !withhold_credentials;
-        if std::mem::take(&mut self.login_after_start) {
-            self.relogin = Some(Relogin::after_start(&device));
-        }
         // Persist the node key control accepts after a re-auth (the engine publishes it; the file
         // `build_config` loaded still holds the replaced one). Holds the key feed, not the device.
         self.start_key_writer(device.watch_key_state(), tailscale::config::save_key_file);
+        if std::mem::take(&mut self.login_after_start)
+            && let Some(saved) = self.key_saved(&device)
+        {
+            self.relogin = Some(Relogin::after_start(&device, saved));
+        }
         // Arm the `serve` accept loops from the persisted serve config (Go `tailscale serve --tcp`).
         // Like the SSH task, these are bound to the device lifecycle (torn down in `stop_device`).
         self.spawn_serve(device);
@@ -7823,6 +7872,24 @@ impl Backend {
             pending_saves,
             feeds,
         };
+    }
+
+    /// The [`KeySaved`] of the live `device`. `None` without a key writer, which a live device has.
+    fn key_saved(&self, device: &tailscale::Device) -> Option<KeySaved> {
+        let KeyWriter::Running {
+            pending_saves,
+            feeds,
+            ..
+        } = &self.key_writer
+        else {
+            return None;
+        };
+        Some(KeySaved {
+            keys: device.watch_key_state(),
+            path: self.key_path.clone(),
+            feeds: feeds.clone(),
+            pending_saves: pending_saves.clone(),
+        })
     }
 
     /// Spawn the long-lived Tailscale SSH server task for a freshly-installed `device`, iff
@@ -21560,6 +21627,50 @@ mod tests {
         held.release();
         assert!(held.finished().await);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_key_counts_as_written_only_after_its_save() {
+        for lands in [true, false] {
+            let dir = writer_dir("key-saved").await;
+            let mut be = backend_for(&dir);
+            let k1 = throwaway_key(&dir, "k1.json").await;
+            let k2 = throwaway_key(&dir, "k2.json").await;
+            let (tx, rx) = tokio::sync::watch::channel(k1);
+            let (save, mut held) = held_save();
+            be.start_key_writer(rx.clone(), save);
+            let KeyWriter::Running {
+                pending_saves,
+                feeds,
+                ..
+            } = &be.key_writer
+            else {
+                unreachable!()
+            };
+            let saved = KeySaved {
+                keys: rx,
+                path: be.key_path.clone(),
+                feeds: feeds.clone(),
+                pending_saves: pending_saves.clone(),
+            };
+            assert!(saved.clone().written().await, "nothing to save");
+            let mut waits = Box::pin(saved.clone().new_key_written());
+            assert!(poll_once(&mut waits).is_pending(), "no new key yet");
+            tx.send(k2).unwrap();
+            assert!(!saved.is_written(), "before the writer has seen it");
+            held.entered().await;
+            assert!(!saved.is_written(), "while it is saved");
+            assert!(poll_once(&mut waits).is_pending());
+            if lands {
+                held.release();
+                assert!(held.finished().await);
+            }
+            // A save that never ends does not hold the login back for ever.
+            assert_eq!(drive_past_timeout(waits).await, lands);
+            held.release();
+            drop(tx);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test(start_paused = true)]

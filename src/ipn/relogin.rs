@@ -16,7 +16,7 @@ use std::{
 use tailscale::{BackendState, Device, DeviceState, LoginError, LoginEvent, LoginProgress};
 use tokio::sync::watch;
 
-use super::{STATUS_QUERY_TIMEOUT, State, state_from_device};
+use super::{KeySaved, STATUS_QUERY_TIMEOUT, State, state_from_device};
 use crate::localapi::LoginReport;
 
 /// How long to wait before the engine is asked again for a login it could not take yet.
@@ -69,27 +69,31 @@ pub(super) struct Relogin {
 }
 
 impl Relogin {
-    /// Follow a login that the engine has taken.
-    pub(super) fn follow(device: &Arc<Device>, login: LoginProgress) -> Self {
+    /// Follow a login that the engine has taken. `saved` was made before it.
+    pub(super) fn follow(device: &Arc<Device>, login: LoginProgress, saved: KeySaved) -> Self {
         let state = device.watch_state();
-        Self::spawn(async move |out| follow(state, login, out).await)
+        Self::spawn(async move |out| follow(state, login, saved.new_key_written(), out).await)
     }
 
     /// Log in once the device, which starts with the key it had, is up.
-    pub(super) fn after_start(device: &Arc<Device>) -> Self {
+    pub(super) fn after_start(device: &Arc<Device>, saved: KeySaved) -> Self {
         let state = device.watch_state();
         // Weak: a login must not keep a stopped engine in memory.
         let device: Weak<Device> = Arc::downgrade(device);
+        let written = saved.clone().written();
         let start = async move || match device.upgrade() {
             Some(device) => {
                 // The node works with its old key only once it has a network map, which comes a moment
                 // after the registration. An expired key can get none.
                 let _ = tokio::time::timeout(FIRST_MAP, device.self_node()).await;
-                device.start_login_interactive().await
+                let mut saved = saved.clone();
+                saved.mark_key_seen();
+                let login = device.start_login_interactive().await?;
+                Ok((login, saved.new_key_written()))
             }
             None => Err(LoginError::Closed),
         };
-        Self::spawn(async move |out| after_start(state, start, out).await)
+        Self::spawn(async move |out| after_start(state, start, written, out).await)
     }
 
     fn spawn<F>(run: impl FnOnce(watch::Sender<Progress>) -> F) -> Self
@@ -130,30 +134,35 @@ impl Drop for Relogin {
 
 /// Wait until the device is up and start the login, unless its registration was one: control can
 /// answer the old key with a login URL, and a second login would only replace that URL.
-async fn after_start(
+///
+/// `start` also gives what waits for the new key on disk. `written` waits for a key that the
+/// registration itself brought.
+async fn after_start<S: Future<Output = bool>>(
     mut state: watch::Receiver<DeviceState>,
-    start: impl AsyncFn() -> Result<LoginProgress, LoginError>,
+    start: impl AsyncFn() -> Result<(LoginProgress, S), LoginError>,
+    written: impl Future<Output = bool>,
     out: watch::Sender<Progress>,
 ) {
     let mut asked = false;
-    loop {
+    let logged_in = loop {
         match &*state.borrow_and_update() {
             DeviceState::NeedsLogin(_) | DeviceState::NeedsMachineAuth => asked = true,
-            DeviceState::Running if asked => {
-                out.send_replace(Progress::Finished);
-                return;
-            }
-            DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => break,
+            DeviceState::Running if asked => break true,
+            DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => break false,
             // Still registering. `status` reports a refused registration by itself.
             _ => {}
         }
         if state.changed().await.is_err() {
             return;
         }
+    };
+    if logged_in {
+        finish(written, &out).await;
+        return;
     }
-    let login = loop {
+    let (login, saved) = loop {
         match start().await {
-            Ok(login) => break login,
+            Ok(started) => break started,
             // The engine is a moment behind the state it published, or its queue is full.
             Err(LoginError::Starting | LoginError::Busy) => tokio::time::sleep(RETRY).await,
             Err(e) => {
@@ -166,13 +175,24 @@ async fn after_start(
             }
         }
     };
-    follow(state, login, out).await;
+    follow(state, login, saved, out).await;
 }
 
-/// Report the result of `login`.
+/// Report a finished login once its key is `saved`: a daemon that dies before that starts again with
+/// the old key. A save that keeps failing does not hold the login back, as in Go, which only logs it
+/// (`ipn/ipnlocal/local.go:2083-2089`). The key writer goes on trying.
+async fn finish(saved: impl Future<Output = bool>, out: &watch::Sender<Progress>) {
+    if !saved.await {
+        tracing::warn!("logged in, but the new node key is not on disk yet");
+    }
+    out.send_replace(Progress::Finished);
+}
+
+/// Report the result of `login`, and a new key only once it is `saved`.
 async fn follow(
     mut state: watch::Receiver<DeviceState>,
     mut login: LoginProgress,
+    saved: impl Future<Output = bool>,
     out: watch::Sender<Progress>,
 ) {
     let result = loop {
@@ -193,16 +213,19 @@ async fn follow(
             return;
         }
         tracing::info!("logged in again");
+        finish(saved, &out).await;
     } else {
         // Control's text goes to the operator through `status`, not to the log.
         tracing::warn!("the login failed; the node keeps the key it has");
+        out.send_replace(result);
     }
-    out.send_replace(result);
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use std::future::ready;
 
     use super::*;
 
@@ -220,7 +243,7 @@ mod tests {
             let n = asked.fetch_add(1, Ordering::Relaxed);
             match answers.get(n) {
                 Some(e) => Err(e.clone()),
-                None => Ok(watch::channel(Some(LoginEvent::Succeeded)).1),
+                None => Ok((watch::channel(Some(LoginEvent::Succeeded)).1, ready(true))),
             }
         };
         let seen = state.subscribe();
@@ -231,7 +254,7 @@ mod tests {
             }
             drop(state);
         };
-        tokio::join!(after_start(seen, start, out), feed);
+        tokio::join!(after_start(seen, start, ready(true), out), feed);
         let progress = progress.borrow().clone();
         (progress, asked.into_inner())
     }
@@ -262,7 +285,12 @@ mod tests {
         let state = watch::Sender::new(DeviceState::Running);
         let login = watch::Sender::new(None);
         let (out, progress) = watch::channel(Progress::Waiting);
-        let task = tokio::spawn(follow(state.subscribe(), login.subscribe(), out));
+        let task = tokio::spawn(follow(
+            state.subscribe(),
+            login.subscribe(),
+            ready(true),
+            out,
+        ));
         for event in [LoginEvent::Url(url()), LoginEvent::UrlGone] {
             login.send_replace(Some(event));
             tokio::task::yield_now().await;
@@ -277,7 +305,41 @@ mod tests {
         let (out, progress) = watch::channel(Progress::Waiting);
         let replaced = login.subscribe();
         drop(login);
-        follow(state.subscribe(), replaced, out).await;
+        follow(state.subscribe(), replaced, ready(true), out).await;
         assert!(matches!(&*progress.borrow(), Progress::Failed(_)));
+    }
+
+    /// A daemon that dies before the save starts again with the old key, so the operator must not
+    /// hear of the new one before that.
+    #[tokio::test]
+    async fn a_login_is_finished_only_with_its_key_on_disk() {
+        let running = watch::Sender::new(DeviceState::Running);
+        let asked = watch::Sender::new(DeviceState::NeedsLogin(url()));
+        for by_registration in [false, true] {
+            for in_time in [true, false] {
+                let (save, saved) = tokio::sync::oneshot::channel::<bool>();
+                let saved = async { saved.await.unwrap() };
+                let (out, progress) = watch::channel(Progress::Waiting);
+                let task = if by_registration {
+                    asked.send_replace(DeviceState::NeedsLogin(url()));
+                    let start = async || {
+                        Err::<(LoginProgress, std::future::Ready<bool>), _>(LoginError::Closed)
+                    };
+                    tokio::spawn(after_start(asked.subscribe(), start, saved, out))
+                } else {
+                    let login = watch::channel(Some(LoginEvent::Succeeded)).1;
+                    tokio::spawn(follow(running.subscribe(), login, saved, out))
+                };
+                tokio::task::yield_now().await;
+                asked.send_replace(DeviceState::Running);
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(*progress.borrow(), Progress::Waiting);
+                save.send(in_time).unwrap();
+                task.await.unwrap();
+                assert_eq!(*progress.borrow(), Progress::Finished);
+            }
+        }
     }
 }
