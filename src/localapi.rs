@@ -24,8 +24,9 @@ fn is_true(v: &bool) -> bool {
 /// `tstun.MaxPacketSize = device.MaxContentSize = 65535 - 32 - 8 = 65495`).
 pub const MAX_DISCO_PING_SIZE: u32 = 65_467;
 
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
+/// For `skip_serializing_if` on a field that is left out at its default value.
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 /// What [`Request::FileGetDir`] does when a same-named file already exists in the target directory —
@@ -1064,7 +1065,7 @@ pub enum Request {
         /// Optional disco ping payload size in bytes (Go `size` query param, max
         /// [`MAX_DISCO_PING_SIZE`], `wgengine/magicsock/endpoint.go:1034`). Non-zero values are
         /// rejected for non-disco pings with Go's exact error text.
-        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        #[serde(default, skip_serializing_if = "is_default")]
         size: u32,
     },
     /// Send a local file to a peer via Taildrop (Go `tailscale file cp`). The daemon opens `path`
@@ -1513,18 +1514,6 @@ pub fn watch_usage_refusal(req: &Request) -> Option<String> {
 /// accepting a subscription that would never carry the feed. The engine has no Taildrive.
 pub const WATCH_FEEDS_WITHOUT_PRODUCER: [(u64, &str); 1] = [(1 << 5, "NotifyInitialDriveShares")];
 
-fn is_zero_u16(v: &u16) -> bool {
-    *v == 0
-}
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-fn is_zero_f64(v: &f64) -> bool {
-    *v == 0.0
-}
-
 /// Go `tailcfg.DERPMap` (`tailcfg/derpmap.go`), under Go's own field names. The keys of the maps are
 /// region ids as text, in the order Go's encoder writes them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1569,9 +1558,9 @@ pub struct DerpRegionView {
     pub region_id: i64,
     pub region_code: String,
     pub region_name: String,
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub latitude: f64,
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub longitude: f64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub avoid: bool,
@@ -1595,11 +1584,11 @@ pub struct DerpNodeView {
     pub ipv4: String,
     #[serde(rename = "IPv6", skip_serializing_if = "String::is_empty")]
     pub ipv6: String,
-    #[serde(rename = "STUNPort", skip_serializing_if = "is_zero_i32")]
+    #[serde(rename = "STUNPort", skip_serializing_if = "is_default")]
     pub stun_port: i32,
     #[serde(rename = "STUNOnly", skip_serializing_if = "std::ops::Not::not")]
     pub stun_only: bool,
-    #[serde(rename = "DERPPort", skip_serializing_if = "is_zero_u16")]
+    #[serde(rename = "DERPPort", skip_serializing_if = "is_default")]
     pub derp_port: u16,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub insecure_for_tests: bool,
@@ -1674,13 +1663,13 @@ pub struct PingReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_relay: Option<String>,
     /// The DERP region that carried the answer, or zero.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub derp_region_id: u32,
     /// The short code of `derp_region_id`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub derp_region_code: String,
     /// The peer's PeerAPI port, when a TSMP answer names it, or zero.
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub peerapi_port: u16,
     /// The PeerAPI address that answered a `peerapi` ping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2814,7 +2803,7 @@ pub struct TcpPortHandler {
     )]
     pub terminate_tls: String,
     /// PROXY-protocol version to prepend before forwarding (Go `omitzero`; 0 = none).
-    #[serde(default, rename = "ProxyProtocol", skip_serializing_if = "is_zero_i32")]
+    #[serde(default, rename = "ProxyProtocol", skip_serializing_if = "is_default")]
     pub proxy_protocol: i32,
     /// Serve a fixed plaintext body on this port instead of proxying (Go `HTTPHandler.Text`; engine
     /// [`ServeTarget::Text`](tailscale::ServeTarget::Text)). Web entry; TLS-terminated. `None` = not a
@@ -2927,10 +2916,6 @@ pub enum WebMount {
         /// The redirect status (`300..=399`).
         status: u16,
     },
-}
-
-fn is_zero_i32(n: &i32) -> bool {
-    *n == 0
 }
 
 /// Tailnet Lock (TKA) status in a [`Response::Lock`] reply (Go `ipnstate.TailnetLockStatus`,
@@ -3799,13 +3784,13 @@ pub struct LocationView {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub city_code: String,
     /// Degrees north.
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub latitude: f64,
     /// Degrees east.
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub longitude: f64,
     /// The exit node to prefer at one location is the one with the highest priority.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub priority: u64,
 }
 
