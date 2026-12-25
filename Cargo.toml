@@ -69,7 +69,7 @@ path = "src/bin/tnet.rs"
 # here with `scripts/check-engine-on-crates-io.sh`, and that the facade was cut from this rev with
 # `scripts/check-engine-rev-released.sh`.
 #
-# The pin is an engine main-line commit after the v0.68.0 release, so its manifests still say 0.68.0.
+# The pin is an engine main-line commit after the v0.70.0 release, so its manifests still say 0.70.0.
 # Since v0.57.5 the engine stores the Serve config
 # in Go's `ipn.ServeConfig` shape, which `src/ipn/serve.rs` maps onto (docs/ENGINE_ASKS.md ask
 # #47), and since v0.57.7 its IPN bus ticks on a self-only netmap change (ask #46). Since v0.57.8 a stalled map poll
@@ -92,7 +92,10 @@ path = "src/bin/tnet.rs"
 # traffic out of the tunnel and routes IPv6 and LAN traffic as Go does, so the daemon no longer
 # refuses an exit node in TUN mode. After v0.68.0 the engine declares capability version 152, keeps
 # registering after an error instead of stopping, sends no persistent keepalives by default, and
-# resolves names over DNS over HTTPS. Moving to a `version = "..."` registry dependency is a deliberate engine-version change, gated on the bump
+# resolves names over DNS over HTTPS. As of v0.69.0 it manages the Linux firewall in TUN mode. As of
+# v0.70.0 it advertises IPv6 subnet routes, drops what a peer sends from a loopback address, and says
+# when the host refuses the routes of an exit node. After v0.70.0 it takes over the firewall rules of
+# an earlier run without a gap and leaves the chains of other programs alone. Moving to a `version = "..."` registry dependency is a deliberate engine-version change, gated on the bump
 # discipline in `docs/ENGINE.md` — and it is what publishing the daemon needs, since
 # `cargo publish` rejects a git dependency.
 #
@@ -100,7 +103,7 @@ path = "src/bin/tnet.rs"
 #   paths = ["/path/to/your/tailscale-rs/checkout"]
 # transparently overrides this git dep when the local checkout's version matches the pin —
 # so you can edit the engine and rebuild the daemon with no manifest change. See README.
-tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
+tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 # The engine's control crate, pinned to the SAME rev as `tailscale` above (Cargo unifies it to the
 # identical crate instance, so its types ARE the ones the `tailscale` facade's signatures use). We
 # need it directly only to NAME `ts_control::FunnelOptions` for `Device::listen_funnel`: the engine
@@ -108,25 +111,25 @@ tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/t
 # NOT `FunnelOptions`/`FunnelError`, so the funnel listener is otherwise uncallable from outside the
 # engine crate. Keep this rev in lockstep with `tailscale`'s. (TODO: drop this dep once the engine
 # re-exports the Funnel types at its root — coordinated upstream.)
-ts_control = { package = "geiserx_ts_control", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
+ts_control = { package = "geiserx_ts_control", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 
 # The engine's capability-version constant (`CapabilityVersion::CURRENT`), needed to report `cap` in
 # `tnet version --json` (Go's `version.Meta.cap`). Already an engine transitive dep + a published
 # crate; the facade does not re-export it, so name it directly — same workaround pattern as the
 # `ts_control` dep above. Keep this rev in lockstep with `tailscale`'s.
-ts_capabilityversion = { package = "geiserx_ts_capabilityversion", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
+ts_capabilityversion = { package = "geiserx_ts_capabilityversion", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 
 # The engine's Tailnet Lock crate, for its AUM CBOR decoder (`ts_tka::Aum::from_cbor`) and hash.
 # `tnet lock log --json=1` decodes each update the way Go's `PrintTailnetLockLogJSONV1` does, and
 # a second, hand-written decoder of a consensus-relevant format would be the wrong thing to own.
 # Already an engine transitive dep; the facade does not re-export it. Keep this rev in lockstep
 # with `tailscale`'s.
-ts_tka = { package = "geiserx_ts_tka", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
+ts_tka = { package = "geiserx_ts_tka", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 
 # The engine's netcheck. `Device::run_netcheck` replaces the report that the node itself goes by, so
 # `tnet netcheck` runs its own (Go's CLI does the same). The facade re-exports the types but not
 # `run_report`. Already an engine transitive dep. Keep this rev in lockstep with `tailscale`'s.
-ts_netcheck = { package = "geiserx_ts_netcheck", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
+ts_netcheck = { package = "geiserx_ts_netcheck", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
 serde = { version = "1", features = ["derive"] }
@@ -284,7 +287,7 @@ tokio = { version = "1", features = ["test-util"] }
 hyper = { version = "1", default-features = false, features = ["http2", "server"] }
 noise-protocol = "0.2"
 noise-rust-crypto = "0.6"
-ts_control_noise = { package = "geiserx_ts_control_noise", git = "https://github.com/GeiserX/tailscale-rs", rev = "22bd8434e035d783ad428c85253d799dd9a22b5b" }
+ts_control_noise = { package = "geiserx_ts_control_noise", git = "https://github.com/GeiserX/tailscale-rs", rev = "6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9" }
 
 [profile.release]
 strip = true

@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `b9f843c4` (an unreleased commit after v0.68.0, since 2026-12-22) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `6a86a09e` (an unreleased commit after v0.70.0, since 2026-12-25) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -26,6 +26,19 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump b9f843c4 → 6a86a09e (8 commits after v0.70.0), 2026-12-25.** An exit-node suggestion
+> carries its `location`, and no other API change reached the daemon. `Device::set_exit_node` now
+> waits in TUN mode until the host has the routes, and fails when the host refuses them, so the daemon
+> bounds that wait and reports the error. The engine advertises IPv6 and 4via6 subnet routes, which it
+> dropped before. It suggests an exit node only if it offers both default routes. It drops packets that
+> a peer sends from a loopback address, and `Device::whois` names a peer only if no other peer could
+> send from the address. A caller that accepted a connection on a tailnet address passes port 0 to
+> `whois`; `tnet whois` does that for an address without a port. A call that waits for a port of Serve
+> now ends when the device stops. On Linux the engine takes over the firewall rules of an earlier run
+> without a gap in the spoofing guard. With the firewall off it removes only chains that it knows to be
+> its own. The PeerAPI and app connectors now work in TUN mode, and exit nodes and subnet routes work
+> on Windows; the daemon does not use these yet. No package joins or leaves the lockfile.
 
 > **Pin bump d1428959 (v0.68.0) → b9f843c4 (unreleased, 208 commits later), 2026-12-22.** One API
 > change reached the daemon: `DnsResolver::udp_addr` returns an `Option`, because the engine now keeps
