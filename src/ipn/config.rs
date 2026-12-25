@@ -7,6 +7,8 @@
 //! thin shim over it so the internal callers (`begin_up` / `begin_set` / `drive_set` preflight) are
 //! unchanged.
 
+#[cfg(unix)]
+use crate::sys::{Access, access_as_euid};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -456,19 +458,8 @@ async fn check_key_file_readable_inner(
 /// EROFS. An unanswerable `statvfs` counts as writable, which keeps the stricter forecast.
 #[cfg(unix)]
 fn on_read_only_mount(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `statvfs` is plain old data, so the all-zero value is valid; `c_path` is a
-    // NUL-terminated string and `st` a valid out-pointer for the duration of the call.
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let read_only = (st.f_flag as u64) & (libc::ST_RDONLY as u64) != 0;
-    read_only
+    use rustix::fs::StatVfsMountFlags;
+    rustix::fs::statvfs(path).is_ok_and(|st| st.f_flag.contains(StatVfsMountFlags::RDONLY))
 }
 
 /// Mode `ensure_state_dir_perms` (Go v1.106.0 `paths/paths_unix.go:74-91`, pinned engine
@@ -695,24 +686,6 @@ pub(super) fn status_cap_eff_has_bit(status: &str, bit: u32) -> bool {
             .is_some_and(|caps| caps & (1u64 << bit) != 0)
 }
 
-#[cfg(unix)]
-fn faccess_euid(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "key file parent directory contains interior NUL byte",
-        )
-    })?;
-    // SAFETY: `c_path` is a valid NUL-terminated path and `AT_FDCWD` / `AT_EACCESS` are
-    // standard POSIX flags for checking effective-UID access without modifying the filesystem.
-    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// A path that `metadata` reports missing may still be a symlink whose target is gone.
 /// `create_dir_all` then fails with EEXIST on the link instead of creating a directory, so the
 /// preflight must refuse it.
@@ -766,7 +739,7 @@ fn check_key_dir_prep(
                             )));
                         }
                         #[cfg(unix)]
-                        faccess_euid(next, libc::W_OK | libc::X_OK)?;
+                        access_as_euid(next, Access::WRITE_OK | Access::EXEC_OK)?;
                         #[cfg(not(unix))]
                         if ancestor_meta.permissions().readonly() {
                             return Err(std::io::Error::new(
@@ -862,7 +835,7 @@ fn check_key_dir_creatable(key_path: &Path) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     {
-        faccess_euid(parent, libc::R_OK | libc::W_OK | libc::X_OK)?;
+        access_as_euid(parent, Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK)?;
         // Mirror `write_atomic`, which opens the parent directory before creating the temp file.
         let _dir = std::fs::File::open(parent)?;
     }

@@ -195,22 +195,7 @@ fn resolver_addr(resolver: &str) -> Option<IpAddr> {
 /// as a C string, or that does not exist, is reported as not writable (which is the truth for the
 /// daemon's purposes either way).
 pub fn dir_writable(dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c_path` is a valid NUL-terminated C string that outlives the call, `AT_FDCWD` is the
-    // documented "resolve relative to cwd" sentinel (the path here is absolute anyway), and
-    // `faccessat` only reads the arguments it is given. It returns 0 on success and -1 on any denial
-    // or error, which is the whole result we consume.
-    unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::W_OK,
-            libc::AT_EACCESS,
-        ) == 0
-    }
+    crate::sys::access_as_euid(dir, crate::sys::Access::WRITE_OK).is_ok()
 }
 
 /// Render the pass: one `name: detail` line per check, in a fixed order, ready to print.
@@ -592,5 +577,9 @@ mod tests {
             !dir_writable(&dir.join(format!("tailnetd-absent-{}", std::process::id()))),
             "a path that does not exist is not writable"
         );
+        assert!(!dir_writable(Path::new("/tmp\0")), "no such path can exist");
+        if crate::sys::euid() != 0 {
+            assert!(!dir_writable(Path::new("/usr")), "root's directory");
+        }
     }
 }
