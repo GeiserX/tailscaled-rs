@@ -14,6 +14,11 @@ pub fn default_sigpipe() {
     }
 }
 
+/// The effective user id of this process: the one that the kernel checks its access with.
+pub fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
 /// The start size of the buffer for an account record, and the largest one tried.
 const RECORD_BUF: usize = 1024;
 const MAX_RECORD_BUF: usize = 65_536;
@@ -120,6 +125,16 @@ fn gid_by_name(name: &str, size: usize) -> Option<c_int> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel gives a new file to the effective user, not to the real one.
+    #[test]
+    fn euid_is_the_owner_of_a_new_file() {
+        let path = std::env::temp_dir().join(format!("tailnetd-euid-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let owner = std::os::unix::fs::MetadataExt::uid(&file.metadata().unwrap());
+        assert_eq!(euid(), owner);
+    }
 
     /// The largest record can be longer than the first buffer: a group lists all its members.
     #[test]

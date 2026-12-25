@@ -146,9 +146,8 @@ pub fn kernel_tun_privilege(goos: &str, euid: u32) -> Result<(), String> {
 /// set-uid binary, where the effective uid is the one that predicts whether the open succeeds.
 pub fn euid() -> u32 {
     #[cfg(unix)]
-    // SAFETY: `geteuid()` takes no arguments, has no preconditions and cannot fail.
-    unsafe {
-        libc::geteuid()
+    {
+        crate::sys::euid()
     }
     #[cfg(not(unix))]
     0

@@ -4013,7 +4013,7 @@ static HINT_ARGS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock
 /// Compute Go's sudo hint for the current process (`os.Getuid() != 0`, non-Windows, normalized argv).
 fn current_sudo_hint(err_msg: &str) -> Option<String> {
     #[cfg(unix)]
-    let uid = unsafe { libc::getuid() };
+    let uid = rustix::process::getuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0u32;
     let args: Option<Vec<String>> = HINT_ARGS.get().cloned().unwrap_or_else(|| {
@@ -7135,17 +7135,10 @@ fn debug_hostinfo_json(host: &tailscale::HostInfoData, hostname: &str) -> Result
     Ok(go_json_escape_html(&json))
 }
 
-/// The computer's own name (Go `os.Hostname`), empty when the system does not say.
+/// The computer's own name (Go `os.Hostname`).
 fn os_hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: the pointer and the length describe `buf`, which outlives the call. One byte is kept
-    // back, so the name ends in a NUL even when the system cuts it.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
-    if rc != 0 {
-        return String::new();
-    }
-    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
+    let uname = rustix::system::uname();
+    uname.nodename().to_string_lossy().into_owned()
 }
 
 /// Go's leftover-argument refusal for `debug statedir`, verbatim. `runPrintStateDir`
@@ -12707,8 +12700,7 @@ async fn spool_stdin(
 /// The user the daemon behind `socket` runs as, when this process is root. `None` for every other
 /// caller: the daemon accepts paths only from root and its own user.
 async fn daemon_user_for_root(socket: &std::path::Path) -> Result<Option<u32>> {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
+    if tailscaled_rs::sys::euid() != 0 {
         return Ok(None);
     }
     let cred = async { tokio::net::UnixStream::connect(socket).await?.peer_cred() }
@@ -25104,7 +25096,10 @@ mod tests {
   "GoVersion": "go1.27"
 }"#
         );
-        assert!(!super::os_hostname().is_empty());
+        let uname = std::process::Command::new("uname").arg("-n").output();
+        let name = String::from_utf8(uname.unwrap().stdout).unwrap();
+        assert!(!name.trim_end().is_empty());
+        assert_eq!(super::os_hostname(), name.trim_end());
     }
 
     #[test]

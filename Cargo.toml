@@ -174,8 +174,8 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 # (no generator, no distributions), and `getrandom` is what the tree's crypto crates already use for
 # it — so this is a dependency EDGE, not a new crate. The `rand` crate below stays optional/ssh-only.
 getrandom = "0.3"
-# The system calls that std has no API for: user ids, account and group lookups, process hardening,
-# network interfaces and routes. Already in the tree through the engine.
+# The system calls that neither std nor rustix (below) covers: account and group lookups, network
+# interfaces and routes, and the constants of `open`. Already in the tree through the engine.
 libc = "0.2"
 # Parse a control-server URL string (from prefs / CLI) into the engine's `url::Url` Config field.
 # Pinned to the same 2.x the engine resolves.
@@ -252,6 +252,9 @@ rand = { version = "0.10", optional = true }
 # Cross-platform crate; already in the tree transitively via the engine.
 [target.'cfg(unix)'.dependencies]
 if-addrs = "0.15"
+# System calls as safe functions, so that this crate needs less `unsafe` code. Already in the tree
+# through `tar`. What it does not have, or where it cannot report an error, is in `src/sys.rs`.
+rustix = { version = "1.1", features = ["process", "system"] }
 
 [features]
 # TUN-mode data path (Phase 3). Off by default so the standard build stays lean and unprivileged

@@ -261,13 +261,8 @@ pub fn is_local_admin(_uid: u32) -> bool {
 }
 
 /// The effective uid of the current process (the daemon's owner), used for the same-user check.
-///
-/// Crate-private, and the only `geteuid` site in the daemon: [`AuthPolicy`] compares it against the
-/// LocalAPI peer's uid, and `bugreport --diagnose` reports it in its `permissions` check (Go
-/// `doctor/permissions`). Nothing outside those two goes near libc for it.
 pub(crate) fn current_euid() -> u32 {
-    // SAFETY: geteuid() always succeeds, takes no arguments, and has no preconditions.
-    unsafe { libc::geteuid() }
+    crate::sys::euid()
 }
 
 /// Whether a given LocalAPI command requires write permission.
