@@ -2084,8 +2084,8 @@ const FUNNEL_LISTEN: ts_control::FunnelOptions = ts_control::FunnelOptions { fun
 
 /// LANE 3 of [`spawn_serve`](Backend::spawn_serve) — arm Funnel (Go `tailscale funnel`): expose each
 /// funnel-enabled port of `served`, the config the engine serves, to the PUBLIC internet. It runs
-/// off the backend lock and pushes its accept loop into the supervisor-owned `loops` so abort tears
-/// it down.
+/// off the backend lock and pushes one accept loop per port into the supervisor-owned `loops` so
+/// abort tears them down.
 ///
 /// [`serve::funnel_routes`] decides what is public. For each route this calls the engine's
 /// `listen_funnel` (fail-closed: gates on node-attr + funnel-port cap + cert) and, because funnel
@@ -2114,10 +2114,6 @@ async fn arm_funnel_lane<E: WebEngine>(
             tracing::warn!(%target, %reason, "funnel: enabled, but not published");
         }
     }
-    // Device::listen_funnel replaces the device's single ingress manager on each success.
-    // Keep checking every port with the engine, then use the surviving receiver for all of them.
-    let mut listener = None;
-    let mut armed = std::collections::BTreeMap::new();
     for (target, route) in routes {
         let serve::FunnelRoute {
             host,
@@ -2134,9 +2130,7 @@ async fn arm_funnel_lane<E: WebEngine>(
         match device.listen_funnel(fcfg, FUNNEL_LISTEN).await {
             Ok(l) => {
                 tracing::info!(%target, "funnel: armed via engine listen_funnel");
-                listener = Some(l);
-                let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
-                armed.insert(target, (backend, limit));
+                loops.spawn(funnel_accept_loop(l, target, backend));
             }
             // Fail-closed in the engine: node lacks the https/funnel node-attrs, the port isn't in the
             // funnel-ports cap, or the cert couldn't be issued (acme off / non-SaaS control). Non-fatal
@@ -2148,63 +2142,67 @@ async fn arm_funnel_lane<E: WebEngine>(
             ),
         }
     }
-    let Some(mut listener) = listener else {
-        return;
-    };
-    loops.spawn(async move {
-        while let Some(accepted) = listener.accept().await {
-            // Only an armed target reaches a backend. Anything else must never fall through to
-            // the backend of another name or port.
-            let Some((backend, conn_limit)) = armed.get(&accepted.target) else {
-                continue;
-            };
-            // Acquire a splice permit before spawning; drop the connection if the cap is
-            // exhausted. Moved into the task, released when the splice ends.
-            let Ok(permit) = std::sync::Arc::clone(conn_limit).try_acquire_owned()
-            else {
-                tracing::warn!(
-                    %backend,
-                    "funnel: connection cap reached; dropping public connection"
-                );
-                continue;
-            };
-            let backend = backend.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                // `accepted.target`/`src` are the public ingress host:port hit + the public
-                // client's addr (audit/debug trace of who reached the funnel).
-                tracing::debug!(
-                    target = %accepted.target,
-                    src = %accepted.src,
-                    %backend,
-                    "funnel: proxying public ingress to local backend"
-                );
-                let mut stream = accepted.stream;
-                match tokio::net::TcpStream::connect(&backend).await {
-                    Ok(mut local) => {
-                        // Bounded by SPLICE_TIMEOUT so an abandoned public peer can't pin
-                        // the task/permit/fds forever; on elapse, drop.
-                        match tokio::time::timeout(
-                            SPLICE_TIMEOUT,
-                            tokio::io::copy_bidirectional(&mut stream, &mut local),
-                        )
-                        .await
-                        {
-                            Ok(_) => {}
-                            Err(_) => tracing::debug!(
-                                %backend,
-                                "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
-                            ),
-                        }
-                    }
-                    Err(e) => tracing::warn!(
-                        error = %e, %backend,
-                        "funnel: dial to local backend failed"
-                    ),
-                }
-            });
+}
+
+/// Serve one armed Funnel port: splice each public connection for `target` to `backend`. It owns the
+/// listener for as long as it runs, because dropping the listener withdraws the port.
+async fn funnel_accept_loop(
+    mut listener: Box<dyn PublicListener>,
+    target: String,
+    backend: String,
+) {
+    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_CONNECTIONS));
+    while let Some(accepted) = listener.accept().await {
+        // Only this listener's own target reaches its backend. A connection for another name or port
+        // must never fall through to it.
+        if accepted.target != target {
+            continue;
         }
-    });
+        // Acquire a splice permit before spawning; drop the connection if the cap is
+        // exhausted. Moved into the task, released when the splice ends.
+        let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned() else {
+            tracing::warn!(
+                %backend,
+                "funnel: connection cap reached; dropping public connection"
+            );
+            continue;
+        };
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            // `accepted.target`/`src` are the public ingress host:port hit + the public
+            // client's addr (audit/debug trace of who reached the funnel).
+            tracing::debug!(
+                target = %accepted.target,
+                src = %accepted.src,
+                %backend,
+                "funnel: proxying public ingress to local backend"
+            );
+            let mut stream = accepted.stream;
+            match tokio::net::TcpStream::connect(&backend).await {
+                Ok(mut local) => {
+                    // Bounded by SPLICE_TIMEOUT so an abandoned public peer can't pin
+                    // the task/permit/fds forever; on elapse, drop.
+                    match tokio::time::timeout(
+                        SPLICE_TIMEOUT,
+                        tokio::io::copy_bidirectional(&mut stream, &mut local),
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(_) => tracing::debug!(
+                            %backend,
+                            "funnel: splice exceeded SPLICE_TIMEOUT; dropping idle/abandoned connection"
+                        ),
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    error = %e, %backend,
+                    "funnel: dial to local backend failed"
+                ),
+            }
+        });
+    }
 }
 
 /// Complete and validate `--advertise-tags` values, returning the values as the daemon will store
@@ -14025,7 +14023,12 @@ mod tests {
         serve_fails: bool,
         serving: std::sync::Mutex<tailscale::ServeState>,
         listened: std::sync::Mutex<Vec<(String, u16)>>,
-        public: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<PublicConn>>>,
+        /// Ports that get no public listener, as when the node may not use them for Funnel.
+        refused_ports: Vec<u16>,
+        /// The public side of each listener by target. It is closed once the listener is dropped.
+        public: std::sync::Mutex<
+            std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<PublicConn>>,
+        >,
     }
 
     impl FakeEngine {
@@ -14036,6 +14039,7 @@ mod tests {
                 serve_fails: false,
                 serving: Default::default(),
                 listened: Default::default(),
+                refused_ports: Vec::new(),
                 public: Default::default(),
             }
         }
@@ -14043,8 +14047,13 @@ mod tests {
         /// Connect to `target` as a public client and return all that the answering backend says.
         /// `None` when nothing listens or the connection is dropped without an answer.
         async fn public_client(&self, target: &str) -> Option<String> {
+            self.public_client_at(target, target).await
+        }
+
+        /// [`public_client`](Self::public_client), handed to the listener of `listener`.
+        async fn public_client_at(&self, listener: &str, target: &str) -> Option<String> {
             use tokio::io::AsyncReadExt as _;
-            let queue = self.public.lock().unwrap().clone()?;
+            let queue = self.public.lock().unwrap().get(listener).cloned()?;
             let (mut client, server) = tokio::io::duplex(1024);
             queue
                 .send(PublicConn {
@@ -14106,9 +14115,16 @@ mod tests {
             if !opts.funnel_only && self.serving.lock().unwrap().tcp.contains_key(&cfg.port) {
                 anyhow::bail!("port {} is taken", cfg.port);
             }
+            anyhow::ensure!(!self.refused_ports.contains(&cfg.port), "not a funnel port");
+            let target = format!("{}:{}", cfg.name, cfg.port);
+            let mut public = self.public.lock().unwrap();
+            anyhow::ensure!(
+                public.get(&target).is_none_or(|queue| queue.is_closed()),
+                "{target} has a listener"
+            );
             self.listened.lock().unwrap().push((cfg.name, cfg.port));
             let (tx, rx) = tokio::sync::mpsc::channel(4);
-            *self.public.lock().unwrap() = Some(tx);
+            public.insert(target, tx);
             Ok(Box::new(EngineListener::new(rx, |conn| conn)))
         }
     }
@@ -14336,12 +14352,14 @@ mod tests {
             "before.ts.net:443",
         ] {
             assert_eq!(engine.public_client(private).await, None, "{private}");
+            let misdelivered = engine.public_client_at("host.ts.net:443", private).await;
+            assert_eq!(misdelivered, None, "{private}");
         }
         let public = engine.public_client("host.ts.net:443").await;
         assert_eq!(public.as_deref(), Some("a"));
         // The loop owns the listener: ending it is what switches Funnel off.
         loops.shutdown().await;
-        assert!(engine.public.lock().unwrap().as_ref().unwrap().is_closed());
+        assert!(engine.public.lock().unwrap()["host.ts.net:443"].is_closed());
 
         // Serve could not start (no certificate, for example), so there is nothing to publish.
         let engine = FakeEngine {
@@ -14350,6 +14368,56 @@ mod tests {
         };
         let loops = arm(&engine, cfg).await;
         assert!(engine.listened.lock().unwrap().is_empty() && loops.is_empty());
+    }
+
+    /// Funnel on ports 443 and 8443, each with its own backend.
+    async fn two_funnel_ports() -> serde_json::Value {
+        let (a, b) = (greeting_backend("a").await, greeting_backend("b").await);
+        serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}, "8443": {"HTTPS": true}},
+            "Web": {
+                "host.ts.net:443": {"Handlers": {"/": {"Proxy": a}}},
+                "host.ts.net:8443": {"Handlers": {"/": {"Proxy": b}}},
+            },
+            "AllowFunnel": {"host.ts.net:443": true, "host.ts.net:8443": true},
+        })
+    }
+
+    #[tokio::test]
+    async fn each_funnel_port_stays_public_with_its_own_backend() {
+        let (first, second) = ("host.ts.net:443", "host.ts.net:8443");
+        let mut cfg = two_funnel_ports().await;
+        let engine = FakeEngine::new();
+        let mut loops = arm(&engine, cfg.clone()).await;
+        assert_eq!(engine.public_client(first).await.as_deref(), Some("a"));
+        assert_eq!(engine.public_client(second).await.as_deref(), Some("b"));
+        assert_eq!(engine.public_client_at(first, second).await, None);
+        assert_eq!(engine.public_client_at(second, first).await, None);
+
+        // Turning one port off, the way a new config is applied, leaves the other one public.
+        loops.shutdown().await;
+        cfg["AllowFunnel"][second] = false.into();
+        let _loops = arm(&engine, cfg).await;
+        assert_eq!(engine.public_client(first).await.as_deref(), Some("a"));
+        assert_eq!(engine.public_client(second).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_funnel_port_that_cannot_start_leaves_the_other_public() {
+        let ports = [
+            (443, "host.ts.net:443", "a"),
+            (8443, "host.ts.net:8443", "b"),
+        ];
+        for (refused, up) in [(0, 1), (1, 0)] {
+            let engine = FakeEngine {
+                refused_ports: vec![ports[refused].0],
+                ..FakeEngine::new()
+            };
+            let _loops = arm(&engine, two_funnel_ports().await).await;
+            let (_, target, name) = ports[up];
+            assert_eq!(engine.public_client(target).await.as_deref(), Some(name));
+            assert_eq!(engine.public_client(ports[refused].1).await, None);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
