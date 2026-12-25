@@ -22,6 +22,36 @@ change.
 - If you use a systemd unit of your own, copy the capabilities and the `ExecStartPre` lines from
   `packaging/systemd/tailnetd-tun.service`.
 - Do not run this daemon and Go's `tailscaled` on one host at the same time. Both use the same chains.
+- With `--netfilter-mode=off` the node removes only the chains that it knows to be its own. If a node in
+  `nodivert` mode crashed, its chains can stay. Start the node once with `--netfilter-mode=on`, or remove
+  them by hand.
+
+### IPv6 subnet routes are advertised
+
+`--advertise-routes` now advertises IPv6 and 4via6 prefixes. Before, the node accepted them, logged a
+warning and left them out. Look at the list that `tnet get` shows, and remove the prefixes that you do
+not want. In TUN mode the host must also forward IPv6 (`net.ipv6.conf.all.forwarding=1`).
+
+### Exit nodes
+
+- `--exit-node=auto:any` and `tnet exit-node suggest` pick a node only if it offers both `0.0.0.0/0` and
+  `::/0`. You can still select a node that offers only `0.0.0.0/0` by its name or address.
+- In TUN mode, `tnet set --exit-node` waits until the host has the routes, for at most 10 seconds. If the
+  host refuses them, the command fails and the node keeps the exit node that it used before. The new one
+  stays saved.
+
+### Loopback addresses of peers
+
+The node drops packets that a peer sends from a loopback address. If you advertise a route for such an
+address, for example `127.0.0.1/32`, to reach a service on that host, this stops working. Let the service
+listen on another address of its host, and advertise a route for that address.
+
+### `tnet whois` and programs that use it
+
+- An expired peer is no longer named if the tailnet has an exit node, or a subnet router whose routes
+  cover the address of the peer.
+- With a port, `whois` also looks at the connections that Serve forwards to this host. If your own program
+  accepted the connection at a tailnet address, leave the port out, in `tnet whois` and in the LocalAPI.
 
 ### Memory is locked only when it is safe
 

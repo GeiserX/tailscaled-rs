@@ -1468,7 +1468,8 @@ enum Command {
     /// Show which tailnet node owns an address (Go `tailscale whois [--json] ip[:port]`).
     Whois {
         /// The address to resolve to its owning node: a tailnet IP, or Go's `ip[:port]` flow form
-        /// (`100.64.0.9:22`, `[fd7a::1]:22`). The port names a flow; see `--proto`.
+        /// (`100.64.0.9:22`, `[fd7a::1]:22`). The port names a flow; see `--proto`. Leave the port
+        /// out if your own program accepted the connection at a tailnet address of this node.
         //
         // Collected as a list, not a single value, so the arity refusals are Go's own words rather
         // than clap's: `whois_target` turns zero or two-plus arguments into the upstream messages.

@@ -234,15 +234,16 @@ bypassing the per-feature double opt-in, which this daemon's local authorization
 (`docs/THREAT_MODEL.md` §4.1) does not grant to the control plane. `--no-remote-config`, Go's
 default, is what this build always does.
 
-**App connector: refused.** This build has no app-connector data path: it never receives the
-connector domain list, never watches DNS lookups to learn a domain's addresses, and so never appends
-a learned route to `--advertise-routes`. The engine therefore will not tell control that the node is
-a connector, and `tnet up/set --advertise-connector` is refused before anything changes, as is a
-config file's `"AppConnector": {"Advertise": true}`. A profile that an older version saved with the
-flag on is refused at `up` with the way out: `tnet set --advertise-connector=false`. `tnet
-appc-routes` (Go `tailscale appc-routes`) reports `not a connector`, `-n`'s count of the routes you
-advertise, and refuses `--map`, `--all` and the default per-domain summary with that reason, rather
-than printing an empty map that would read as "learned nothing yet".
+**App connector: refused.** The engine can run an app connector, but this daemon does not use that
+yet: it never receives the connector domain list, never watches DNS lookups to learn a domain's
+addresses, and so never appends a learned route to `--advertise-routes`. A node that told control it
+is a connector would serve no traffic, so `tnet up/set --advertise-connector` is refused before
+anything changes, as is a config file's `"AppConnector": {"Advertise": true}`. A profile that an
+older version saved with the flag on is refused at `up` with the way out: `tnet set
+--advertise-connector=false`. `tnet appc-routes` (Go `tailscale appc-routes`) reports `not a
+connector`, `-n`'s count of the routes you advertise, and refuses `--map`, `--all` and the default
+per-domain summary with that reason, rather than printing an empty map that would read as "learned
+nothing yet".
 
 State (node keys + prefs) lives in `$XDG_STATE_HOME/tailnetd` (override with `TAILNETD_STATE_DIR`);
 the control socket is `<state-dir>/tailnetd.sock` (override with `TAILNETD_SOCKET`).

@@ -3965,12 +3965,12 @@ const TUN_SETTINGS_REFUSAL: &str = "up --tun: refused: the data path is a daemon
 
 /// The refusal for advertising this node as an app connector.
 ///
-/// Since v0.68.0 the engine refuses `Config::advertise_app_connector = true`
-/// (`ConfigError::AppConnectorUnsupported`): it has no app-connector data path, so it will not tell
-/// control that it runs one. `up` and `set` refuse the value before they change a pref or stop the
-/// running device, and `build_config` refuses a saved `true` (an older daemon accepted it), so a
-/// node is never torn down for a config the engine will not build. `false` is always accepted: it
-/// is the way out of a profile that saved `true`.
+/// The engine can run a subnet-mode app connector since v0.69.0, and this daemon does not use that
+/// yet: it opens no forwarded ports for the learned routes, and does not read them back. A node that
+/// told control it is a connector would serve no traffic. `up` and `set` refuse the value before
+/// they change a pref or stop the running device, and `build_config` refuses a saved `true` (an
+/// older daemon accepted it). `false` is always accepted: it is the way out of a profile that saved
+/// `true`.
 pub(crate) const APP_CONNECTOR_REFUSAL: &str = "--advertise-connector: app connectors are not \
                                                 supported by this build; turn it off with `tnet \
                                                 set --advertise-connector=false`";
@@ -6523,15 +6523,15 @@ impl Backend {
         ) {
             return Err(anyhow!(e));
         }
-        // The engine refuses to build a device that advertises an app connector. On a running node
-        // the rebuild this pref selects would stop the healthy device and then fail to build its
-        // replacement, so refuse the value this `set` leaves behind before anything changes.
+        // `build_config` refuses to advertise an app connector. On a running node the rebuild this
+        // pref selects would stop the healthy device and then fail to build its replacement, so
+        // refuse the value this `set` leaves behind before anything changes.
         // `--advertise-connector=false` always passes: it clears a saved `true`.
         check_app_connector(
             opts.advertise_connector
                 .unwrap_or(self.prefs.advertise_app_connector),
         )?;
-        // On Windows in TUN mode, the engine refuses exit nodes and accepted subnet routes. Check
+        // On Windows in TUN mode, this daemon supports no exit nodes and accepted subnet routes. Check
         // the effective prefs after this edit and active system policy before mutating or storing
         // anything, while still allowing a user to clear either saved setting on a stopped node.
         {
@@ -7266,7 +7266,7 @@ impl Backend {
             opts.advertise_connector
                 .unwrap_or(!opts.reset && self.prefs.advertise_app_connector),
         )?;
-        // On Windows in TUN mode, the engine refuses exit nodes (saved, automatic, or policy) and
+        // On Windows in TUN mode, this daemon supports no exit nodes (saved, automatic, or policy) and
         // accepted subnet routes. Judge the effective prefs after defaults, `--reset`, overrides,
         // and active system policy before teardown or persisting anything.
         {

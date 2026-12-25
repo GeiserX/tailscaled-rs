@@ -206,8 +206,7 @@ pub struct Prefs {
     pub advertise_exit_node: bool,
     /// Subnet routes (CIDRs) this node advertises to the tailnet so peers can reach the LANs behind
     /// it (Go `--advertise-routes`). Stored as raw CIDR strings, parsed into `ipnet::IpNet` in
-    /// `build_config`. Empty = advertise nothing. v6 prefixes are dropped by the engine, which advertises only IPv4
-    /// routes.
+    /// `build_config`. Empty = advertise nothing. IPv4, IPv6 and 4via6 prefixes are advertised.
     // Go persists nil route and tag slices as null and considers them equal to empty slices
     // (ipn/prefs.go:170,204,679-684,720-721,1024-1028). Keep writing arrays on disk.
     #[serde_as(deserialize_as = "DefaultOnNull")]
@@ -230,9 +229,8 @@ pub struct Prefs {
     /// registration *and* on every map request, so control persistently sees the advertised role.
     /// It advertises the *capability* only — the app-connector data path (control-pushed connector
     /// domains, the 4via6 domain→route mapping, the per-domain DNS observation that learns target
-    /// IPs) is a separate subsystem neither this daemon nor the engine implements, so an advertising
-    /// node serves no connector traffic. That is identical in effect to Go advertising the bool
-    /// before control has assigned any domains. Default `false`.
+    /// IPs) is a separate subsystem that the engine has since v0.69.0 and this daemon does not use
+    /// yet, so `true` is refused. Default `false`.
     ///
     /// The readback follows from that: because nothing observes a domain, nothing is ever appended
     /// to [`advertise_routes`](Prefs::advertise_routes), and there is no `appctype.RouteInfo` store
