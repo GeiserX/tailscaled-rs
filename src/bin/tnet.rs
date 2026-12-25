@@ -21511,6 +21511,17 @@ fn write_kubeconfig_file(path: &str, kubeconfig: &str, force: bool) -> Result<()
     Ok(())
 }
 
+/// The command line that users and scripts type, held in `tests/golden/cli-tnet.txt`.
+#[cfg(test)]
+#[path = "../../tests/support/clap_tree.rs"]
+mod clap_tree;
+
+#[cfg(test)]
+#[test]
+fn golden_command_line() {
+    clap_tree::check(<Cli as clap::CommandFactory>::command());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

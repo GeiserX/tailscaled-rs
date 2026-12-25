@@ -1,0 +1,478 @@
+# Every command, flag and argument. `hidden`: not in --help. `bare`: the value of a flag
+# without one. `repeats`: the flag can be given again. `replaces`: the flag makes an earlier
+# other flag void. `splits`: one value is a list. Each command also takes -h, --help.
+tnet  needs-subcommand
+tnet --socket  type=path  shown=SOCKET  global
+tnet appc-routes
+tnet appc-routes --all  switch
+tnet appc-routes --map  switch
+tnet appc-routes -n  switch
+tnet bugreport
+tnet bugreport #1 <NOTE>  type=text  values=1..  action=Append
+tnet bugreport --diagnose  switch
+tnet bugreport --record  switch
+tnet cert
+tnet cert #1 <DOMAIN | LISTEN-ADDR>  type=text  values=1..  action=Append
+tnet cert --cert-file  type=text  shown=PATH
+tnet cert --key-file  type=text  shown=PATH
+tnet cert --min-validity  type=duration  shown=DURATION  takes-dashes
+tnet cert --serve-demo  switch
+tnet completion  needs-subcommand
+tnet completion bash
+tnet completion bash --descs  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion bash --flags  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion fish
+tnet completion fish --descs  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion fish --flags  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion powershell
+tnet completion powershell --descs  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion powershell --flags  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion zsh
+tnet completion zsh --descs  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet completion zsh --flags  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet configure  needs-subcommand
+tnet configure kubeconfig
+tnet configure kubeconfig #1 <HOSTNAME_OR_FQDN>  type=text  required
+tnet configure kubeconfig --force  switch
+tnet configure kubeconfig --http  switch
+tnet configure kubeconfig --output -o  type=text  shown=PATH
+tnet configure mac-vpn
+tnet configure mac-vpn install
+tnet configure mac-vpn uninstall
+tnet configure sysext
+tnet configure sysext activate
+tnet configure sysext deactivate
+tnet configure sysext status
+tnet debug  needs-subcommand
+tnet debug build-info  hidden alias=go-buildinfo
+tnet debug capture
+tnet debug capture #1 <PATH>  type=path
+tnet debug capture --seconds  type=u64  shown=SECONDS  needs=<PATH>
+tnet debug capture -o  type=path  shown=FILE  not-with=<PATH>  takes-dashes
+tnet debug check-ip-forwarding
+tnet debug check-prefs
+tnet debug check-prefs --advertise-exit-node  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug check-prefs --advertise-routes  type=text  shown=CIDR,CIDR  action=Append  splits=','
+tnet debug check-prefs --auto-update  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug check-prefs --exit-node  type=text  shown=NODE
+tnet debug check-prefs --ssh  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug control-knobs
+tnet debug control-knobs #1 <ARG>  type=text  values=1..  action=Append  hidden
+tnet debug derp-map
+tnet debug env
+tnet debug hostinfo
+tnet debug local-creds
+tnet debug metrics
+tnet debug metrics --watch  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug netmap
+tnet debug portmap
+tnet debug portmap --duration  type=text  shown=DURATION  default=5s  takes-dashes
+tnet debug portmap --gateway-addr  type=text  shown=IP
+tnet debug portmap --log-http  switch
+tnet debug portmap --self-addr  type=text  shown=IP
+tnet debug portmap --type  type=text  shown=pmp|pcp|upnp  default=
+tnet debug prefs
+tnet debug prefs --pretty  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug rebind
+tnet debug reload-config
+tnet debug resolve
+tnet debug resolve #1 <HOSTNAME>  type=text  values=1..  action=Append
+tnet debug resolve --net  type=text  shown=ip|ip4|ip6  default=ip
+tnet debug restun
+tnet debug stat
+tnet debug stat #1 <FILE>  type=text  values=1..  action=Append  required
+tnet debug statedir
+tnet debug statedir #1 <ARG>  type=text  values=1..  action=Append  hidden
+tnet debug statedir --local  switch
+tnet debug via
+tnet debug via #1 <SITE-ID|IPv6-ROUTE>  type=text  required
+tnet debug via #2 <IPv4-CIDR>  type=text
+tnet debug watch-ipn
+tnet debug watch-ipn --count  type=i64  shown=COUNT  default=0  takes-dashes  repeats
+tnet debug watch-ipn --engine-updates  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --health-actions  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial-client-version  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial-drive-shares  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial-health  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial-outgoing-files  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial-status  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --initial-suggested-exit-node  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --peer-changes  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --peer-patches  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet debug watch-ipn --peer-wireguard-state  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet dns  needs-subcommand
+tnet dns query
+tnet dns query #1 <NAME>  type=text  required
+tnet dns query #2 <TYPE>  type=text  default=A
+tnet dns query --json  switch
+tnet dns status
+tnet dns status --all  switch
+tnet dns status --json  switch
+tnet down
+tnet down #1 <ARG>  type=text  values=1..  action=Append  hidden
+tnet down --accept-risk  type=text  shown=RISK
+tnet down --reason  type=text  shown=TEXT
+tnet exit-node  needs-subcommand
+tnet exit-node list
+tnet exit-node list #1 <ARGS>  type=text  values=1..  action=Append  hidden
+tnet exit-node list --filter  type=text  shown=COUNTRY  default=
+tnet exit-node suggest
+tnet exit-node suggest --force-probe  switch
+tnet file  needs-subcommand
+tnet file cp
+tnet file cp #1 <FILES... TARGET:>  type=text  values=1..  action=Append
+tnet file cp --name  type=text  shown=NAME
+tnet file cp --targets  switch
+tnet file cp --update-interval  type=i64  shown=DURATION  default=250ms  takes-dashes
+tnet file cp --verbose  switch
+tnet file get
+tnet file get #1 <TARGET>  type=text  required
+tnet file get #2 <DEST>  type=text
+tnet file get --conflict  type=skip|overwrite|rename  shown=CONFLICT  default=skip
+tnet file get --delete-after  switch
+tnet file get --loop  switch
+tnet file get --verbose  switch
+tnet file get --wait  switch
+tnet file list
+tnet funnel  flags-or-subcommand
+tnet funnel #1 <TARGET>  type=text
+tnet funnel #2 <OFF>  type=text
+tnet funnel --accept-app-caps  type=text  shown=CAPS  action=Append
+tnet funnel --bg  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet funnel --http  type=u64  shown=PORT
+tnet funnel --https  type=u64  shown=PORT
+tnet funnel --proxy-protocol  type=u64  shown=VERSION
+tnet funnel --service  type=text  shown=SERVICE
+tnet funnel --set-path  type=text  shown=MOUNT
+tnet funnel --tcp  type=u64  shown=PORT
+tnet funnel --tls-terminated-tcp  type=u64  shown=PORT
+tnet funnel --tun  switch
+tnet funnel --yes  switch
+tnet funnel reset
+tnet funnel status
+tnet funnel status --json  switch
+tnet get
+tnet get #1 <SETTING>  type=text
+tnet get --json  switch
+tnet get --set-flags  switch
+tnet id-token
+tnet id-token #1 <AUDIENCE>  type=text  required
+tnet install
+tnet ip
+tnet ip #1 <PEER>  type=text
+tnet ip --assert  type=text  shown=IP  not-with=<PEER>
+tnet ip -1  switch
+tnet ip -4  switch
+tnet ip -6  switch
+tnet licenses
+tnet lock
+tnet lock add
+tnet lock add #1 <PUBLIC-KEY>  type=text  values=1..  action=Append
+tnet lock disable
+tnet lock disable #1 <SECRET>  type=text  required  takes-dashes
+tnet lock disablement-kdf
+tnet lock disablement-kdf #1 <HEX-SECRET>  type=text  required  takes-dashes
+tnet lock init
+tnet lock init #1 <TRUSTED-KEY>  type=text  values=1..  action=Append
+tnet lock init --confirm  switch
+tnet lock init --disablement-secret  type=text  shown=HEX-SECRET
+tnet lock init --gen-disablement-for-support  switch
+tnet lock init --gen-disablements  type=usize  shown=N
+tnet lock local-disable
+tnet lock log
+tnet lock log --json  type=text  values=0..=1  shown=VERSION  bare=true  needs-equals
+tnet lock log --limit  type=usize  shown=N  default=50
+tnet lock remove
+tnet lock remove #1 <PUBLIC-KEY>  type=text  values=1..  action=Append
+tnet lock remove --re-sign  type=bool  values=0..=1  shown=BOOL  default=true  bare=true  needs-equals  repeats
+tnet lock revoke-keys
+tnet lock revoke-keys #1 <KEY-OR-BLOB>  type=text  values=1..  action=Append
+tnet lock revoke-keys --cosign  switch
+tnet lock revoke-keys --finish  switch
+tnet lock revoke-keys --fork-from  type=text  shown=HASH
+tnet lock sign
+tnet lock sign #1 <KEY>  type=text  values=1..  action=Append
+tnet lock status
+tnet lock status --json  type=text  values=0..=1  shown=VERSION  bare=true  needs-equals  repeats
+tnet lock tskey-wrap  hidden
+tnet lock tskey-wrap #1 <AUTH-KEY>  type=text  values=1..  action=Append
+tnet login
+tnet login --accept-dns  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-accept-dns  needs-equals  repeats
+tnet login --accept-routes  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-accept-routes  needs-equals  repeats
+tnet login --advertise-connector  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-advertise-connector  needs-equals  repeats
+tnet login --advertise-exit-node  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-advertise-exit-node  needs-equals  repeats
+tnet login --advertise-routes  type=text  shown=CIDR,...
+tnet login --advertise-tags  type=text  shown=tag:NAME,...
+tnet login --audience  type=text  shown=AUDIENCE
+tnet login --auth-exchange-attempts  type=i64  shown=N  repeats
+tnet login --authkey  alias=--auth-key  type=text  shown=AUTHKEY  not-with=--authkey-file
+tnet login --authkey-file  type=path  shown=PATH
+tnet login --clear-advertise-routes  hidden alias=--advertise-routes-clear  switch
+tnet login --clear-advertise-tags  switch
+tnet login --clear-exit-node  switch
+tnet login --client-id  type=text  shown=ID
+tnet login --client-secret  type=text  shown=SECRET|file:PATH
+tnet login --control-url  alias=--login-server  type=text  shown=CONTROL_URL
+tnet login --ephemeral  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-ephemeral  needs-equals  repeats
+tnet login --exit-node  type=text  shown=IP|NAME|auto:any  not-with=--clear-exit-node
+tnet login --exit-node-allow-lan-access  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-exit-node-allow-lan-access  needs-equals  repeats
+tnet login --host-routes  type=text  values=0..=1  shown=true  bare=true  needs-equals  hidden
+tnet login --hostname  type=text  shown=HOSTNAME
+tnet login --id-token  type=text  shown=TOKEN|file:PATH
+tnet login --netfilter-mode  type=text  shown=MODE  repeats
+tnet login --nickname  type=text  shown=NAME
+tnet login --no-accept-dns  switch
+tnet login --no-accept-routes  switch
+tnet login --no-advertise-connector  switch
+tnet login --no-advertise-exit-node  switch
+tnet login --no-ephemeral  switch
+tnet login --no-exit-node-allow-lan-access  switch
+tnet login --no-report-posture  switch
+tnet login --no-shields-up  switch
+tnet login --no-ssh  switch
+tnet login --no-tun  switch
+tnet login --operator  type=text  shown=USER
+tnet login --qr  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet login --qr-format  type=text  shown=FORMAT
+tnet login --report-posture  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-report-posture  needs-equals  repeats
+tnet login --shields-up  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-shields-up  needs-equals  repeats
+tnet login --snat-subnet-routes  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet login --ssh  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-ssh  needs-equals  repeats
+tnet login --stateful-filtering  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet login --timeout  type=i64  shown=DURATION  takes-dashes
+tnet login --tun  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-tun  needs-equals  repeats
+tnet login --tun-mtu  type=u16  shown=MTU
+tnet login --tun-name  type=text  shown=NAME
+tnet logout
+tnet logout --reason  type=text  shown=TEXT
+tnet metrics
+tnet metrics print
+tnet metrics write
+tnet metrics write #1 <PATH>  type=path  required
+tnet nc
+tnet nc #1 <HOST>  type=text  required
+tnet nc #2 <PORT>  type=u16  required
+tnet netcheck
+tnet netcheck --bind-address  type=text  shown=IP
+tnet netcheck --bind-port  type=i32  shown=PORT
+tnet netcheck --every  type=other  shown=DURATION  default=0  takes-dashes
+tnet netcheck --format  type=text  shown=FMT
+tnet netcheck --json  switch  not-with=--format
+tnet netcheck --verbose  switch
+tnet ping
+tnet ping #1 <HOSTNAME-OR-IP>  type=text  required
+tnet ping --count -c  type=u32  shown=N  default=10
+tnet ping --icmp  switch
+tnet ping --no-until-direct  switch
+tnet ping --peerapi  switch
+tnet ping --size  type=u32  shown=N  default=0
+tnet ping --timeout  type=i64  shown=DURATION  takes-dashes
+tnet ping --tsmp  switch
+tnet ping --until-direct  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-until-direct  needs-equals  repeats
+tnet ping --verbose  switch
+tnet reload-config
+tnet routecheck  hidden
+tnet routecheck #1 <ARGS>  type=text  values=1..  action=Append  hidden
+tnet routecheck --format  type=text  shown=FMT  default=
+tnet routecheck --json  switch
+tnet routecheck --probe  switch
+tnet serve  flags-or-subcommand
+tnet serve #1 <TARGET>  type=text
+tnet serve #2 <OFF>  type=text
+tnet serve --accept-app-caps  type=text  shown=CAPS  action=Append
+tnet serve --bg  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet serve --http  type=u64  shown=PORT
+tnet serve --https  type=u64  shown=PORT
+tnet serve --proxy-protocol  type=u64  shown=VERSION
+tnet serve --service  type=text  shown=SERVICE
+tnet serve --set-path  type=text  shown=MOUNT
+tnet serve --tcp  type=u64  shown=PORT
+tnet serve --tls-terminated-tcp  type=u64  shown=PORT
+tnet serve --tun  switch
+tnet serve --yes  switch
+tnet serve advertise
+tnet serve advertise #1 <SERVICE>  type=text  required
+tnet serve clear
+tnet serve clear #1 <SERVICE>  type=text  required
+tnet serve drain
+tnet serve drain #1 <SERVICE>  type=text  required
+tnet serve get-config
+tnet serve get-config  one of --all,--service
+tnet serve get-config --all  switch
+tnet serve get-config --service  type=text  shown=SERVICE
+tnet serve http
+tnet serve http #1 <PORT>  type=u16  required
+tnet serve http #2 <TARGET>  type=text  required
+tnet serve http --set-path  type=text  shown=MOUNT
+tnet serve https
+tnet serve https #1 <PORT>  type=u16  required
+tnet serve https #2 <TARGET>  type=text  required
+tnet serve https --set-path  type=text  shown=MOUNT
+tnet serve redirect
+tnet serve redirect #1 <PORT>  type=u16  required
+tnet serve redirect #2 <TO>  type=text  required
+tnet serve redirect #3 <STATUS>  type=u16  default=302
+tnet serve reset
+tnet serve set-config
+tnet serve set-config  one of --all,--service
+tnet serve set-config #1 <FILE>  type=path  required
+tnet serve set-config --all  switch
+tnet serve set-config --service  type=text  shown=SERVICE
+tnet serve status
+tnet serve status --json  switch
+tnet serve tcp
+tnet serve tcp #1 <PORT>  type=u16  required
+tnet serve tcp #2 <TARGET>  type=text  required
+tnet service  needs-subcommand
+tnet service list
+tnet service list --json  switch
+tnet set
+tnet set --accept-dns  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-accept-dns  needs-equals  repeats
+tnet set --accept-risk  type=text  shown=RISK
+tnet set --accept-routes  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-accept-routes  needs-equals  repeats
+tnet set --advertise-connector  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-advertise-connector  needs-equals  repeats
+tnet set --advertise-exit-node  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-advertise-exit-node  needs-equals  repeats
+tnet set --advertise-routes  type=text  shown=CIDR,...
+tnet set --advertise-tags  type=text  shown=tag:NAME,...
+tnet set --auto-update  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-auto-update  needs-equals  repeats
+tnet set --clear-advertise-routes  hidden alias=--advertise-routes-clear  switch
+tnet set --clear-advertise-tags  switch
+tnet set --clear-exit-node  switch
+tnet set --exit-node  type=text  shown=IP|NAME|auto:any  not-with=--clear-exit-node
+tnet set --exit-node-allow-lan-access  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-exit-node-allow-lan-access  needs-equals  repeats
+tnet set --hostname  type=text  shown=HOSTNAME
+tnet set --netfilter-mode  type=text  shown=MODE  repeats
+tnet set --nickname  type=text  shown=NAME
+tnet set --no-accept-dns  switch
+tnet set --no-accept-routes  switch
+tnet set --no-advertise-connector  switch
+tnet set --no-advertise-exit-node  switch
+tnet set --no-auto-update  switch
+tnet set --no-exit-node-allow-lan-access  switch
+tnet set --no-remote-config  switch  hidden
+tnet set --no-report-posture  switch
+tnet set --no-shields-up  switch
+tnet set --no-ssh  switch
+tnet set --no-sync  switch  hidden
+tnet set --no-update-check  switch
+tnet set --no-webclient  switch
+tnet set --operator  type=text  shown=USER
+tnet set --relay-server-port  type=text  shown=PORT
+tnet set --relay-server-static-endpoints  type=text  shown=IP:PORT,...
+tnet set --remote-config  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-remote-config  needs-equals  repeats  hidden
+tnet set --report-posture  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-report-posture  needs-equals  repeats
+tnet set --shields-up  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-shields-up  needs-equals  repeats
+tnet set --snat-subnet-routes  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet set --ssh  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-ssh  needs-equals  repeats
+tnet set --stateful-filtering  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet set --sync  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-sync  needs-equals  repeats  hidden
+tnet set --update-check  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-update-check  needs-equals  repeats
+tnet set --webclient  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-webclient  needs-equals  repeats
+tnet shutdown
+tnet ssh
+tnet ssh #1 <[USER@]HOST>  type=text  required
+tnet ssh #2 <SSH_ARGS>  type=text  values=1..  action=Append  takes-dashes  takes-the-rest
+tnet status
+tnet status --active  switch
+tnet status --browser  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-browser  needs-equals  repeats
+tnet status --header  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet status --json  switch
+tnet status --listen  type=text  shown=ADDR
+tnet status --no-browser  switch
+tnet status --no-peers  switch
+tnet status --no-self  switch
+tnet status --peers  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-peers  needs-equals  repeats
+tnet status --self  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-self  needs-equals  repeats
+tnet status --watch  switch
+tnet status --web  switch  not-with=--json,--watch
+tnet switch
+tnet switch #1 <PROFILE>  type=text
+tnet switch --json  switch
+tnet switch --list  switch
+tnet switch --new  switch
+tnet switch remove
+tnet switch remove #1 <PROFILE>  type=text  required
+tnet syspolicy  needs-subcommand
+tnet syspolicy list
+tnet syspolicy list --json  switch
+tnet syspolicy reload
+tnet syspolicy reload --json  switch
+tnet uninstall
+tnet up
+tnet up --accept-dns  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-accept-dns  needs-equals  repeats
+tnet up --accept-risk  type=text  shown=RISK
+tnet up --accept-routes  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-accept-routes  needs-equals  repeats
+tnet up --advertise-connector  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-advertise-connector  needs-equals  repeats
+tnet up --advertise-exit-node  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-advertise-exit-node  needs-equals  repeats
+tnet up --advertise-routes  type=text  shown=CIDR,...
+tnet up --advertise-tags  type=text  shown=tag:NAME,...
+tnet up --audience  type=text  shown=AUDIENCE
+tnet up --auth-exchange-attempts  type=i64  shown=N  repeats
+tnet up --authkey  alias=--auth-key  type=text  shown=AUTHKEY  not-with=--authkey-file
+tnet up --authkey-file  type=path  shown=PATH
+tnet up --clear-advertise-routes  hidden alias=--advertise-routes-clear  switch
+tnet up --clear-advertise-tags  switch
+tnet up --clear-exit-node  switch
+tnet up --client-id  type=text  shown=ID
+tnet up --client-secret  type=text  shown=SECRET|file:PATH
+tnet up --control-url  alias=--login-server  type=text  shown=CONTROL_URL
+tnet up --ephemeral  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-ephemeral  needs-equals  repeats
+tnet up --exit-node  type=text  shown=IP|NAME|auto:any  not-with=--clear-exit-node
+tnet up --exit-node-allow-lan-access  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-exit-node-allow-lan-access  needs-equals  repeats
+tnet up --force-reauth  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet up --host-routes  type=text  values=0..=1  shown=true  bare=true  needs-equals  hidden
+tnet up --hostname  type=text  shown=HOSTNAME
+tnet up --id-token  type=text  shown=TOKEN|file:PATH
+tnet up --json  switch
+tnet up --netfilter-mode  type=text  shown=MODE  repeats
+tnet up --nickname  type=text  shown=NAME  hidden
+tnet up --no-accept-dns  switch
+tnet up --no-accept-routes  switch
+tnet up --no-advertise-connector  switch
+tnet up --no-advertise-exit-node  switch
+tnet up --no-ephemeral  switch
+tnet up --no-exit-node-allow-lan-access  switch
+tnet up --no-report-posture  switch
+tnet up --no-shields-up  switch
+tnet up --no-ssh  switch
+tnet up --no-tun  switch
+tnet up --operator  type=text  shown=USER
+tnet up --qr  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet up --qr-format  type=text  shown=FORMAT
+tnet up --report-posture  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-report-posture  needs-equals  repeats
+tnet up --reset  switch
+tnet up --shields-up  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-shields-up  needs-equals  repeats
+tnet up --snat-subnet-routes  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet up --ssh  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-ssh  needs-equals  repeats
+tnet up --stateful-filtering  type=bool  values=0..=1  shown=BOOL  bare=true  needs-equals  repeats
+tnet up --timeout  type=i64  shown=DURATION  takes-dashes
+tnet up --tun  type=bool  values=0..=1  shown=BOOL  bare=true  not-with=--no-tun  needs-equals  repeats
+tnet up --tun-mtu  type=u16  shown=MTU
+tnet up --tun-name  type=text  shown=NAME
+tnet update
+tnet update --check  switch
+tnet update --dry-run  switch
+tnet update --track  type=text  shown=TRACK
+tnet update --version  type=text  shown=VERSION  not-with=--track
+tnet update --yes  switch
+tnet version
+tnet version --daemon  switch
+tnet version --json  switch
+tnet version --track  type=text  shown=TRACK
+tnet version --upstream  switch
+tnet wait
+tnet wait --timeout  type=i64  shown=DURATION  takes-dashes
+tnet web
+tnet web --cgi  switch
+tnet web --listen  type=text  shown=ADDR
+tnet web --no-browser  switch
+tnet web --origin  type=text  shown=ORIGIN
+tnet web --prefix  type=text  shown=PREFIX
+tnet web --readonly  switch
+tnet whoami
+tnet whoami --json  switch
+tnet whois
+tnet whois #1 <IP[:PORT]>  type=text  values=1..  action=Append
+tnet whois --json  switch
+tnet whois --proto  type=text  shown=PROTO
