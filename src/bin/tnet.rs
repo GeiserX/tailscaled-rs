@@ -9851,17 +9851,24 @@ async fn run_lock_init(
         Err(e) => format!("talking to daemon at {}: {e:#}", socket.display()),
     };
     eprintln!("error: {failure}");
-    match current_sudo_hint(&failure) {
-        // The daemon did not try.
-        Some(hint) => eprintln!("\n{hint}"),
-        None if !init.secrets.is_empty() => eprintln!(
+    if refused_untried(&request, &failure) {
+        if let Some(hint) = current_sudo_hint(&failure) {
+            eprintln!("\n{hint}");
+        }
+    } else if !init.secrets.is_empty() {
+        eprintln!(
             "\nThe coordination server can have enabled the lock although this failed. Keep the \
              following until `{program} lock status` shows that the lock is off.\n{}",
             init.secrets.trim_end()
-        ),
-        None => {}
+        );
     }
     std::process::exit(1);
+}
+
+/// Whether `failure` is the daemon's refusal of the caller, which it gives before it tries `request`.
+/// Only the exact text counts: the coordination server can say "access denied" too, after a try.
+fn refused_untried(request: &Request, failure: &str) -> bool {
+    failure == tailscaled_rs::auth::denied_message(request)
 }
 
 /// `lock remove` (Go `runTailnetLockRemove`, `cmd/tailscale/cli/tailnet-lock.go:334-402`).
@@ -24246,6 +24253,24 @@ mod tests {
         tailscaled_rs::localapi::LockReport {
             public_key: TEST_LOCK_KEY.into(),
             ..Default::default()
+        }
+    }
+
+    /// The secrets stay hidden only after a refusal by the daemon itself, before it tried.
+    #[test]
+    fn only_the_daemons_own_refusal_counts_as_untried() {
+        let init = Request::LockInit {
+            trusted_keys: Vec::new(),
+            disablement_values: Vec::new(),
+            support_disablement: None,
+        };
+        assert!(refused_untried(&init, "lock init access denied"));
+        for tried in [
+            "tailnet lock init: control said 403: access denied",
+            "access denied",
+            "talking to daemon at /run/x.sock: timed out",
+        ] {
+            assert!(!refused_untried(&init, tried), "{tried}");
         }
     }
 
