@@ -19,6 +19,9 @@ change.
 - A subnet router now replaces the source address of forwarded traffic with its own. If your routers
   already have a route back to the tailnet and you want to see the real source, run
   `tnet set --snat-subnet-routes=false`.
+- The config file of `--config` now applies `NetfilterMode`, `DisableSNAT` and `NoStatefulFiltering`.
+  Before, the node logged a warning and ignored them. A `NetfilterMode` other than `on`, `nodivert`,
+  `off` or an empty value now stops the config from loading, so check the file before you upgrade.
 - If you use a systemd unit of your own, copy the capabilities and the `ExecStartPre` lines from
   `packaging/systemd/tailnetd-tun.service`.
 - Do not run this daemon and Go's `tailscaled` on one host at the same time. Both use the same chains.
@@ -78,6 +81,11 @@ Change every script that runs `tnet lock init` without keys.
   and the others are new.
 - The text output is Go's too. A script that reads the old text must change. Read the JSON instead.
 - `--bind-address` and `--bind-port` need write access to the daemon.
+
+### `tnet ping` prints Go's lines
+
+`tnet ping` prints the lines of Go's client. The sequence numbers and the summary with the packet loss are
+gone. A failure that is not a timeout now stops the run. Change every script that reads the old text.
 
 ### LocalAPI
 
