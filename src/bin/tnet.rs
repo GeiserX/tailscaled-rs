@@ -11209,17 +11209,21 @@ async fn cert_demo_config_for(
 /// The crypto provider is named explicitly rather than taken from the process default: this binary
 /// links other TLS users, and an ambiguous default is a runtime panic, not a build error.
 fn cert_demo_tls_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig> {
+    use rustls::pki_types::pem::{Error as PemError, PemObject as _};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::sync::Arc;
 
-    let certs = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+    let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .context("parsing the issued certificate PEM")?;
     if certs.is_empty() {
         anyhow::bail!("the daemon returned no certificate");
     }
-    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-        .context("parsing the issued private-key PEM")?
-        .ok_or_else(|| anyhow!("the daemon returned no private key"))?;
+    let key = match PrivateKeyDer::from_pem_slice(key_pem.as_bytes()) {
+        Ok(key) => key,
+        Err(PemError::NoItemsFound) => anyhow::bail!("the daemon returned no private key"),
+        Err(e) => return Err(e).context("parsing the issued private-key PEM"),
+    };
     // rustls 0.23.48 deprecated the ring provider because ring has no post-quantum key exchange. This
     // build keeps ring on purpose (one provider across the whole tree, see Cargo.toml), so the use is
     // allowed here instead of pulling in aws-lc-rs as a second provider.
@@ -35062,6 +35066,55 @@ users:
         assert_eq!(normalize_demo_listen("127.0.0.1:8443"), "127.0.0.1:8443");
         assert_eq!(normalize_demo_listen("[::]:443"), "[::]:443");
         assert_eq!(normalize_demo_listen("192.0.2.10:443"), "192.0.2.10:443");
+    }
+
+    #[test]
+    fn cert_demo_loads_a_pair_and_names_what_is_missing() {
+        use base64::Engine as _;
+        /// Self-signed, for the key of [`KEY_SEED`].
+        const CERT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBUjCCAQSgAwIBAgIUVx0S39kGuXa9bBy/ie6ZX4zSM3kwBQYDK2VwMB4xHDAa
+BgNVBAMME2hvc3QuZXhhbXBsZS50cy5uZXQwIBcNMjYxMjI1MTAyMzE1WhgPMjEy
+NjEyMDExMDIzMTVaMB4xHDAaBgNVBAMME2hvc3QuZXhhbXBsZS50cy5uZXQwKjAF
+BgMrZXADIQDqSmxj4pxSCr71UHsTLsX5lUd2rr6+e5JCHuppFEbSLKNSMFAwHQYD
+VR0OBBYEFExezkAjoDQe4qz/zE0XFUqFTwLlMA8GA1UdEwEB/wQFMAMBAf8wHgYD
+VR0RBBcwFYITaG9zdC5leGFtcGxlLnRzLm5ldDAFBgMrZXADQQCpwiQsoy6Y1Dpg
+L8+FsKn1I0s8dkZT0jrxszfWW8GTsAj14GwuZTFULavk50zu0YMzBM4Za2KIBH+P
+zNEURfoE
+-----END CERTIFICATE-----
+";
+        const KEY_SEED: [u8; 32] = [7; 32];
+        // PKCS#8 of an Ed25519 key: a fixed header and the seed.
+        let mut key = vec![
+            0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+        ];
+        key.extend(KEY_SEED);
+        let key = base64::engine::general_purpose::STANDARD.encode(key);
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----\n");
+        cert_demo_tls_config(CERT, &key).expect("a good pair must load");
+        // The key can follow other sections, as in one file with the chain.
+        cert_demo_tls_config(CERT, &format!("{CERT}{key}")).expect("the key is found");
+
+        let error = |cert: &str, key: &str| {
+            let Err(e) = cert_demo_tls_config(cert, key) else {
+                panic!("{cert:?} with {key:?} must not load");
+            };
+            e.to_string()
+        };
+        assert_eq!(error("", &key), "the daemon returned no certificate");
+        assert_eq!(error(&key, &key), "the daemon returned no certificate");
+        assert_eq!(error(CERT, ""), "the daemon returned no private key");
+        assert_eq!(error(CERT, CERT), "the daemon returned no private key");
+        let cut = |pem: &str| pem[..pem.len() - 20].to_string();
+        assert_eq!(
+            error(&cut(CERT), &key),
+            "parsing the issued certificate PEM"
+        );
+        assert_eq!(
+            error(CERT, &cut(&key)),
+            "parsing the issued private-key PEM"
+        );
     }
 
     #[test]
