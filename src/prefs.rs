@@ -608,10 +608,10 @@ impl Prefs {
         if let Some(expr) = set(&self.auto_exit_node) {
             return Some(ExitNodeChoice::Auto(expr));
         }
-        match (set(&self.exit_node_id), &self.exit_node) {
+        match (set(&self.exit_node_id), set(&self.exit_node)) {
             (Some(id), None) => Some(ExitNodeChoice::StableId(id)),
             (Some(id), Some(_)) => Some(ExitNodeChoice::StableIdOrName(id)),
-            (None, Some(selector)) => Some(ExitNodeChoice::IpOrName(selector.clone())),
+            (None, Some(selector)) => Some(ExitNodeChoice::IpOrName(selector)),
             (None, None) => None,
         }
     }
@@ -1057,6 +1057,25 @@ mod tests {
         }
         let unset = serde_json::to_string(&Prefs::default()).unwrap();
         assert!(!unset.contains("exit_node_id"), "{unset}");
+    }
+
+    /// An empty string in any of the three fields is an unset field, as an empty value is in Go.
+    #[test]
+    fn an_empty_exit_node_field_is_unset() {
+        let choice = |json: &str| {
+            let prefs: Prefs = serde_json::from_str(json).unwrap();
+            prefs.exit_node_choice()
+        };
+        let id = Some(ExitNodeChoice::StableId("nADMIN".into()));
+        let name = Some(ExitNodeChoice::IpOrName("exit".into()));
+        let got = [
+            choice(r#"{"exit_node":""}"#),
+            choice(r#"{"exit_node":"","exit_node_id":"","auto_exit_node":""}"#),
+            // Still exactly that ID: no fallback to a node with this name.
+            choice(r#"{"exit_node":"","exit_node_id":"nADMIN"}"#),
+            choice(r#"{"exit_node":"exit","exit_node_id":"","auto_exit_node":""}"#),
+        ];
+        assert_eq!(got, [None, None, id, name]);
     }
 
     #[test]
