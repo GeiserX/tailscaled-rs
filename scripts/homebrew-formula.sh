@@ -66,7 +66,8 @@ grep -q '^  sha256 "' "$formula" || { echo "no sha256 line to rewrite in $formul
 url="${url_prefix}${tag}.tar.gz"
 
 # Print the newer one of two different tags, in the order of SemVer: a prerelease (v1.2.3-rc.1) is older
-# than its release (v1.2.3), and a number in it is older than a word. `sort -V` knows neither.
+# than its release (v1.2.3), and a number in it is older than a word. `sort -V` knows neither. Build
+# metadata (v1.2.3+build) does not count.
 newer() {
     LC_ALL=C awk -v one="$1" -v two="$2" '
         # Below 0 if the dotted list a is older than b, and above 0 if it is newer.
@@ -82,9 +83,11 @@ newer() {
             return n - m
         }
         BEGIN {
-            i = index(one, "-"); j = index(two, "-")
-            by = order(substr(one, 2, i ? i - 2 : length(one)), substr(two, 2, j ? j - 2 : length(two)))
-            if (by == 0 && i && j) by = order(substr(one, i + 1), substr(two, j + 1))
+            a = one; b = two
+            sub(/\+.*/, "", a); sub(/\+.*/, "", b)
+            i = index(a, "-"); j = index(b, "-")
+            by = order(substr(a, 2, i ? i - 2 : length(a)), substr(b, 2, j ? j - 2 : length(b)))
+            if (by == 0 && i && j) by = order(substr(a, i + 1), substr(b, j + 1))
             else if (by == 0) by = j - i
             print (by > 0 ? one : two)
         }'
