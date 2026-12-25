@@ -1,0 +1,25 @@
+# The Homebrew formula holds the checksum of a release's tarball, so it can only be refreshed after the
+# release. This looks once a week whether that was done. It changes nothing.
+
+name: Homebrew formula
+
+on:
+  schedule:
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: formula on main installs the released version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      # Without a tag, the script takes the version in Cargo.toml: the last release.
+      - name: Compare the formula with the released tag
+        run: scripts/homebrew-formula.sh --check

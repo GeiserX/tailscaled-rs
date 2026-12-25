@@ -94,3 +94,19 @@ jobs:
           files: |
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.checksum }}
+
+  # The formula holds the checksum of the tag's tarball, so nobody can refresh it before the tag exists.
+  # This only reminds. The check that can fail is homebrew-formula.yml, once a week.
+  homebrew-reminder:
+    name: reminder to refresh the homebrew formula
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Say how to refresh the formula
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          text="Refresh the Homebrew formula: run scripts/homebrew-formula.sh --write $TAG and merge the change."
+          echo "::warning title=Homebrew formula::$text"
+          echo "$text" >> "$GITHUB_STEP_SUMMARY"

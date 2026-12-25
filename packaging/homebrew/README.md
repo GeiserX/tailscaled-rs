@@ -107,9 +107,12 @@ cut. Refresh it with the script rather than by hand, so the digest is of the byt
 serves:
 
 ```bash
-scripts/homebrew-formula.sh --write v0.53.0   # omit the tag to use the version in Cargo.toml
+scripts/homebrew-formula.sh --write v0.72.0   # omit the tag to use the version in Cargo.toml
 git diff packaging/homebrew/tailscaled-rs.rb  # url + sha256, nothing else
 ```
+
+The release workflow reminds of this in its summary. The workflow *Homebrew formula* looks at the formula
+on `main` once a week, and fails while it does not install the last release. You can also start it by hand.
 
 `tests/homebrew_formula.rs` allows that lag and refuses the reverse — a formula claiming a version
 this tree has not released — along with the drift that actually breaks an install: a binary the
