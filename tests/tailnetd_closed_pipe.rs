@@ -17,7 +17,7 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(name: &str) -> Self {
+    fn start(name: &str, stdout: Stdio, stderr: Stdio) -> Self {
         let dir = std::env::temp_dir().join(format!("tailnetd-pipe-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the state directory");
@@ -28,8 +28,8 @@ impl Daemon {
             .arg(dir.join("s"))
             .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
             .env("TAILNETD_LOG", "info")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .expect("start tailnetd");
         Self { child, dir }
@@ -58,7 +58,7 @@ impl Drop for Daemon {
 
 #[test]
 fn the_daemon_keeps_running_after_a_sigpipe() {
-    let mut daemon = Daemon::start("signal");
+    let mut daemon = Daemon::start("signal", Stdio::piped(), Stdio::null());
     // Keep the log pipe open and empty, so that only the signal below is tested.
     let mut log = daemon.child.stdout.take().expect("the log pipe");
     std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
@@ -85,9 +85,22 @@ fn the_daemon_keeps_running_after_a_sigpipe() {
 
 #[test]
 fn the_daemon_keeps_running_when_its_log_reader_goes_away() {
-    let mut daemon = Daemon::start("log");
+    let mut daemon = Daemon::start("log", Stdio::piped(), Stdio::null());
     // The first line comes long before the socket, so more lines meet the closed pipe.
     let mut log = BufReader::new(daemon.child.stdout.take().expect("the log pipe"));
+    let mut line = String::new();
+    log.read_line(&mut line).expect("read the first log line");
+    drop(log);
+    daemon.wait_until_it_serves();
+}
+
+/// As in `tailnetd 2>&1 | head -n 1`: the report of a failed write to the log fails too.
+#[test]
+fn the_daemon_keeps_running_when_nobody_reads_its_log_and_its_errors() {
+    let (reader, writer) = std::io::pipe().expect("make a pipe");
+    let both = writer.try_clone().expect("copy the pipe");
+    let mut daemon = Daemon::start("merged", both.into(), writer.into());
+    let mut log = BufReader::new(reader);
     let mut line = String::new();
     log.read_line(&mut line).expect("read the first log line");
     drop(log);
