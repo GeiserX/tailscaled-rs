@@ -14,7 +14,8 @@
 
 > **2026-12-24:** updated again, for the Linux firewall flags and rules, IPv6 in TUN mode, `lock add`,
 > `remove` and `revoke-keys`, the `serve` service verbs, `completion`, `status --header`, `file get --wait`
-> and `--loop`, `--exit-node=auto:any`, and the write access of `--operator` and `TS_PERMIT_CERT_UID`.
+> and `--loop`, `--exit-node=auto:any`, the write access of `--operator`, and the certificate access of
+> `TS_PERMIT_CERT_UID`, which allows no other write.
 
 > **2026-10-14: the code factory that drove this repo stopped.** The state at that point, the gaps by
 > area, the open backlog and how to resume are in
