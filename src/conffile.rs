@@ -12,7 +12,7 @@
 //!
 //! * a file path — the common case;
 //! * [`VM_USER_DATA_PATH`] (`vm:user-data`), the VM's user-data from the cloud instance metadata
-//!   service (EC2) — recognized here, but see [`load`]: this build cannot read it;
+//!   service (EC2);
 //! * either of those behind an [`OPTIONAL_PREFIX`] (`optional:`) marker, meaning an **absent** source
 //!   is not fatal — the node boots unconfigured and can be enrolled interactively instead of failing
 //!   to start, while a source that is present but **invalid** still fails.
@@ -264,8 +264,8 @@ pub const VM_USER_DATA_PATH: &str = "vm:user-data";
 pub const OPTIONAL_PREFIX: &str = "optional:";
 
 /// "No config was provided" — the Rust analogue of Go's `conffile.ErrNoConfig`, and the error
-/// [`load`] reports for every **read-phase** failure: a missing or unreadable file, or a
-/// `vm:user-data` source this build cannot read.
+/// [`load`] reports for every **read-phase** failure: a missing or unreadable file, or a metadata
+/// service that has no user data or does not answer.
 ///
 /// It is deliberately distinguishable from the errors [`load`] returns once the bytes ARE in hand (a
 /// JSON syntax error, an absent/unsupported `version`), because that is the entire contract of the
@@ -276,9 +276,9 @@ pub const OPTIONAL_PREFIX: &str = "optional:";
 pub struct NoConfig {
     /// The source as the operator named it (`/etc/tailnetd/config.json`, `vm:user-data`, …).
     pub source: String,
-    /// Why nothing could be read from it (the underlying I/O error, or why the source is unreadable
-    /// by this build). Carried as a string because it is only ever reported, never re-inspected —
-    /// Go likewise flattens it in with `fmt.Errorf("%w: %v", ErrNoConfig, err)`.
+    /// Why nothing could be read from it (the underlying error). Carried as a string because it is
+    /// only ever reported, never re-inspected — Go likewise flattens it in with
+    /// `fmt.Errorf("%w: %v", ErrNoConfig, err)`.
     pub reason: String,
 }
 
@@ -309,7 +309,6 @@ pub enum ConfigSource {
     /// A JSON config document at this path on disk.
     File(std::path::PathBuf),
     /// The VM's user-data, from the cloud instance metadata service (Go `VMUserDataPath`, EC2 today).
-    /// Recognized by this build but not readable by it — see [`load`].
     VmUserData,
 }
 
@@ -417,33 +416,28 @@ impl ConfigFlag {
 /// (bad JSON, missing or unsupported `version`) is a plain error. Only the first kind is survivable,
 /// and only behind `optional:` — see [`ConfigFlag::load`].
 ///
-/// ## `vm:user-data` is recognized but not readable here
-///
-/// Go reads [`VM_USER_DATA_PATH`] from the EC2 instance metadata service, behind its `HasAWS` build
-/// feature; a Go build *without* that feature returns `feature.ErrUnavailable`, which `conffile.Load`
-/// wraps in `ErrNoConfig` exactly like a missing file. This fork has no cloud-metadata client, so it
-/// takes that same branch. The point is the error path, and it is now the right one: the sentinel is
-/// recognized rather than mistaken for a filename, `--config optional:vm:user-data` (the cloud-init
-/// form) boots unconfigured instead of dying at startup, and a bare `--config vm:user-data` still
-/// fails loudly — naming what is missing — rather than silently ignoring a declared config source.
+/// It blocks, for [`VM_USER_DATA_PATH`] up to some seconds: async callers use `spawn_blocking`.
 pub fn load(source: &ConfigSource) -> Result<Config> {
-    let raw = match source {
-        ConfigSource::File(path) => std::fs::read(path).map_err(|e| {
-            anyhow!(NoConfig {
-                source: source.to_string(),
-                reason: e.to_string(),
-            })
-        })?,
-        ConfigSource::VmUserData => {
-            return Err(anyhow!(NoConfig {
-                source: VM_USER_DATA_PATH.to_string(),
-                reason: "reading a VM's user-data (cloud instance metadata) is not supported by \
-                         this build"
-                    .to_string(),
-            }));
-        }
-    };
+    parse(source, &read(source, crate::ec2::METADATA_URL)?)
+}
 
+/// The bytes of `source`. Every failure is [`NoConfig`], as in Go.
+fn read(source: &ConfigSource, metadata_url: &str) -> Result<Vec<u8>> {
+    match source {
+        ConfigSource::File(path) => std::fs::read(path).map_err(|e| e.to_string()),
+        ConfigSource::VmUserData => {
+            crate::ec2::user_data(metadata_url).map_err(|e| format!("{e:#}"))
+        }
+    }
+    .map_err(|reason| {
+        anyhow!(NoConfig {
+            source: source.to_string(),
+            reason,
+        })
+    })
+}
+
+fn parse(source: &ConfigSource, raw: &[u8]) -> Result<Config> {
     // Gate the version BEFORE decoding the whole body (Go decodes a {version} probe first), so an
     // unsupported version yields a precise message rather than a confusing field error.
     // Go v1.106.0 ipn/conffile/conffile.go:88-108 and ipn/conf.go:18-19 use
@@ -471,7 +465,7 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
             Ok(version)
         }
     }
-    let mut decoder = serde_json::Deserializer::from_slice(&raw);
+    let mut decoder = serde_json::Deserializer::from_slice(raw);
     let version = serde::Deserializer::deserialize_map(&mut decoder, VersionProbe)
         .and_then(|version| decoder.end().map(|()| version))
         .with_context(|| format!("parsing config file {source} (must be valid JSON)"))?;
@@ -483,7 +477,7 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
         ),
     }
 
-    let mut body = serde_json::Deserializer::from_slice(&raw);
+    let mut body = serde_json::Deserializer::from_slice(raw);
     let mut parsed = serde::Deserializer::deserialize_map(&mut body, ConfigBody)
         .with_context(|| format!("parsing config file {source}"))?;
     parsed.version.clone_from(&version);
@@ -2102,23 +2096,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `vm:user-data` is RECOGNIZED (not treated as a filename) and reports absence, the branch Go
-    /// takes on a build without cloud-metadata support (`feature.ErrUnavailable`, wrapped in
-    /// `ErrNoConfig`). So the sentinel no longer dies with a bogus "no such file" and, behind
-    /// `optional:`, does not fail startup at all.
+    /// `vm:user-data` is the config that the metadata service holds. Without one there is no config,
+    /// so `optional:` starts the daemon; with user data that is not a config it does not start.
     #[test]
-    fn vm_user_data_source_reports_no_config_naming_the_missing_support() {
-        let err = match load(&ConfigSource::VmUserData) {
-            Ok(_) => panic!("this build cannot read the VM user-data"),
-            Err(e) => e,
-        };
+    fn vm_user_data_comes_from_the_metadata_service() {
+        use crate::ec2::fake::{TOKEN, metadata_service};
+        let source = ConfigSource::VmUserData;
+        let token = ("200 OK", TOKEN);
+
+        let (base, _server) =
+            metadata_service(token, ("200 OK", r#"{"version":"alpha0","Hostname":"vm"}"#));
+        let raw = read(&source, &base).expect("user data");
+        let config = parse(&source, &raw).expect("a config");
+        assert_eq!(config.parsed.hostname.as_deref(), Some("vm"));
+
+        let (base, _server) = metadata_service(token, ("404 Not Found", ""));
+        let err = read(&source, &base).expect_err("no user data");
         assert!(is_no_config(&err), "{err}");
-        let msg = err.to_string();
-        assert!(msg.contains("vm:user-data"), "{msg}");
-        assert!(
-            msg.contains("not supported by this build"),
-            "the error must name what is missing, not pretend it was a file: {msg}"
-        );
+        assert!(err.to_string().contains("vm:user-data"), "{err}");
+        assert!(err.to_string().contains("404 Not Found"), "{err}");
+
+        let err = parse(&source, b"#cloud-config")
+            .err()
+            .expect("not a config");
+        assert!(!is_no_config(&err), "{err}");
     }
 
     /// The `optional:` contract end-to-end, through the production `ConfigFlag::load`:
@@ -2147,16 +2148,10 @@ mod tests {
             Ok(false),
             "an absent optional source must not fail startup"
         );
-        // Same for the cloud-init form this bead is named after.
-        assert_eq!(loaded("optional:vm:user-data"), Ok(false));
         // Absent + required → error (unchanged fail-fast contract).
         match loaded(&missing_s) {
             Err(e) => assert!(e.contains("no config present"), "{e}"),
             Ok(_) => panic!("a required but absent config must fail"),
-        }
-        match loaded("vm:user-data") {
-            Err(e) => assert!(e.contains("not supported by this build"), "{e}"),
-            Ok(_) => panic!("a required vm:user-data source must fail on this build"),
         }
 
         // Present but malformed → fails EVEN with `optional:` (the whole point: optional means

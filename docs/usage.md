@@ -30,9 +30,8 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 #                      AuthKey may be a literal or "file:<path>". Merged over persisted prefs.
 #                      While a config is in use, `tnet up/down/login/logout/set/serve` are refused,
 #                      as in Go. Add "Locked":false to the config to allow them.
-#                      <source> is a path, or "vm:user-data" (the VM's user-data via the cloud
-#                      instance metadata service — recognized, but this build has no metadata
-#                      client, so it reports the source as absent). Prefix either with
+#                      <source> is a path, or "vm:user-data" (the user data of an EC2 instance,
+#                      from its metadata service). Prefix either with
 #                      "optional:" to boot UNCONFIGURED when the source is absent instead of
 #                      failing to start; a source that is present but invalid still fails.
 #   --version          print version and exit;  --help  full usage

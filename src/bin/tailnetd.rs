@@ -160,9 +160,7 @@ struct Args {
     /// when the source is absent instead of failing"):
     ///
     /// * `<path>` — a JSON config file on disk;
-    /// * `vm:user-data` — the VM's user-data from the cloud instance metadata service. Recognized,
-    ///   but this build has no cloud-metadata client, so it reports the source as absent (the same
-    ///   branch a Go build without its `HasAWS` feature takes) — see `tailscaled_rs::conffile::load`;
+    /// * `vm:user-data` — the VM's user-data from the instance metadata service of EC2;
     /// * `optional:<source>` — an ABSENT source is not fatal: the node boots unconfigured and can be
     ///   enrolled interactively instead of refusing to start. A source that is present but INVALID
     ///   still fails. This is what makes the `--config optional:vm:user-data` line in a cloud-init
@@ -642,12 +640,13 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
         .map(|t| !matches!(t, tailscaled_rs::tunflag::TunTransport::Netstack));
     let config_authkey = match args.config.as_deref().and_then(conffile::ConfigFlag::parse) {
         Some(flag) => {
-            match flag
-                .load()
-                .with_context(|| format!("loading --config {}", flag.source))?
+            let source = flag.source.clone();
+            match tokio::task::spawn_blocking(move || flag.load())
+                .await?
+                .with_context(|| format!("loading --config {source}"))?
             {
                 Some(config) => {
-                    tracing::info!(source = %flag.source, version = %config.version, "applying --config");
+                    tracing::info!(%source, version = %config.version, "applying --config");
                     let authkey = backend.apply_config_with_tun(&config, tun_override).await?;
                     // Record the config source on the backend so the `reload-config` LocalAPI verb (Go
                     // `tailscaled`'s `reload-config`) can re-read this exact source and re-adopt its
@@ -655,7 +654,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
                     // config-less daemon has nothing to reload, and `reload_config` then returns
                     // `Ok(None)` (Go's `(false, nil)`), which `tnet reload-config` reports as
                     // `config mode not in use` + exit 1. Not an error: nothing failed.
-                    backend.set_config_source(flag.source.clone());
+                    backend.set_config_source(source);
                     authkey
                 }
                 // `optional:` + absent: `ConfigFlag::load` already logged which source was missing.

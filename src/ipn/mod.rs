@@ -11071,8 +11071,14 @@ impl Backend {
         // unsupported-version file is rejected here, before any mutation — the same fail-hard contract
         // as boot). `apply_config` then validates every field BEFORE mutating prefs (all-or-nothing),
         // so a bad reload leaves the running node's prefs untouched.
-        let config = crate::conffile::load(&source)
-            .with_context(|| format!("reloading --config {source}"))?;
+        // The lock is held for this read, as Go holds `b.mu`: the config that is applied is the one
+        // that was there when the reload had its turn.
+        let config = tokio::task::spawn_blocking({
+            let source = source.clone();
+            move || crate::conffile::load(&source)
+        })
+        .await?
+        .with_context(|| format!("reloading --config {source}"))?;
         tracing::info!(source = %source, version = %config.version, "reloading --config");
         // Merge + persist (and capture, only to drop) the config's auth key — a reload is not a
         // re-auth (see the doc comment). `apply_config` already persists the merged prefs.
