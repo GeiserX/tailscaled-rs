@@ -544,9 +544,8 @@ async fn cleanup_bound_socket(socket_path: &Path, expected_id: Option<(u64, u64)
 
 #[cfg(unix)]
 fn unlink_bound_socket(socket_path: &Path, expected: (u64, u64)) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::AtFlags;
+    use std::io::Error;
 
     let parent = socket_path
         .parent()
@@ -555,39 +554,23 @@ fn unlink_bound_socket(socket_path: &Path, expected: (u64, u64)) -> Result<()> {
     let file_name = socket_path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("socket path has no file name"))?;
-    let c_parent = CString::new(parent.as_os_str().as_bytes())?;
-    let c_name = CString::new(file_name.as_bytes())?;
-    let dir_fd = open_dir_for_lookup(&c_parent).context("opening the socket dir")?;
-    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is valid and `dir_st` is a valid out-pointer.
-    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("fstat the socket dir");
-    }
+    let dir_fd = open_dir_for_lookup(parent).context("opening the socket dir")?;
+    let dir_st = rustix::fs::fstat(&dir_fd)
+        .map_err(Error::from)
+        .context("fstat the socket dir")?;
     let euid = auth::current_euid();
     if !parent_dir_is_trusted(&dir_st, euid) {
         anyhow::bail!("the socket dir is writable by other users");
     }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, `st` is a valid out-pointer.
-    if unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("lstat the socket");
-    }
+    let st = rustix::fs::statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(Error::from)
+        .context("lstat the socket")?;
     if !stat_is_socket(&st) || st.st_uid != euid || stat_dev_ino(&st) != expected {
         anyhow::bail!("the path no longer names the socket this daemon bound");
     }
-    // SAFETY: `dir_fd` is valid and `c_name` is NUL-terminated.
-    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("unlink the socket");
-    }
-    Ok(())
+    rustix::fs::unlinkat(&dir_fd, file_name, AtFlags::empty())
+        .map_err(Error::from)
+        .context("unlink the socket")
 }
 
 /// Open a directory only to look names up in it (`fstat`, `*at` calls), so it needs search
@@ -595,41 +578,35 @@ fn unlink_bound_socket(socket_path: &Path, expected: (u64, u64)) -> Result<()> {
 /// for Go, which binds and chmods by path. Linux uses `O_PATH`, macOS and FreeBSD `O_SEARCH`; where
 /// the search-only open is refused (a kernel without `O_SEARCH`), a plain read open is tried.
 #[cfg(unix)]
-fn open_dir_for_lookup(c_dir: &std::ffi::CStr) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd, OwnedFd};
+fn open_dir_for_lookup(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
     #[cfg(target_os = "linux")]
-    let search = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let search = OFlags::PATH;
+    // rustix has no name for this flag.
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    let search = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let search = OFlags::from_bits_retain(libc::O_SEARCH as _);
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-    let search = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let read = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let open = |flags: libc::c_int| {
-        // SAFETY: `c_dir` is NUL-terminated; the fd is wrapped in `OwnedFd` immediately on success.
-        let raw = unsafe { libc::open(c_dir.as_ptr(), flags) };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `raw >= 0` is a freshly opened owned file descriptor.
-        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    let search = OFlags::RDONLY;
+    let open = |how: OFlags| {
+        let flags = how | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        rustix::fs::open(dir, flags, Mode::empty())
     };
     match open(search) {
         Ok(fd) => Ok(fd),
-        Err(e) if search == read => Err(e),
-        Err(e) => open(read).map_err(|_| e),
+        Err(e) if search == OFlags::RDONLY => Err(e.into()),
+        Err(e) => open(OFlags::RDONLY).map_err(|_| e.into()),
     }
 }
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
+fn stat_dev_ino(st: &rustix::fs::Stat) -> (u64, u64) {
     (st.st_dev as u64, st.st_ino as u64)
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-fn stat_is_socket(st: &libc::stat) -> bool {
-    (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+fn stat_is_socket(st: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(st.st_mode).is_socket()
 }
 
 /// The socket dir can be changed by users other than root and the daemon, and the chmod cannot be
@@ -661,7 +638,7 @@ fn skip_chmod_in_untrusted_dir(parent: &Path, socket_path: &Path, socket_perm: u
 /// or carrying the sticky bit (`S_ISVTX`, e.g. `/tmp` at `1777`).
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-fn parent_dir_is_trusted(st: &libc::stat, euid: u32) -> bool {
+fn parent_dir_is_trusted(st: &rustix::fs::Stat, euid: u32) -> bool {
     let trusted_owner = st.st_uid == 0 || st.st_uid == euid;
     let mode = st.st_mode as u32;
     let no_untrusted_write = (mode & 0o022) == 0;
@@ -686,11 +663,8 @@ async fn chmod_socket_inode(
     socket_perm: u32,
     expected_id: Option<(u64, u64)>,
 ) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "linux")]
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{AtFlags, Mode, RawMode};
+    use std::io::Error;
 
     let parent = socket_path
         .parent()
@@ -699,23 +673,17 @@ async fn chmod_socket_inode(
     let file_name = socket_path.file_name().ok_or_else(|| {
         anyhow::anyhow!("LocalAPI socket {} has no file name", socket_path.display())
     })?;
-    let c_parent = CString::new(parent.as_os_str().as_bytes())
-        .with_context(|| format!("invalid socket parent path {}", parent.display()))?;
-    let c_name = CString::new(file_name.as_bytes())
-        .with_context(|| format!("invalid socket file name {}", socket_path.display()))?;
+    let mode = Mode::from_raw_mode(socket_perm as RawMode);
 
-    let dir_fd = open_dir_for_lookup(&c_parent)
+    let dir_fd = open_dir_for_lookup(parent)
         .with_context(|| format!("opening socket dir {}", parent.display()))?;
     let euid = auth::current_euid();
 
-    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is valid and `dir_st` is a valid out-pointer.
-    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("fstat socket dir {}", parent.display()));
-    }
+    let dir_st = rustix::fs::fstat(&dir_fd)
+        .map_err(Error::from)
+        .with_context(|| format!("fstat socket dir {}", parent.display()))?;
 
-    let verify_stat = |st: &libc::stat| -> Result<()> {
+    let verify_stat = |st: &rustix::fs::Stat| -> Result<()> {
         if !stat_is_socket(st) || st.st_uid != euid {
             anyhow::bail!(
                 "LocalAPI socket {} is no longer the socket this daemon bound; refusing to chmod it",
@@ -735,121 +703,81 @@ async fn chmod_socket_inode(
 
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated. `O_PATH | O_NOFOLLOW` opens the
-        // socket inode itself without connecting or following symlinks.
-        let sock_raw = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if sock_raw < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                anyhow::bail!(
-                    "LocalAPI socket {} is a symlink; refusing to chmod it",
-                    socket_path.display()
-                );
+        use rustix::fs::OFlags;
+        use rustix::io::Errno;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // `O_PATH | O_NOFOLLOW` opens the socket inode itself without connecting or following
+        // symlinks.
+        let how = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sock_fd = match rustix::fs::openat(&dir_fd, file_name, how, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => anyhow::bail!(
+                "LocalAPI socket {} is a symlink; refusing to chmod it",
+                socket_path.display()
+            ),
+            Err(e) => {
+                return Err(Error::from(e)).with_context(|| {
+                    format!("opening LocalAPI socket inode {}", socket_path.display())
+                });
             }
-            return Err(err).with_context(|| {
-                format!("opening LocalAPI socket inode {}", socket_path.display())
-            });
-        }
-        // SAFETY: `sock_raw >= 0` is a freshly opened owned file descriptor.
-        let sock_fd = unsafe { OwnedFd::from_raw_fd(sock_raw) };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `sock_fd` is valid and `st` is a valid out-pointer.
-        if unsafe { libc::fstat(sock_fd.as_raw_fd(), &mut st) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("fstat LocalAPI socket {}", socket_path.display()));
-        }
+        };
+        let st = rustix::fs::fstat(&sock_fd)
+            .map_err(Error::from)
+            .with_context(|| format!("fstat LocalAPI socket {}", socket_path.display()))?;
         verify_stat(&st)?;
 
-        let proc_fd_path = CString::new(format!("/proc/self/fd/{}", sock_fd.as_raw_fd()))
-            .expect("numeric fd path has no NUL");
-        #[allow(clippy::unnecessary_cast)]
-        let rc = unsafe { libc::chmod(proc_fd_path.as_ptr(), socket_perm as libc::mode_t) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::NotFound {
-            return Err(err).with_context(|| {
-                format!(
-                    "chmod {socket_perm:04o} LocalAPI socket {}",
-                    socket_path.display()
-                )
-            });
+        let proc_fd_path = format!("/proc/self/fd/{}", sock_fd.as_raw_fd());
+        let perm = std::fs::Permissions::from_mode(socket_perm);
+        match std::fs::set_permissions(proc_fd_path, perm) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "chmod {socket_perm:04o} LocalAPI socket {}",
+                        socket_path.display()
+                    )
+                });
+            }
         }
         // `/proc` unavailable: fall back to `fchmodat` only if the parent directory cannot be
         // modified by untrusted users.
         if !parent_dir_is_trusted(&dir_st, euid) {
             return skip_chmod_in_untrusted_dir(parent, socket_path, socket_perm);
         }
-        #[allow(clippy::unnecessary_cast)]
-        if unsafe {
-            libc::fchmodat(
-                dir_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                socket_perm as libc::mode_t,
-                0,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
+        rustix::fs::chmodat(&dir_fd, file_name, mode, AtFlags::empty())
+            .map_err(Error::from)
+            .with_context(|| {
                 format!(
                     "chmod {socket_perm:04o} LocalAPI socket {}",
                     socket_path.display()
                 )
-            });
-        }
-        Ok(())
+            })
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, `st` is a valid out-pointer.
-        if unsafe {
-            libc::fstatat(
-                dir_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("lstat LocalAPI socket {}", socket_path.display()));
-        }
+        let st = rustix::fs::statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(Error::from)
+            .with_context(|| format!("lstat LocalAPI socket {}", socket_path.display()))?;
         verify_stat(&st)?;
         if !parent_dir_is_trusted(&dir_st, euid) {
             return skip_chmod_in_untrusted_dir(parent, socket_path, socket_perm);
         }
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        let flags = AtFlags::SYMLINK_NOFOLLOW;
         #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-        let flags = 0;
-        #[allow(clippy::unnecessary_cast)]
-        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated.
-        if unsafe {
-            libc::fchmodat(
-                dir_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                socket_perm as libc::mode_t,
-                flags,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
+        let flags = AtFlags::empty();
+        rustix::fs::chmodat(&dir_fd, file_name, mode, flags)
+            .map_err(Error::from)
+            .with_context(|| {
                 format!(
                     "chmod {socket_perm:04o} LocalAPI socket {}",
                     socket_path.display()
                 )
-            });
-        }
-        Ok(())
+            })
     }
 }
 
@@ -877,39 +805,25 @@ fn open_new_socket_dir_if_restricted(dir: &Path, socket_perm: u32) {
 
 #[cfg(unix)]
 fn widen_new_socket_dir(dir: &Path) -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Error;
 
-    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    // SAFETY: `c_dir` is NUL-terminated; the fd is wrapped in `OwnedFd` immediately on success.
-    let raw = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error()).context("opening the new socket dir");
-    }
-    // SAFETY: `raw >= 0` is a freshly opened owned file descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is valid and `st` is a valid out-pointer.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("fstat the new socket dir");
-    }
+    let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(dir, how, Mode::empty())
+        .map_err(Error::from)
+        .context("opening the new socket dir")?;
+    let st = rustix::fs::fstat(&fd)
+        .map_err(Error::from)
+        .context("fstat the new socket dir")?;
     if st.st_uid != auth::current_euid() {
         anyhow::bail!("the new socket dir is not owned by the daemon");
     }
-    #[allow(clippy::unnecessary_cast)]
-    if (st.st_mode as u32) & 0o077 != 0 {
+    if Mode::from_raw_mode(st.st_mode).intersects(Mode::RWXG | Mode::RWXO) {
         return Ok(());
     }
-    // SAFETY: `fd` is a valid descriptor of the directory checked above.
-    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o755) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("chmod 0755 the new socket dir");
-    }
-    Ok(())
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o755))
+        .map_err(Error::from)
+        .context("chmod 0755 the new socket dir")
 }
 
 /// How a connection resolves its [`Access`] on each write request.
@@ -7859,6 +7773,73 @@ mod tests {
         assert_eq!(mode, 0o700, "a symlink's target must never be widened");
     }
 
+    /// Only the daemon's own directory is widened, and what fails says why.
+    #[cfg(unix)]
+    #[test]
+    fn widen_new_socket_dir_refuses_what_is_not_the_daemons() {
+        let base = unique_socket_test_dir("widenerr");
+        std::fs::create_dir_all(&base).expect("create base");
+        std::fs::write(base.join("file"), b"").expect("write file");
+        std::os::unix::fs::symlink(&base, base.join("link")).expect("symlink");
+        let error = |dir: &Path| format!("{:#}", widen_new_socket_dir(dir).unwrap_err());
+        let link = error(&base.join("link"));
+        let file = error(&base.join("file"));
+        let absent = error(&base.join("absent"));
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(link.starts_with("opening the new socket dir: "), "{link}");
+        for (error, code) in [(file, libc::ENOTDIR), (absent, libc::ENOENT)] {
+            let why = std::io::Error::from_raw_os_error(code);
+            assert_eq!(error, format!("opening the new socket dir: {why}"));
+        }
+        if auth::current_euid() != 0 {
+            let of_root = error(Path::new("/usr"));
+            assert!(of_root.contains("not owned by the daemon"), "{of_root}");
+        }
+    }
+
+    /// A directory that lets in anyone else had its mode chosen, so it stays.
+    #[cfg(unix)]
+    #[test]
+    fn widen_new_socket_dir_keeps_a_mode_that_lets_others_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_socket_test_dir("widenkeep");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let after = [0o710, 0o701].map(|mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            widen_new_socket_dir(&dir).expect("widen");
+            std::fs::metadata(&dir).expect("stat").permissions().mode() & 0o777
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, [0o710, 0o701]);
+    }
+
+    /// The errors of the system stay `io::Error`s with their code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_and_unlink_of_a_missing_socket_say_so() {
+        let dir = unique_socket_test_dir("nosock");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("chmod 0700");
+        let absent = dir.join("s");
+        let in_no_dir = dir.join("absent").join("s");
+        let errors = [
+            chmod_socket_inode(&absent, 0o666, None).await.unwrap_err(),
+            chmod_socket_inode(&in_no_dir, 0o666, None)
+                .await
+                .unwrap_err(),
+            unlink_bound_socket(&absent, (0, 0)).unwrap_err(),
+            unlink_bound_socket(&in_no_dir, (0, 0)).unwrap_err(),
+        ];
+        let _ = std::fs::remove_dir_all(&dir);
+        for e in errors {
+            let os = e.downcast_ref::<std::io::Error>();
+            let code = os.and_then(std::io::Error::raw_os_error);
+            assert_eq!(code, Some(libc::ENOENT), "{e:#}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn open_new_socket_dir_if_restricted_rescues_0700_only_for_0666_socket() {
@@ -7967,8 +7948,8 @@ mod tests {
         let Some(dir) = std::env::var_os("TAILNETD_TEST_UMASK0_DIR") else {
             return;
         };
-        // SAFETY: umask has no preconditions; this process exists only for this test.
-        unsafe { libc::umask(0) };
+        // For the whole process, which exists only for this test.
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0));
         prepare_socket_dir(std::path::Path::new(&dir), 0o666)
             .await
             .expect("prepare_socket_dir");
@@ -8037,8 +8018,8 @@ mod tests {
         if std::env::var_os("TAILNETD_TEST_SOCKMODE_CHILD").is_none() {
             return;
         }
-        // SAFETY: umask has no preconditions; this process exists only for this test.
-        unsafe { libc::umask(0o022) };
+        // For the whole process, which exists only for this test.
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
 
         // Keep the socket path short: macOS limits Unix domain socket paths to 104 bytes, and
         // `std::env::temp_dir()` (`/var/folders/...`) plus a nanosecond suffix can exceed it.
@@ -8131,8 +8112,8 @@ mod tests {
         let Some(dir) = std::env::var_os("TAILNETD_TEST_UMASK077_DIR") else {
             return;
         };
-        // SAFETY: umask has no preconditions; this process exists only for this test.
-        unsafe { libc::umask(0o077) };
+        // For the whole process, which exists only for this test.
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
         prepare_socket_dir(std::path::Path::new(&dir), 0o666)
             .await
             .expect("prepare_socket_dir");
@@ -8233,11 +8214,25 @@ mod tests {
         cleanup_bound_socket(&sock, bound_id).await;
         assert!(sock.exists(), "replacement pathname must NOT be unlinked");
 
+        // The path is a link to the bound socket by now -> the link is not the daemon's to remove.
+        std::fs::remove_file(&sock).expect("remove replacement");
+        let moved = dir.join("moved.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind moved");
+        let bound_id = bound_socket_id(&sock).await;
+        drop(listener);
+        std::fs::rename(&sock, &moved).expect("move the socket");
+        std::os::unix::fs::symlink(&moved, &sock).expect("symlink");
+        cleanup_bound_socket(&sock, bound_id).await;
+        assert!(
+            std::fs::symlink_metadata(&sock).is_ok(),
+            "a link to the socket must NOT be unlinked"
+        );
+
         // Case 3: the socket is still ours, but the dir lets other users swap entries between the
         // check and the unlink -> left in place.
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::remove_file(&sock).expect("remove replacement");
+            std::fs::remove_file(&sock).expect("remove the link");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
                 .expect("chmod 0777");
             let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind 3");
