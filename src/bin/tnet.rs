@@ -1906,9 +1906,10 @@ enum Command {
         #[command(subcommand)]
         cmd: ConfigureCmd,
     },
-    /// Install tailnetd as a system service (systemd/launchd) that starts at boot. Requires root.
+    /// Install the tailnetd that lies beside this program as a system service (systemd/launchd) that
+    /// starts now and at boot. Requires root.
     Install,
-    /// Remove the tailnetd system service. Requires root; leaves node state.
+    /// Remove the tailnetd system service and its program. Requires root; leaves node state.
     Uninstall,
 }
 

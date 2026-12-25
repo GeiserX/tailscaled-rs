@@ -3,7 +3,22 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## 0.73.0
+## Unreleased
+
+### `tnet install` installs the daemon
+
+`tnet install` now installs the `tailnetd` that lies in the same directory as `tnet`. Before, it copied
+`tnet` itself to `/usr/local/bin/tailnetd`, and the service could not run.
+
+- If you used `tnet install` before, run it again from a directory that holds both programs.
+- It now restarts a service that already runs, so a node loses its connections for a moment.
+- The `tailnetd` beside `tnet` must belong to root or to the owner of `tnet`, and other users must not be
+  able to change it or its directory. If another user could replace the installed program later, for
+  example the owner of a Homebrew directory, the install prints a warning.
+- On Linux it needs `systemctl` in `/usr/bin` or `/bin`. On NixOS, declare the service in the configuration
+  of the system.
+- `tnet uninstall` now also removes `/usr/local/bin/tailnetd`, as Go does on macOS. It leaves a link in
+  place. If that file is your only copy of the daemon, save it first.
 
 ### Linux nodes in TUN mode manage the firewall
 

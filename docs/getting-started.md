@@ -28,14 +28,18 @@ sudo ./target/release/tnet install
 sudo ./target/release/tnet uninstall
 ```
 
-`sudo tnet install` does three things: it copies the running `tailnetd` binary to
-`/usr/local/bin/tailnetd`, installs the service unit, and enables it to start at boot. Then check
-`tnet status` (or `sudo tnet status` — as root the CLI resolves the same system state dir).
+`sudo tnet install` copies the `tailnetd` that lies in the same directory as `tnet` to
+`/usr/local/bin/tailnetd`, installs the service unit, and starts the service now and at each boot. Then
+check `tnet status` (or `sudo tnet status` — as root the CLI resolves the same system state dir).
+
+To upgrade, run the `tnet install` of the new version. It replaces the running one. If the new version does
+not start, `tnet install` puts the old one back and starts it. On macOS it can only tell that launchd
+accepted the service, so look at `tnet status` there.
 
 | | Linux (systemd) | macOS (launchd) |
 | --- | --- | --- |
 | Service unit | `/etc/systemd/system/tailnetd.service` | `/Library/LaunchDaemons/cloud.tailscaled-rs.tailnetd.plist` |
-| Enable / load | `systemctl enable --now tailnetd` | `launchctl bootstrap system <plist>` |
+| Enable / load | `systemctl enable tailnetd`, `systemctl restart tailnetd` | `launchctl bootstrap system <plist>` |
 | State dir | `/var/lib/tailnetd` | `/usr/local/var/tailnetd` |
 
 > [!NOTE]
@@ -55,6 +59,7 @@ sudo ./target/release/tnet uninstall
 > installed binary and its unit therefore always agree, so a TUN build is never silently broken by a
 > sandbox that hides its device, and a userspace build is never needlessly granted `CAP_NET_ADMIN`.
 
-`tnet uninstall` disables/unloads the service and removes the unit, but **deliberately leaves the
-state dir** (it holds your node's key material), so a later `tnet install` resumes the same node.
+`tnet uninstall` disables/unloads the service and removes the unit and `/usr/local/bin/tailnetd` (unless
+that is a link, which a package manager made), but **deliberately leaves the state dir** (it holds your
+node's key material), so a later `tnet install` resumes the same node.
 To purge the node entirely, remove the state dir for your OS (above) by hand after uninstalling.
