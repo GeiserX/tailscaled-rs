@@ -461,11 +461,13 @@ pub fn netfilter_mode_str(mode: tailscale::NetfilterMode) -> &'static str {
 }
 
 /// Go `AdvertisesExitNode` (`ipn/prefs.go:817-822`): offered by the flag, or as the two default
-/// routes among the advertised ones.
+/// routes among the advertised ones, in whatever spelling they were given.
 pub fn offers_exit_node(flag: bool, routes: &[String]) -> bool {
-    flag || ["0.0.0.0/0", "::/0"]
-        .iter()
-        .all(|default| routes.iter().any(|r| r == default))
+    let has = |default: ipnet::IpNet| {
+        let mut routes = routes.iter().filter_map(|r| r.parse::<ipnet::IpNet>().ok());
+        routes.any(|r| r == default)
+    };
+    flag || (has(crate::routes::all_ipv4()) && has(crate::routes::all_ipv6()))
 }
 
 /// The Linux router settings that one `up` or `set` changes. `None` leaves a setting as it is.
@@ -659,6 +661,22 @@ mod tests {
             "a fresh node defaults to PERSISTENT (Go-faithful) so it survives reboots; \
              ephemeral is opt-in via `up --ephemeral`"
         );
+    }
+
+    #[test]
+    fn both_default_routes_offer_an_exit_node_in_any_spelling() {
+        for (routes, offers) in [
+            (vec!["0.0.0.0/0", "::/0"], true),
+            (vec!["0:0:0:0:0:0:0:0/0", "10.0.0.0/8", "0.0.0.0/0"], true),
+            (vec!["0.0.0.0/0"], false),
+            (vec!["::/0"], false),
+            (vec!["0.0.0.0/1", "::/1"], false),
+            (vec![], false),
+        ] {
+            let routes: Vec<String> = routes.into_iter().map(Into::into).collect();
+            assert_eq!(offers_exit_node(false, &routes), offers, "{routes:?}");
+            assert!(offers_exit_node(true, &routes));
+        }
     }
 
     #[test]
