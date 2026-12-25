@@ -397,9 +397,27 @@ async fn with_tun_node(
     })
     .await
     .unwrap_or_else(|e| panic!("systemd-resolved still lists {IF_NAME} after the shutdown: {e}"));
-    firewall_until(|rules| !rules.contains("ts-"))
+    firewall_until(|rules| !has_daemon_chain(rules))
         .await
         .unwrap_or_else(|e| panic!("firewall chains outlived the shutdown: {e}"));
+}
+
+/// Whether `rules`, as `iptables -S` prints them, declare a chain of the daemon.
+fn has_daemon_chain(rules: &str) -> bool {
+    rules.lines().any(|rule| {
+        let chain = rule.strip_prefix("-N ").map(str::trim);
+        matches!(chain, Some("ts-input" | "ts-forward" | "ts-postrouting"))
+    })
+}
+
+#[test]
+fn only_the_daemons_chains_count_as_left_behind() {
+    for chain in ["ts-input", "ts-forward", "ts-postrouting"] {
+        assert!(has_daemon_chain(&format!("-P INPUT ACCEPT\n-N {chain}\n")));
+    }
+    let others = "-P INPUT ACCEPT\n-N widgets-input\n-N ts-input-mine\n\
+                  -A INPUT -m comment --comment \"ts-input\" -j widgets-input\n";
+    assert!(!has_daemon_chain(others));
 }
 
 /// Polls the IPv4 firewall until `ok` accepts it: the filter and the nat table as `iptables -S`
