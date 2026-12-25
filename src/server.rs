@@ -2412,10 +2412,13 @@ async fn stream_notify(
     // `initial_outgoing_files` front-load (Go `NotifyInitialOutgoingFiles`): owed to the first epoch.
     let mut outgoing_pending = initial_outgoing_files;
     // `initial_client_version` front-load (Go `NotifyInitialClientVersion`): owed to the first frame,
-    // with a device or without. `seen_version` is the last version this watch knows of, `None` before the first
-    // epoch: a version that came while no watcher was attached is told by comparing with it.
+    // with a device or without. `seen_version` is the last version the daemon knew when this watch
+    // looked, `None` before the first epoch: a version that came while no watcher was attached is told
+    // by comparing with it. `version_dev` is the device of the last epoch that had one: what control
+    // tells a later device is news, even if it is the same version.
     let mut version_pending = engine_feeds.initial_client_version;
     let mut seen_version: Option<Option<tailscale::ClientVersion>> = None;
+    let mut version_dev: std::sync::Weak<tailscale::Device> = std::sync::Weak::new();
     // Go polls the engine every 2 seconds for as long as the watch lives, from 2 seconds after it
     // started (`ipn/ipnlocal/local.go:4239-4252`).
     let mut engine_tick = engine_feeds.engine_updates.then(engine_updates_interval);
@@ -2441,6 +2444,8 @@ async fn stream_notify(
             outgoing_rx.borrow_and_update();
             outgoing_pending = initial_outgoing_files;
             version_pending = engine_feeds.initial_client_version;
+            // As at the start: what is known by now is only for a watch that asked for it.
+            seen_version = None;
         };
     }
 
@@ -2470,22 +2475,18 @@ async fn stream_notify(
         }
 
         let Some(dev) = dev else {
-            // A version that a later device gets from control is news to this watch. So is one that the
-            // device that went had, if it went before the watch could tell of it.
-            match &mut seen_version {
-                None => seen_version = Some(None),
-                Some(seen) => {
-                    let known = backend.lock().await.last_client_version();
-                    if *seen != known {
-                        *seen = known.clone();
-                        if emit_client_version_frame(write_half, &mut session, backend, known)
-                            .await
-                            .is_err()
-                        {
-                            return Ok(()); // client hung up
-                        }
-                    }
-                }
+            // A version that the device that went had is news to this watch, if it went before the
+            // watch could tell of it. One that was known before the watch is not: the first frame has
+            // it for a watch that asked.
+            let known = backend.lock().await.last_client_version();
+            let missed = seen_version.as_ref().is_some_and(|seen| *seen != known);
+            seen_version = Some(known.clone());
+            if missed
+                && emit_client_version_frame(write_half, &mut session, backend, known)
+                    .await
+                    .is_err()
+            {
+                return Ok(()); // client hung up
             }
             // No bus to order an owed status snapshot against, so it goes out now. An `up` landing
             // after it still wakes `life`, which was subscribed before the snapshot was taken.
@@ -2926,11 +2927,21 @@ async fn stream_notify(
 
         // A client version that is new since the last epoch.
         {
+            // Of this device or, while control has told it nothing, of one before it, which can have
+            // gone before the watch could tell of it. Read before the device's own, so that a version
+            // that comes in between goes out once.
+            let known = backend.lock().await.last_client_version();
             let version = versions.borrow_and_update().clone();
-            let missed = seen_version.as_ref().is_some_and(|seen| *seen != version);
-            seen_version = Some(version.clone());
+            let later_dev = !epoch_dev.ptr_eq(&version_dev);
+            version_dev = epoch_dev.clone();
+            let told = version.is_some() && later_dev;
+            let known = version.or(known);
+            let missed = seen_version
+                .as_ref()
+                .is_some_and(|seen| told || *seen != known);
+            seen_version = Some(known.clone());
             if missed
-                && emit_client_version_frame(write_half, &mut session, backend, version)
+                && emit_client_version_frame(write_half, &mut session, backend, known)
                     .await
                     .is_err()
             {
@@ -10071,6 +10082,160 @@ mod tests {
             assert_eq!(frame.expect("a version frame"), Some(Box::new(version)));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A watch that starts without a node hears the version that is known already once, in its first
+    /// frame, and only if it asked. What control tells a later node is news to every watch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_known_version_comes_once_without_a_node() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        async fn down(backend: &Arc<Mutex<Backend>>) {
+            let down = Request::Down { reason: None };
+            let down = fg_connect(backend).send(&down).await;
+            assert!(matches!(down, Response::Ok { .. }), "{down:?}");
+        }
+        /// Wake the watch, which then looks for a node.
+        async fn wake(backend: &Arc<Mutex<Backend>>, name: &str) {
+            let set = serde_json::json!({ "cmd": "set", "nickname": name });
+            let set = serde_json::from_value(set).unwrap();
+            let set = fg_connect(backend).send(&set).await;
+            assert!(matches!(set, Response::Ok { .. }), "{set:?}");
+        }
+        async fn no_version(watch: &mut FgConn, when: &str) {
+            let more = async {
+                while next_notify_frame(&mut watch.reader)
+                    .await
+                    .client_version
+                    .is_none()
+                {}
+            };
+            let more = tokio::time::timeout(std::time::Duration::from_millis(400), more).await;
+            assert!(more.is_err(), "the version came {when}");
+        }
+        let (dir, backend) = fg_backend("version-once").await;
+        let version = client_version("1.110.0");
+        let _answer = node_with_version(&backend, &version).await;
+        down(&backend).await;
+        for asked in [true, false] {
+            let line = format!(
+                r#"{{"cmd":"watch","initial_outgoing_files":true,"initial_client_version":{asked}}}"#
+            );
+            let mut watch = send_line(&backend, &line).await;
+            let first = next_notify_frame(&mut watch.reader).await;
+            let known = Some(Box::new(version.clone()));
+            assert_eq!(first.client_version, known.clone().filter(|_| asked));
+            down(&backend).await;
+            no_version(&mut watch, "again without a node").await;
+
+            // This node waits for a login, so control tells it nothing.
+            let answer = tokio::sync::watch::Sender::new(Answer::LoginUrl(1));
+            let url = control_with_map(answer.subscribe(), serde_json::json!({})).await;
+            let dev = backend.lock().await.install_device_for_test(url).await;
+            drop(dev);
+            wake(&backend, &format!("silent-{asked}")).await;
+            no_version(&mut watch, "from a node that has none").await;
+            down(&backend).await;
+            no_version(&mut watch, "after a node that had none").await;
+
+            // The watch looks at this node only after control has told it.
+            let _answer = node_with_version(&backend, &version).await;
+            wake(&backend, &format!("told-{asked}")).await;
+            loop {
+                let frame = next_notify_frame(&mut watch.reader).await;
+                if frame.client_version.is_some() {
+                    assert_eq!(frame.client_version, known);
+                    break;
+                }
+            }
+            down(&backend).await;
+            no_version(&mut watch, "again after its node").await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Until the watch hears of a version, and that it is `version`.
+    async fn hears_version(watch: &mut FgConn, version: &tailscale::ClientVersion) {
+        loop {
+            let frame = next_notify_frame(&mut watch.reader).await;
+            if let Some(heard) = frame.client_version {
+                assert_eq!(*heard, *version);
+                break;
+            }
+        }
+    }
+
+    /// A node can hear of a version and be replaced before a watch looks at it. The watch still tells
+    /// of it, although control has told the next node nothing yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_hears_of_a_version_whose_node_was_replaced() {
+        use crate::ipn::late_start_tests::{Answer, control_with_map};
+        let (dir, backend) = fg_backend("version-of-replaced-node").await;
+        let _answer = node_with_version(&backend, &client_version("1.110.0")).await;
+        let line = r#"{"cmd":"watch","initial_outgoing_files":true}"#;
+        let mut watch = send_line(&backend, line).await;
+        next_notify_frame(&mut watch.reader).await;
+        let version = client_version("1.112.0");
+        let told = tokio::sync::watch::Sender::new(Answer::Accept);
+        let map = serde_json::json!({ "ClientVersion": version });
+        let told_url = control_with_map(told.subscribe(), map).await;
+        let silent = tokio::sync::watch::Sender::new(Answer::LoginUrl(1));
+        let silent_url = control_with_map(silent.subscribe(), serde_json::json!({})).await;
+        // The watch cannot look at a node in between, because that takes the lock.
+        let mut be = backend.lock().await;
+        for (url, hears) in [(told_url, true), (silent_url, false)] {
+            be.down(crate::ipn::alwayson::Actor::Operator { reason: None })
+                .await
+                .unwrap();
+            let dev = be.install_device_for_test(url).await;
+            if hears {
+                let mut versions = dev.watch_client_version();
+                let heard = versions.wait_for(Option::is_some);
+                let heard = tokio::time::timeout(std::time::Duration::from_secs(40), heard).await;
+                heard.expect("a version in time").unwrap();
+            }
+        }
+        drop(be);
+        hears_version(&mut watch, &version).await;
+        backend.lock().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A resumed watch starts over (Go `ipn/ipnlocal/local.go:4199-4208`): a version from before the
+    /// resume is in its new first frame only if it asked, and a later one still comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumed_watch_gets_a_known_version_only_if_it_asked() {
+        for asked in [false, true] {
+            let (dir, backend) = fg_backend(&format!("version-resumed-{asked}")).await;
+            let line = format!(
+                r#"{{"cmd":"watch","initial_state":true,"initial_outgoing_files":true,"initial_client_version":{asked}}}"#
+            );
+            let mut watch = send_line(&backend, &line).await;
+            let first = next_notify_frame(&mut watch.reader).await;
+            let session = first.session_id.expect("a session id");
+            // Nothing wakes the watch for this node, so it hears of the version only once it resumes.
+            let version = client_version("1.110.0");
+            let _answer = node_with_version(&backend, &version).await;
+            let resume = Request::ResumeIpnBus { session };
+            let resumed = fg_connect(&backend).send(&resume).await;
+            assert!(matches!(resumed, Response::Ok { .. }), "{resumed:?}");
+            let again = next_notify_frame(&mut watch.reader).await;
+            assert!(again.session_id.is_some(), "{again:?}");
+            let wanted = asked.then(|| Box::new(version));
+            assert_eq!(again.client_version, wanted, "asked: {asked}");
+
+            let version = client_version("1.112.0");
+            let down = Request::Down { reason: None };
+            let down = fg_connect(&backend).send(&down).await;
+            assert!(matches!(down, Response::Ok { .. }), "{down:?}");
+            let _answer = node_with_version(&backend, &version).await;
+            let wake = serde_json::json!({ "cmd": "set", "nickname": "awake" });
+            let wake = serde_json::from_value(wake).unwrap();
+            let wake = fg_connect(&backend).send(&wake).await;
+            assert!(matches!(wake, Response::Ok { .. }), "{wake:?}");
+            hears_version(&mut watch, &version).await;
+            backend.lock().await.shutdown().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Go compares the old and the new prefs where they change (`ipn/ipnlocal/local.go:5956-5962`).
