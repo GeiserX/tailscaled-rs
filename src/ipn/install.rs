@@ -1342,8 +1342,9 @@ mod tests {
 
     #[test]
     fn only_groups_that_give_nobody_new_power_may_write() {
-        const DIR: u32 = libc::S_IFDIR as u32;
-        const FILE: u32 = libc::S_IFREG as u32;
+        // `S_IFDIR` and `S_IFREG`, whose type is not the same on each system.
+        const DIR: u32 = 0o040_000;
+        const FILE: u32 = 0o100_000;
         for kind in [DIR, FILE] {
             for (who, uid, gid, refused_on_linux, refused_on_macos) in [
                 ("root or wheel", 501, 0, false, false),
