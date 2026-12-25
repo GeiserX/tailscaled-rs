@@ -81,7 +81,7 @@ impl Family {
     }
 }
 
-/// One entry of the host FIB, as printed by `netstat -rn -f inet` or `-f inet6`.
+/// One entry of the host FIB, as printed by `netstat -rnW -f inet` or `-f inet6`.
 ///
 /// Only the four columns the reaper decides on are kept; `Expire` is ignored. `destination` is
 /// canonicalised out of netstat's abbreviated form (`100.64/10`, `default`, a bare host address)
@@ -206,14 +206,14 @@ fn clean_up_dns() {
 fn reap_routes(family: Family, report: &mut ReapReport) {
     let family = family.name();
     let table = match std::process::Command::new(NETSTAT_BIN)
-        .args(["-rn", "-f", family])
+        .args(["-rnW", "-f", family])
         .output()
     {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         Ok(out) => {
             tracing::warn!(
                 status = %out.status,
-                "host-reap: {NETSTAT_BIN} -rn -f {family} failed; not reaping routes"
+                "host-reap: {NETSTAT_BIN} -rnW -f {family} failed; not reaping routes"
             );
             return;
         }
@@ -279,7 +279,7 @@ fn interface_exists(name: &str) -> bool {
     unsafe { libc::if_nametoindex(c_name.as_ptr()) != 0 }
 }
 
-/// Parse a routing table as printed by `netstat -rn -f inet` or `-f inet6`.
+/// Parse a routing table as printed by `netstat -rnW -f inet` or `-f inet6`.
 ///
 /// Lines that are not FIB rows (the banner, the blank line, the `Internet:` or `Internet6:` heading,
 /// the column header) are dropped simply by failing to parse — the destination column of a real row is always
@@ -288,6 +288,10 @@ fn interface_exists(name: &str) -> bool {
 fn parse_netstat(output: &str) -> Vec<FibEntry> {
     let mut entries = Vec::new();
     let mut family = Family::V4;
+    // netstat cuts an entry off at the width of its column, so `/64` can lose a digit and read as a
+    // `/6`, or a prefix can lose its length and read as an address. An entry that fills its column
+    // is not trusted, and neither is any without a header. `-W` makes the IPv6 column wide enough for every entry.
+    let mut width = 0;
     for line in output.lines() {
         match line.trim_end() {
             "Internet:" => family = Family::V4,
@@ -300,6 +304,14 @@ fn parse_netstat(output: &str) -> Vec<FibEntry> {
         else {
             continue;
         };
+        if dest == "Destination" {
+            // One space ends the column.
+            width = line.find(gateway).map_or(0, |start| start - 1);
+            continue;
+        }
+        if family == Family::V6 && dest.len() >= width {
+            continue;
+        }
         let Some(destination) = parse_destination(family, dest) else {
             continue;
         };
@@ -312,10 +324,6 @@ fn parse_netstat(output: &str) -> Vec<FibEntry> {
     }
     entries
 }
-
-/// The width of netstat's IPv6 destination column. It cuts a longer entry off, so a `/64` can lose a
-/// digit and read as a `/6`.
-const V6_COLUMN: usize = 39;
 
 /// Canonicalise netstat's destination column into an [`IpNet`].
 ///
@@ -332,9 +340,6 @@ fn parse_destination(family: Family, token: &str) -> Option<IpNet> {
         }
         if let Ok(addr) = token.parse::<Ipv6Addr>() {
             return Some(IpNet::from(std::net::IpAddr::V6(addr)));
-        }
-        if token.len() >= V6_COLUMN {
-            return None;
         }
         return token.parse::<ipnet::Ipv6Net>().ok().map(IpNet::V6);
     }
@@ -426,7 +431,7 @@ fn route_delete_dest_argv(net: &IpNet) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// A realistic `netstat -rn -f inet` capture, in the exact column layout macOS prints (verified
+    /// A realistic `netstat -rnW -f inet` capture, in the exact column layout macOS prints (verified
     /// against a live Darwin 25 host). `utun7` is the crashed run's device — gone from the host —
     /// and carries the full engine-shaped set: the split default an exit node installs (`0/1` +
     /// `128/1`), the CGNAT range, a MagicDNS host route and a subnet route. `utun3` belongs to some
@@ -537,16 +542,18 @@ default            192.168.10.1       UGScg                 en0
 Routing tables
 
 Internet6:
-Destination                             Gateway                                 Flags               Netif Expire
-default                                 fe80::%utun3                            UGcIg               utun3
-::1                                     ::1                                     UHL                   lo0
-::/1                                    utun7                                   USc                 utun7
-8000::/1                                utun7                                   USc                 utun7
-fd7a:115c:a1e0::/48                     utun7                                   USc                 utun7
-fd7a:115c:a1e0::53                      utun7                                   UHS                 utun7
-2001:db80:1111:2222:3333:4444:5555::/11 utun7                                   USc                 utun7
-fd7a:115c:a1e0::/48                     utun3                                   USc                 utun3
-fe80::%utun7/64                         fe80::1%utun7                           UcI                 utun7
+Destination                                           Gateway                                               Flags               Netif Expire
+default                                               fe80::%utun3                                          UGcIg               utun3
+::1                                                   ::1                                                   UHL                 lo0
+::/1                                                  utun7                                                 USc                 utun7
+8000::/1                                              utun7                                                 USc                 utun7
+fd7a:115c:a1e0::/48                                   utun7                                                 USc                 utun7
+fd7a:115c:a1e0::53                                    utun7                                                 UHS                 utun7
+2001:db80:1111:2222:3333:4444:5555::/112              utun7                                                 USc                 utun7
+2001:db80:1111:2222:3333:4444:5555:6666/127           utun7                                                 USc                 utun7
+2001:db80:1111:2222:3333:4444:5555:7777               utun7                                                 UHS                 utun7
+fd7a:115c:a1e0::/48                                   utun3                                                 USc                 utun3
+fe80::%utun7/64                                       fe80::1%utun7                                         UcI                 utun7
 ";
 
     #[test]
@@ -556,14 +563,16 @@ fe80::%utun7/64                         fe80::1%utun7                           
             .iter()
             .map(|e| e.destination.to_string())
             .collect();
-        // The /112 whose length is cut off at the column's edge stays: it would name a /11.
         assert_eq!(
             stale,
             [
                 "::/1",
                 "8000::/1",
                 "fd7a:115c:a1e0::/48",
-                "fd7a:115c:a1e0::53/128"
+                "fd7a:115c:a1e0::53/128",
+                "2001:db80:1111:2222:3333:4444:5555:0/112",
+                "2001:db80:1111:2222:3333:4444:5555:6666/127",
+                "2001:db80:1111:2222:3333:4444:5555:7777/128"
             ]
         );
         assert!(entries.iter().any(|e| e.destination.to_string() == "::/0"));
@@ -584,6 +593,30 @@ fe80::%utun7/64                         fe80::1%utun7                           
             route_delete_dest_argv(&net),
             ["-n", "-q", "delete", "-inet6", "::/1"]
         );
+    }
+
+    /// An entry that a narrow column cut off names another route: `/112` reads as `/11`, and `/127`
+    /// as an address.
+    #[test]
+    fn a_cut_off_ipv6_route_is_left_alone() {
+        const NARROW: &str = "\
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+2001:db80:1111:2222:3333:4444:5555::/11 utun7                                   USc                 utun7
+2001:db80:1111:2222:3333:4444:5555:6666 utun7                                   USc                 utun7
+fd7a:115c:a1e0::/48                     utun7                                   USc                 utun7
+";
+        let destinations = |table: &str| -> Vec<String> {
+            let entries = parse_netstat(table);
+            entries.iter().map(|e| e.destination.to_string()).collect()
+        };
+        assert_eq!(destinations(NARROW), ["fd7a:115c:a1e0::/48"]);
+        let headless: String = NARROW
+            .lines()
+            .filter(|l| !l.starts_with("Dest"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(destinations(&headless).is_empty());
     }
 
     #[test]
@@ -773,13 +806,13 @@ fe80::%utun7/64                         fe80::1%utun7                           
     }
 
     /// **Live format contract (macOS).** The parser is only as good as its assumption about what
-    /// `netstat -rn -f inet` prints, so assert that against the real binary on the real host.
+    /// `netstat -rnW -f inet` prints, so assert that against the real binary on the real host.
     /// Read-only and root-free: it parses the table and checks the shape, and deletes nothing.
     #[cfg(target_os = "macos")]
     #[test]
     fn live_netstat_output_parses_into_the_expected_shape() {
         let Ok(out) = std::process::Command::new(NETSTAT_BIN)
-            .args(["-rn", "-f", "inet"])
+            .args(["-rnW", "-f", "inet"])
             .output()
         else {
             return; // No netstat: nothing to pin (the reaper itself degrades the same way).
@@ -802,7 +835,7 @@ fe80::%utun7/64                         fe80::1%utun7                           
         assert!(entries.iter().all(|e| !e.flags.is_empty()));
         // The IPv6 table has the same shape, with loopback in it wherever IPv6 is on.
         let out = std::process::Command::new(NETSTAT_BIN)
-            .args(["-rn", "-f", "inet6"])
+            .args(["-rnW", "-f", "inet6"])
             .output()
             .unwrap();
         let table = String::from_utf8_lossy(&out.stdout);
