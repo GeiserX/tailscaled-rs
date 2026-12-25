@@ -3552,16 +3552,11 @@ fn complain(line: std::fmt::Arguments<'_>) {
 /// exits early, should make the writer terminate *silently* on the broken pipe, exactly as Go's
 /// `tailscale` (and every well-behaved CLI) does. Resetting to `SIG_DFL` here restores that: a broken
 /// pipe kills the process with `SIGPIPE` (exit 141) instead of an ugly Rust panic. The commands that
-/// serve until Ctrl-C undo this with [`tailscaled_rs::survive_sigpipe`] and print with [`complain`]. The
-/// daemon keeps `SIGPIPE` ignored.
+/// must outlive their peer undo this with [`tailscaled_rs::survive_sigpipe`], and those that serve until
+/// Ctrl-C print with [`complain`]. The daemon keeps `SIGPIPE` ignored.
 fn reset_sigpipe() {
-    // SAFETY: `signal` with `SIG_DFL` for `SIGPIPE` is async-signal-safe and has no preconditions; we
-    // call it once at the very start of `main`, before any threads/output. This is the standard CLI
-    // fix (ripgrep/fd do the same); the `unsafe` is only because `libc::signal` is an FFI call.
     #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    tailscaled_rs::sys::default_sigpipe();
 }
 
 /// Reports whether a daemon error message is a LocalAPI access-denied refusal (the Rust
@@ -6015,10 +6010,7 @@ async fn capture_in_wireshark(stream: &mut BufReader<UnixStream>) -> Result<()> 
     drop(lua);
 
     // SIGPIPE kills this CLI by default. Closing Wireshark must reach the cleanup below instead.
-    // SAFETY: SIG_IGN installs no handler, and the child gets the default action back from `Command`.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
+    tailscaled_rs::survive_sigpipe().context("handling SIGPIPE")?;
     let mut script = std::ffi::OsString::from("lua_script:");
     script.push(&temp.0);
     let mut wireshark = std::process::Command::new("wireshark")

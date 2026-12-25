@@ -19,6 +19,11 @@
 //!   TLS certificates without gaining general write access.
 //! - If peer credentials cannot be read, we fail **closed** (`ReadOnly`).
 
+#[cfg(unix)]
+use crate::sys::lookup_uid_by_name;
+#[cfg(target_os = "macos")]
+use crate::sys::{lookup_gid_by_name, lookup_user_by_uid};
+
 /// What a caller is allowed to do over the LocalAPI, decided from its peer credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -186,42 +191,6 @@ pub(crate) fn permit_cert_uid_from_env() -> Option<u32> {
     user_id_from_string(&val)
 }
 
-/// Look up a local username's numeric uid via thread-safe `getpwnam_r`.
-#[cfg(unix)]
-fn lookup_uid_by_name(name: &str) -> Option<u32> {
-    let c_name = std::ffi::CString::new(name).ok()?;
-    let mut buf_len: usize = 1024;
-    loop {
-        let mut buf = vec![0u8; buf_len];
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: `c_name` is a valid NUL-terminated C string, `buf` is a writable buffer of
-        // `buf_len` bytes, and `pwd`/`result` are valid out-pointers.
-        let rc = unsafe {
-            libc::getpwnam_r(
-                c_name.as_ptr(),
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            if result.is_null() {
-                return None;
-            }
-            // SAFETY: `getpwnam_r` returned 0 with a non-null `result`, so `pwd` is initialized.
-            let pwd = unsafe { pwd.assume_init() };
-            return Some(pwd.pw_uid);
-        }
-        if rc == libc::ERANGE && buf_len < 65_536 {
-            buf_len *= 2;
-            continue;
-        }
-        return None;
-    }
-}
-
 #[cfg(not(unix))]
 fn lookup_uid_by_name(_name: &str) -> Option<u32> {
     None
@@ -289,77 +258,6 @@ fn groups_of(
 #[cfg(not(target_os = "macos"))]
 pub fn is_local_admin(_uid: u32) -> bool {
     false
-}
-
-#[cfg(target_os = "macos")]
-fn lookup_user_by_uid(uid: u32) -> Option<(std::ffi::CString, libc::c_int)> {
-    let mut buf_len: usize = 1024;
-    loop {
-        let mut buf = vec![0u8; buf_len];
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: `buf` is writable for `buf_len` bytes and `pwd`/`result` are valid out-pointers.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            if result.is_null() {
-                return None;
-            }
-            // SAFETY: `getpwuid_r` returned 0 with non-null `result`; `pw_name` points into `buf`.
-            let pwd = unsafe { pwd.assume_init() };
-            if pwd.pw_name.is_null() {
-                return None;
-            }
-            let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_owned();
-            return Some((name, pwd.pw_gid as libc::c_int));
-        }
-        if rc == libc::ERANGE && buf_len < 65_536 {
-            buf_len *= 2;
-            continue;
-        }
-        return None;
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn lookup_gid_by_name(name: &str) -> Option<libc::c_int> {
-    let c_name = std::ffi::CString::new(name).ok()?;
-    let mut buf_len: usize = 1024;
-    loop {
-        let mut buf = vec![0u8; buf_len];
-        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: `c_name` is NUL-terminated; `buf` is writable for `buf_len` bytes.
-        let rc = unsafe {
-            libc::getgrnam_r(
-                c_name.as_ptr(),
-                grp.as_mut_ptr(),
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            if result.is_null() {
-                return None;
-            }
-            // SAFETY: `getgrnam_r` returned 0 with non-null `result`.
-            let grp = unsafe { grp.assume_init() };
-            return Some(grp.gr_gid as libc::c_int);
-        }
-        if rc == libc::ERANGE && buf_len < 65_536 {
-            buf_len *= 2;
-            continue;
-        }
-        return None;
-    }
 }
 
 /// The effective uid of the current process (the daemon's owner), used for the same-user check.

@@ -1,0 +1,165 @@
+//! The system calls that need `unsafe` code, each behind a safe function.
+
+use std::ffi::{CString, c_char, c_int};
+use std::mem::MaybeUninit;
+
+/// Take the default action of SIGPIPE, which ends the process. The Rust runtime ignores the signal
+/// before `main`, and then `println!` panics when nobody reads the output any more.
+/// [`crate::survive_sigpipe`] undoes this.
+pub fn default_sigpipe() {
+    // SAFETY: `SIG_DFL` installs no handler, so no code of ours runs in a signal context. The call
+    // changes one setting of the process and may be made while other threads run.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// The start size of the buffer for an account record, and the largest one tried.
+const RECORD_BUF: usize = 1024;
+const MAX_RECORD_BUF: usize = 65_536;
+
+/// Look a record up with `call`, one of the `get*_r` functions, and return what `read` takes from it.
+/// `None` when there is no such record or the lookup fails.
+///
+/// The strings of a record lie in a buffer of the caller, which starts at `size` bytes and doubles
+/// until they fit. These functions return the error and do not always set `errno`: macOS does not.
+fn record<T, R>(
+    mut size: usize,
+    call: impl Fn(&mut MaybeUninit<T>, &mut [c_char], &mut *mut T) -> c_int,
+    read: impl FnOnce(&T) -> Option<R>,
+) -> Option<R> {
+    loop {
+        let mut buf: Vec<c_char> = vec![0; size];
+        let mut record = MaybeUninit::uninit();
+        let mut found = std::ptr::null_mut();
+        match call(&mut record, &mut buf, &mut found) {
+            0 if found.is_null() => return None,
+            // SAFETY: a `get*_r` function that returns 0 and a record has filled in `record`. Its
+            // strings lie in `buf`, which stays as it is until `read` is done.
+            0 => return read(unsafe { record.assume_init_ref() }),
+            libc::ERANGE if size < MAX_RECORD_BUF => size *= 2,
+            _ => return None,
+        }
+    }
+}
+
+/// The uid of the user `name`.
+pub(crate) fn lookup_uid_by_name(name: &str) -> Option<u32> {
+    uid_by_name(name, RECORD_BUF)
+}
+
+fn uid_by_name(name: &str, size: usize) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    record(
+        size,
+        // SAFETY: a NUL-terminated name, `buf.len()` writable bytes and two valid out-pointers.
+        |pwd, buf, found| unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                found,
+            )
+        },
+        |pwd: &libc::passwd| Some(pwd.pw_uid),
+    )
+}
+
+/// The name and the main group of the user `uid`.
+#[cfg(target_os = "macos")]
+pub(crate) fn lookup_user_by_uid(uid: u32) -> Option<(CString, c_int)> {
+    user_by_uid(uid, RECORD_BUF)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn user_by_uid(uid: u32, size: usize) -> Option<(CString, c_int)> {
+    record(
+        size,
+        // SAFETY: `buf.len()` writable bytes and two valid out-pointers.
+        |pwd, buf, found| unsafe {
+            libc::getpwuid_r(uid, pwd.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), found)
+        },
+        |pwd: &libc::passwd| {
+            if pwd.pw_name.is_null() {
+                return None;
+            }
+            // SAFETY: not null, and `getpwuid_r` made it point to a NUL-terminated string in the
+            // buffer, which `record` keeps until this returns.
+            let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_owned();
+            Some((name, pwd.pw_gid as c_int))
+        },
+    )
+}
+
+/// The gid of the group `name`.
+#[cfg(target_os = "macos")]
+pub(crate) fn lookup_gid_by_name(name: &str) -> Option<c_int> {
+    gid_by_name(name, RECORD_BUF)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn gid_by_name(name: &str, size: usize) -> Option<c_int> {
+    let name = CString::new(name).ok()?;
+    record(
+        size,
+        // SAFETY: a NUL-terminated name, `buf.len()` writable bytes and two valid out-pointers.
+        |grp, buf, found| unsafe {
+            libc::getgrnam_r(
+                name.as_ptr(),
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                found,
+            )
+        },
+        |grp: &libc::group| Some(grp.gr_gid as c_int),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The largest record can be longer than the first buffer: a group lists all its members.
+    #[test]
+    fn a_lookup_grows_its_buffer_until_the_record_fits() {
+        // The group with gid 0, which has members on macOS.
+        let group = if cfg!(target_os = "macos") {
+            "wheel"
+        } else {
+            "root"
+        };
+        for size in [1, 7, RECORD_BUF] {
+            assert_eq!(uid_by_name("root", size), Some(0), "{size}");
+            assert_eq!(user_by_uid(0, size), Some((c"root".into(), 0)), "{size}");
+            assert_eq!(gid_by_name(group, size), Some(0), "{size}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_ends_when_no_buffer_is_large_enough() {
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let never_fits = record(
+            RECORD_BUF,
+            |_: &mut MaybeUninit<libc::passwd>, buf, _| {
+                sizes.borrow_mut().push(buf.len());
+                libc::ERANGE
+            },
+            |_| Some(()),
+        );
+        assert_eq!(never_fits, None);
+        assert_eq!(
+            sizes.into_inner(),
+            [1024, 2048, 4096, 8192, 16_384, 32_768, 65_536]
+        );
+    }
+
+    #[test]
+    fn a_record_that_is_not_there_is_none() {
+        assert_eq!(lookup_uid_by_name("definitely_no_such_user_998877"), None);
+        assert_eq!(lookup_uid_by_name("bad\0name"), None);
+        assert_eq!(user_by_uid(3_999_999_999, 1), None);
+        assert_eq!(gid_by_name("definitely_no_such_group_998877", 1), None);
+    }
+}
