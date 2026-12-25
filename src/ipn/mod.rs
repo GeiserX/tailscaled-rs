@@ -4904,8 +4904,8 @@ impl ReconnectTimer {
 /// `status` uses — no second source of truth, no waiting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchOutcome {
-    /// `target` resolved to the profile that was **already** active: no teardown, no writes, no
-    /// change. Go's `Already on account %q` (which exits 0 — this is a success, not an error).
+    /// `target` resolved to the profile that was **already** active: no teardown and no change, but
+    /// `switch --new` adds the profile to `profiles.json` if it is not there. Go's `Already on account %q` (which exits 0 — this is a success, not an error).
     AlreadyCurrent {
         /// The canonical id `target` resolved to.
         id: String,
@@ -5045,7 +5045,14 @@ impl Backend {
     /// the legacy top-level `prefs.json`/`node.key.json` layout — so a pre-profiles state dir loads
     /// exactly as before). Per-profile paths come from [`profile::profile_paths`].
     pub async fn load(state_dir: &std::path::Path) -> Result<Self> {
-        let current_profile = profile::load_current_profile(state_dir).await;
+        let current_profile = profile::load_current_profile(state_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "reading {}",
+                    profile::current_profile_path(state_dir).display()
+                )
+            })?;
         let (prefs_path, key_path) = profile::profile_paths(state_dir, &current_profile);
         // `ever_configured` distinguishes a never-touched node (`NoState`) from one explicitly
         // brought down (`Stopped`), and must survive a daemon restart. It is derived from the
@@ -5537,7 +5544,12 @@ impl Backend {
     /// profile — the implicit `default` plus every id in `profiles.json` — each with its display name
     /// and whether it is the current profile. Pure read (no device, no lock-sensitive work).
     pub async fn list_profiles(&self) -> Vec<crate::localapi::ProfileEntry> {
-        let meta = profile::load_profiles_file(&self.state_dir).await;
+        let meta = profile::load_profiles_file(&self.state_dir)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("profile: only the default profile is listed: {e:#}");
+                profile::ProfilesFile::default()
+            });
         let mut entries = Vec::new();
         // The default profile always exists (it is the legacy top-level layout); include it first.
         entries.push(crate::localapi::ProfileEntry {
@@ -5600,8 +5612,8 @@ impl Backend {
     /// Registers the current profile in the map if it is not there yet, including the implicit
     /// `default` — [`list_profiles`](Backend::list_profiles) already reads a `default` entry's name
     /// if one exists, so the default profile is renameable like any other. Writes are atomic
-    /// (see [`profile::save_profiles_file`]); an unreadable/malformed map is treated as empty by the
-    /// loader, so the rename re-establishes it rather than failing.
+    /// (see [`profile::save_profiles_file`]). An unreadable or malformed map fails the rename and stays
+    /// as it is, because it may still name other profiles.
     ///
     /// A profile [`switch_to_empty_profile`](Backend::switch_to_empty_profile) made that has not
     /// logged in yet is not listed, and a rename does not list it: Go keeps `ProfileName` in the
@@ -5609,7 +5621,9 @@ impl Backend {
     /// caller has already persisted, and [`register_current_profile`](Backend::register_current_profile)
     /// carries it over.
     async fn rename_current_profile(&self, name: &str) -> Result<()> {
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
+        let mut meta = profile::load_profiles_file(&self.state_dir)
+            .await
+            .with_context(|| format!("renaming profile {:?}", self.current_profile))?;
         if !self.prefs.has_logged_in
             && self.current_profile != profile::DEFAULT_PROFILE_ID
             && !meta.profiles.contains_key(&self.current_profile)
@@ -5654,7 +5668,7 @@ impl Backend {
     pub async fn switch_profile(&mut self, target: &str) -> Result<SwitchOutcome> {
         // Resolve `target` (a profile id OR a display name — Go's `switch` accepts either) to a
         // canonical id BEFORE any teardown, so a no-match is rejected with the device untouched.
-        let meta = profile::load_profiles_file(&self.state_dir).await;
+        let meta = profile::load_profiles_file(&self.state_dir).await?;
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
         self.activate_profile(&resolved, true, None).await
@@ -5681,8 +5695,8 @@ impl Backend {
         }
         // The resolver also matches ids ignoring ASCII case: `Work` and `work` would share a
         // directory on a case-insensitive file system. An unlisted current profile is caught by
-        // `activate_profile`, which answers `AlreadyCurrent` for it, case ignored too.
-        let meta = profile::load_profiles_file(&self.state_dir).await;
+        // `activate_profile`, which lists it and answers `AlreadyCurrent`, case ignored too.
+        let meta = profile::load_profiles_file(&self.state_dir).await?;
         if let Some(existing) = profile::resolve_target_to_id(id, &meta) {
             let case_note = if existing != id && existing.eq_ignore_ascii_case(id) {
                 " (profile ids that differ only in case are the same profile)"
@@ -5747,7 +5761,7 @@ impl Backend {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
-            let mut meta = profile::load_profiles_file(&self.state_dir).await;
+            let mut meta = profile::load_profiles_file(&self.state_dir).await?;
             // The current profile is taken even when it is not listed, so its files are never cleared.
             meta.profiles
                 .entry(self.current_profile.clone())
@@ -5779,7 +5793,7 @@ impl Backend {
         keep_tun: bool,
         keep_operator: Option<&str>,
     ) -> Result<SwitchOutcome> {
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
+        let mut meta = profile::load_profiles_file(&self.state_dir).await?;
         let named = meta
             .profiles
             .get(&self.current_profile)
@@ -5857,11 +5871,27 @@ impl Backend {
     /// [`rename_current_profile`](Backend::rename_current_profile)) and is carried over here. A no-op
     /// for a profile that is already listed, for `default`, and before the login.
     async fn register_current_profile(&self) -> Result<()> {
-        if !self.prefs.has_logged_in || self.current_profile == profile::DEFAULT_PROFILE_ID {
+        if !self.prefs.has_logged_in {
             return Ok(());
         }
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
-        if meta.profiles.contains_key(&self.current_profile) {
+        let meta = match profile::load_profiles_file(&self.state_dir).await {
+            Ok(meta) => meta,
+            // Every save of the prefs comes here, also the one of a `down`. The list stays as it is,
+            // and a later save adds the profile.
+            Err(e) => {
+                tracing::warn!(profile = %self.current_profile, "profile: not listed yet: {e:#}");
+                return Ok(());
+            }
+        };
+        self.list_current_profile(meta).await
+    }
+
+    /// Add the current profile to `meta` and save it, if it is not there. The implicit `default`
+    /// needs no entry.
+    async fn list_current_profile(&self, mut meta: profile::ProfilesFile) -> Result<()> {
+        if self.current_profile == profile::DEFAULT_PROFILE_ID
+            || meta.profiles.contains_key(&self.current_profile)
+        {
             return Ok(());
         }
         meta.profiles.insert(
@@ -5880,9 +5910,9 @@ impl Backend {
             })
     }
 
-    /// Remove profile `id`'s prefs, key, serve-config, and netmap-cache files and, best effort,
-    /// its then-empty directory (Go `ipn/ipnlocal/local.go:8912-8916`). Already-absent files are
-    /// fine. `id` must be a validated profile id other than `default`.
+    /// Remove profile `id`'s prefs, key, serve-config, and netmap-cache files, the temporary files
+    /// that a crash left of them and, best effort, its then-empty directory (Go
+    /// `ipn/ipnlocal/local.go:8912-8916`). Already-absent files are fine. `id` must be a validated profile id other than `default`.
     ///
     /// Waits first for a node-key writer that may still write `id`'s key file, and refuses without
     /// deleting anything if it does not end in time: its late rename would bring the key back. An
@@ -5911,12 +5941,18 @@ impl Backend {
             state.dirty = true;
         }
         let serve_path = serve::config_path(&self.state_dir, id);
-        for p in [&prefs_path, &key_path, &serve_path] {
+        let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
+        for (p, is_temp) in [
+            (&prefs_path, own),
+            (&key_path, crate::atomicfile::is_engine_temp),
+            (&serve_path, own),
+        ] {
             match tokio::fs::remove_file(p).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(anyhow!("removing {}: {e}", p.display())),
             }
+            crate::atomicfile::remove_leftovers(p, is_temp).await?;
         }
         if let Some(dir) = prefs_path.parent() {
             let _ = tokio::fs::remove_dir(dir).await;
@@ -5947,8 +5983,15 @@ impl Backend {
         carry_operator: Option<&str>,
     ) -> Result<SwitchOutcome> {
         if profile::same_profile(target, &self.current_profile) {
-            // Already on it: nothing is torn down and nothing is written. Say so — reporting this as
-            // a switch would claim a teardown that never happened (Go: `Already on account %q`).
+            // Already on it: nothing is torn down. Say so — reporting this as a switch would claim a
+            // teardown that never happened (Go: `Already on account %q`). The caller can still list a
+            // profile that the list does not have, for example after `profiles.json` was lost.
+            if register {
+                let meta = profile::load_profiles_file(&self.state_dir).await?;
+                if !meta.profiles.contains_key(target) {
+                    self.list_current_profile(meta).await?;
+                }
+            }
             return Ok(SwitchOutcome::AlreadyCurrent {
                 id: self.current_profile.clone(),
             });
@@ -5999,7 +6042,7 @@ impl Backend {
         // (1) Register the target in profiles.json (so `--list` shows it) if it is a new named
         // profile — before the pointer, so a crash between them only leaves a harmless extra entry.
         if register && target != profile::DEFAULT_PROFILE_ID {
-            let mut meta = profile::load_profiles_file(&self.state_dir).await;
+            let mut meta = profile::load_profiles_file(&self.state_dir).await?;
             meta.profiles
                 .entry(target.to_string())
                 .or_insert_with(profile::ProfileMeta::default);
@@ -6082,7 +6125,7 @@ impl Backend {
         // Resolve by id or name before anything else — an unknown target must not read as a
         // successful no-op removal. The resolver only ever returns ids that are safe as a single
         // path component, which is what the file removals below rely on.
-        let meta = profile::load_profiles_file(&self.state_dir).await;
+        let meta = profile::load_profiles_file(&self.state_dir).await?;
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
         let target: &str = &resolved;
@@ -6106,7 +6149,7 @@ impl Backend {
         self.end_profile_foreground_serves(target);
         // Drop it from profiles.json. Re-read rather than reusing the map loaded for resolution: the
         // file removals above are `await` points, so the map may be stale by now.
-        let mut meta = profile::load_profiles_file(&self.state_dir).await;
+        let mut meta = profile::load_profiles_file(&self.state_dir).await?;
         if meta.profiles.remove(target).is_some() {
             profile::save_profiles_file(&self.state_dir, &meta)
                 .await
@@ -15971,7 +16014,7 @@ mod tests {
         // Create "work" and give it a display name, then switch away so it is removable.
         be.create_profile("work").await.unwrap();
         be.persist_prefs().await.unwrap();
-        let mut meta = profile::load_profiles_file(&dir).await;
+        let mut meta = profile::load_profiles_file(&dir).await.unwrap();
         meta.profiles.insert(
             "work".to_string(),
             profile::ProfileMeta {
@@ -16011,7 +16054,7 @@ mod tests {
             be.create_profile(id).await.unwrap();
             be.persist_prefs().await.unwrap();
         }
-        let mut meta = profile::load_profiles_file(&dir).await;
+        let mut meta = profile::load_profiles_file(&dir).await.unwrap();
         for id in ["alpha", "beta"] {
             meta.profiles.insert(
                 id.to_string(),
@@ -16435,7 +16478,7 @@ mod tests {
             }
         };
         let listed = async || {
-            let meta = profile::load_profiles_file(&dir).await;
+            let meta = profile::load_profiles_file(&dir).await.unwrap();
             meta.profiles.contains_key("0a0b")
         };
         let confirmed = [DeviceState::Running];
@@ -16569,6 +16612,7 @@ mod tests {
         assert!(
             !profile::load_profiles_file(&dir)
                 .await
+                .unwrap()
                 .profiles
                 .contains_key("0a0b")
         );
@@ -16734,6 +16778,7 @@ mod tests {
         assert!(
             !profile::load_profiles_file(&dir)
                 .await
+                .unwrap()
                 .profiles
                 .contains_key("Work")
         );
@@ -20108,7 +20153,7 @@ mod tests {
         );
         assert!(def.current);
         // The rename is DURABLE (it is the on-disk profiles.json a restart reads), not in-memory.
-        let meta = profile::load_profiles_file(&dir).await;
+        let meta = profile::load_profiles_file(&dir).await.unwrap();
         assert_eq!(
             meta.profiles
                 .get(profile::DEFAULT_PROFILE_ID)
@@ -20207,7 +20252,7 @@ mod tests {
         // The map ENTRY survives with an empty name — the clear blanks a name, it does not delete a
         // profile. (Go's else arm likewise overwrites `lp.Name` in place; it never drops the
         // profile.) This is what keeps the profile listed and switchable below.
-        let meta = profile::load_profiles_file(&dir).await;
+        let meta = profile::load_profiles_file(&dir).await.unwrap();
         assert_eq!(
             meta.profiles.get("work").map(|m| m.name.as_str()),
             Some(""),
@@ -20288,6 +20333,177 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_damaged_profile_list_is_never_overwritten() {
+        // Go refuses too (`readKnownProfiles`, `ipn/ipnlocal/profiles.go:925-941`).
+        let dir = std::env::temp_dir().join(format!("tailnetd-prof-dmg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        be.create_profile("home").await.unwrap();
+        let list = profile::profiles_file_path(&dir);
+        let whole = std::fs::read(&list).unwrap();
+        let cut = whole[..whole.len() - 1].to_vec();
+        std::fs::write(&list, &cut).unwrap();
+
+        let set = |nickname: &str| SetOptions {
+            nickname: Some(Some(nickname.to_string())),
+            ..SetOptions::default()
+        };
+        let err = be.begin_set(set("x")).await.unwrap().rename_error.unwrap();
+        assert!(
+            format!("{err:#}").contains("profiles.json is damaged"),
+            "{err:#}"
+        );
+        for refused in [
+            be.create_profile("new").await.map(drop),
+            be.switch_profile("work").await.map(drop),
+            be.switch_to_empty_profile().await.map(drop),
+            be.delete_profile("work").await.map(drop),
+        ] {
+            let err = refused.expect_err("a damaged list must refuse the change");
+            assert!(
+                format!("{err:#}").contains("profiles.json is damaged"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(
+            be.current_profile_id(),
+            "home",
+            "the node stays where it is"
+        );
+        assert_eq!(std::fs::read(&list).unwrap(), cut);
+        assert_eq!(
+            be.list_profiles().await.len(),
+            1,
+            "only the default is known"
+        );
+
+        // A finished login on an unlisted profile still saves its prefs: `down` depends on it.
+        be.current_profile = "fresh".into();
+        be.prefs.has_logged_in = true;
+        be.persist_prefs().await.unwrap();
+        assert_eq!(std::fs::read(&list).unwrap(), cut);
+        std::fs::write(&list, &whole).unwrap();
+        be.persist_prefs().await.unwrap();
+        let ids: Vec<String> = be.list_profiles().await.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["default", "fresh", "home", "work"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switch_new_lists_the_active_profile_again() {
+        // The way back that UPGRADING.md gives after `profiles.json` was moved away. No profile here
+        // has ever logged in, so nothing else would list the active one.
+        let dir = std::env::temp_dir().join(format!("tailnetd-relist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        be.prefs.node_nickname = Some("Office".into());
+        be.persist_prefs().await.unwrap();
+        std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
+        let generation = be.generation;
+
+        let on_work = SwitchOutcome::AlreadyCurrent { id: "work".into() };
+        // `login` on a profile that has not logged in does not list it.
+        be.ever_configured = false;
+        assert_eq!(be.switch_to_empty_profile().await.unwrap(), on_work);
+        let not_asked = be.activate_profile("work", false, None).await.unwrap();
+        assert_eq!(not_asked, on_work);
+        assert_eq!(be.list_profiles().await.len(), 1, "only the default");
+
+        // The name that differs only in case is the same profile, and is listed under its own id.
+        assert_eq!(be.create_profile("Work").await.unwrap(), on_work);
+        assert_eq!(be.generation, generation, "the connection is not touched");
+        let meta = profile::load_profiles_file(&dir).await.unwrap();
+        let listed: Vec<_> = meta.profiles.iter().collect();
+        let office = profile::ProfileMeta {
+            name: "Office".into(),
+        };
+        assert_eq!(listed, [(&"work".to_string(), &office)]);
+
+        // From here on it is a listed profile, so `--new` refuses it.
+        be.create_profile("work").await.unwrap_err();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_a_profile_removes_what_a_crash_left_of_it() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        let home = dir.join("profiles/home");
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&home)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let left = [
+            "node.key.json.tmp123456",
+            "prefs.json.tmp.41",
+            "prefs.json.tmp.41.7",
+            "serve-config.json.tmp.41",
+            "serve-config.json.tmp.41.8",
+        ];
+        let fill = |names: &[&str]| {
+            std::fs::create_dir_all(&home).unwrap();
+            for name in names {
+                std::fs::write(home.join(name), b"x").unwrap();
+            }
+        };
+        be.create_profile("home").await.unwrap();
+        be.switch_profile("default").await.unwrap();
+        fill(&left);
+        // The default profile and its files are not part of the removal.
+        std::fs::write(dir.join("prefs.json.tmp.41.7"), b"x").unwrap();
+        be.delete_profile("home").await.unwrap();
+        assert!(!home.exists(), "{:?}", names());
+        assert!(dir.join("prefs.json.tmp.41.7").exists());
+
+        // Files that no writer makes stay, and so does their directory.
+        let others = [
+            "node.key.json.tmp.41",
+            "prefs.json.tmp.backup",
+            "prefs.json.tmp41",
+            "prefs.json~",
+        ];
+        be.create_profile("home").await.unwrap();
+        be.switch_profile("default").await.unwrap();
+        fill(&left);
+        fill(&others);
+        be.delete_profile("home").await.unwrap();
+        assert_eq!(names(), others);
+
+        // One that cannot be removed is an error, and the profile stays listed for the next try.
+        be.create_profile("home").await.unwrap();
+        be.switch_profile("default").await.unwrap();
+        let stuck = home.join("node.key.json.tmp5");
+        std::fs::create_dir(&stuck).unwrap();
+        let err = be.delete_profile("home").await.unwrap_err();
+        assert!(format!("{err:#}").contains("node.key.json.tmp5"), "{err:#}");
+        std::fs::remove_dir(&stuck).unwrap();
+        be.delete_profile("home").await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_current_profile_stops_the_load() {
+        // Not the default profile: that is another node, maybe on another tailnet. Go refuses to
+        // start too (`readAutoStartKey`, `ipn/ipnlocal/profiles.go:911-923`).
+        let dir = std::env::temp_dir().join(format!("tailnetd-cur-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(profile::current_profile_path(&dir)).unwrap();
+        let err = Backend::load(&dir).await.err().expect("must not load");
+        assert!(format!("{err:#}").contains("current-profile"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn set_nickname_rename_failure_still_reconciles_the_persisted_prefs() {
         // A `--nickname` whose login-profile rename FAILS must not swallow the rest of the `set`. By
         // the time the rename runs, every pref the request named is already durable in `prefs.json`,
@@ -20297,9 +20513,8 @@ mod tests {
         // `set`/`up`. `begin_set` must therefore still decide + carry out the reconcile and hand the
         // rename failure back in `SetOutcome::rename_error`.
         //
-        // The rename is forced to fail by making `profiles.json` a DIRECTORY: `save_profiles_file`
-        // writes atomically (temp file in the same dir, then rename over the target), and renaming a
-        // file over a directory fails on every platform this daemon builds for. Offline: no device,
+        // The rename is forced to fail by making `profiles.json` a DIRECTORY, which cannot be read as
+        // a file on any platform this daemon builds for. Offline: no device,
         // so the reconcile decision is `PersistedOnly` — the observable is that a decision was
         // reached at all.
         let dir = std::env::temp_dir().join(format!("tailnetd-nick-fail-{}", std::process::id()));
@@ -24385,15 +24600,13 @@ mod tests {
         be.ever_configured = true;
         be.persist_prefs().await.unwrap();
 
-        // Force `Prefs::save` for profile `abcd` to fail with EISDIR while `remove_profile_files`
-        // and `Prefs::load` still succeed: `atomic_write` stages into `prefs.json.tmp.<pid>`.
+        // Force `Prefs::save` for profile `abcd` to fail while `remove_profile_files`
+        // and `Prefs::load` still succeed: its directory is a link that leads nowhere.
         let target_id = "abcd";
         let (target_prefs, _) = profile::profile_paths(&dir, target_id);
-        let blocker = target_prefs
-            .parent()
-            .unwrap()
-            .join(format!("prefs.json.tmp.{}", std::process::id()));
-        tokio::fs::create_dir_all(&blocker).await.unwrap();
+        let target_dir = target_prefs.parent().unwrap();
+        std::fs::create_dir_all(target_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere"), target_dir).unwrap();
 
         let err = be
             .switch_to_empty_profile_drawing(false, || Ok::<_, &str>([0xab, 0xcd]))
@@ -24872,7 +25085,7 @@ mod tests {
             format!("{err:#}").contains("netmap-cache"),
             "unexpected error: {err:#}"
         );
-        let meta = profile::load_profiles_file(&dir).await;
+        let meta = profile::load_profiles_file(&dir).await.unwrap();
         assert!(
             meta.profiles.contains_key("work"),
             "profile metadata must remain so the operator can fix permissions and retry"

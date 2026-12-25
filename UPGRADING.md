@@ -82,6 +82,21 @@ or a TLS-terminated port of the node also run on after a change, as before. `tne
   Funnel, all clients behind one public IPv4 address or in one IPv6 /64 network count as one client. If
   many of your users share an address, some of their connections can be refused at busy times.
 
+### A damaged profile file is reported and kept
+
+Before, the daemon read a damaged `profiles.json` in the state directory as an empty list, and the next
+change wrote that list to the disk, so all other profiles were gone from `tnet switch --list`. Now the
+file stays as it is. `tnet switch`, `tnet login` and `tnet set --nickname` fail and name the file, and the
+node stays connected.
+
+- To go on, repair the file. If you cannot, move it away and run `tnet switch --new <id>` for each
+  directory `profiles/<id>` in the state directory. The prefs and the keys are still there. For the
+  active profile the answer is `already on profile`, and the profile is in the list again.
+- Each other `tnet switch --new <id>` disconnects the node and makes that profile the active one. At the
+  end, run `tnet switch <id>` for the profile that you want, and then `tnet up`.
+- If the daemon cannot read `current-profile`, it no longer starts. Before, it started as the default
+  profile, which can be another node. Make the file readable, or remove it to start as the default profile.
+
 ### Linux nodes in TUN mode manage the firewall
 
 The node now writes the firewall rules that Go's `tailscaled` writes, in chains whose names start with
