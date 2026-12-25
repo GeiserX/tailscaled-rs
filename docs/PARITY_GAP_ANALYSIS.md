@@ -277,7 +277,6 @@ The daemon audit rated severity as blocks-parity, minor or product-decision.
 | minor | `tailscaled debug --derp` (`cmd/tailscaled/debug.go:69`) | refused by name (`src/debugmode.rs:396-406`) | |
 | minor | `dns.CleanUp` and `router.CleanUp` on every start and on `--cleanup` (`cmd/tailscaled/tailscaled.go:564-567`) | `--cleanup` removes the socket only (`src/bin/tailnetd.rs:425-435, 813-860`); the reaper runs at start on macOS only (`src/bin/tailnetd.rs:683`; `src/hostreap.rs:21-25`) | A stated deviation (§6). Linux TUN state goes away with the link. |
 | minor | peerAPI `/v0/wol`, `/v0/doctor`, `/v0/metrics`, `/v0/dnsfwd`, `/v0/drive` (`feature/wakeonlan/wakeonlan.go:32`, `feature/doctor/doctor.go:30`, `ipn/ipnlocal/peerapi.go:432-438`, `peerapi_drive.go:19`) | the engine routes Taildrop put and ingress only (engine `ts_runtime/src/peerapi.rs:213-239`) | Drive is `tsd-eka`. |
-| minor | `--config vm:user-data` reads cloud metadata (`ipn/conffile/cloudconf.go:39`) | recognised, always reported absent (`src/bin/tailnetd.rs:161-163`) | §3 listed it as shipped. Corrected there. |
 | minor | `install-system-daemon` as a `tailscaled` subcommand (`cmd/tailscaled/tailscaled.go:156-160`) | lives at `tnet install` (`src/bin/tailnetd.rs:265-268`) | Deliberate. |
 | product-decision | Linux defaults to TUN `tailscale0` (`cmd/tailscaled/tailscaled.go:104`) | defaults to the userspace netstack (`src/bin/tailnetd.rs:135-139`) | Stated as a deliberate deviation at `src/bin/tailnetd.rs:135`. |
 | product-decision | Proxies reach the internet through SystemDial or an exit node (`net/tsdial/tsdial.go:656-661`) | tailnet-only by design (`src/socks5.rs:28-31`; `src/httpproxy.rs:13-14`) | Stated in module docs only, not in §6. |
@@ -326,7 +325,6 @@ The CLI and IPN audits both found these rows still open. They were not re-rated.
 - The request-verb count (49, not 48 or 47) and the subcommand count in the §2 diagram (39, not 38).
 - `login`'s flag set (§3 and §7): at the 2026-10-14 audit it had 4 of Go's 24 login flags; later updated to share `UpLoginFlags` with `up`.
 - `configure kubeconfig` (§3 and §4.5): it merges into the user's kubeconfig since #296.
-- `--config vm:user-data` (§3): recognised, always reported absent.
 - The ask #34 row (§4.1): `--remote-config` is no longer engine-gated.
 - The OS-DNS row (§4.2): there is one backend, so there is no matrix to verify.
 - The `.deb`/`.rpm` row (§4.3): the `acme` half shipped in #133.
@@ -663,8 +661,8 @@ The consumed engine capabilities and shipped daemon features:
 - **Daemon plumbing:** systemd + launchd install (`ExecStopPost=--cleanup`, `EnvironmentFile`,
   feature-aware TUN-vs-userspace unit, `Type=notify` via `sd_notify(READY=1)`), SOCKS5 proxy, outbound
   HTTP proxy (CONNECT), debug-metrics HTTP server, `--cleanup`, `--config` as a declarative *source*
-  (a path, or either behind `optional:`; `vm:user-data` is recognised but always reported absent,
-  because this build has no cloud metadata client, `src/bin/tailnetd.rs:161-163`), `--tun` in Go's own grammar, an
+  (a path, or either behind `optional:`; `vm:user-data` reads the metadata service of
+  EC2, `src/ec2.rs`), `--tun` in Go's own grammar, an
   `/etc/tailnetd/tailnetd-env.txt` operator seam read before the runtime exists (`#437`, Go's
   `envknob.ApplyDiskConfig`), `--bird-socket`
   and Go's two TPM flags accepted and refused by name, a `tailnetd debug` subcommand that diagnoses a

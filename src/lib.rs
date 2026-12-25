@@ -51,6 +51,7 @@ pub(crate) mod capture;
 pub mod conffile;
 pub mod debugmode;
 pub mod debugserver;
+mod ec2;
 pub mod envknob;
 #[cfg(unix)]
 pub mod fdlimit;
