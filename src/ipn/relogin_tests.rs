@@ -273,3 +273,41 @@ pub(super) async fn with_tailnet_lock(be: Backend) {
     drop(first);
     be.lock().await.stop_device().await;
 }
+
+/// Which `up` a running node refuses, by the server in use and the one that the `up` leaves.
+pub(super) async fn control_url_guard(be: Backend) {
+    const DEFAULT: Option<&str> = Some("https://controlplane.tailscale.com");
+    const CUSTOM: Option<&str> = Some("https://hs.example.com");
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let mut be = be.lock().await;
+    // (saved, environment, named by `up`, `--reset`) -> refused
+    for (saved, env, named, reset, refused) in [
+        (None, None, DEFAULT, false, false),
+        (None, None, CUSTOM, false, true),
+        (CUSTOM, None, None, false, false),
+        (CUSTOM, None, None, true, true),
+        (CUSTOM, None, CUSTOM, true, false),
+        (DEFAULT, None, None, true, false),
+        (None, CUSTOM, DEFAULT, false, true),
+        (None, CUSTOM, CUSTOM, false, false),
+        (None, CUSTOM, None, true, false),
+        (DEFAULT, CUSTOM, None, false, false),
+        (DEFAULT, CUSTOM, None, true, true),
+        (CUSTOM, CUSTOM, None, true, false),
+    ] {
+        be.prefs.control_url = saved.map(Into::into);
+        let env = env.map(|url| url.parse().unwrap());
+        super::tests::ENV_CONTROL_URL.with(|u| *u.borrow_mut() = env.clone());
+        let mut opts = UpOptions {
+            control_url: named.map(Into::into),
+            reset,
+            ..UpOptions::default()
+        };
+        let case = format!("{saved:?} {env:?} {named:?} {reset}");
+        assert_eq!(be.up_control_url_guard(&opts).await, refused, "{case}");
+        opts.force_reauth = true;
+        assert!(!be.up_control_url_guard(&opts).await, "{case}");
+    }
+    be.stop_device().await;
+}

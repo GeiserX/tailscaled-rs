@@ -4096,15 +4096,6 @@ fn ssh_on_but_unusable_message(is_admin: bool, default_control: bool) -> String 
     format!("{TAILSCALE_SSH_ON_BUT}{access}{advice}")
 }
 
-/// Go `isDefaultServerLocked` (`ipn/ipnlocal/local.go:5409-5415`, `ipn/prefs.go:52-54,802-815`):
-/// no control URL, or one of the two names of Tailscale's own control server.
-fn is_default_control_url(url: Option<&str>) -> bool {
-    match url {
-        None | Some("") => true,
-        Some(u) => control_url::LOGIN_SERVER_SYNONYMS.contains(&u),
-    }
-}
-
 /// Go `NetworkMap.HasCap` for the self node (`types/netmap/netmap.go:34,211-213`): `AllCaps` is
 /// the self node's `Capabilities` plus its `CapMap` keys.
 fn self_node_is_admin(node: &tailscale::NodeInfo) -> bool {
@@ -6980,10 +6971,9 @@ impl Backend {
 
     /// Whether this `up` must be refused for changing the control server on a **Running** node
     /// without `--force-reauth` (Go `up`'s `can't change --login-server without --force-reauth`).
-    /// A pure, read-only pre-flight check (delegates to [`control_url::change_blocked`]): the current
-    /// control URL is `self.prefs.control_url`, the proposed one is `opts.control_url` (`None` =
-    /// unmentioned = no change), and `--force-reauth` is the escape hatch (it re-registers, which is
-    /// exactly what a control-server change requires).
+    /// A read-only pre-flight check. `--force-reauth` is the escape hatch (it re-registers, which is
+    /// exactly what a control-server change requires). An `up` that names no server leaves it as it
+    /// is, except with `--reset`: as in Go, that goes back to the default server.
     ///
     /// "Running" is the node's **actual** reported state — [`State::Running`] in
     /// [`device_report`] — NOT merely "a device is installed". A device can be present while the node
@@ -6992,13 +6982,29 @@ impl Backend {
     /// device-presence would over-fire the guard in those non-Running states. A node that logs in again
     /// while its old key works is `Running`. `status()` uses the same source.
     pub async fn up_control_url_guard(&self, opts: &UpOptions) -> bool {
-        let running = self.engine_state().await == Some(State::Running);
-        control_url::change_blocked(
-            self.prefs.control_url.as_deref(),
-            opts.control_url.as_deref(),
-            running,
-            opts.force_reauth,
-        )
+        (opts.control_url.is_some() || opts.reset)
+            && !opts.force_reauth
+            && !self.keeps_control_server(opts)
+            && self.engine_state().await == Some(State::Running)
+    }
+
+    /// Whether the node talks to the same control server after an `up` with these options.
+    fn keeps_control_server(&self, opts: &UpOptions) -> bool {
+        let mut after = self.prefs_after_up(opts);
+        // A server that this `up` names is judged as named, although a policy can overrule it.
+        if opts.control_url.is_none() {
+            let overrides = syspolicy::PolicyOverrides {
+                always_on: self.override_always_on,
+                exit_node: self.override_exit_node_policy,
+            };
+            self.apply_sys_policy_to(&mut after, overrides);
+        }
+        let server = |prefs: &Prefs| config::control_server(prefs.control_url.as_deref());
+        after.control_url == self.prefs.control_url
+            || match (server(&self.prefs), server(&after)) {
+                (Ok(now), Ok(then)) => control_url::same_server(&now, &then),
+                _ => false,
+            }
     }
 
     /// Phase 1 of the concurrent bring-up: mutate + persist prefs, build the engine `Config`, and
@@ -7155,10 +7161,7 @@ impl Backend {
             && !opts.has_auth_key
             && wif.is_none()
             && config::env_auth_key().is_none()
-            && control_url::same_server(
-                self.prefs.control_url.as_deref(),
-                self.prefs_after_up(opts).control_url.as_deref(),
-            )
+            && self.keeps_control_server(opts)
     }
 
     async fn begin_up_checked(
@@ -8728,7 +8731,9 @@ impl Backend {
         match tokio::time::timeout(STATUS_QUERY_TIMEOUT, probe).await {
             Ok(Ok(Some(is_admin))) => Some(ssh_on_but_unusable_message(
                 is_admin,
-                is_default_control_url(self.prefs.control_url.as_deref()),
+                // Go `isDefaultServerLocked` (`ipn/ipnlocal/local.go:5409-5415`).
+                config::control_server(self.prefs.control_url.as_deref())
+                    .is_ok_and(|server| control_url::is_default(&server)),
             )),
             Ok(Ok(None)) => None,
             Ok(Err(e)) => {
@@ -12727,18 +12732,9 @@ mod tests {
         );
     }
 
-    /// Go `isDefaultServerLocked` (`ipn/ipnlocal/local.go:5409-5415`) and `HasCap(nodecap.Admin)`
-    /// (`types/netmap/netmap.go:34,211-213`, `tailcfg/nodecap/nodecap.go:33`).
+    /// Go `HasCap(nodecap.Admin)` (`types/netmap/netmap.go:34,211-213`, `tailcfg/nodecap/nodecap.go:33`).
     #[test]
     fn ssh_health_inputs_match_go() {
-        assert!(is_default_control_url(None));
-        assert!(is_default_control_url(Some("")));
-        assert!(is_default_control_url(Some("https://login.tailscale.com")));
-        assert!(is_default_control_url(Some(
-            "https://controlplane.tailscale.com"
-        )));
-        assert!(!is_default_control_url(Some("https://headscale.example")));
-
         let admin = NODE_CAP_ADMIN.to_string();
         let other = "https://tailscale.com/cap/ssh".to_string();
         assert!(caps_include_admin([&other, &admin].into_iter()));
@@ -23886,6 +23882,9 @@ mod tests {
         /// so the bring-up tasks a test spawns run here too).
         pub(super) static ENV_AUTH_KEY: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
+        /// Stands in for `TS_CONTROL_URL` in [`config::control_server`], in the same way.
+        pub(super) static ENV_CONTROL_URL: std::cell::RefCell<Option<url::Url>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// A marker that tells two secrets apart without keeping either.
@@ -24826,7 +24825,14 @@ mod tests {
         fn in_state(be: &mut Backend, state: D) {
             be.test_device_states.lock().unwrap().push_back(state);
         }
-        let cases: [(&str, bool, Prepare); 12] = [
+        fn set_env(url: &str) {
+            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = Some(url.parse().unwrap()));
+        }
+        fn set_policy(be: &mut Backend, url: &str) {
+            let policy = serde_json::json!({ "LoginURL": url }).to_string();
+            be.test_sys_policy = Some(syspolicy::resolve_json_for_test(&policy).unwrap());
+        }
+        let cases: [(&str, bool, Prepare); 18] = [
             ("accepted", true, |_, _| {}),
             ("running", true, |be, _| in_state(be, D::Running)),
             ("expired", true, |be, _| in_state(be, D::Expired)),
@@ -24845,6 +24851,36 @@ mod tests {
             ("reset to another server", false, |be, opts| {
                 be.prefs.control_url = Some("https://other.example.com".into());
                 opts.reset = true;
+            }),
+            (
+                "from the environment's server to the default",
+                false,
+                |_, opts| {
+                    set_env("https://hs.example.com");
+                    opts.control_url = Some("https://controlplane.tailscale.com".into());
+                },
+            ),
+            ("reset to the environment's server", false, |be, opts| {
+                set_env("https://hs.example.com");
+                be.prefs.control_url = Some("https://controlplane.tailscale.com".into());
+                opts.reset = true;
+            }),
+            ("the environment's server by name", true, |_, opts| {
+                set_env("https://hs.example.com");
+                opts.control_url = Some("https://hs.example.com".into());
+            }),
+            ("reset, the environment's server", true, |be, opts| {
+                set_env("https://hs.example.com");
+                be.prefs.control_url = Some("https://hs.example.com".into());
+                opts.reset = true;
+            }),
+            ("reset, the policy's server", true, |be, opts| {
+                set_policy(be, "https://hs.example.com");
+                be.prefs.control_url = Some("https://hs.example.com".into());
+                opts.reset = true;
+            }),
+            ("another server from the policy", false, |be, _| {
+                set_policy(be, "https://hs.example.com");
             }),
             ("auth key", false, |_, opts| opts.has_auth_key = true),
             ("approval", false, |be, _| in_state(be, D::NeedsMachineAuth)),
@@ -24876,8 +24912,18 @@ mod tests {
             // The next plain `up` asks for no login.
             assert_ok(be.begin_up(UpOptions::default(), None).await);
             assert!(!be.login_after_start, "{name}");
+            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = None);
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
+    }
+
+    /// On the current thread, where [`ENV_CONTROL_URL`] is.
+    #[tokio::test]
+    async fn only_force_reauth_moves_a_running_node_to_another_server() {
+        let dir = writer_dir("control-url-guard").await;
+        super::relogin_tests::control_url_guard(backend_for(&dir)).await;
+        ENV_CONTROL_URL.with(|u| *u.borrow_mut() = None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     /// A key control accepted but the disk refused: `--force-reauth` keeps it once it can be saved,

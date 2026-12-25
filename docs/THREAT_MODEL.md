@@ -425,8 +425,8 @@ A caller that *is* authorized to write (root or the daemon's UID) can pass `--co
 the node at an arbitrary control plane on the next `up` (`src/bin/tnet.rs:55`, applied at
 `src/ipn/config.rs:118`). This is **by design** — it is how you target a self-hosted Headscale — and it is
 gated behind the same write authorization as `up`/`down` (§4.1); switching the control server on an
-already-running node additionally requires `--force-reauth` (`change_blocked`,
-`src/ipn/control_url.rs:64`). It is listed here only to be explicit: the control plane is
+already-running node additionally requires `--force-reauth` (`Backend::up_control_url_guard`,
+`src/ipn/mod.rs`). It is listed here only to be explicit: the control plane is
 **operator-trusted input**, so anyone you grant write to can move the node's root of trust. The only
 validation is that the scheme is `http`/`https`; a malformed URL fails loudly rather than silently
 falling back (`src/ipn/config.rs:110-117`).

@@ -889,6 +889,30 @@ pub(super) fn env_auth_key() -> Option<String> {
     tailscale::config::auth_key_from_env()
 }
 
+/// The control server that a device built with this [`Prefs::control_url`] talks to: that URL, else
+/// `TS_CONTROL_URL`, else the engine default. Whatever has to know whether two settings mean the
+/// same server asks here, so that its answer is the one the build uses.
+///
+/// A malformed URL fails loudly rather than silently falling back — pointing at the wrong control
+/// plane must never be silent. Only `http`/`https` are accepted (defense-in-depth: the value is
+/// operator-trusted, but rejecting a stray scheme is cheap).
+pub(super) fn control_server(control_url: Option<&str>) -> Result<url::Url> {
+    let Some(s) = control_url else {
+        #[cfg(test)]
+        if let Some(url) = super::tests::ENV_CONTROL_URL.with(|u| u.borrow().clone()) {
+            return Ok(url);
+        }
+        return Ok(tailscale::Config::default_from_env().control_server_url);
+    };
+    let url = url::Url::parse(s).with_context(|| format!("invalid control_url {s:?}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        other => Err(anyhow!(
+            "invalid control_url {s:?}: scheme {other:?} is not http or https"
+        )),
+    }
+}
+
 /// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
 /// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
 /// legacy one with a rename, and that rename could land over a key the node-key writer has just
@@ -1007,32 +1031,19 @@ pub(super) fn build_config_with_key(
     // construction; `set` changes it live (`Device::set_exit_node_allow_lan_access`).
     config.exit_node_allow_lan_access = prefs.exit_node_allow_lan_access;
     config.linux_netfilter = prefs.linux_netfilter();
-    // Apply a custom control server when prefs carry one; this wins over `TS_CONTROL_URL` and
-    // the engine default. A malformed URL fails loudly rather than silently falling back —
-    // pointing at the wrong control plane must never be silent. Only `http`/`https` are accepted
-    // (defense-in-depth: the value is operator-trusted, but rejecting a stray scheme is cheap).
-    if let Some(s) = &prefs.control_url {
-        let url = url::Url::parse(s).with_context(|| format!("invalid control_url {s:?}"))?;
-        match url.scheme() {
-            "http" | "https" => {}
-            other => {
-                return Err(anyhow!(
-                    "invalid control_url {s:?}: scheme {other:?} is not http or https"
-                ));
-            }
-        }
-        // Allow the unauthenticated `/key` bootstrap to use plain http when (and only when) the
-        // control URL is itself `http://`. The engine defaults `allow_http_key_fetch` to `false`,
-        // which force-upgrades the `GET /key` fetch to `https` even for an `http://` control server —
-        // so a plain-http control plane (a self-hosted Headscale on `http://host:port` with no TLS,
-        // common on a LAN / NodePort) fails registration with a TLS error against the plaintext
-        // listener. Go's client honors the control URL's scheme for the key fetch, so this matches
-        // upstream. It is scoped to an operator-configured `http://` URL (an explicit, deliberate
-        // choice) and has NO effect on the normal `https://` path; an `https://` control URL leaves
-        // the fail-closed default in place. (Setting it for `https` would be a harmless no-op, but we
-        // gate on the scheme so the relaxation is visible and never silently applies to https.)
-        config.allow_http_key_fetch = url.scheme() == "http";
-        config.control_server_url = url;
+    config.control_server_url = control_server(prefs.control_url.as_deref())?;
+    // Allow the unauthenticated `/key` bootstrap to use plain http when (and only when) the
+    // control URL is itself `http://`. The engine defaults `allow_http_key_fetch` to `false`,
+    // which force-upgrades the `GET /key` fetch to `https` even for an `http://` control server —
+    // so a plain-http control plane (a self-hosted Headscale on `http://host:port` with no TLS,
+    // common on a LAN / NodePort) fails registration with a TLS error against the plaintext
+    // listener. Go's client honors the control URL's scheme for the key fetch, so this matches
+    // upstream. It is scoped to an operator-configured `http://` URL (an explicit, deliberate
+    // choice) and has NO effect on the normal `https://` path; an `https://` control URL leaves
+    // the fail-closed default in place. (Setting it for `https` would be a harmless no-op, but we
+    // gate on the scheme so the relaxation is visible and never silently applies to https.)
+    if prefs.control_url.is_some() {
+        config.allow_http_key_fetch = config.control_server_url.scheme() == "http";
     }
     // TUN-mode data path. Default is the engine's userspace netstack (unprivileged); TUN hands
     // packets to a real kernel interface, which needs (a) a daemon built with the `tun` cargo
