@@ -381,9 +381,8 @@ pub struct Prefs {
     /// merely up (`ipn::enrolment_loop`); never reset by `set`;
     /// **reset to `false` by `logout`** (logout ends the registration → no longer logged in, matching
     /// Go clearing `Persist.UserProfile.LoginName`); **preserved across `down`** (down keeps the
-    /// registration). `#[serde(default)]` (container-level) migrates an old prefs.json with no key → `false`, so the
-    /// first `up` after a daemon upgrade is unguarded once (acceptable — it cannot lose a setting the
-    /// operator didn't just then decline to re-mention on an already-running node).
+    /// registration). A file that does not say it reads as `false` here; [`Prefs::load_profile`]
+    /// then asks the key file.
     #[serde(default)]
     pub has_logged_in: bool,
 }
@@ -537,21 +536,62 @@ impl Prefs {
     /// Load prefs from `path`. A missing file yields [`Prefs::default`]; a malformed file is
     /// treated as default rather than failing the daemon (the node simply starts unconfigured).
     pub async fn load(path: &Path) -> std::io::Result<Self> {
-        match tokio::fs::read(path).await {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                // Fail safe but not silent: a corrupted prefs file is otherwise
-                // indistinguishable from a fresh node. Log it (the node still boots on
-                // defaults — a parse error must not stop startup) so the fallback is visible.
-                tracing::warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "prefs: file is malformed; falling back to default prefs (node starts unconfigured)"
-                );
-                Self::default()
-            })),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
+        Ok(Self::read(path).await?.0)
+    }
+
+    /// [`load`](Prefs::load) for the profile whose node key is at `key_path`.
+    ///
+    /// Go keeps the prefs and the node key in one value, so it never has one without the other. Here
+    /// they are two files. If `path` is missing or damaged, or is from a release before v0.41.0, it
+    /// does not say whether the profile has logged in, and a key file then counts as a login. A
+    /// `login` that took such a profile for an unused one would destroy its key.
+    ///
+    /// An unfinished login is not taken for a finished one: a bring-up saves the prefs, which say
+    /// `false`, before it creates the key.
+    pub(crate) async fn load_profile(path: &Path, key_path: &Path) -> std::io::Result<Self> {
+        let (mut prefs, says) = Self::read(path).await?;
+        prefs.has_logged_in = match says {
+            Some(says) => says,
+            None => tokio::fs::try_exists(key_path).await.unwrap_or(true),
+        };
+        if says.is_none() && prefs.has_logged_in {
+            tracing::warn!(
+                path = %path.display(),
+                "prefs: the file does not say if this profile has logged in; it has a node key, so \
+                 it counts as logged in"
+            );
         }
+        Ok(prefs)
+    }
+
+    /// The prefs in `path`, and what the file itself says about the login.
+    async fn read(path: &Path) -> std::io::Result<(Self, Option<bool>)> {
+        #[derive(Deserialize)]
+        struct Login {
+            has_logged_in: Option<bool>,
+        }
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(e) => return Err(e),
+        };
+        let says = serde_json::from_slice::<Login>(&bytes)
+            .ok()
+            .and_then(|login| login.has_logged_in);
+        let prefs = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            // Fail safe but not silent: a corrupted prefs file is otherwise
+            // indistinguishable from a fresh node. Log it (the node still boots on
+            // defaults — a parse error must not stop startup) so the fallback is visible.
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "prefs: file is malformed; falling back to default prefs (node starts unconfigured)"
+            );
+            Self::default()
+        });
+        Ok((prefs, says))
     }
 
     /// Reset every "up-managed" pref (one a `tnet up` flag controls) to its [`Default`] value,
