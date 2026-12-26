@@ -79,7 +79,9 @@ fn wait_at_most(
             let _ = child.kill();
             // On a thread: a daemon without CAP_KILL cannot end a process of another user, and must
             // not wait for it here.
-            std::thread::spawn(move || child.wait());
+            if let Err(e) = std::thread::Builder::new().spawn(move || child.wait()) {
+                tracing::warn!(error = %e, "cannot wait for the end of the user check");
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("no answer within {limit:?}"),
