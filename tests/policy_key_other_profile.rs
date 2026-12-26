@@ -48,6 +48,8 @@ fn key_line(name: &str, prepare: impl Fn(&Path)) -> String {
         .arg(&policy)
         .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
         .env("TAILNETD_LOG", "info")
+        // Not the file of this host, which could set the log level or a key.
+        .env("TS_DEBUG_ENV_FILE", "/dev/null")
         .env_remove("TS_AUTH_KEY")
         .env_remove("TS_AUTHKEY")
         .env_remove("TS_CONTROL_URL")

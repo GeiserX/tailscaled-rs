@@ -8757,6 +8757,11 @@ impl Backend {
         self.persist_prefs()
             .await
             .context("saving that the profile has logged in")?;
+        // As in Go (`SetPrefs`, `ipn/ipnlocal/profiles.go:404`). The start may have failed to save it, and
+        // the next one would not find this login.
+        profile::save_current_profile(&self.state_dir, &self.current_profile)
+            .await
+            .context("persisting current-profile pointer")?;
         self.login_unsaved = false;
         Ok(())
     }
@@ -21473,6 +21478,33 @@ mod tests {
             assert_server_unknown(be.begin_up(UpOptions::default(), None).await, "unsaved");
             assert_eq!(std::fs::read(&pointer).unwrap(), b"a/b");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A login on the new profile is found again after a restart, also if the start could not save the
+    /// pointer.
+    #[tokio::test]
+    async fn a_login_saves_the_pointer_that_the_start_could_not_save() {
+        let dir = logged_in_default("login-pointer").await;
+        let pointer = profile::current_profile_path(&dir);
+        std::fs::write(&pointer, b"a/b").unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        let id = be.current_profile.clone();
+        assert_ne!(id, "default");
+        // The start could not save the pointer, and the login cannot either: no file can replace a
+        // directory.
+        std::fs::remove_file(&pointer).unwrap();
+        std::fs::create_dir(&pointer).unwrap();
+        let err = format!("{:#}", be.record_enrolment().await.unwrap_err());
+        assert!(err.contains("current-profile"), "{err}");
+        assert!(be.login_unsaved, "the enrolment loop tries again");
+        std::fs::remove_dir(&pointer).unwrap();
+        be.record_enrolment().await.unwrap();
+        assert!(!be.login_unsaved);
+
+        let be = Backend::load(&dir).await.unwrap();
+        assert_eq!(be.current_profile, id);
+        assert!(be.prefs.has_logged_in);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

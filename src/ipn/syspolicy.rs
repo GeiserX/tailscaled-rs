@@ -1202,7 +1202,9 @@ pub(super) struct AuthKeyGate {
     pub enrolled: bool,
     /// The same Go test for a bring-up that the daemon starts by itself: another profile has logged
     /// in. At a start Go is in `NoState`, so it does not take the key then. A `tnet up` is Go's
-    /// `NeedsLogin` case, and the caller leaves this `false`.
+    /// `NeedsLogin` case, and the caller leaves this `false`. The daemon also tries again by itself,
+    /// which Go does not. That does not open the way: `needs_login` is then only the first login that
+    /// the start did not make.
     pub other_login: bool,
     /// Go `b.conf != nil`: a `--config` file is in use, and that file is the declarative source of
     /// truth for this node's credential — policy does not reach past it.
@@ -1299,7 +1301,7 @@ fn auth_key_in(sources: &[PolicySource], gate: AuthKeyGate) -> AuthKeyDecision {
              so an auth key would re-register a node that is already enrolled",
         );
     }
-    if gate.other_login && !gate.needs_login {
+    if gate.other_login && !gate.enrolled {
         return AuthKeyDecision::Skipped(
             "another profile of this machine has logged in, so the daemon does not enrol a new one by \
              itself; `tnet up` on this profile uses the key",
@@ -3650,21 +3652,32 @@ mod tests {
             other_login: true,
             ..unenrolled()
         };
-        assert!(
-            skipped(auth_key_in(std::slice::from_ref(&source), other))
-                .is_some_and(|reason| reason.contains("another profile")),
-            "the daemon must not enrol a machine that another profile has enrolled"
-        );
-        let lapsed = AuthKeyGate {
-            enrolled: true,
-            needs_login: true,
-            ..unenrolled()
-        };
-        assert_eq!(
-            decided(auth_key_in(&[source], lapsed)),
-            Some("tskey-auth-fleet".to_string()),
-            "a node control is asking to log in again may take the administrator's key"
-        );
+        // Also when it tries again while the engine waits for the first login.
+        for needs_login in [false, true] {
+            let gate = AuthKeyGate {
+                needs_login,
+                ..other
+            };
+            assert!(
+                skipped(auth_key_in(std::slice::from_ref(&source), gate))
+                    .is_some_and(|reason| reason.contains("another profile")),
+                "the daemon must not enrol a machine that another profile has enrolled \
+                 (needs_login: {needs_login})"
+            );
+        }
+        for other_login in [false, true] {
+            let lapsed = AuthKeyGate {
+                enrolled: true,
+                needs_login: true,
+                other_login,
+                ..unenrolled()
+            };
+            assert_eq!(
+                decided(auth_key_in(std::slice::from_ref(&source), lapsed)),
+                Some("tskey-auth-fleet".to_string()),
+                "a node control is asking to log in again may take the administrator's key"
+            );
+        }
     }
 
     #[test]

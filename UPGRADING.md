@@ -123,8 +123,10 @@ the repair.
   named server, also with an auth key from `TS_AUTH_KEY`, the `--config` file or the system policy. The
   name can also come from `ServerURL` in the `--config` file, `LoginURL` in the policy or
   `TS_CONTROL_URL`.
-- When the daemon starts, it no longer uses the `AuthKey` of the system policy for a profile without a
-  login if another profile has logged in, as Go does. `tnet up` on that profile still uses the key.
+- When the daemon starts or tries again by itself, it no longer uses the `AuthKey` of the system policy for
+  a profile without a login if another profile has logged in, as Go does at a start. `tnet up` on that profile still uses the key.
+- Before you go back to an older release, run `tnet switch <id>` to a profile that has logged in. An older
+  release does not know that the new profile needs a named server.
 
 ### Linux nodes in TUN mode manage the firewall
 
