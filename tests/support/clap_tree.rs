@@ -209,10 +209,6 @@ fn value_type(arg: &Arg) -> String {
         .map(|v| v.get_name().to_owned())
         .collect();
     let id = arg.get_value_parser().type_id();
-    // `true` and `false` are the choices of every `bool`.
-    if !choices.is_empty() && id != TypeId::of::<bool>() {
-        return choices.join("|");
-    }
     for (known, name) in [
         (TypeId::of::<bool>(), "bool"),
         (TypeId::of::<String>(), "text"),
@@ -229,10 +225,19 @@ fn value_type(arg: &Arg) -> String {
         (TypeId::of::<std::net::IpAddr>(), "ip"),
     ] {
         if id == known {
-            return name.to_owned();
+            // `true` and `false` are the choices of every `bool`.
+            return if choices.is_empty() || name == "bool" {
+                name.to_owned()
+            } else {
+                format!("{name}  choices={}", choices.join("|"))
+            };
         }
     }
-    "other".to_owned()
+    if choices.is_empty() {
+        "other".to_owned()
+    } else {
+        choices.join("|")
+    }
 }
 
 /// What a flag with an optional value gets when it is given without one. clap has no getter for it,

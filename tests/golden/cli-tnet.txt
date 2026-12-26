@@ -257,7 +257,7 @@ tnet netcheck
 tnet netcheck --bind-address  type=text  shown=IP
 tnet netcheck --bind-port  type=i32  shown=PORT
 tnet netcheck --every  type=other  shown=DURATION  default=0  takes-dashes
-tnet netcheck --format  type=json|json-line  shown=FMT
+tnet netcheck --format  type=text  choices=json|json-line  shown=FMT
 tnet netcheck --json  switch  not-with=--format
 tnet netcheck --verbose  switch
 tnet ping

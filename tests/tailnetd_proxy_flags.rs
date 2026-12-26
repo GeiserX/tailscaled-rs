@@ -27,37 +27,41 @@ impl Daemon {
         std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
     }
 
-    /// Connect to `port` when the daemon says that its `proxy` listens there, or `None` if it ended
-    /// because the port was taken. Without that line, the port can be of another program.
-    fn connect(&mut self, proxy: &str, port: u16) -> Option<TcpStream> {
-        let (says, at) = (format!("{proxy} listening"), format!("127.0.0.1:{port}"));
+    /// Wait until the daemon says that its proxies listen on `ports`. `false`: it ended because a port
+    /// was taken. Without those lines, a port can be of another program. With both of them, the
+    /// daemon has no more ports to open, so it does not end.
+    fn listens(&mut self, ports: [(&str, u16); 2]) -> bool {
         // A busy machine can need many seconds.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                let log = self.log();
+            let ended = self.child.try_wait().unwrap();
+            let log = self.log();
+            if let Some(status) = ended {
                 assert!(
                     log.contains("binding "),
                     "tailnetd ended ({status}):\n{log}"
                 );
-                return None;
+                return false;
             }
-            let listens = |l: &str| l.contains(&says) && l.contains(&at);
-            if self.log().lines().any(listens) {
-                let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(60)))
-                    .unwrap();
-                return Some(stream);
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no {proxy} on {port}:\n{}",
-                self.log()
-            );
+            let missing = ports.iter().find(|(proxy, port)| {
+                let (says, at) = (format!("{proxy} listening"), format!("127.0.0.1:{port}"));
+                !log.lines().any(|l| l.contains(&says) && l.contains(&at))
+            });
+            let Some((proxy, port)) = missing else {
+                return true;
+            };
+            assert!(Instant::now() < deadline, "no {proxy} on {port}:\n{log}");
             std::thread::sleep(Duration::from_millis(25));
         }
     }
+}
+
+fn connect(port: u16) -> TcpStream {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    stream
 }
 
 fn start(attempt: u32, socks: &str, http: &str) -> Daemon {
@@ -94,9 +98,11 @@ fn each_proxy_flag_opens_its_own_proxy() {
         // One flag takes a whole address, the other only a port.
         let mut daemon = start(attempt, &format!("127.0.0.1:{socks}"), &http.to_string());
 
-        let Some(mut stream) = daemon.connect("SOCKS5 proxy", socks) else {
+        if !daemon.listens([("SOCKS5 proxy", socks), ("outbound HTTP proxy", http)]) {
             continue;
-        };
+        }
+
+        let mut stream = connect(socks);
         // SOCKS5 with one method, "no authentication"; the proxy picks it (RFC 1928, section 3).
         stream.write_all(&[5, 1, 0]).unwrap();
         let mut answer = [0xff; 2];
@@ -104,9 +110,7 @@ fn each_proxy_flag_opens_its_own_proxy() {
         assert!(read.is_ok(), "--socks5-server: {read:?}\n{}", daemon.log());
         assert_eq!(answer, [5, 0], "--socks5-server");
 
-        let Some(mut stream) = daemon.connect("outbound HTTP proxy", http) else {
-            continue;
-        };
+        let mut stream = connect(http);
         // The HTTP proxy only does CONNECT, and says so.
         stream
             .write_all(b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
