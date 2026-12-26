@@ -994,9 +994,30 @@ fn sd_notify_ready() {
         tracing::debug!("NOTIFY_SOCKET set but unusable (empty or too long); skipping sd_notify");
         return;
     };
+    notify_ready(addr);
+}
+
+/// Send the message from a thread of its own, because the send waits while the queue of systemd is
+/// full. Go sends it before it serves, on the same goroutine (`ipn/ipnserver/server.go`, `Server.Run`),
+/// so there a full queue holds back every client. Here it holds back neither the LocalAPI nor a stop,
+/// and the message still arrives when systemd reads again. A write timeout would lose the message, and
+/// systemd would then stop a daemon that works.
+#[cfg(target_os = "linux")]
+fn notify_ready(addr: std::os::unix::net::SocketAddr) {
+    // Not a thread of the runtime: the runtime waits for those when the daemon stops.
+    if let Err(e) = std::thread::Builder::new()
+        .name("sd-notify".into())
+        .spawn(move || send_ready(&addr))
+    {
+        tracing::debug!(error = %e, "sd_notify: cannot start the thread (non-fatal)");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_ready(addr: &std::os::unix::net::SocketAddr) {
     // std sets close-on-exec, so the socket never leaks into the SSH/proxy subprocesses.
     let sent = std::os::unix::net::UnixDatagram::unbound()
-        .and_then(|systemd| systemd.send_to_addr(b"READY=1\n", &addr));
+        .and_then(|systemd| systemd.send_to_addr(b"READY=1\n", addr));
     match sent {
         Ok(_) => tracing::info!("notified systemd: READY=1"),
         Err(e) => {
@@ -1751,6 +1772,10 @@ fn golden_command_line() {
     clap_tree::check(<Args as clap::CommandFactory>::command());
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/support/full_notify_queue.rs"]
+mod full_notify_queue;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1950,6 +1975,57 @@ mod tests {
             assert!(notify_socket_addr(&value).is_some());
             value.push(b'x');
             assert!(notify_socket_addr(&value).is_none());
+        }
+    }
+
+    /// With a full queue the daemon serves and stops only because the send has a thread of its own. The
+    /// same send on the task of the server holds back both, which shows that these checks can fail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_queue_holds_back_only_a_send_on_the_task_of_the_server() {
+        use full_notify_queue::{FullQueue, localapi_answers};
+        use std::os::unix::net::SocketAddr;
+        type Ready = fn(SocketAddr);
+        let cases: [(&str, Ready, bool); 2] = [
+            ("thread", notify_ready, true),
+            ("task", |addr| send_ready(&addr), false),
+        ];
+        for (name, ready, serves) in cases {
+            let dir =
+                std::env::temp_dir().join(format!("tailnetd-full-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (notify, localapi) = (dir.join("notify"), dir.join("s"));
+            let systemd = FullQueue::new(&notify);
+            let addr = SocketAddr::from_pathname(&notify).unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (end, ended) = std::sync::mpsc::channel();
+            let (state, socket) = (dir.clone(), localapi.clone());
+            let server = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let result = runtime.block_on(async {
+                    let backend = tailscaled_rs::ipn::Backend::load(&state).await.unwrap();
+                    let backend = Arc::new(Mutex::new(backend));
+                    let stopped = async { stopped.await.unwrap() };
+                    tailscaled_rs::server::serve_with_ready(&socket, backend, stopped, || {
+                        ready(addr)
+                    })
+                    .await
+                });
+                end.send(result.is_ok()).unwrap();
+            });
+            // An answer that has to come gets a long time, and one that must not come a short one.
+            let wait = std::time::Duration::from_secs(if serves { 30 } else { 2 });
+            assert_eq!(localapi_answers(&localapi, wait), serves, "{name}");
+            stop.send(()).unwrap();
+            assert_eq!(ended.recv_timeout(wait).is_ok(), serves, "{name}");
+            // The message arrives in both cases, and then the server can stop in both.
+            systemd.read_until_ready();
+            server.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
