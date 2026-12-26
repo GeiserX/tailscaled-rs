@@ -5884,9 +5884,9 @@ impl Backend {
     }
 
     /// List the current profile in `profiles.json` once it has logged in — the point where Go saves a
-    /// new profile (`profileManager.SetPrefs` gives it an id once `LoginName` is set). Only a profile
-    /// made by [`switch_to_empty_profile`](Backend::switch_to_empty_profile) is ever unlisted; its
-    /// name so far waits in `node_nickname` (see
+    /// new profile (`profileManager.SetPrefs` gives it an id once `LoginName` is set). A profile
+    /// is unlisted if [`switch_to_empty_profile`](Backend::switch_to_empty_profile) made it, until it
+    /// has logged in, or if `profiles.json` lost it; its name so far waits in `node_nickname` (see
     /// [`rename_current_profile`](Backend::rename_current_profile)) and is carried over here. A no-op
     /// for a profile that is already listed, for `default`, and before the login.
     async fn register_current_profile(&self) -> Result<()> {
@@ -6029,6 +6029,9 @@ impl Backend {
         if self.login_unsaved {
             self.record_enrolment().await?;
         }
+        // Nor may it be missing from the list, or `switch` could not go back to it. A login that is
+        // only known from the key ([`Prefs::load_profile`]) was never listed by a save.
+        self.register_current_profile().await?;
         // A profile switch drops the netmap (Go `resetForProfileChangeLocked`). The outgoing
         // profile's foreground serves end only once the switch is certain, below.
         self.netmap_name = None;
@@ -20491,6 +20494,33 @@ mod tests {
             // The way back.
             be.switch_profile("default").await.unwrap();
             assert!(be.has_node_key, "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_lost_its_prefs_and_its_list_entry_can_be_switched_back_to() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-both-{}", std::process::id()));
+        for login in [true, false] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.create_profile("work").await.unwrap();
+            let (prefs, key) = profile::profile_paths(&dir, "work");
+            throwaway_key(key.parent().unwrap(), "node.key.json").await;
+            let _ = std::fs::remove_file(&prefs);
+            std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
+            let saved = std::fs::read(&key).unwrap();
+
+            let mut be = Backend::load(&dir).await.unwrap();
+            if login {
+                log_in_again(&mut be).await;
+            } else {
+                be.switch_profile("default").await.unwrap();
+            }
+            assert_ne!(be.current_profile_id(), "work");
+            be.switch_profile("work").await.unwrap();
+            assert_eq!(std::fs::read(&key).unwrap(), saved);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
