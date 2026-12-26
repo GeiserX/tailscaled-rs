@@ -342,8 +342,10 @@ pub(super) async fn another_has_logged_in(state_dir: &Path, current: &str) -> bo
             return true;
         }
     }
+    // On a file system that tells case apart, `ABCD` is not the current profile `abcd`.
+    let current = profile_files_key(state_dir, current);
     for id in ids {
-        if same_profile(&id, current) {
+        if profile_files_key(state_dir, &id) == current {
             continue;
         }
         let (prefs, key) = profile_paths(state_dir, &id);
@@ -537,6 +539,21 @@ mod tests {
             assert_eq!(id.is_none(), named, "{list} {file:?}");
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `ABCD` is another profile than the current `abcd` only where the file system tells them apart.
+    #[tokio::test]
+    async fn a_login_counts_as_another_one_by_its_files() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-prof-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let login = dir.join("profiles").join("ABCD");
+        std::fs::create_dir_all(&login).unwrap();
+        std::fs::write(login.join("prefs.json"), r#"{"has_logged_in":true}"#).unwrap();
+        let same_files = dir.join("profiles").join("abcd").exists();
+        assert!(another_has_logged_in(&dir, "work").await);
+        assert!(!another_has_logged_in(&dir, "ABCD").await);
+        assert_eq!(another_has_logged_in(&dir, "abcd").await, !same_files);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
