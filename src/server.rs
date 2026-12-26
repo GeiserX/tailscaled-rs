@@ -255,6 +255,17 @@ pub async fn serve(
     backend: Arc<Mutex<Backend>>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
+    serve_with_ready(socket_path, backend, shutdown, || ()).await
+}
+
+/// The same as [`serve`], and call `ready` once, when clients can connect. Go also opens the socket
+/// first and then says so (`ipn/ipnserver/server.go`, `Server.Run`, which gets the open listener).
+pub async fn serve_with_ready(
+    socket_path: &Path,
+    backend: Arc<Mutex<Backend>>,
+    shutdown: impl std::future::Future<Output = ()>,
+    ready: impl FnOnce(),
+) -> Result<()> {
     #[cfg(unix)]
     let socket_perm = socket_permissions(platform_uses_peer_creds());
     #[cfg(not(unix))]
@@ -288,6 +299,7 @@ pub async fn serve(
         .await
         .set_localapi_socket_path(socket_path.to_path_buf());
     tracing::info!(socket = %socket_path.display(), "LocalAPI listening");
+    ready();
 
     // Build the auth policy ONCE (it captures the daemon's effective uid); reused for every peer.
     let policy = AuthPolicy::from_current_process();

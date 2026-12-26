@@ -712,12 +712,6 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // `TS_AUTH_KEY`.
     auto_start(&mut backend, config_authkey).await;
 
-    // Tell systemd we are ready (Go `tailscaled`'s `systemd.Ready()`): the LocalAPI socket is bound,
-    // the backend has loaded, and auto-start has been attempted — i.e. the daemon can now serve. A
-    // no-op off systemd (NOTIFY_SOCKET unset) and best-effort (never fatal). This is what lets the
-    // packaged unit move to `Type=notify` so `systemctl start` blocks until the daemon is genuinely up.
-    sd_notify_ready();
-
     let backend = Arc::new(Mutex::new(backend));
 
     // Captive-portal detection (Go `ipn/ipnlocal/captiveportal.go`): a daemon-lifetime task that
@@ -770,7 +764,13 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
         let debug_backend = Arc::clone(&backend);
         let debug_addr = debug_listen.clone();
         tokio::select! {
-            r = tailscaled_rs::server::serve(&socket_path, server_backend, shutdown_signal()) => r,
+            // It tells systemd when the socket is open, so `systemctl start` returns when `tnet` works.
+            r = tailscaled_rs::server::serve_with_ready(
+                &socket_path,
+                server_backend,
+                shutdown_signal(),
+                sd_notify_ready,
+            ) => r,
             // The SOCKS5 proxy arm: a bind/serve error ends the daemon (matches Go). When no
             // `--socks5-server` was given, `run_optional_socks5` is `pending()` and never wins.
             r = run_optional_socks5(socks5_addr, socks5_backend) => r,
@@ -983,9 +983,8 @@ async fn shutdown_signal() {
 /// macOS) or on any send failure: readiness notification is best-effort telemetry, never a reason to
 /// fail the daemon. Linux-only (the protocol is systemd-specific); a stub on other targets.
 ///
-/// Call it once, AFTER the LocalAPI socket is bound and the backend has loaded + attempted auto-start
-/// — i.e. the point the daemon can actually serve — so `Type=notify` start-up completes exactly when
-/// the daemon is genuinely ready (not merely exec'd).
+/// [`tailscaled_rs::server::serve_with_ready`] calls it once, when the LocalAPI socket is open. By then
+/// the backend has loaded and auto-start has been attempted.
 #[cfg(target_os = "linux")]
 fn sd_notify_ready() {
     let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
