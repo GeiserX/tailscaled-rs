@@ -602,9 +602,8 @@ impl Prefs {
 
     /// Atomically persist prefs to `path`, creating parent directories as needed.
     ///
-    /// A crash or a power loss leaves either the old complete `prefs.json` or the new one (see
-    /// `atomicfile::write`), never a cut file that [`Prefs::load`] would
-    /// discard, which would read the node back as never configured.
+    /// A crash or a power loss never leaves a cut `prefs.json`, which [`Prefs::load`] would discard. A
+    /// power loss can still undo a save that has returned (see `atomicfile::write`).
     pub async fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
