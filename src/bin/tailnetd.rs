@@ -533,6 +533,18 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // a refusal to start (see `tailscaled_rs::hardening`). Skippable with `TAILNETD_NO_HARDEN=1`.
     let _ = tailscaled_rs::hardening::harden_process();
 
+    // Before the engine starts, because it reads the limit once. A refusal is no reason to stop.
+    #[cfg(unix)]
+    match tailscaled_rs::fdlimit::raise() {
+        Ok(None) => {}
+        Ok(Some(raised)) => tracing::info!(
+            from = raised.from.current,
+            to = raised.to.current,
+            "raised the limit of open files"
+        ),
+        Err(e) => tracing::warn!(error = %e, "cannot raise the limit of open files"),
+    }
+
     // Install the SIGHUP handler NOW, before the (potentially multi-second) `Backend::load` +
     // `auto_start` handshake. `tokio::signal::unix::signal` overrides the OS default (terminate) the
     // moment it is created and queues any signal until `recv().await`, so a SIGHUP that arrives
