@@ -1009,19 +1009,24 @@ fn notify_ready(addr: std::os::unix::net::SocketAddr) {
         let addr = addr.clone();
         std::thread::Builder::new()
             .name("sd-notify".into())
-            .spawn(move || send_ready(&addr))
+            .spawn(move || send_ready(&addr, true))
     };
     if let Err(e) = sender {
-        tracing::warn!(error = %e, "sd_notify: cannot start a thread; sending from this one");
-        send_ready(&addr);
+        tracing::warn!(error = %e,
+            "sd_notify: cannot start a thread; trying once from this one, without waiting");
+        send_ready(&addr, false);
     }
 }
 
+/// Without `wait`, a full queue loses the message. That is for the task of the server, which must not
+/// stand still.
 #[cfg(target_os = "linux")]
-fn send_ready(addr: &std::os::unix::net::SocketAddr) {
+fn send_ready(addr: &std::os::unix::net::SocketAddr, wait: bool) {
     // std sets close-on-exec, so the socket never leaks into the SSH/proxy subprocesses.
-    let sent = std::os::unix::net::UnixDatagram::unbound()
-        .and_then(|systemd| systemd.send_to_addr(b"READY=1\n", addr));
+    let sent = std::os::unix::net::UnixDatagram::unbound().and_then(|systemd| {
+        systemd.set_nonblocking(!wait)?;
+        systemd.send_to_addr(b"READY=1\n", addr)
+    });
     match sent {
         Ok(_) => tracing::info!("notified systemd: READY=1"),
         Err(e) => {
@@ -1992,7 +1997,7 @@ mod tests {
         type Ready = fn(SocketAddr);
         let cases: [(&str, Ready, bool); 2] = [
             ("thread", notify_ready, true),
-            ("task", |addr| send_ready(&addr), false),
+            ("task", |addr| send_ready(&addr, true), false),
         ];
         for (name, ready, serves) in cases {
             let dir =
@@ -2031,6 +2036,33 @@ mod tests {
             server.join().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The send for a daemon that cannot start a thread: it arrives when there is room, and a full queue
+    /// does not hold it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_send_without_waiting_does_not_wait_for_a_full_queue() {
+        use full_notify_queue::{FullQueue, assert_ready};
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let dir = std::env::temp_dir().join(format!("tailnetd-nowait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (free, full) = (dir.join("free"), dir.join("full"));
+        let systemd = UnixDatagram::bind(&free).unwrap();
+        send_ready(&SocketAddr::from_pathname(&free).unwrap(), false);
+        assert_ready(&systemd);
+
+        let _full = FullQueue::new(&full);
+        let addr = SocketAddr::from_pathname(&full).unwrap();
+        let (end, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            send_ready(&addr, false);
+            end.send(()).unwrap();
+        });
+        let ended = ended.recv_timeout(std::time::Duration::from_secs(30));
+        assert!(ended.is_ok(), "the send waits for the full queue");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // `resume_decision` is the resume-vs-fresh-auth path selection shared by the boot and SIGHUP
