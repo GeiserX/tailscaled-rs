@@ -153,7 +153,7 @@ mod tests {
         let (seen_tx, seen) = std::sync::mpsc::channel();
         let (d, p) = (dir.clone(), path.clone());
         write_with(&path, b"new", move |file| {
-            // A power loss from here on finds the old file, and a new one that is complete.
+            // Before the sync, the old file is still in place and the new one has all its bytes.
             assert_eq!(std::fs::read(&p).unwrap(), b"old");
             let staged = names(&d).into_iter().find(|n| n != "state.json").unwrap();
             assert_eq!(std::fs::read(d.join(staged)).unwrap(), b"new");
