@@ -1005,11 +1005,15 @@ fn sd_notify_ready() {
 #[cfg(target_os = "linux")]
 fn notify_ready(addr: std::os::unix::net::SocketAddr) {
     // Not a thread of the runtime: the runtime waits for those when the daemon stops.
-    if let Err(e) = std::thread::Builder::new()
-        .name("sd-notify".into())
-        .spawn(move || send_ready(&addr))
-    {
-        tracing::debug!(error = %e, "sd_notify: cannot start the thread (non-fatal)");
+    let sender = {
+        let addr = addr.clone();
+        std::thread::Builder::new()
+            .name("sd-notify".into())
+            .spawn(move || send_ready(&addr))
+    };
+    if let Err(e) = sender {
+        tracing::warn!(error = %e, "sd_notify: cannot start a thread; sending from this one");
+        send_ready(&addr);
     }
 }
 
