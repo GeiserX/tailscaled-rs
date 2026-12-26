@@ -1995,6 +1995,8 @@ mod tests {
     // (leading '@' → NUL first byte, name follows, NO trailing NUL). The byte math (offsets + lengths)
     // is the bug-prone part, so pin it.
     #[cfg(target_os = "linux")]
+    // `c_char` is `u8` on arm64 Linux and `i8` on x86-64, so clippy finds the casts useless on arm64.
+    #[allow(clippy::unnecessary_cast)]
     #[test]
     fn notify_socket_sockaddr_encodes_path_and_abstract() {
         let base = std::mem::offset_of!(libc::sockaddr_un, sun_path);
