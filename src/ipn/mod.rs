@@ -5727,8 +5727,9 @@ impl Backend {
     /// saved after a login (`newUnusedID`, from `SetPrefs`), so an abandoned login leaves nothing in
     /// `switch --list`. This daemon needs the id at once, because every profile is a directory keyed
     /// by it, but it lists the profile only once it has logged in
-    /// ([`register_current_profile`](Backend::register_current_profile)). Files an abandoned login
-    /// left under a drawn id are cleared before the id is used, so a new profile starts empty.
+    /// ([`register_current_profile`](Backend::register_current_profile)). A new profile starts empty:
+    /// an id that still has files, of an abandoned login or of a saved profile that the list lost, is
+    /// not drawn, and a key that is not saved yet is dropped.
     pub async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
         self.switch_to_empty_profile_as(false).await
     }
@@ -5766,7 +5767,7 @@ impl Backend {
             meta.profiles
                 .entry(self.current_profile.clone())
                 .or_default();
-            let id = profile::unused_profile_id(&meta, draw)
+            let id = profile::unused_profile_id(&self.state_dir, &meta, draw)
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
             self.remove_profile_files(&id).await?;
@@ -16596,21 +16597,26 @@ mod tests {
         be.ever_configured = true;
         be.persist_prefs().await.unwrap();
 
-        // Files an earlier abandoned login left under the id this one draws.
-        let (stale_prefs, _) = profile::profile_paths(&dir, "0a0b");
-        tokio::fs::create_dir_all(stale_prefs.parent().unwrap())
+        // The first id drawn has files. They can be a saved profile that the list lost, so they stay.
+        let (saved_prefs, _) = profile::profile_paths(&dir, "0a0a");
+        tokio::fs::create_dir_all(saved_prefs.parent().unwrap())
             .await
             .unwrap();
-        tokio::fs::write(&stale_prefs, br#"{"hostname":"stale"}"#)
+        tokio::fs::write(&saved_prefs, br#"{"hostname":"saved"}"#)
             .await
             .unwrap();
 
+        let mut draws = [[0x0a, 0x0a], [0x0a, 0x0b]].into_iter();
         let outcome = be
             .switch_to_empty_profile_drawing(false, || {
-                Ok::<_, std::convert::Infallible>([0x0a, 0x0b])
+                Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
             .unwrap();
+        assert_eq!(
+            tokio::fs::read(&saved_prefs).await.unwrap(),
+            br#"{"hostname":"saved"}"#
+        );
         assert!(matches!(outcome, SwitchOutcome::Switched { ref id, .. } if id == "0a0b"));
         assert_eq!(be.prefs.hostname, None, "a new profile starts empty");
         assert!(
