@@ -5942,22 +5942,26 @@ impl Backend {
         }
         let serve_path = serve::config_path(&self.state_dir, id);
         let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
-        for (p, is_temp) in [
+        let files = [
             (&prefs_path, own),
             (&key_path, crate::atomicfile::is_engine_temp),
             (&serve_path, own),
-        ] {
+        ];
+        for (p, _) in files {
             match tokio::fs::remove_file(p).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(anyhow!("removing {}: {e}", p.display())),
             }
+        }
+        self.forget_unsaved_key(&key_path);
+        // Only now, so that a temporary file that cannot be removed leaves no half of a profile.
+        for (p, is_temp) in files {
             crate::atomicfile::remove_leftovers(p, is_temp).await?;
         }
         if let Some(dir) = prefs_path.parent() {
             let _ = tokio::fs::remove_dir(dir).await;
         }
-        self.forget_unsaved_key(&key_path);
         Ok(())
     }
 
@@ -20482,10 +20486,14 @@ mod tests {
         // One that cannot be removed is an error, and the profile stays listed for the next try.
         be.create_profile("home").await.unwrap();
         be.switch_profile("default").await.unwrap();
-        let stuck = home.join("node.key.json.tmp5");
+        fill(&["prefs.json", "node.key.json", "serve-config.json"]);
+        let stuck = home.join("prefs.json.tmp.5");
         std::fs::create_dir(&stuck).unwrap();
         let err = be.delete_profile("home").await.unwrap_err();
-        assert!(format!("{err:#}").contains("node.key.json.tmp5"), "{err:#}");
+        assert!(format!("{err:#}").contains("prefs.json.tmp.5"), "{err:#}");
+        for gone in ["prefs.json", "node.key.json", "serve-config.json"] {
+            assert!(!home.join(gone).exists(), "{gone} is half of a profile");
+        }
         std::fs::remove_dir(&stuck).unwrap();
         be.delete_profile("home").await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
