@@ -74,6 +74,51 @@ fn an_abstract_socket_gets_the_message() {
     assert_ready(&systemd);
 }
 
+/// systemd starts the services that wait for `tailnetd` when it gets the message, so `tnet` has to work
+/// by then. The queue of this systemd is full, so `tailnetd` waits with its message in hand.
+#[test]
+fn the_localapi_answers_before_the_message() {
+    let dir = dir_of("order");
+    let (path, localapi) = (dir.join("notify"), dir.join("s"));
+    let systemd = UnixDatagram::bind(&path).unwrap();
+    let mut waiting = 0;
+    let mut senders = Vec::new();
+    loop {
+        // The buffer of one sender can be too small to fill the queue. It is full when a new sender
+        // cannot send its first message, as `tailnetd` is one.
+        let sender = UnixDatagram::unbound().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let mut sent = 0;
+        let full = loop {
+            match sender.send_to(b"STATUS=\n", &path) {
+                Ok(_) => sent += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+        if sent == 0 {
+            break;
+        }
+        waiting += sent;
+        senders.push(sender);
+    }
+
+    let mut daemon = Daemon::start(dir, path.as_os_str());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(e) = UnixStream::connect(&localapi) {
+        assert_eq!(daemon.child.try_wait().unwrap(), None);
+        assert!(
+            Instant::now() < deadline,
+            "tailnetd reports that it is up, and its socket is not open: {e}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..waiting {
+        systemd.recv(&mut [0u8; 64]).unwrap();
+    }
+    assert_ready(&systemd);
+}
+
 /// A message that cannot be sent is no reason to stop.
 #[test]
 fn a_socket_that_is_not_there_does_not_stop_the_daemon() {
