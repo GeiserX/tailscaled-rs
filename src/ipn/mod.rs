@@ -5961,11 +5961,11 @@ impl Backend {
         }
         let serve_path = serve::config_path(&self.state_dir, id);
         let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
-        let files = [
-            (&prefs_path, own),
-            (&key_path, crate::atomicfile::is_engine_temp),
-            (&serve_path, own),
-        ];
+        let engine = crate::atomicfile::is_engine_temp as fn(&str) -> bool;
+        // The key goes first, as in a logout and a reset. A key without prefs counts as a login
+        // ([`Prefs::load_profile`]), so a removal that stopped after the prefs would bring the
+        // profile back. Go deletes both in one write (`ipn/ipnlocal/profiles.go:779`).
+        let files = [(&key_path, engine), (&prefs_path, own), (&serve_path, own)];
         for (p, _) in files {
             match tokio::fs::remove_file(p).await {
                 Ok(()) => {}
@@ -20563,6 +20563,44 @@ mod tests {
         assert!(!key.exists());
         assert_eq!(std::fs::read(&prefs).unwrap(), before);
         assert!(!Backend::load(&dir).await.unwrap().prefs.has_logged_in);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_stops_halfway_does_not_bring_the_profile_back() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-half-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        be.prefs.has_logged_in = true;
+        be.persist_prefs().await.unwrap();
+        let (prefs, key) = profile::profile_paths(&dir, "work");
+        throwaway_key(key.parent().unwrap(), "node.key.json").await;
+        be.switch_profile("default").await.unwrap();
+
+        // The profile is alive before the removal, also if its prefs are lost.
+        let logged_in = async || {
+            Prefs::load_profile(&prefs, &key)
+                .await
+                .unwrap()
+                .has_logged_in
+        };
+        assert!(logged_in().await);
+        std::fs::remove_file(&prefs).unwrap();
+        assert!(logged_in().await);
+
+        // The removal stops at the prefs: a directory cannot be removed as a file.
+        std::fs::create_dir(&prefs).unwrap();
+        be.delete_profile("work").await.expect_err("the prefs stay");
+        std::fs::remove_dir(&prefs).unwrap();
+        assert!(!key.exists(), "the key of a removed profile is left");
+        assert!(!logged_in().await, "the removed profile is back");
+
+        // It is still listed, so the removal can be repeated.
+        be.delete_profile("work").await.unwrap();
+        assert!(!prefs.parent().unwrap().exists());
+        assert!(!be.list_profiles().await.iter().any(|e| e.id == "work"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
