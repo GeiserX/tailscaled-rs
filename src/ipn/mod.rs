@@ -1565,6 +1565,9 @@ pub async fn enrolment_loop(backend: std::sync::Arc<tokio::sync::Mutex<Backend>>
     run_enrolment_loop(backend, Backend::watch_state_receiver).await
 }
 
+/// How long [`enrolment_loop`] waits before it tries a failed save again.
+const ENROLMENT_SAVE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// [`enrolment_loop`] over any source of the current device's state.
 async fn run_enrolment_loop(
     backend: std::sync::Arc<tokio::sync::Mutex<Backend>>,
@@ -1572,13 +1575,16 @@ async fn run_enrolment_loop(
 ) {
     let mut lifecycle = backend.lock().await.watch_lifecycle();
     loop {
-        let (generation, state) = {
+        let (generation, unsaved, state) = {
             let be = backend.lock().await;
             lifecycle.borrow_and_update();
             let state = (!be.prefs.has_logged_in).then(|| states(&be)).flatten();
-            (be.generation, state)
+            (be.generation, be.login_unsaved, state)
         };
         let confirmed = async {
+            if unsaved {
+                return tokio::time::sleep(ENROLMENT_SAVE_RETRY).await;
+            }
             if let Some(mut state) = state
                 && state.wait_for(confirms_enrolment).await.is_ok()
             {
@@ -1596,8 +1602,10 @@ async fn run_enrolment_loop(
             }
             () = confirmed => {
                 let mut be = backend.lock().await;
-                if be.generation == generation {
-                    be.record_enrolment().await;
+                if be.generation == generation
+                    && let Err(e) = be.record_enrolment().await
+                {
+                    tracing::warn!("{e:#}; trying again");
                 }
             }
         }
@@ -4639,6 +4647,9 @@ pub struct Backend {
     /// The device that is built now must log in again once it is up. Set by
     /// [`begin_up`](Backend::begin_up), taken by [`finish_up`](Backend::finish_up).
     login_after_start: bool,
+    /// The profile has logged in, and saving that failed. See
+    /// [`record_enrolment`](Backend::record_enrolment).
+    login_unsaved: bool,
     /// The installed device was built with an auth key or workload-identity credentials. The engine
     /// uses them for every later login too, so an interactive login needs a device without them.
     built_with_credentials: bool,
@@ -5064,7 +5075,7 @@ impl Backend {
         // need. (`Prefs::load` returns the default for a missing file, so the file's presence, not
         // its contents, is the load-bearing signal — hence we probe it before loading.)
         let ever_configured = tokio::fs::try_exists(&prefs_path).await.unwrap_or(false);
-        let prefs = Prefs::load(&prefs_path)
+        let prefs = Prefs::load_profile(&prefs_path, &key_path)
             .await
             .with_context(|| format!("loading prefs from {}", prefs_path.display()))?;
         let (lifecycle_tx, _) = tokio::sync::watch::channel(0u64);
@@ -5105,6 +5116,7 @@ impl Backend {
             suggestion_task: None,
             relogin: None,
             login_after_start: false,
+            login_unsaved: false,
             built_with_credentials: false,
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
@@ -5788,7 +5800,9 @@ impl Backend {
     /// torn down (Go's `resetForProfileChangeLocked`), the prefs file is removed so the profile reads
     /// exactly as a new one does, and its name is cleared.
     ///
-    /// The node key is kept: `login` sends `force_reauth`, which discards it before it registers.
+    /// The node key goes first. A key without a prefs file counts as a login
+    /// ([`Prefs::load_profile`]), so the prefs, which say that there was none, must outlive it. A key
+    /// save that is still running would bring the file back, so the reset then fails as a logout does.
     async fn reset_to_empty_profile(
         &mut self,
         keep_tun: bool,
@@ -5806,10 +5820,13 @@ impl Backend {
         }
         // The caller found no login on this profile. One that the control server confirms from here on
         // ends with the reset, so the teardown must not list the profile for it.
-        if let Err(e) = self.tear_down_device(false).await {
-            tracing::warn!(error = %e, "node-key writer not finished at teardown");
-        }
+        let writer_done = self.tear_down_device(false).await;
         self.bump_generation();
+        writer_done
+            .context("new profile: the node is down, and the profile was not changed; retry")?;
+        self.discard_node_key()
+            .await
+            .context("new profile: the node is down, and its settings were not changed; retry")?;
         // A profile reset drops the netmap (Go `resetForProfileChangeLocked`). The foreground serves
         // end once the reset's disk writes succeeded, below, as in `activate_profile`.
         self.netmap_name = None;
@@ -5850,6 +5867,7 @@ impl Backend {
         }
         self.end_profile_foreground_serves(&self.current_profile.clone());
         self.prefs = next_prefs;
+        self.login_unsaved = false;
         self.ever_configured = false;
         self.boot_attempted_up = false;
         // The same profile-change edge as a switch (see `activate_profile`).
@@ -6006,6 +6024,11 @@ impl Backend {
         // rebuilt from the new profile on the next `up`.)
         self.stop_device().await;
         self.bump_generation();
+        // The outgoing profile must not stay on the disk as one that never logged in: a later `login`
+        // would discard its key.
+        if self.login_unsaved {
+            self.record_enrolment().await?;
+        }
         // A profile switch drops the netmap (Go `resetForProfileChangeLocked`). The outgoing
         // profile's foreground serves end only once the switch is certain, below.
         self.netmap_name = None;
@@ -6022,7 +6045,7 @@ impl Backend {
         // its key file). Computed here, into a local, alongside the other target state so it is only
         // committed to `self` after every fallible write succeeds (the D1 ordering above).
         let has_node_key = key_file_has_node_key(&key_path).await;
-        let mut prefs = Prefs::load(&prefs_path)
+        let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
             .await
             .with_context(|| format!("loading prefs for profile {target:?}"))?;
 
@@ -8587,6 +8610,7 @@ impl Backend {
         self.prefs.want_running = false;
         self.prefs.logged_out = true;
         self.prefs.has_logged_in = false;
+        self.login_unsaved = false;
         self.ever_configured = true;
         // Same disconnect bookkeeping as `down` (Go makes no distinction — both are a
         // `WantRunning:false` edit). What the timer can achieve differs, though: a logout has
@@ -8635,16 +8659,20 @@ impl Backend {
         self.device.as_ref().map(|dev| dev.device_state())
     }
 
-    /// Record that the current profile has logged in. A failed write is not fatal: the node is up,
-    /// and the next prefs write stores the flag.
-    async fn record_enrolment(&mut self) {
-        if self.prefs.has_logged_in {
-            return;
+    /// Record that the current profile has logged in. If the write fails the node stays up, and
+    /// [`enrolment_loop`] tries again: until the file says it, the next daemon takes the profile for
+    /// one that never logged in, and its `login` would discard the key.
+    async fn record_enrolment(&mut self) -> Result<()> {
+        if self.prefs.has_logged_in && !self.login_unsaved {
+            return Ok(());
         }
         self.prefs.has_logged_in = true;
-        if let Err(e) = self.persist_prefs().await {
-            tracing::warn!(error = %e, "failed to persist has_logged_in");
-        }
+        self.login_unsaved = true;
+        self.persist_prefs()
+            .await
+            .context("saving that the profile has logged in")?;
+        self.login_unsaved = false;
+        Ok(())
     }
 
     /// Clone out the live engine handle (the [`Arc<Device>`](std::sync::Arc)) if the node is up, or
@@ -10480,8 +10508,11 @@ impl Backend {
             self.current_netmap_name().await;
         }
         // The same for its login. Checked after the query above, during which it can be confirmed.
-        if keep_login && self.is_enrolled() {
-            self.record_enrolment().await;
+        if keep_login
+            && self.is_enrolled()
+            && let Err(e) = self.record_enrolment().await
+        {
+            tracing::warn!("{e:#}");
         }
         // Bounded teardown: the engine shutdown below is capped at SHUTDOWN_TIMEOUT (5s), so a caller
         // holding the backend lock across this (e.g. the Down/Logout dispatch arms) blocks at most that.
@@ -11714,6 +11745,7 @@ mod tests {
             suggestion_task: None,
             relogin: None,
             login_after_start: false,
+            login_unsaved: false,
             built_with_credentials: false,
             key_writer: KeyWriter::Idle,
             unsaved_keys: UnsavedKeys::default(),
@@ -16251,9 +16283,10 @@ mod tests {
         );
         assert_eq!(be.list_profiles().await.len(), 1);
 
-        // An unfinished login: `up` has minted a node key (a real key file, from the engine's
-        // loader), but the node never registered. Go never saved that profile, so a retried `login`
+        // An unfinished login: `up` has saved the prefs and minted a node key (a real key file, from
+        // the engine's loader), but the node never registered. Go never saved that profile, so a retried `login`
         // stays on it instead of leaving it behind as an orphan.
+        be.persist_prefs().await.unwrap();
         let (_, key_path) = profile::profile_paths(&dir, profile::DEFAULT_PROFILE_ID);
         tailscale::config::load_key_file(&key_path, Default::default())
             .await
@@ -16263,14 +16296,20 @@ mod tests {
         assert!(!be.prefs.has_logged_in);
         assert_eq!(
             be.switch_to_empty_profile().await.unwrap(),
-            SwitchOutcome::AlreadyCurrent {
-                id: profile::DEFAULT_PROFILE_ID.to_string()
+            SwitchOutcome::Switched {
+                id: profile::DEFAULT_PROFILE_ID.to_string(),
+                state: State::NoState,
             },
             "a node key without a finished login must not make a new profile"
         );
         assert_eq!(be.list_profiles().await.len(), 1);
 
-        // Now the node registers (what `enrolment_loop` records), and the profile is named.
+        // The unfinished login's key went with it. The next one mints another, the node registers (what
+        // `enrolment_loop` records), and the profile is named.
+        assert!(!key_path.exists());
+        tailscale::config::load_key_file(&key_path, Default::default())
+            .await
+            .expect("mint a key file for the default profile");
         be.prefs.has_logged_in = true;
         be.rename_current_profile("home").await.unwrap();
 
@@ -20398,6 +20437,205 @@ mod tests {
         be.persist_prefs().await.unwrap();
         let ids: Vec<String> = be.list_profiles().await.into_iter().map(|p| p.id).collect();
         assert_eq!(ids, ["default", "fresh", "home", "work"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `tnet login` does to the backend: a new or reset profile, then a login that discards the
+    /// key of the profile it runs on.
+    async fn log_in_again(be: &mut Backend) -> SwitchOutcome {
+        let outcome = be.switch_to_empty_profile().await.unwrap();
+        let opts = UpOptions {
+            force_reauth: true,
+            ..UpOptions::default()
+        };
+        assert_ok(be.begin_up(opts, None).await);
+        outcome
+    }
+
+    #[tokio::test]
+    async fn a_login_keeps_the_key_of_a_profile_whose_prefs_were_lost() {
+        // Go cannot lose the prefs and keep the key: both are one value (`ipn/ipnlocal/
+        // profiles.go:350-405`), and `SwitchToNewProfile` deletes no profile.
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-prefs-{}", std::process::id()));
+        let (prefs, key) = (dir.join("prefs.json"), dir.join("node.key.json"));
+        let whole = br#"{"hostname":"old","has_logged_in":true}"#;
+        let cases: [(&str, Option<&[u8]>, bool); 5] = [
+            ("empty", Some(b""), false),
+            ("cut", Some(&whole[..whole.len() - 5]), false),
+            ("before v0.41.0", Some(br#"{"hostname":"old"}"#), false),
+            ("missing", None, false),
+            ("cut, then a `set` and a restart", Some(&whole[..9]), true),
+        ];
+        for (name, left, set) in cases {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            throwaway_key(&dir, "node.key.json").await;
+            if let Some(left) = left {
+                std::fs::write(&prefs, left).unwrap();
+            }
+            let mut be = Backend::load(&dir).await.unwrap();
+            if set {
+                let shields = SetOptions {
+                    shields_up: Some(true),
+                    ..SetOptions::default()
+                };
+                be.begin_set(shields).await.unwrap();
+                be = Backend::load(&dir).await.unwrap();
+                assert!(be.prefs.shields_up, "{name}");
+            }
+            let files = || (std::fs::read(&prefs).ok(), std::fs::read(&key).unwrap());
+            let before = files();
+            log_in_again(&mut be).await;
+            assert_ne!(be.current_profile_id(), "default", "{name}");
+            assert_eq!(files(), before, "{name}: the old profile is untouched");
+            // The way back.
+            be.switch_profile("default").await.unwrap();
+            assert!(be.has_node_key, "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_login_takes_over_a_profile_that_is_not_logged_in() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-takeover-{}", std::process::id()));
+        let key = dir.join("node.key.json");
+        let fresh = async || {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Backend::load(&dir).await.unwrap()
+        };
+
+        // The daemon is killed in the middle of a first login: the key is there, and the prefs, which
+        // were saved before it, say that nobody has logged in.
+        let mut be = fresh().await;
+        assert_ok(be.begin_up(UpOptions::default(), None).await);
+        let unfinished = std::fs::read(&key).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert!(!be.prefs.has_logged_in);
+        log_in_again(&mut be).await;
+        assert_eq!(be.current_profile_id(), "default");
+        assert_ne!(std::fs::read(&key).unwrap(), unfinished);
+
+        // So there is no key without prefs: if they cannot be saved, no key is made.
+        let mut be = fresh().await;
+        std::fs::create_dir(dir.join("prefs.json")).unwrap();
+        assert!(be.begin_up(UpOptions::default(), None).await.is_err());
+        assert!(!key.exists());
+
+        // After a logout, also over a restart.
+        let mut be = fresh().await;
+        throwaway_key(&dir, "node.key.json").await;
+        be.prefs.has_logged_in = true;
+        be.persist_prefs().await.unwrap();
+        be.logout(alwayson::Actor::Daemon).await.unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        log_in_again(&mut be).await;
+        assert_eq!(be.current_profile_id(), "default");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reset_that_stops_halfway_leaves_no_key_without_prefs() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::auth::current_euid() == 0 {
+            return; // Root can write to a read-only directory.
+        }
+        let dir = std::env::temp_dir().join(format!("tailnetd-half-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        be.prefs.node_nickname = Some("Office".into());
+        be.persist_prefs().await.unwrap();
+        be.rename_current_profile("Office").await.unwrap();
+        assert_ok(be.begin_up(UpOptions::default(), None).await);
+        let (prefs, key) = profile::profile_paths(&dir, "work");
+        let before = std::fs::read(&prefs).unwrap();
+        assert!(key.exists());
+
+        // The list of profiles cannot be saved. That is after the key and before the prefs.
+        let mode = |mode| std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o500);
+        let reset = be.switch_to_empty_profile().await;
+        mode(0o700);
+        reset.expect_err("the list cannot be saved");
+        assert!(!key.exists());
+        assert_eq!(std::fs::read(&prefs).unwrap(), before);
+        assert!(!Backend::load(&dir).await.unwrap().prefs.has_logged_in);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_waits_for_a_key_save_and_changes_nothing_if_it_is_stuck() {
+        let (mut be, mut held, dir, _) = backend_with_held_save("reset").await;
+        be.ever_configured = true;
+        let files = || {
+            let read = |name| std::fs::read(dir.join(name)).unwrap();
+            (read("prefs.json"), read("node.key.json"))
+        };
+        let before = files();
+        let err = drive_past_timeout(Box::pin(be.switch_to_empty_profile()))
+            .await
+            .expect_err("a late save would bring the key back");
+        assert!(format!("{err:#}").contains("still running"), "{err:#}");
+        assert_eq!(files(), before);
+
+        held.release();
+        assert!(held.finished().await);
+        drive_past_timeout(Box::pin(be.switch_to_empty_profile()))
+            .await
+            .unwrap();
+        assert!(!dir.join("node.key.json").exists());
+        assert!(!dir.join("prefs.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_that_could_not_be_saved_is_saved_later() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-late-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (prefs, key) = (dir.join("prefs.json"), dir.join("node.key.json"));
+        throwaway_key(&dir, "node.key.json").await;
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(backend_for(&dir)));
+        backend.lock().await.prefs.save(&prefs).await.unwrap();
+        let before_login = std::fs::read(&prefs).unwrap();
+
+        // No file can replace a directory.
+        std::fs::remove_file(&prefs).unwrap();
+        std::fs::create_dir(&prefs).unwrap();
+        let feed = tokio::sync::watch::channel(tailscale::DeviceState::Running).0;
+        let recording = tokio::spawn(run_enrolment_loop(backend.clone(), move |_| {
+            Some(feed.subscribe())
+        }));
+        let until = async |done: &dyn Fn(&Backend) -> bool| {
+            for _ in 0..600 {
+                if done(&*backend.lock().await) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("it never happened");
+        };
+        until(&|be| be.login_unsaved).await;
+        // Nor does the node leave the profile like that.
+        let err = backend.lock().await.create_profile("work").await;
+        let err = format!("{:#}", err.unwrap_err());
+        assert!(err.contains("that the profile has logged in"), "{err}");
+        assert_eq!(backend.lock().await.current_profile_id(), "default");
+
+        std::fs::remove_dir(&prefs).unwrap();
+        std::fs::write(&prefs, before_login).unwrap();
+        until(&|be| !be.login_unsaved).await;
+        recording.abort();
+
+        // The next daemon knows it, so a login leaves the key alone.
+        let saved = std::fs::read(&key).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        log_in_again(&mut be).await;
+        assert_ne!(be.current_profile_id(), "default");
+        assert_eq!(std::fs::read(&key).unwrap(), saved);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
