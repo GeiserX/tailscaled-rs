@@ -5708,6 +5708,10 @@ impl Backend {
         // The resolver also matches ids ignoring ASCII case: `Work` and `work` would share a
         // directory on a case-insensitive file system. An unlisted current profile is caught by
         // `activate_profile`, which lists it and answers `AlreadyCurrent`, case ignored too.
+        // Any other id must not hide the nickname of a current profile that the list lost.
+        if !profile::same_profile(id, &self.current_profile) {
+            self.register_current_profile().await?;
+        }
         let meta = profile::load_profiles_file(&self.state_dir).await?;
         if let Some(existing) = profile::resolve_target_to_id(id, &meta) {
             let case_note = if existing != id && existing.eq_ignore_ascii_case(id) {
@@ -5774,6 +5778,8 @@ impl Backend {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
+            // The new id must not hide the nickname of a current profile that the list lost.
+            self.register_current_profile().await?;
             let mut meta = profile::load_profiles_file(&self.state_dir).await?;
             // The current profile is taken even when it is not listed, so its files are never cleared.
             meta.profiles
@@ -6029,8 +6035,9 @@ impl Backend {
         if self.login_unsaved {
             self.record_enrolment().await?;
         }
-        // Nor may it be missing from the list, or `switch` could not go back to it. A login that is
-        // only known from the key ([`Prefs::load_profile`]) was never listed by a save.
+        // Nor may it be missing from the list, or `switch` could not go back to it. Go lists a profile
+        // each time it saves its prefs, and before them (`ipn/ipnlocal/profiles.go:481-487`), so its
+        // `SwitchToProfile` has nothing to add. Here the list is a file of its own, which can be lost.
         self.register_current_profile().await?;
         // A profile switch drops the netmap (Go `resetForProfileChangeLocked`). The outgoing
         // profile's foreground serves end only once the switch is certain, below.
@@ -20522,6 +20529,41 @@ mod tests {
             be.switch_profile("work").await.unwrap();
             assert_eq!(std::fs::read(&key).unwrap(), saved);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_profile_does_not_hide_the_nickname_of_an_unlisted_one() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-hide-nick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        be.prefs.node_nickname = Some("cafe".into());
+        be.prefs.has_logged_in = true;
+        be.persist_prefs().await.unwrap();
+        std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
+
+        // An id that the user chooses. The refusal names the profile, and `switch` finds it.
+        let err = be.create_profile("cafe").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"work\" already exists"),
+            "{err:#}"
+        );
+        let on_work = SwitchOutcome::AlreadyCurrent { id: "work".into() };
+        assert_eq!(be.switch_profile("cafe").await.unwrap(), on_work);
+
+        // An id that is drawn.
+        std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
+        let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
+        be.switch_to_empty_profile_drawing(false, || {
+            Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(be.current_profile_id(), "1234");
+        be.switch_profile("cafe").await.unwrap();
+        assert_eq!(be.current_profile_id(), "work");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
