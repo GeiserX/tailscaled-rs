@@ -281,6 +281,10 @@ pub(super) async fn load_current_profile(state_dir: &Path) -> std::io::Result<Op
 
 /// Whether there is a profile other than the default one: in the list, or as a directory, because the
 /// list can be lost or damaged.
+///
+/// A damaged list is not an error here. That differs from Go on purpose: Go does not start
+/// (`readKnownProfiles`, `ipn/ipnlocal/profiles.go:925-941`), and a node with only the default profile
+/// can stay up without the list.
 async fn has_named_profile(state_dir: &Path) -> std::io::Result<bool> {
     match load_profiles_file(state_dir).await {
         Ok(meta) if meta.profiles.keys().any(|id| id != DEFAULT_PROFILE_ID) => return Ok(true),
@@ -288,21 +292,71 @@ async fn has_named_profile(state_dir: &Path) -> std::io::Result<bool> {
         // A profile that has prefs or a key also has a directory.
         Err(e) => tracing::warn!("profile: looking for profile directories only: {e:#}"),
     }
+    Ok(!profiles_with_files(state_dir).await?.is_empty())
+}
+
+/// The named profiles that have prefs or a node key. A directory with neither is no profile: one stays
+/// after a deletion if it holds a file that is not the daemon's.
+async fn profiles_with_files(state_dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut ids = Vec::new();
     let mut dirs = match tokio::fs::read_dir(state_dir.join("profiles")).await {
         Ok(dirs) => dirs,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
         Err(e) => return Err(e),
     };
     while let Some(entry) = dirs.next_entry().await? {
-        let name = entry.file_name();
-        let is_profile = name
-            .to_str()
-            .is_some_and(|id| id != DEFAULT_PROFILE_ID && is_valid_profile_id(id));
-        if is_profile && entry.file_type().await?.is_dir() {
-            return Ok(true);
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if id == DEFAULT_PROFILE_ID
+            || !is_valid_profile_id(&id)
+            || !entry.file_type().await?.is_dir()
+        {
+            continue;
+        }
+        let (prefs, key) = profile_paths(state_dir, &id);
+        if tokio::fs::try_exists(prefs).await? || tokio::fs::try_exists(key).await? {
+            ids.push(id);
         }
     }
-    Ok(false)
+    Ok(ids)
+}
+
+/// Whether a profile other than `current` has logged in: what Go's `len(b.pm.Profiles()) > 0` says of
+/// a current profile that is new. A profile that cannot be read counts, because the answer keeps the
+/// daemon from enrolling this machine a second time.
+pub(super) async fn another_has_logged_in(state_dir: &Path, current: &str) -> bool {
+    let mut ids = vec![DEFAULT_PROFILE_ID.to_string()];
+    match load_profiles_file(state_dir).await {
+        Ok(meta) => ids.extend(
+            meta.profiles
+                .into_keys()
+                .filter(|id| is_valid_profile_id(id)),
+        ),
+        Err(e) => tracing::warn!("profile: looking for profile directories only: {e:#}"),
+    }
+    match profiles_with_files(state_dir).await {
+        Ok(found) => ids.extend(found),
+        Err(e) => {
+            tracing::warn!(error = %e, "profile: cannot look for the other profiles");
+            return true;
+        }
+    }
+    for id in ids {
+        if same_profile(&id, current) {
+            continue;
+        }
+        let (prefs, key) = profile_paths(state_dir, &id);
+        match crate::prefs::Prefs::load_profile(&prefs, &key).await {
+            Ok(prefs) if !prefs.has_logged_in => {}
+            Ok(_) => return true,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %prefs.display(), "profile: cannot read the prefs");
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Persist the current profile pointer. A cut pointer would lose the active selection.
@@ -448,21 +502,25 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// Without a pointer, a named profile counts from the list or from its directory alone, and also
+    /// Without a pointer, a named profile counts from the list or from its files alone, and also
     /// when the list is damaged. The default profile and stray files do not count.
     #[tokio::test]
     async fn a_missing_pointer_looks_for_named_profiles() {
         let dir = std::env::temp_dir().join(format!("tailnetd-prof-named-{}", std::process::id()));
-        let cases: [(&str, Option<&str>, bool); 7] = [
-            (r#"{"profiles":{}}"#, None, false),
+        let empty = r#"{"profiles":{}}"#;
+        let cases: [(&str, Option<&str>, bool); 9] = [
+            (empty, None, false),
             (r#"{"profiles":{"default":{"name":"home"}}}"#, None, false),
             (r#"{"profiles":{"work":{}}}"#, None, true),
-            (r#"{"profiles":{}}"#, Some("work"), true),
-            ("{", Some("work"), true),
+            (empty, Some("work/prefs.json"), true),
+            (empty, Some("work/node.key.json"), true),
+            ("{", Some("work/prefs.json"), true),
             ("{", None, false),
-            (r#"{"profiles":{}}"#, Some(".DS_Store"), false),
+            // What a deletion leaves if the directory holds a file that is not the daemon's.
+            (empty, Some("work/.DS_Store"), false),
+            (empty, Some(".DS_Store/prefs.json"), false),
         ];
-        for (list, name, named) in cases {
+        for (list, file, named) in cases {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             tokio::fs::create_dir_all(dir.join("profiles"))
                 .await
@@ -470,13 +528,13 @@ mod tests {
             tokio::fs::write(profiles_file_path(&dir), list)
                 .await
                 .unwrap();
-            if let Some(name) = name {
-                tokio::fs::create_dir(dir.join("profiles").join(name))
-                    .await
-                    .unwrap();
+            if let Some(file) = file {
+                let file = dir.join("profiles").join(file);
+                std::fs::create_dir(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "{}").unwrap();
             }
             let id = load_current_profile(&dir).await.unwrap();
-            assert_eq!(id.is_none(), named, "{list} {name:?}");
+            assert_eq!(id.is_none(), named, "{list} {file:?}");
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

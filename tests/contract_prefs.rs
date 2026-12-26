@@ -51,6 +51,7 @@ fn every_setting() -> Prefs {
         has_logged_in: true,
         // No setting, and left out of the file unless it is `true`.
         control_server_lost: false,
+        started_after_loss: false,
     }
 }
 

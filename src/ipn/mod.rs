@@ -3325,7 +3325,7 @@ pub async fn drive_auto_start(
         // As in `drive_up_as`: policy only when nothing else supplied a key.
         let authkey = match authkey {
             Some(key) => Some(key),
-            None => be.policy_auth_key().await,
+            None => be.policy_auth_key(UpOrigin::Daemon).await,
         };
         let pending = be
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
@@ -3358,7 +3358,7 @@ async fn drive_up_as(
         let mut be = backend.lock().await;
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
         if authkey.is_none() {
-            authkey = be.policy_auth_key().await;
+            authkey = be.policy_auth_key(origin).await;
         }
         if opts.force_reauth {
             opts.has_auth_key = authkey.is_some();
@@ -5065,13 +5065,27 @@ impl Backend {
         })
         .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
         .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
+        // The mark is saved before the pointer. Without it a restart would take this profile for a
+        // usual new one, and a bring-up could go to the default control server. If the save fails, the
+        // pointer stays lost, and the next start comes here again.
+        let marked = Prefs {
+            started_after_loss: true,
+            ..Prefs::default()
+        };
+        let (prefs_path, _) = profile::profile_paths(state_dir, &id);
+        let saved = marked.save(&prefs_path).await;
         let path = profile::current_profile_path(state_dir);
         tracing::warn!(path = %path.display(), profile = %id,
             "profile: current-profile is lost, so the daemon starts a new, empty profile; \
              `tnet switch --list` shows the others, and `tnet switch <id>` goes back to one");
         // Not fatal, as in Go (`SwitchToProfile`, `ipn/ipnlocal/profiles.go`).
-        if let Err(e) = profile::save_current_profile(state_dir, &id).await {
-            tracing::warn!(error = %e, path = %path.display(), "profile: cannot save the pointer");
+        let saved = match saved {
+            Ok(()) => profile::save_current_profile(state_dir, &id).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, profile = %id,
+                "profile: cannot save the new profile, so the next start makes another one");
         }
         Ok(id)
     }
@@ -5091,6 +5105,7 @@ impl Backend {
                     profile::current_profile_path(state_dir).display()
                 )
             })?;
+        let pointer_lost = current_profile.is_none();
         let current_profile = match current_profile {
             Some(id) => id,
             None => Self::start_empty_profile(state_dir).await?,
@@ -5106,9 +5121,11 @@ impl Backend {
         // need. (`Prefs::load` returns the default for a missing file, so the file's presence, not
         // its contents, is the load-bearing signal — hence we probe it before loading.)
         let ever_configured = tokio::fs::try_exists(&prefs_path).await.unwrap_or(false);
-        let prefs = Prefs::load_profile(&prefs_path, &key_path)
+        let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
             .await
             .with_context(|| format!("loading prefs from {}", prefs_path.display()))?;
+        // Also if the file could not be saved.
+        prefs.started_after_loss |= pointer_lost;
         let (lifecycle_tx, _) = tokio::sync::watch::channel(0u64);
         let (prefs_tx, _) = tokio::sync::watch::channel(PrefsTick::default());
         // No suggestion has been computed yet this process — the cell starts at Go's zero value, so
@@ -5893,7 +5910,11 @@ impl Backend {
                 .await
                 .with_context(|| "persisting profiles.json")?;
         }
-        let mut next_prefs = Prefs::default();
+        // A `tnet login` does not say which control server it means any more than an `up`.
+        let mut next_prefs = Prefs {
+            started_after_loss: self.prefs.started_after_loss,
+            ..Prefs::default()
+        };
         if keep_tun {
             next_prefs.tun_enabled = self.prefs.tun_enabled;
             next_prefs.tun_name = self.prefs.tun_name.clone();
@@ -5905,9 +5926,10 @@ impl Backend {
         let has_kept_prefs = next_prefs.tun_enabled
             || next_prefs.tun_name.is_some()
             || next_prefs.tun_mtu.is_some()
-            || next_prefs.operator_user.is_some();
+            || next_prefs.operator_user.is_some()
+            || next_prefs.started_after_loss;
         if has_kept_prefs {
-            // Persist the kept host TUN settings and/or carried operator grant atomically so an
+            // Persist the kept host TUN settings, carried operator grant and mark atomically so an
             // in-place reset cannot wipe them on disk if the daemon restarts before a later `up`.
             next_prefs
                 .save(&self.prefs_path)
@@ -6408,6 +6430,7 @@ impl Backend {
             running: engine_state == Some(State::Running),
             needs_login: engine_state == Some(State::NeedsLogin),
             enrolled: self.is_enrolled(),
+            other_login: false,
             config_in_use: self.config_source.is_some(),
         }
     }
@@ -6420,8 +6443,20 @@ impl Backend {
     /// registration credential — and by nothing else: a `set`/`reload-config` rebuild deliberately
     /// resumes from the persisted node key and must never (re)authenticate, which is also why Go
     /// reads this in `Start` and nowhere else.
-    async fn policy_auth_key(&self) -> Option<secrecy::SecretString> {
-        match syspolicy::auth_key(self.auth_key_gate().await) {
+    ///
+    /// A bring-up that the daemon starts by itself does not take the key while another profile has
+    /// logged in, for example after `current-profile` was lost
+    /// ([`other_login`](syspolicy::AuthKeyGate::other_login)).
+    async fn policy_auth_key(&self, origin: UpOrigin) -> Option<secrecy::SecretString> {
+        let mut gate = self.auth_key_gate().await;
+        let mut decision = syspolicy::auth_key(gate);
+        // Only then, so that a start without a policy key does not read the other profiles.
+        if origin == UpOrigin::Daemon && matches!(decision, syspolicy::AuthKeyDecision::Use(_)) {
+            gate.other_login =
+                profile::another_has_logged_in(&self.state_dir, &self.current_profile).await;
+            decision = syspolicy::auth_key(gate);
+        }
+        match decision {
             // The overwhelmingly common case: no policy file, or one that configures no key.
             syspolicy::AuthKeyDecision::NotConfigured => None,
             syspolicy::AuthKeyDecision::Use(key) => {
@@ -6475,7 +6510,7 @@ impl Backend {
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
         let authkey = match authkey {
             Some(key) => Some(key),
-            None => self.policy_auth_key().await,
+            None => self.policy_auth_key(UpOrigin::Daemon).await,
         };
         // The single-owner `up` (daemon auto-start / resume at boot) carries no workload-identity
         // creds — it resumes from the persisted node key or a config auth key. WIF registration is
@@ -7337,21 +7372,27 @@ impl Backend {
     }
 
     /// Refuse a bring-up of a profile that lost its settings
-    /// ([`Prefs::control_server_lost`](crate::prefs::Prefs::control_server_lost)) unless the command,
+    /// ([`Prefs::control_server_lost`](crate::prefs::Prefs::control_server_lost)), or that the daemon
+    /// started because `current-profile` was lost
+    /// ([`Prefs::started_after_loss`](crate::prefs::Prefs::started_after_loss)), unless the command,
     /// the saved prefs, the policy or `TS_CONTROL_URL` names the control server. The default server
     /// would get the node's public key, and an auth key that was meant for another one. Go has no
     /// such state: it keeps the prefs and the key in one value (`ipn/ipnlocal/profiles.go:350-405`).
     fn check_control_server_known(&self, opts: &UpOptions) -> Result<()> {
-        if !self.prefs.control_server_lost {
+        let what = if self.prefs.control_server_lost {
+            "the settings of this profile were lost, so"
+        } else if self.prefs.started_after_loss {
+            "the file \"current-profile\" was lost and this is a new profile, so"
+        } else {
             return Ok(());
-        }
+        };
         let mut after = self.prefs_after_up(opts);
         self.apply_sys_policy_to(&mut after, syspolicy::PolicyOverrides::default());
         if config::names_control_server(after.control_url.as_deref()) {
             return Ok(());
         }
         Err(anyhow!(
-            "the settings of this profile were lost, so its control server is not known. Run \
+            "{what} its control server is not known. Run \
              \"tnet up --login-server <URL>\" with your own server, or with \
              https://controlplane.tailscale.com if you used Tailscale's."
         ))
@@ -8711,6 +8752,7 @@ impl Backend {
             return Ok(());
         }
         self.prefs.has_logged_in = true;
+        self.prefs.started_after_loss = false;
         self.login_unsaved = true;
         self.persist_prefs()
             .await
@@ -21335,6 +21377,128 @@ mod tests {
         }
     }
 
+    /// The new profile does not know the control server of the lost one, so no auth key may go to the
+    /// default server: not at the start, not after a restart, and not with a later `up` or `login`.
+    /// The first confirmed login ends that.
+    #[tokio::test]
+    async fn a_profile_started_after_a_loss_needs_a_named_control_server() {
+        use tailscale::DeviceState;
+        let own = "https://hs.example.com/";
+        let reset = || UpOptions {
+            reset: true,
+            ..UpOptions::default()
+        };
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(FAKE_AUTH_KEY.into()));
+        for damaged_list in [false, true] {
+            let what = format!("damaged list: {damaged_list}");
+            let dir = logged_in_default(&format!("server-{damaged_list}")).await;
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.create_profile("work").await.unwrap();
+            be.persist_prefs().await.unwrap();
+            std::fs::remove_file(profile::current_profile_path(&dir)).unwrap();
+            if damaged_list {
+                std::fs::write(profile::profiles_file_path(&dir), "{").unwrap();
+            }
+
+            let mut be = Backend::load(&dir).await.unwrap();
+            let id = be.current_profile.clone();
+            assert!(!["default", "work"].contains(&id.as_str()), "{what}: {id}");
+            assert_server_unknown(be.begin_up(UpOptions::default(), None).await, &what);
+            // An auth key of the `--config` file, without a `ServerURL`.
+            let file = dir.join("c.json");
+            let source = crate::conffile::ConfigSource::File(file.clone());
+            std::fs::write(&file, r#"{"version":"alpha0","AuthKey":"tskey-FAKE"}"#).unwrap();
+            let config = crate::conffile::load(&source).unwrap();
+            let key = be.apply_config(&config).await.unwrap();
+            assert!(key.is_some() && be.wants_running());
+            assert_server_unknown(be.up(key, UpOptions::default()).await, &what);
+
+            // A restart, without the config.
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_eq!(be.current_profile, id, "{what}");
+            assert_server_unknown(be.begin_up(UpOptions::default(), None).await, "restart");
+            assert_server_unknown(be.begin_up(reset(), None).await, "reset");
+            // `tnet login` empties a profile that has not logged in. (It needs a list that is whole.)
+            if damaged_list {
+                std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
+            }
+            be.switch_to_empty_profile().await.unwrap();
+            assert_eq!(be.current_profile, id, "{what}");
+            assert_server_unknown(be.begin_up(UpOptions::default(), None).await, "login");
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_server_unknown(
+                be.begin_up(UpOptions::default(), None).await,
+                "login, restart",
+            );
+
+            // A named server is an answer, but only for that server until it confirms a login.
+            let up = be.begin_up(up_to(own), None).await.unwrap();
+            assert_eq!(up.config.control_server_url.as_str(), own);
+            let mut be = Backend::load(&dir).await.unwrap();
+            let up = be.begin_up(UpOptions::default(), None).await.unwrap();
+            assert_eq!(up.config.control_server_url.as_str(), own);
+            assert_server_unknown(be.begin_up(reset(), None).await, "not confirmed");
+
+            be.begin_up(up_to(own), None).await.unwrap();
+            be.test_device_states
+                .lock()
+                .unwrap()
+                .push_back(DeviceState::Running);
+            be.record_enrolment().await.unwrap();
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(be.prefs.has_logged_in);
+            be.begin_up(reset(), None).await.unwrap();
+            // The usual new profile of a `tnet login` may go to the default server.
+            be.switch_profile("default").await.unwrap();
+            be.switch_to_empty_profile().await.unwrap();
+            be.begin_up(UpOptions::default(), None).await.unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+    }
+
+    /// If the new profile cannot be saved, the pointer is not written either. A pointer to a profile
+    /// without the mark would let the next start go to the default control server.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_profile_that_cannot_be_saved_leaves_the_pointer_lost() {
+        let dir = logged_in_default("unsaved").await;
+        let pointer = profile::current_profile_path(&dir);
+        std::fs::write(&pointer, b"a/b").unwrap();
+        // The directory of the profiles cannot be made: a link to nothing has its name.
+        std::os::unix::fs::symlink(dir.join("nothing"), dir.join("profiles")).unwrap();
+        for _ in 0..2 {
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_ne!(be.current_profile, "default");
+            assert_server_unknown(be.begin_up(UpOptions::default(), None).await, "unsaved");
+            assert_eq!(std::fs::read(&pointer).unwrap(), b"a/b");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A deletion removes the directory. If a file that is not the daemon's keeps it, it is no profile,
+    /// so the default profile alone still needs no pointer.
+    #[tokio::test]
+    async fn a_deleted_profile_is_not_looked_for() {
+        for foreign in [false, true] {
+            let dir = logged_in_default(&format!("deleted-{foreign}")).await;
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.create_profile("work").await.unwrap();
+            be.persist_prefs().await.unwrap();
+            be.switch_profile("default").await.unwrap();
+            let work = dir.join("profiles").join("work");
+            if foreign {
+                std::fs::write(work.join(".DS_Store"), b"x").unwrap();
+            }
+            be.delete_profile("work").await.unwrap();
+            assert_eq!(work.exists(), foreign);
+            std::fs::remove_file(profile::current_profile_path(&dir)).unwrap();
+            let be = Backend::load(&dir).await.unwrap();
+            assert_eq!(be.current_profile, "default", "foreign: {foreign}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// A state directory from before the profiles has no pointer, and its node must stay the same one.
     /// So must a default profile that has a nickname, and one whose pointer was cut to nothing.
     #[tokio::test]
@@ -23187,6 +23351,7 @@ mod tests {
                 running: false,
                 needs_login: false,
                 enrolled: false,
+                other_login: false,
                 config_in_use: false,
             },
             "a never-configured node must be able to take the administrator's key"
