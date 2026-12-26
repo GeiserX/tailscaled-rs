@@ -142,6 +142,28 @@ change.
   `nodivert` mode crashed, its chains can stay. Start the node once with `--netfilter-mode=on`, or remove
   them by hand.
 
+### A profile that lost its settings asks for its control server
+
+A profile has two files: `prefs.json` with its settings, and `node.key.json` with its key. If `prefs.json`
+is missing or damaged and the key is still there, the daemon does not know which control server the key
+belongs to. Before, the next connection went to Tailscale's server, unless the command, `--config`,
+`TS_CONTROL_URL` or the `LoginURL` policy named another one. If you use another server, Tailscale's then got
+the public key of the node, and also an auth key from `--config` or `TS_AUTH_KEY`. Now the node stays down,
+and `tnet up` asks for the server.
+
+- Run `tnet up --login-server <URL>` with your own server. If you used Tailscale's, name it once:
+  `tnet up --login-server https://controlplane.tailscale.com`.
+- A node that starts with `--config` can have the server in that file (`ServerURL`). `TS_CONTROL_URL` and the
+  `LoginURL` policy are answers too. The daemon does not save `TS_CONTROL_URL`, so it asks again if a later
+  start does not have it.
+- The daemon asks for as long as the node has this key and no server is named. `tnet up --reset` drops the
+  saved server, so give it `--login-server` too. A new key ends this, for example after `tnet logout`.
+- The other settings are also gone. `tnet get` shows what the node uses now, so set yours again. It does
+  not show all of them: `--tun-name` and `--tun-mtu` are missing there.
+- If an older version already saved new settings over the damage, the daemon cannot see the loss. Before
+  you connect such a node, look at `control_url` in its `prefs.json`: `null` means that no server is saved.
+  The node then uses the `LoginURL` policy or `TS_CONTROL_URL`, and Tailscale's server if neither is set.
+
 ### IPv6 subnet routes are advertised
 
 `--advertise-routes` now advertises IPv6 and 4via6 prefixes. Before, the node accepted them, logged a
