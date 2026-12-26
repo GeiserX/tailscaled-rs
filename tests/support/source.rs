@@ -314,9 +314,7 @@ pub(crate) fn imported_from_fs(sources: &[Source], path: &str) -> Vec<String> {
     let uses = uses(sources, path);
     let from_fs = uses.iter().filter(|item| has_word(item, "fs"));
     let names = from_fs.flat_map(|item| item.split(|c| !is_word(c) && c != '*'));
-    let no_name = [
-        "", "pub", "crate", "use", "std", "tokio", "fs", "self", "as",
-    ];
+    let no_name = ["", "pub", "crate", "use", "std", "tokio", "self", "as"];
     names
         .filter(|n| !no_name.contains(n))
         .map(str::to_owned)
