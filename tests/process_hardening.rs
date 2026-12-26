@@ -72,6 +72,9 @@ fn a_start_on_macos_does_not_advise_the_opt_out() {
     use std::io::BufRead as _;
     let dir = std::env::temp_dir().join(format!("tailnetd-harden-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // The daemon reads its environment file over what the test sets, so give it an empty one.
+    let env_file = dir.join("env");
+    std::fs::write(&env_file, "").unwrap();
     let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_tailnetd"))
         .arg("--statedir")
         .arg(&dir)
@@ -79,14 +82,23 @@ fn a_start_on_macos_does_not_advise_the_opt_out() {
         .arg(dir.join("s"))
         .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
         .env("TAILNETD_LOG", "info")
+        .env("TS_DEBUG_ENV_FILE", &env_file)
         .env_remove(NO_HARDEN_VAR)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let (sender, lines) = std::sync::mpsc::channel();
+    let stdout = std::io::BufReader::new(daemon.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        stdout
+            .lines()
+            .map_while(Result::ok)
+            .try_for_each(|line| sender.send(line))
+    });
+    // Without the line, the test fails below and does not wait for ever.
     let mut log = Vec::new();
-    for line in std::io::BufReader::new(daemon.stdout.take().unwrap()).lines() {
-        let line = line.unwrap();
+    while let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(30)) {
         let last = line.contains("applied best-effort process hardening");
         log.push(line);
         if last {

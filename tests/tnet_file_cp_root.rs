@@ -49,6 +49,8 @@ type DaemonThread = std::thread::JoinHandle<Option<(PathBuf, std::io::Result<Vec
 /// could read of the file in the send request, with the file's path.
 fn daemon(socket: &Path, uid: u32) -> DaemonThread {
     let socket = socket.to_path_buf();
+    // `tnet` makes the file with the group of this process, and only the thread changes user.
+    let creator_gid = rustix::process::getegid().as_raw();
     let (ready, listening) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         become_user(uid);
@@ -71,10 +73,9 @@ fn daemon(socket: &Path, uid: u32) -> DaemonThread {
             }
             let path = PathBuf::from(req["path"].as_str().unwrap());
             let meta = std::fs::metadata(&path).unwrap();
-            // Root made it, so it keeps root's group.
             assert_eq!(
                 (meta.uid(), meta.gid(), meta.mode() & 0o777),
-                (uid, 0, 0o600)
+                (uid, creator_gid, 0o600)
             );
             let read = std::fs::read(&path);
             writeln!(stream, r#"{{"kind":"ok","message":"sent"}}"#).unwrap();
