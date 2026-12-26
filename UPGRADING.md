@@ -88,15 +88,19 @@ Before, the daemon read a damaged `profiles.json` in the state directory as an e
 change wrote that list to the disk, so all other profiles were gone from `tnet switch --list`. Now the
 file stays as it is. `tnet switch`, `tnet login` and `tnet set --nickname` fail and name the file, and the
 node stays connected. `tnet set --nickname` still saves the nickname and the other settings of the same
-command. Only the name in the list stays the old one, so run `tnet set --nickname` again after the repair.
+command. Only the name in the list stays the old one, so run `tnet set --nickname=<name>` again after
+the repair.
 
-- To go on, repair the file. If you cannot, move it away and run `tnet switch --new <id>` for each
-  directory `profiles/<id>` in the state directory. The prefs and the keys are still there. For the
-  active profile the answer is `already on profile`, and the profile is in the list again.
-- If the answer is that a profile with another id already exists, read what it says about upper and lower
-  case. If it says nothing about that, the other profile has the id as its nickname: switch to it, run
-  `tnet set --nickname=`, and run `tnet switch --new <id>` again. If it says that the two ids are the same
-  profile, the directory needs another name. Never rename a directory that the daemon uses:
+- To go on, repair the file. If you cannot, move it away and list the profiles again. The prefs and the
+  keys are still there. First run `tnet switch --new <id>` with the id in the file `current-profile`,
+  unless it is `default`. The answer is `already on profile`, and the active profile is in the list again.
+  Then run the same command for each other directory `profiles/<id>` in the state directory.
+- If the answer is that a profile already exists, compare its id with the one that you typed. If they are
+  exactly the same, the profile is in the list, and you can go on with the next one.
+- If the answer names another id, read what it says about upper and lower case. If it says nothing
+  about that, the other profile has the id as its nickname: switch to it, run `tnet set --nickname=`, and
+  run `tnet switch --new <id>` again. If it says that the two ids are the same profile, the directory
+  needs another name. Never rename a directory that the daemon uses:
   1. If that profile is the active one, run `tnet switch default`.
   2. Stop the daemon.
   3. Rename the directory, for example `profiles/DEFAULT` to `profiles/old-default`.
