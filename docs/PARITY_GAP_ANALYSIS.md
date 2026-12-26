@@ -22,6 +22,11 @@
 > [Wind-down audit, 2026-10-14](#wind-down-audit-2026-10-14). The rest of this document is the
 > 2026-09-13 refresh, with the claims the audit found stale corrected in place.
 
+> **2026-12-26:** the Go line references now point at the upstream tag **v1.106.8** (commit
+> `0b1472be1ee128b85c6214f3076941d7ac5f877e`). Each one was checked against the line it pointed at in
+> v1.102.4. The comparison itself was made against v1.102.4 and was not repeated, so what Go added since
+> then is listed only where the text says so.
+
 A source-grounded diff of this Rust daemon (`tailnetd` + `tnet`) against Go `tailscaled` + the
 `tailscale` CLI at the pinned upstream tag **v1.102.4** (commit
 `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`), refreshed **2026-09-13** from a parallel sweep of both
@@ -92,14 +97,14 @@ pinned at `eabd2cf2` (engine 0.57.4), against Go `tailscale` v1.102.4 (`bbcd7d1f
 and the rest of the document disagree, this section is right. The sections after it are the 2026-09-13
 refresh, with the claims the audit found stale corrected in place.
 
-Fork paths are relative to this repo. Go paths are relative to the Go tree at v1.102.4. Engine paths
+Fork paths are relative to this repo. Go paths are relative to the Go tree at v1.106.8. Engine paths
 are at the pin, readable with `git show eabd2cf2:<path>` in the engine repo.
 
 ### Verdicts in plain words
 
 - **The CLI (`tnet`).** It has 37 of Go's 38 in-scope top-level commands once `configure-host` and
   `systray` are counted as out of scope and `completion` is included (`src/bin/tnet.rs` against
-  `cmd/tailscale/cli/cli.go:274-314`). Only `drive` is missing. Go argv grammar is
+  `cmd/tailscale/cli/cli.go:286-326`). Only `drive` is missing. Go argv grammar is
   normalized before clap: single-dash long flags, `CleanUpArgs` aliases (`--authkey`,
   `--posture-checking`), short bools, and Go's `--flag=true/false` (and `1`/`0`/`t`/`f`) spellings
   work across `tnet` — including `tnet set --accept-dns=false`, `up --ssh=false`, `status
@@ -142,30 +147,30 @@ otherwise. The CLI audit rated severity as high, medium, low or none.
 
 | Severity | Command or gap | Go | This fork | What is missing | Tracked by |
 | --- | --- | --- | --- | --- | --- |
-| high | `up` | up.go:48 | :52 | Windows `--unattended` (up.go:132), and the `mac-app-connector` risk. (`--snat-subnet-routes`, `--stateful-filtering`, `--netfilter-mode`, `--flag=true/false`, Go duration `--timeout`, `--posture-checking`, one-dash flags, `--exit-node=auto:any`, `--auth-exchange-attempts`, and DNS hostname validation are shipped.) | ask #21, §4.5 |
-| high | `login` | login.go:16 | :330 | Shares `UpLoginFlags` with `up` plus `login`-only `--nickname` (Go `up.go:90-141`, `login.go:21-23`); only Windows `--unattended` remains. | none |
+| high | `up` | up.go:48 | :52 | Windows `--unattended` (up.go:135), and the `mac-app-connector` risk. (`--snat-subnet-routes`, `--stateful-filtering`, `--netfilter-mode`, `--flag=true/false`, Go duration `--timeout`, `--posture-checking`, one-dash flags, `--exit-node=auto:any`, `--auth-exchange-attempts`, and DNS hostname validation are shipped.) | ask #21, §4.5 |
+| high | `login` | login.go:16 | :330 | Shares `UpLoginFlags` with `up` plus `login`-only `--nickname` (Go `up.go:90-144`, `login.go:21-23`); only Windows `--unattended` remains. | none |
 | high | `set` | set.go:33 | :350 | Windows `--unattended`; shields-up accepted while Funnel is on; a duplicate `--nickname`; relay, sync and remote-config refused by name. (The bool `=value` spelling and DNS hostname validation are shipped.) | ask #21, #34, §4.5 |
 | high | `get --set-flags` | get.go:47 | :10538-10544 | **Shipped**: prints `--accept-dns=false --accept-routes=true ...` and round-trips cleanly into `tnet set`. | none |
-| high | `--flag=true\|false` on every plain bool | `BoolVar` at up.go:109-121, set.go:78-91, status.go:54-55 | `normalize_go_argv` in `src/bin/tnet.rs` | **Shipped**: Go bool spellings (`true`/`false`/`1`/`0`/`t`/`f`) and short bools work across `tnet`. | none |
+| high | `--flag=true\|false` on every plain bool | `BoolVar` at up.go:110-122, set.go:78-91, status.go:54-55 | `normalize_go_argv` in `src/bin/tnet.rs` | **Shipped**: Go bool spellings (`true`/`false`/`1`/`0`/`t`/`f`) and short bools work across `tnet`. | none |
 | medium | `routecheck` | routecheck.go:33 | `run_routecheck` | **Shipped**: `--probe`, `--format` and `--json`. | none |
 | medium | `status` | status.go:30 | :790 | the isRunningOrStarting gate. (`--header` and `--peers=false`/`--self=false` are shipped.) | §4.5 |
 | medium | `ping` | ping.go:26 | `run_ping` | `--size` is refused by name. Everything else is shipped. | ask #38 |
-| medium | `serve` | serve_v2.go:196 | :1309, :1777-1870 | all 11 flags and the service verbs `drain`/`clear`/`advertise`/`get-config`/`set-config` are present; foreground teardown is owned by the CLI (:14107) | `tsd-z40` |
+| medium | `serve` | serve_v2.go:199 | :1309, :1777-1870 | all 11 flags and the service verbs `drain`/`clear`/`advertise`/`get-config`/`set-config` are present; foreground teardown is owned by the CLI (:14107) | `tsd-z40` |
 | medium | `file cp` / `file get` | file.go:51 | :985, :2151-2203 | **Shipped**: cp `--verbose` and `--update-interval`, get `--wait` and `--loop`. For the rest of `cp` see [`FILE_CP_PARITY.md`](FILE_CP_PARITY.md). | none |
-| medium | `lock` | tailnet-lock.go:39 | `LockCmd` | **Shipped**: `add`, `remove`, `revoke-keys`, and `sign` with a rotation key or an auth key. | none |
-| medium | `debug` verbs | debug.go:63 | :1348, :1475-1680 | 16 verbs against Go's 45 or so. No counterpart for clear-netmap-cache (debug-cachenetmap.go:18), component-logs (debug.go:84), daemon-goroutines (:95), daemon-logs (:101), dev-store-set (:332), derp (:343), localapi (:171), reload-config (:243), test-risk (:391) or peer-relay-sessions (debug-peer-relay.go:26). `debug`'s own `--file`, `--cpu-profile`, `--mem-profile` and `--profile-seconds` (debug.go:70-73) are missing. | none |
-| medium | `debug watch-ipn` | debug.go:272-284 | `run_debug_watch_ipn` | **Shipped**: Go's flags, and one first frame with all that was asked for. `--initial-drive-shares` is refused (no Taildrive). Each line is this daemon's own compact JSON with snake_case names, not Go's `ipn.Notify`. | `tsd-eka` |
-| medium | `debug prefs --pretty`, `debug metrics --watch` | debug.go:261, debug.go:142 | :1486, :1497 | neither verb takes a flag | none |
+| medium | `lock` | tailnet-lock.go:41 | `LockCmd` | **Shipped**: `add`, `remove`, `revoke-keys`, and `sign` with a rotation key or an auth key. | none |
+| medium | `debug` verbs | debug.go:65 | :1348, :1475-1680 | 16 verbs against Go's 45 or so. No counterpart for clear-netmap-cache (debug-cachenetmap.go:18), component-logs (debug.go:86), daemon-goroutines (:97), daemon-logs (:103), dev-store-set (:337), derp (:348), localapi (:173), reload-config (:245), test-risk (:396) or peer-relay-sessions (debug-peer-relay.go:26). `debug`'s own `--file`, `--cpu-profile`, `--mem-profile` and `--profile-seconds` (debug.go:72-75) are missing. | none |
+| medium | `debug watch-ipn` | debug.go:274-286 | `run_debug_watch_ipn` | **Shipped**: Go's flags, and one first frame with all that was asked for. `--initial-drive-shares` is refused (no Taildrive). Each line is this daemon's own compact JSON with snake_case names, not Go's `ipn.Notify`. | `tsd-eka` |
+| medium | `debug prefs --pretty`, `debug metrics --watch` | debug.go:263, debug.go:144 | :1486, :1497 | neither verb takes a flag | none |
 | medium | `drive` | drive.go:31 | absent | share, rename, unshare, list | `tsd-eka` |
 | low | `down` / `logout` | | :573 / :605 | complete; `--reason` is recorded locally only | ask #41 |
 | low | `switch` (+`remove`) | | :707, :2126 | complete; the Tailnet and Account columns are empty | ask #42 |
-| low | `netcheck` | netcheck.go:44 | `run_netcheck` | **Shipped**: `--format`, `--every` as a Go duration, `--verbose`, `--bind-address` and `--bind-port`. | none |
+| low | `netcheck` | netcheck.go:45 | `run_netcheck` | **Shipped**: `--format`, `--every` as a Go duration, `--verbose`, `--bind-address` and `--bind-port`. | none |
 | low | `nc` | nc.go:20 | :1259 | the isRunningOrStarting gate and Go's two usage refusals (the port is a clap u16) | §4.5 |
-| low | `funnel` | serve_v2.go:204 | :1328 | complete grammar; the same foreground caveat as `serve` | `tsd-z40` |
-| low | `exit-node list` / `suggest` | | :1129, :2043-2079 | the country and city rows and `--filter` are shipped; `suggest --force-probe` is refused by name; `connect`/`disconnect` sit behind a work-in-progress envknob upstream (exitnode.go:55-72) | ask #40 |
+| low | `funnel` | serve_v2.go:207 | :1328 | complete grammar; the same foreground caveat as `serve` | `tsd-z40` |
+| low | `exit-node list` / `suggest` | | :1129, :2043-2079 | the country and city rows and `--filter` are shipped; `suggest --force-probe` is refused by name; `connect`/`disconnect` sit behind a work-in-progress envknob upstream (exitnode.go:56-73) | ask #40 |
 | low | `wait` | wait.go | `wait` | **Shipped**: `--timeout` takes a Go duration. | none |
 | low | `completion` | ffcomplete | `completion` | **Shipped**: `bash`, `zsh`, `fish` and `powershell`. | none |
-| low | root `--json-docs` | cli.go:261 (hidden) | absent | the whole flag | none |
+| low | root `--json-docs` | cli.go:273 (hidden) | absent | the whole flag | none |
 | none | `configure` | | :1364 | kubeconfig, sysext and mac-vpn are present; synology, synology-cert, jetkvm, flash-appliance and pve-appliance are out of scope (`docs/CONFIGURE_SCOPE.md`) | none |
 | none | `configure-host` | configure-synology.go:27 | absent | a Synology-only alias, out of scope | none |
 | none | `syspolicy list` / `reload` | | :1166, :2090-2102 | complete | none |
@@ -179,15 +184,16 @@ otherwise. The CLI audit rated severity as high, medium, low or none.
 ### Gaps: IPN, prefs, the notify bus and LocalAPI
 
 Go at v1.102.4 registers 89 LocalAPI paths: 21 in the core map (`ipn/localapi/localapi.go:71-96`), 25
-in its `init()` (`localapi.go:99-165`), 32 in sibling files and 11 from `feature/`. This fork has 49
-request verbs (`src/localapi.rs:35-1040`) over newline-delimited JSON. They cover 33 Go paths outright
-and 3 in part:
+in its `init()` (`localapi.go:99-166`), 32 in sibling files and 11 from `feature/`. This fork has 49
+request verbs (`src/localapi.rs:35-1040`) over newline-delimited JSON. They cover 36 of those paths
+outright and 3 in part. Go at v1.106.8 registers 93: `cert-status/` and `resume-ipn-bus`, which this fork
+has too, and `debug-rejects` and `pins`, which it does not.
 
 - **36 are covered outright.** They are profiles/, check-prefs, dns-config, logout, ping, prefs, reload-config, services,
   shutdown, start, status, whois, check-ip-forwarding, suggest-exit-node, bugreport, watch-ipn-bus,
   dns-query, dial (as `Nc`), metrics, id-token, cert/, serve-config, policy/, tka/disable, tka/init,
   tka/log, tka/sign, tka/status, debug-capture, debug-portmap, file-put/, files/, file-targets,
-  derpmap, user-profile and routecheck. `cert-status/`, which Go added after v1.102.4, is covered too.
+  derpmap, user-profile and routecheck.
 - **3 are covered in part.** `cert-domains` is a field of the DNS status report (`src/localapi.rs:2365-2367`), not
   its own verb. `login-interactive` is composed by `tnet login` from an empty-profile switch plus `up`
   (`src/bin/tnet.rs:4040-4065`). `debug` covers only the rebind and restun actions
@@ -206,7 +212,7 @@ and 3 in part:
   tka/verify-deeplink, tka/wrap-preauth-key. From `feature/`: update/install, update/progress,
   conn25/state, debug-peer-relay-sessions, prefs/service-clients.
 - Go's HTTP front door (Referer and Origin refusal, Host validation, the security headers and
-  `RequiredPassword`, `localapi.go:244-270`) is out of scope until the LocalAPI moves to HTTP over a
+  `RequiredPassword`, `localapi.go:245-271`) is out of scope until the LocalAPI moves to HTTP over a
   Unix socket (`tsd-euv`).
 
 The IPN audit rated severity as blocks-parity, minor or product-decision. Rows marked "open (§4)" were
@@ -214,27 +220,29 @@ already in §4 and are still open.
 
 | Severity | Go behaviour | This fork | Note |
 | --- | --- | --- | --- |
-| blocks-parity | `tailscale metrics` reads the `usermetrics` handler (`cmd/tailscale/cli/metrics.go:69, 83`; `ipn/localapi/localapi.go:133, 696-699`), which has no PermitWrite check and serves the `tailscaled_*` series | `tnet metrics` sends `Request::Metrics` (`src/bin/tnet.rs:7061-7062`), Go's write-gated debug `metrics` handler (`src/auth.rs:200`). `grep -rhoE 'tailscaled_[a-z_]+' src` finds no `tailscaled_*` series. | A different series under Go's command name, and a non-owner is refused where Go answers. |
-| closed | `TS_PERMIT_CERT_UID` lets one named non-root uid fetch certs (`ipn/ipnserver/server.go:385-399, 219`; `ipn/localapi/cert.go:24-25`) | `src/auth.rs` (`permit_cert_uid_from_env`, `Access::ReadAndCert`) | Shipped after the audit. |
+| blocks-parity | `tailscale metrics` reads the `usermetrics` handler (`cmd/tailscale/cli/metrics.go:69, 83`; `ipn/localapi/localapi.go:134, 697-700`), which has no PermitWrite check and serves the `tailscaled_*` series | `tnet metrics` sends `Request::Metrics` (`src/bin/tnet.rs:7061-7062`), Go's write-gated debug `metrics` handler (`src/auth.rs:200`). `grep -rhoE 'tailscaled_[a-z_]+' src` finds no `tailscaled_*` series. | A different series under Go's command name, and a non-owner is refused where Go answers. |
+| closed | `TS_PERMIT_CERT_UID` lets one named non-root uid fetch certs (`ipn/ipnserver/server.go:385-399, 219`; `ipn/localapi/cert.go:48-49`) | `src/auth.rs` (`permit_cert_uid_from_env`, `Access::ReadAndCert`) | Shipped after the audit. |
 | closed | The lagging-watcher disconnect | `src/server.rs` (`stream_notify`): on engine `WatchError::Lagged`, drops the watcher, sends one terminal `NotifyView { error: Some("IPN bus consumer fell behind; closing watch"), .. }` frame, closes the stream, and probes the retiring watcher once on lifecycle turnover | Ask #45 closed (engine #817, v0.65.0+). |
 | open (§4) | LocalAPI `peer-by-id` | no verb in `Request` (`src/localapi.rs:35-1040`) | `tsd-iqq.15`, engine-gated. |
 | open (§4) | LocalAPI `set-expiry-sooner` and `reset-auth` | no verb; `grep -rniF` for each is empty | `tsd-iqq.12`, engine-gated. |
 | closed | Incremental peer deltas on the bus | `peers_changed`, `peers_removed` and `peer_changed_patch` on `NotifyView` (`src/localapi.rs`) | Ask #28 closed. |
 | open (§4) | `--state` and its backends | only `--statedir` (`src/bin/tailnetd.rs:62-67`) | `tsd-iqq.10`. |
 | open (§4) | LocalAPI over HTTP | one JSON line per request (`src/server.rs:388`), read by a bounded line reader (`src/server.rs:1747`) | `tsd-euv`. |
-| closed | `dns status`'s system-DNS section, from Go's `dns-osconfig` handler (`localapi.go:1707-1745`, consumed at `dns-status.go:174-187`) | `fetch_system_dns` and `format_system_dns` (`src/bin/tnet.rs`) | §6. |
-| minor | `Notify.LoginFinished`, sent once when login succeeds (`ipn/backend.go:314`, `ipn/ipnlocal/local.go:1888`) | not found: `grep -rn -i 'login_finished\|LoginFinished' src docs` is empty | A watcher has to infer login from the state change. |
-| minor | `Notify.UserProfiles` alongside peer deltas (`ipn/backend.go:416`) | not found in `src/localapi.rs` or `src/server.rs` | Pairs with ask #28. |
-| minor | LocalAPI `user-profile?id=`, read-gated (`ipn/localapi/localapi.go:95, 1204-1220`) | **Shipped** (`Request::UserProfile`) | Lookup by user id. |
-| minor | `set-use-exit-node-enabled` toggles the last exit node through `Prefs.InternalExitNodePrior` (`localapi.go:1495`, `ipnlocal/local.go:5093-5136, 5278-5280`, `ipn/prefs.go:120-126`) | not found; `Prefs` has no prior field (`src/prefs.rs:19-240`) | Used by the GUI toggle, not by Go's CLI. |
-| minor | LocalAPI `set-dns` publishes a TXT record through control (`localapi.go:119, 1085`) | the engine has `Device::set_dns` at the pin (engine `src/lib.rs:1426`); the daemon never calls it | Daemon-buildable today. |
-| minor | `query-feature` drives the "enable HTTPS or Funnel in the admin console" flow (`localapi.go:136, 1620`; `serve_v2.go:471`, `serve_legacy.go:793-830`) | not found in the daemon or in the engine at `f311bba` | Engine-gated, no ask filed. `tnet serve` never prints the enable URL. |
-| minor | `check-so-mark-in-use` lets `serve` warn on Linux (`localapi.go:79, 791`; `serve_v2.go:1231-1238`) | not found: `grep -rniF 'so-mark\|so_mark' src` is empty | Linux only. |
-| minor | Config file `StaticEndpoints` pushed into magicsock (`ipn/conf.go:54-56`, `ipnlocal/local.go:1042-1056`) | parsed and warned only (`src/conffile.rs:43-45`); the engine has no setter | Engine-gated, no ask filed. |
-| minor | `disconnect-control` (`localapi.go:723`), `set-udp-gro-forwarding` (`localapi.go:106`), `upload-client-metrics` (`localapi.go:1426`) | not found | The first two serve containerboot. |
-| minor | `tka/verify-deeplink` and `tka/wrap-preauth-key` (`ipn/localapi/tailnetlock.go:32-33`); the deprecated `lock tskey-wrap` still calls the second (`tailnet-lock.go:59-60, 775`) | not found; asks #25 and #27 name neither | |
-| minor | `debug-log` (`ipn/localapi/debug.go:43`) and `debug-optional-features` (`debug.go:47`) | not found; `debug-log` appears only in comments (`src/conffile.rs:68`, `src/bin/tnet.rs:39`) | |
-| product-decision | GUI, mobile and Go-runtime handlers: alpha-set-device-attrs, handle-push-message, set-push-device-token, set-gui-visible, goroutines, pprof, logtap (`localapi.go:151-163`, goroutines at `:82`), conn25/state (`feature/conn25/conn25.go:88`), prefs/service-clients (`feature/serviceclientprefs/local_api.go:19`) | not found; only pprof answers, with a 404 that names the gap (`src/debugserver.rs:142`) | Declare these out of scope, as §4.6 does for systray. |
+| closed | `dns status`'s system-DNS section, from Go's `dns-osconfig` handler (`localapi.go:1720-1758`, consumed at `dns-status.go:175-188`) | `fetch_system_dns` and `format_system_dns` (`src/bin/tnet.rs`) | §6. |
+| minor | `Notify.LoginFinished`, sent once when login succeeds (`ipn/backend.go:359`, `ipn/ipnlocal/local.go:2026`) | not found: `grep -rn -i 'login_finished\|LoginFinished' src docs` is empty | A watcher has to infer login from the state change. |
+| minor | `Notify.UserProfiles` alongside peer deltas (`ipn/backend.go:464`) | not found in `src/localapi.rs` or `src/server.rs` | Pairs with ask #28. |
+| minor | LocalAPI `user-profile?id=`, read-gated (`ipn/localapi/localapi.go:95, 1217-1233`) | **Shipped** (`Request::UserProfile`) | Lookup by user id. |
+| minor | `set-use-exit-node-enabled` toggles the last exit node through `Prefs.InternalExitNodePrior` (`localapi.go:1508`, `ipnlocal/local.go:5560-5603, 5745-5747`, `ipn/prefs.go:120-126`) | not found; `Prefs` has no prior field (`src/prefs.rs:19-240`) | Used by the GUI toggle, not by Go's CLI. |
+| minor | LocalAPI `set-dns` publishes a TXT record through control (`localapi.go:119, 1098`) | the engine has `Device::set_dns` at the pin (engine `src/lib.rs:1426`); the daemon never calls it | Daemon-buildable today. |
+| minor | `query-feature` drives the "enable HTTPS or Funnel in the admin console" flow (`localapi.go:137, 1633`; `serve_v2.go:473`, `serve_legacy.go:797-834`) | not found in the daemon or in the engine at `f311bba` | Engine-gated, no ask filed. `tnet serve` never prints the enable URL. |
+| minor | `check-so-mark-in-use` lets `serve` warn on Linux (`localapi.go:79, 792`; `serve_v2.go:1254-1261`) | not found: `grep -rniF 'so-mark\|so_mark' src` is empty | Linux only. |
+| minor | Config file `StaticEndpoints` pushed into magicsock (`ipn/conf.go:54-56`, `ipnlocal/local.go:1106-1120`) | parsed and warned only (`src/conffile.rs:43-45`); the engine has no setter | Engine-gated, no ask filed. |
+| minor | `disconnect-control` (`localapi.go:724`), `set-udp-gro-forwarding` (`localapi.go:106`), `upload-client-metrics` (`localapi.go:1439`) | not found | The first two serve containerboot. |
+| minor | `tka/verify-deeplink` and `tka/wrap-preauth-key` (`ipn/localapi/tailnetlock.go:32-33`); the deprecated `lock tskey-wrap` still calls the second (`tailnet-lock.go:61-62, 788`) | not found; asks #25 and #27 name neither | |
+| minor | `debug-log` (`ipn/localapi/debug.go:44`) and `debug-optional-features` (`debug.go:48`) | not found; `debug-log` appears only in comments (`src/conffile.rs:68`, `src/bin/tnet.rs:39`) | |
+| minor | `debug-rejects` lists the connections that were refused (TSMP rejects, open timeouts). Control turns the recording on with a node attribute (`feature/connreject/connreject.go:40`) | not found | New in Go since v1.102.4, read at v1.106.8. In or out of scope is not decided. |
+| minor | `pins` stores the user's pinned devices, exit nodes and services, one file per profile (`feature/favorites/favorites.go:31`) | not found | New in Go since v1.102.4, read at v1.106.8. In or out of scope is not decided. |
+| product-decision | GUI, mobile and Go-runtime handlers: alpha-set-device-attrs, handle-push-message, set-push-device-token, set-gui-visible, goroutines, pprof, logtap (`localapi.go:152-164`, goroutines at `:82`), conn25/state (`feature/conn25/conn25.go:92`), prefs/service-clients (`feature/serviceclientprefs/serviceclientprefs.go:33`) | not found; only pprof answers, with a 404 that names the gap (`src/debugserver.rs:142`) | Declare these out of scope, as §4.6 does for systray. |
 
 ### Gaps: daemon and OS integration
 
@@ -242,37 +250,37 @@ The daemon audit rated severity as blocks-parity, minor or product-decision.
 
 | Severity | Go behaviour | This fork | Note |
 | --- | --- | --- | --- |
-| blocks-parity | `--state` flag (`cmd/tailscaled/tailscaled.go:215`), passed by the Go unit and openrc script | only `--statedir` (`src/bin/tailnetd.rs:66`) | `tsd-iqq.10`. A copied Go command line exits 2. |
-| blocks-parity | State backends `mem:`, `kube:`, `arn:` (`ipn/store/stores.go:35`, `kubestore/store_kube.go:30`, `awsstore/store_aws.go:29`) | file only: prefs.json and node.key.json (`src/ipn/profile.rs:149-165`) | `tsd-iqq.10`. `mem:` is how Go runs an ephemeral node. |
+| blocks-parity | `--state` flag (`cmd/tailscaled/tailscaled.go:218`), passed by the Go unit and openrc script | only `--statedir` (`src/bin/tailnetd.rs:66`) | `tsd-iqq.10`. A copied Go command line exits 2. |
+| blocks-parity | State backends `mem:`, `kube:`, `arn:` (`ipn/store/stores.go:35`, `kubestore/store_kube.go:39`, `awsstore/store_aws.go:37`) | file only: prefs.json and node.key.json (`src/ipn/profile.rs:149-165`) | `tsd-iqq.10`. `mem:` is how Go runs an ephemeral node. |
 | blocks-parity | Windows service, wintun, named pipe, router and DNS (`cmd/tailscaled/tailscaled_windows.go`, `install_windows.go`, `wgengine/router/osrouter/router_windows.go`, `net/dns/manager_windows.go`) | no `cfg(windows)` anywhere in `src` | `tsd-1yw`, ask #18. |
-| closed | Linux policy routing: table 52, `ip rule`, fwmark bypass for magicsock sockets (`wgengine/router/osrouter/router_linux.go:1505, 1224-1239`; `net/netns/netns_linux.go:113`) | engine v0.68.0: TUN routes in table 52 behind Go's four policy rules for IPv4 and IPv6 (engine #884, #908); `SO_MARK 0x80000` on every underlay, control, netcheck and portmapper socket, and `IP_BOUND_IF` on macOS (engine `ts_netns`, #879, #904) | Engine-owned. Before v0.68.0 the daemon refused an exit node in TUN mode because of this gap; the pin bump to v0.68.0 lifted that rule. |
-| closed | Netfilter: CGNAT anti-spoof DROP, SNAT, stateful filter (`util/linuxfw/iptables_runner.go:228-254, 453, 481`; `router_linux.go:745-866`) | the engine writes Go's `ts-*` chains with iptables or nft (engine `ts_host_net/src/linux_netfilter.rs`), and `up`, `login` and `set` have the three flags | Ask #21. |
+| closed | Linux policy routing: table 52, `ip rule`, fwmark bypass for magicsock sockets (`wgengine/router/osrouter/router_linux.go:1528, 1247-1262`; `net/netns/netns_linux.go:115`) | engine v0.68.0: TUN routes in table 52 behind Go's four policy rules for IPv4 and IPv6 (engine #884, #908); `SO_MARK 0x80000` on every underlay, control, netcheck and portmapper socket, and `IP_BOUND_IF` on macOS (engine `ts_netns`, #879, #904) | Engine-owned. Before v0.68.0 the daemon refused an exit node in TUN mode because of this gap; the pin bump to v0.68.0 lifted that rule. |
+| closed | Netfilter: CGNAT anti-spoof DROP, SNAT, stateful filter (`util/linuxfw/iptables_runner.go:228-254, 453, 481`; `router_linux.go:768-889`) | the engine writes Go's `ts-*` chains with iptables or nft (engine `ts_host_net/src/linux_netfilter.rs`), and `up`, `login` and `set` have the three flags | Ask #21. |
 | blocks-parity | IPv6 tailnet addresses and routes | In TUN mode the node has its IPv6 address on the interface and uses IPv6 routes. In netstack mode the node has no IPv6 address. IPv6 and 4via6 subnet routes are advertised in both modes since engine v0.70.0 | No row before this audit. |
 | blocks-parity | Linux DNS backends: direct, resolved, NetworkManager, debian-resolvconf, openresolv (`net/dns/manager_linux.go:103-123`) | `resolvectl` only; without it DNS is skipped with a debug log (engine `ts_host_net/src/linux.rs:87, 227-232`) | `tsd-m8s`. |
-| blocks-parity | Port mapper feeding magicsock (`wgengine/magicsock/magicsock.go:1296, 1336`) | diagnostic only (`src/server.rs:1625-1641`); UPnP mapping not ported (`src/portmap.rs:34-35`) | `tsd-vxb`, no ask filed. Fewer direct paths behind NAT. |
-| blocks-parity | SOCKS5 and HTTP proxies dial any IP literal (`net/tsdial/tsdial.go:587-603`) | `connect_by_name` is name-only (`src/socks5.rs:24-27, 152`; `src/httpproxy.rs:212`; engine `src/lib.rs:551-563`). Engine `Device::dial` parses literals (engine `src/lib.rs:614-625, 658`). | Daemon-buildable. No row before this audit. |
+| blocks-parity | Port mapper feeding magicsock (`wgengine/magicsock/magicsock.go:1303, 1348`) | diagnostic only (`src/server.rs:1625-1641`); UPnP mapping not ported (`src/portmap.rs:34-35`) | `tsd-vxb`, no ask filed. Fewer direct paths behind NAT. |
+| blocks-parity | SOCKS5 and HTTP proxies dial any IP literal (`net/tsdial/tsdial.go:645-661`) | `connect_by_name` is name-only (`src/socks5.rs:24-27, 152`; `src/httpproxy.rs:212`; engine `src/lib.rs:551-563`). Engine `Device::dial` parses literals (engine `src/lib.rs:614-625, 658`). | Daemon-buildable. No row before this audit. |
 | blocks-parity | Exit-node egress once advertised and approved | the daemon never sets `forward_exit_egress`, so the engine drops 0.0.0.0/0 flows (`src/prefs.rs:66-69`; `src/ipn/config.rs:36, 88`; engine `src/config.rs:145-155`) | No pref, flag or env enables it. No row before this audit. |
-| blocks-parity | An exit node serves DoH to its clients (`/dns-query`, `ipn/ipnlocal/peerapi.go:380`) | wired in netstack mode (`src/ipn/config.rs` derives Go's hashed `peerapi_port` from the node key on every start, off serve ports); still off in TUN mode, where the engine can serve it since v0.70.0 | Ask #8: netstack mode advertises and binds PeerAPI; TUN-mode PeerAPI is future daemon work. |
-| blocks-parity | SSH `sftp` subsystem (`ssh/tailssh/tailssh.go:499, 696`; `incubator.go:59`) | no subsystem or sftp handling in engine `src/ssh` | `scp` and `sftp` to a Tailscale SSH node fail. No row before this audit. |
+| blocks-parity | An exit node serves DoH to its clients (`/dns-query`, `ipn/ipnlocal/peerapi.go:419`) | wired in netstack mode (`src/ipn/config.rs` derives Go's hashed `peerapi_port` from the node key on every start, off serve ports); still off in TUN mode, where the engine can serve it since v0.70.0 | Ask #8: netstack mode advertises and binds PeerAPI; TUN-mode PeerAPI is future daemon work. |
+| blocks-parity | SSH `sftp` subsystem (`ssh/tailssh/tailssh.go:655, 865`; `incubator.go:62`) | no subsystem or sftp handling in engine `src/ssh` | `scp` and `sftp` to a Tailscale SSH node fail. No row before this audit. |
 | blocks-parity | SSH check-mode `HoldAndDelegate` | refused (engine `src/ssh/channel_server.rs:93-96`) | Ask #7, check-mode half. |
-| blocks-parity | Cert cache in the state dir plus a refresh loop (`ipn/ipnlocal/cert.go:97, 127`) | none: every call issues a fresh cert (`src/localapi.rs:631-635`; engine `src/lib.rs:1810-1814`) | Repeated `cert` runs or serve restarts run into Let's Encrypt's duplicate-cert limit. No row before this audit. |
+| blocks-parity | Cert cache in the state dir plus a refresh loop (`ipn/ipnlocal/cert.go:113, 143`) | none: every call issues a fresh cert (`src/localapi.rs:631-635`; engine `src/lib.rs:1810-1814`) | Repeated `cert` runs or serve restarts run into Let's Encrypt's duplicate-cert limit. No row before this audit. |
 | blocks-parity | Taildrive (`serve-taildrive`, `cmd/tailscaled/tailscaled_drive.go:19`) | absent | `tsd-eka`. |
 | blocks-parity | Serve and Funnel server side: Services, `--proxy-protocol`, `--tun` | engine-owned | `tsd-z40`. The engine's serve rewrite is ported (#641) and pinned (#643), closing ask #47; the engine refuses `Services` and `ProxyProtocol` at `d64186e`. |
 | blocks-parity | c2n remote-config (`/remoteapi/localapi/*`) | the engine hook has existed since engine `1579fb5` on 2026-08-30 (engine `src/config.rs:386-412`; `ts_control/src/config.rs:636`); the daemon leaves it unset and refuses it (`src/conffile.rs:793-794`; `src/bin/tnet.rs:532`) | Daemon-buildable now, behind an HTTP-shaped LocalAPI shim (`tsd-euv`). The other c2n paths are ask #43. |
 | minor | Reads an existing `tailscaled.state` | not found | A node moved off Go registers as a new machine. |
-| minor | `--syslog` (`feature/syslog/syslog.go:29`) | not found | |
-| minor | sd_notify `STATUS=` lines (`ipn/ipnlocal/local.go:6780, 6795, 6808` via `feature/sdnotify.go:25`) | `READY=1` only (`src/bin/tailnetd.rs:961`) | |
+| minor | `--syslog` (`feature/syslog/syslog.go:31`) | not found | |
+| minor | sd_notify `STATUS=` lines (`ipn/ipnlocal/local.go:7306, 7321, 7334` via `feature/sdnotify.go:25`) | `READY=1` only (`src/bin/tailnetd.rs:961`) | |
 | minor | `tailscale-wait-online.service`, `tailscale-online.target` and the openrc script (`cmd/tailscaled/`) | two units only (`packaging/systemd/`) | |
-| minor | Link-change reactions: pause control when offline, auto-exit refresh, LAN-route and PAC reconfig (`ipn/ipnlocal/local.go:1100-1120, 1166-1190`) | rebind only (`src/ipn/mod.rs:112-127`); a 5 s address poll, not netlink (`src/ipn/linkmon.rs:5-12, 31`) | |
+| minor | Link-change reactions: pause control when offline, auto-exit refresh, LAN-route and PAC reconfig (`ipn/ipnlocal/local.go:1164-1184, 1251-1275`) | rebind only (`src/ipn/mod.rs:112-127`); a 5 s address poll, not netlink (`src/ipn/linkmon.rs:5-12, 31`) | |
 | minor | Captive-portal probes from the DERP map's CanPort80 nodes, per interface | the two fixed endpoints only (`src/ipn/captive.rs:30-38`) | Ask #33. `tsd-iqq.5` is closed although the gap is open. |
-| minor | SOCKS5 UDP ASSOCIATE (`net/socks5/socks5.go:53, 198`) | rejected (`src/socks5.rs:17-18, 225`) | The module's claim that Go is CONNECT-only is stale. |
+| minor | SOCKS5 UDP ASSOCIATE (`net/socks5/socks5.go:56, 217`) | rejected (`src/socks5.rs:17-18, 225`) | The module's claim that Go is CONNECT-only is stale. |
 | minor | `tailscaled debug --derp` (`cmd/tailscaled/debug.go:69`) | refused by name (`src/debugmode.rs:396-406`) | |
-| minor | `dns.CleanUp` and `router.CleanUp` on every start and on `--cleanup` (`cmd/tailscaled/tailscaled.go:517-520`) | `--cleanup` removes the socket only (`src/bin/tailnetd.rs:425-435, 813-860`); the reaper runs at start on macOS only (`src/bin/tailnetd.rs:683`; `src/hostreap.rs:21-25`) | A stated deviation (§6). Linux TUN state goes away with the link. |
-| minor | peerAPI `/v0/wol`, `/v0/doctor`, `/v0/metrics`, `/v0/dnsfwd`, `/v0/drive` (`feature/wakeonlan/wakeonlan.go:29`, `feature/doctor/doctor.go:26`, `ipn/ipnlocal/peerapi.go:393-399`, `peerapi_drive.go:19`) | the engine routes Taildrop put and ingress only (engine `ts_runtime/src/peerapi.rs:213-239`) | Drive is `tsd-eka`. |
+| minor | `dns.CleanUp` and `router.CleanUp` on every start and on `--cleanup` (`cmd/tailscaled/tailscaled.go:564-567`) | `--cleanup` removes the socket only (`src/bin/tailnetd.rs:425-435, 813-860`); the reaper runs at start on macOS only (`src/bin/tailnetd.rs:683`; `src/hostreap.rs:21-25`) | A stated deviation (§6). Linux TUN state goes away with the link. |
+| minor | peerAPI `/v0/wol`, `/v0/doctor`, `/v0/metrics`, `/v0/dnsfwd`, `/v0/drive` (`feature/wakeonlan/wakeonlan.go:32`, `feature/doctor/doctor.go:30`, `ipn/ipnlocal/peerapi.go:432-438`, `peerapi_drive.go:19`) | the engine routes Taildrop put and ingress only (engine `ts_runtime/src/peerapi.rs:213-239`) | Drive is `tsd-eka`. |
 | minor | `--config vm:user-data` reads cloud metadata (`ipn/conffile/cloudconf.go:39`) | recognised, always reported absent (`src/bin/tailnetd.rs:161-163`) | §3 listed it as shipped. Corrected there. |
-| minor | `install-system-daemon` as a `tailscaled` subcommand (`cmd/tailscaled/tailscaled.go:153-157`) | lives at `tnet install` (`src/bin/tailnetd.rs:265-268`) | Deliberate. |
-| product-decision | Linux defaults to TUN `tailscale0` (`cmd/tailscaled/tailscaled.go:102`) | defaults to the userspace netstack (`src/bin/tailnetd.rs:135-139`) | Stated as a deliberate deviation at `src/bin/tailnetd.rs:135`. |
-| product-decision | Proxies reach the internet through SystemDial or an exit node (`net/tsdial/tsdial.go:598-603`) | tailnet-only by design (`src/socks5.rs:28-31`; `src/httpproxy.rs:13-14`) | Stated in module docs only, not in §6. |
+| minor | `install-system-daemon` as a `tailscaled` subcommand (`cmd/tailscaled/tailscaled.go:156-160`) | lives at `tnet install` (`src/bin/tailnetd.rs:265-268`) | Deliberate. |
+| product-decision | Linux defaults to TUN `tailscale0` (`cmd/tailscaled/tailscaled.go:104`) | defaults to the userspace netstack (`src/bin/tailnetd.rs:135-139`) | Stated as a deliberate deviation at `src/bin/tailnetd.rs:135`. |
+| product-decision | Proxies reach the internet through SystemDial or an exit node (`net/tsdial/tsdial.go:656-661`) | tailnet-only by design (`src/socks5.rs:28-31`; `src/httpproxy.rs:13-14`) | Stated in module docs only, not in §6. |
 | product-decision | `/debug/pprof/*` (`cmd/tailscaled/debug.go:55-59`) | a 404 that names the gap (`src/debugserver.rs:15-17, 143-150`) | `/debug/metrics` is present (`src/debugserver.rs:118`). |
 | product-decision | logtail upload | none: `--no-logs-no-support` is a no-op | §6; `src/localapi.rs:642-645`. |
 | product-decision | Socket mode 0666 in a 0755 dir (`safesocket/unixsocket.go:57-69`) | socket dir forced to 0700 (`src/server.rs:321-341`) | `docs/THREAT_MODEL.md:129-143`. Other local users cannot even read status. |
@@ -298,10 +306,10 @@ The CLI and IPN audits both found these rows still open. They were not re-rated.
 | Where | What it says | What is true |
 | --- | --- | --- |
 | `src/debugmode.rs:413-428` (`portmap_refusal`) | the verb Go's `--portmap` redirects to has no counterpart here, and the engine has no port mapper, so nothing can ask a gateway for a mapping | `tnet debug portmap` exists (`src/bin/tnet.rs:1642`) over `src/portmap.rs`, with NAT-PMP and PCP mapping and UPnP-IGD discovery |
-| `src/localapi.rs:490` | `Request::Metrics` is Go `tailscale metrics` | Go's command reads `usermetrics` (`cmd/tailscale/cli/metrics.go:69`); this verb mirrors the write-gated `metrics` handler (`ipn/localapi/localapi.go:682-686`) |
-| `src/socks5.rs:17-18` and `:225` | Go's proxy is CONNECT-only | Go's SOCKS5 server handles UDP ASSOCIATE (`net/socks5/socks5.go:53, 198`) |
+| `src/localapi.rs:490` | `Request::Metrics` is Go `tailscale metrics` | Go's command reads `usermetrics` (`cmd/tailscale/cli/metrics.go:69`); this verb mirrors the write-gated `metrics` handler (`ipn/localapi/localapi.go:683-687`) |
+| `src/socks5.rs:17-18` and `:225` | Go's proxy is CONNECT-only | Go's SOCKS5 server handles UDP ASSOCIATE (`net/socks5/socks5.go:56, 217`) |
 | `src/socks5.rs:26` | the bare-IP gap is tracked under "tsd-httpfwd's sibling" | no such bead is open |
-| `src/bin/tailnetd.rs:265-268` | `be-child` is Go's Windows subprocess plumbing | Go uses it on every Unix for the SSH incubator and sftp (`ssh/tailssh/incubator.go:59, 190`) |
+| `src/bin/tailnetd.rs:265-268` | `be-child` is Go's Windows subprocess plumbing | Go uses it on every Unix for the SSH incubator and sftp (`ssh/tailssh/incubator.go:62, 302`) |
 | `src/hardening.rs:7-8` | points at THREAT_MODEL §5.2 | the section is now §4.7 (`docs/THREAT_MODEL.md:195`) |
 | `packaging/homebrew/tailscaled-rs.rb:16` | builds v0.52.2 | the crate was 0.67.3 at the audit (`Cargo.toml:3`), and the formula was never bumped |
 
@@ -778,7 +786,7 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Item | Bead | Note |
 | --- | --- | --- |
 | Document the reduced fork shapes (`status --json` / `whois` / `netcheck` / `dns-status`) as the Go-tooling-compat boundary; fix RFC3339 timestamps + `nodekey:` peer-key keying | `tsd-efv` | The deviations are listed in §6; this bead is about documenting the boundary cleanly. |
-| `tailnetd` startup stale-route/scutil reaper (exceeds Go macOS crash-safety) | `tsd-v0x` | **Shipped** (`src/hostreap.rs`, called from `tailnetd` startup before the engine comes up). Go cleans up its DNS settings at every start on macOS too (`cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager_darwin.go:51-56`), but not its routes, so the route half goes *beyond* Go. The DNS half, the files in `/etc/resolver` included, is the engine's `clean_up_dns`, which spares the settings of a node that still runs. The root-only delete leg still wants the Mac gate (root + a live FIB) to be exercised end to end. |
+| `tailnetd` startup stale-route/scutil reaper (exceeds Go macOS crash-safety) | `tsd-v0x` | **Shipped** (`src/hostreap.rs`, called from `tailnetd` startup before the engine comes up). Go cleans up its DNS settings at every start on macOS too (`cmd/tailscaled/tailscaled.go:615-618`, `net/dns/manager_darwin.go:51-56`), but not its routes, so the route half goes *beyond* Go. The DNS half, the files in `/etc/resolver` included, is the engine's `clean_up_dns`, which spares the settings of a node that still runs. The root-only delete leg still wants the Mac gate (root + a live FIB) to be exercised end to end. |
 | Extract a shared `rebuild_running_device` helper for `reload-config`/`drive_set` | `tsd-iqq.16` (residual) | Internal tidy. |
 
 ---
