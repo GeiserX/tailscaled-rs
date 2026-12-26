@@ -389,6 +389,13 @@ pub struct Prefs {
     /// does not say that the saved server is the one that confirmed it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control_server_lost: bool,
+    /// The daemon started this profile because it could not tell which profile was active, so nothing
+    /// says which control server the user means. While it is set, a bring-up needs a named server, as
+    /// for [`control_server_lost`](Prefs::control_server_lost): an auth key from the `--config` file,
+    /// the policy or the environment would go to the default one. It ends with the first confirmed
+    /// login. Go has no such rule (`Prefs.ControlURLOrDefault`, `ipn/prefs.go:802-815`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started_after_loss: bool,
 }
 
 impl Default for Prefs {
@@ -427,6 +434,7 @@ impl Default for Prefs {
             tun_mtu: None,
             has_logged_in: false,
             control_server_lost: false,
+            started_after_loss: false,
         }
     }
 }

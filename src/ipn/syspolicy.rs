@@ -1200,6 +1200,10 @@ pub(super) struct AuthKeyGate {
     /// Go `len(b.pm.Profiles()) > 0`: this node has completed a registration before, i.e. it is
     /// already enrolled and a policy file appearing next to it must not silently re-register it.
     pub enrolled: bool,
+    /// The same Go test for a bring-up that the daemon starts by itself: another profile has logged
+    /// in. At a start Go is in `NoState`, so it does not take the key then. A `tnet up` is Go's
+    /// `NeedsLogin` case, and the caller leaves this `false`.
+    pub other_login: bool,
     /// Go `b.conf != nil`: a `--config` file is in use, and that file is the declarative source of
     /// truth for this node's credential — policy does not reach past it.
     pub config_in_use: bool,
@@ -1293,6 +1297,12 @@ fn auth_key_in(sources: &[PolicySource], gate: AuthKeyGate) -> AuthKeyDecision {
         return AuthKeyDecision::Skipped(
             "the node is already logged in and the control plane is not asking it to log in again, \
              so an auth key would re-register a node that is already enrolled",
+        );
+    }
+    if gate.other_login && !gate.needs_login {
+        return AuthKeyDecision::Skipped(
+            "another profile of this machine has logged in, so the daemon does not enrol a new one by \
+             itself; `tnet up` on this profile uses the key",
         );
     }
     AuthKeyDecision::Use(secrecy::SecretString::from(key.to_string()))
@@ -2538,6 +2548,7 @@ mod tests {
                     running: false,
                     needs_login: false,
                     enrolled: false,
+                    other_login: false,
                     config_in_use: false,
                 };
                 matches!(
@@ -3469,6 +3480,7 @@ mod tests {
             running: false,
             needs_login: false,
             enrolled: false,
+            other_login: false,
             config_in_use: false,
         }
     }
@@ -3634,6 +3646,15 @@ mod tests {
             "an enrolled node must refuse the policy key"
         );
 
+        let other = AuthKeyGate {
+            other_login: true,
+            ..unenrolled()
+        };
+        assert!(
+            skipped(auth_key_in(std::slice::from_ref(&source), other))
+                .is_some_and(|reason| reason.contains("another profile")),
+            "the daemon must not enrol a machine that another profile has enrolled"
+        );
         let lapsed = AuthKeyGate {
             enrolled: true,
             needs_login: true,
