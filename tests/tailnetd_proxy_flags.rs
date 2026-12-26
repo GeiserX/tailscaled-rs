@@ -27,8 +27,10 @@ impl Daemon {
         std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
     }
 
-    /// Connect to `port`, or `None` if the daemon ended because the port was taken.
-    fn connect(&mut self, port: u16) -> Option<TcpStream> {
+    /// Connect to `port` when the daemon says that its `proxy` listens there, or `None` if it ended
+    /// because the port was taken. Without that line, the port can be of another program.
+    fn connect(&mut self, proxy: &str, port: u16) -> Option<TcpStream> {
+        let (says, at) = (format!("{proxy} listening"), format!("127.0.0.1:{port}"));
         // A busy machine can need many seconds.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -40,7 +42,9 @@ impl Daemon {
                 );
                 return None;
             }
-            if let Ok(stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+            let listens = |l: &str| l.contains(&says) && l.contains(&at);
+            if self.log().lines().any(listens) {
+                let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(60)))
                     .unwrap();
@@ -48,7 +52,7 @@ impl Daemon {
             }
             assert!(
                 Instant::now() < deadline,
-                "nothing listens on {port}:\n{}",
+                "no {proxy} on {port}:\n{}",
                 self.log()
             );
             std::thread::sleep(Duration::from_millis(25));
@@ -71,6 +75,7 @@ fn start(attempt: u32, socks: &str, http: &str) -> Daemon {
         .args(["--socks5-server", socks])
         .args(["--outbound-http-proxy-listen", http])
         .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
+        .env("TAILNETD_LOG", "info")
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -89,7 +94,7 @@ fn each_proxy_flag_opens_its_own_proxy() {
         // One flag takes a whole address, the other only a port.
         let mut daemon = start(attempt, &format!("127.0.0.1:{socks}"), &http.to_string());
 
-        let Some(mut stream) = daemon.connect(socks) else {
+        let Some(mut stream) = daemon.connect("SOCKS5 proxy", socks) else {
             continue;
         };
         // SOCKS5 with one method, "no authentication"; the proxy picks it (RFC 1928, section 3).
@@ -99,7 +104,7 @@ fn each_proxy_flag_opens_its_own_proxy() {
         assert!(read.is_ok(), "--socks5-server: {read:?}\n{}", daemon.log());
         assert_eq!(answer, [5, 0], "--socks5-server");
 
-        let Some(mut stream) = daemon.connect(http) else {
+        let Some(mut stream) = daemon.connect("outbound HTTP proxy", http) else {
             continue;
         };
         // The HTTP proxy only does CONNECT, and says so.

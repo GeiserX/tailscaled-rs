@@ -180,6 +180,8 @@ fn monitor_prints_the_initial_state_and_keeps_running() {
             Err(RecvTimeoutError::Disconnected) => break true,
         }
     };
+    // On a busy machine the thread that reads can be late to see the end.
+    let ended = ended || child.try_wait().expect("the state of tailnetd").is_some();
     let _ = child.kill();
     let _ = child.wait();
     assert!(

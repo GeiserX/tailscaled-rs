@@ -1,0 +1,13 @@
+# What a user types, and what the command line parser gets.
+set --posture-checking  =>  set --report-posture
+set -posture-checking=false  =>  set --report-posture=false
+up --authkey KEY  =>  up --auth-key=KEY
+up -authkey=KEY  =>  up --auth-key=KEY
+up --auth-key -KEY  =>  up --auth-key=-KEY
+up -accept-dns=false  =>  up --accept-dns=false
+up -hostname box  =>  up --hostname=box
+up --reset=0  =>  up
+up --reset=T  =>  up --reset
+up --host-routes=false  =>  up --host-routes=false
+lock status -json=0  =>  lock status --json=0
+up -- -accept-dns  =>  up -- -accept-dns

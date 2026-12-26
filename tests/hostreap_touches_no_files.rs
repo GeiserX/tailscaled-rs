@@ -45,6 +45,13 @@ fn the_startup_cleanup_touches_no_files() {
                     "`{name}` in {path} uses `{file_call}`, and the startup cleanup calls it"
                 );
             }
+            for name_in_use in source::imported_from_fs(&sources, &path) {
+                assert!(
+                    name_in_use != "*" && !source::has_word(&code, &name_in_use),
+                    "{path} imports `{name_in_use}` with something of `fs`, and `{name}` can use it. \
+                     The startup cleanup calls `{name}`"
+                );
+            }
             for called in source::called_in(&sources, &functions, &path, body) {
                 if !pass.contains(&called) {
                     pass.push(called);

@@ -21522,6 +21522,39 @@ fn golden_command_line() {
     clap_tree::check(<Cli as clap::CommandFactory>::command());
 }
 
+/// What `normalize_go_argv` makes of the spellings that Go's CLI takes and clap does not. The command
+/// tree above cannot show them.
+///
+/// Go's own parser reads both sides of each line as the same command (`cmd/tailscale/cli/cli.go` @
+/// `53a0d659afa51835dd7a9283873cca44261454f8`). Check a new line in the same way. What `tnet` does in
+/// another way than Go is not here: a switch that is given twice, which Go refuses, and the
+/// arguments after the target of `ssh`, where Go also rewrites the old names.
+#[cfg(test)]
+#[test]
+fn golden_go_spellings() {
+    let mut text = "# What a user types, and what the command line parser gets.\n".to_owned();
+    for typed in [
+        "set --posture-checking",
+        "set -posture-checking=false",
+        "up --authkey KEY",
+        "up -authkey=KEY",
+        "up --auth-key -KEY",
+        "up -accept-dns=false",
+        "up -hostname box",
+        "up --reset=0",
+        "up --reset=T",
+        "up --host-routes=false",
+        "lock status -json=0",
+        "up -- -accept-dns",
+    ] {
+        let line = ["tnet"].into_iter().chain(typed.split(' '));
+        let got = normalize_go_argv(line.map(Into::into)).expect(typed);
+        let got: Vec<_> = got.iter().skip(1).map(|a| a.to_string_lossy()).collect();
+        text += &format!("{typed}  =>  {}\n", got.join(" "));
+    }
+    clap_tree::golden::check("cli-tnet-go-spellings.txt", &text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

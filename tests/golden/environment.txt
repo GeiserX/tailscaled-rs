@@ -32,3 +32,6 @@ TS_RS_EXPERIMENT
 TS_SSH_IDLE_TIMEOUT
 XDG_CONFIG_HOME
 XDG_STATE_HOME
+all_proxy
+http_proxy
+https_proxy
