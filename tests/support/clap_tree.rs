@@ -3,14 +3,15 @@
 //! The clap types are private to the two binaries, so each binary has a unit test that calls [`check`].
 //! `tests/contract_cli.rs` makes sure that both still do.
 //!
-//! What a line does not show: the help text.
+//! What a line does not show: the help text, and what `tnet` changes in the arguments before clap reads
+//! them (`tests/golden/cli-tnet-go-spellings.txt` shows that).
 
 use std::any::TypeId;
 
 use clap::{Arg, ArgAction, Command};
 
 #[path = "golden.rs"]
-mod golden;
+pub(crate) mod golden;
 
 /// Compare the tree of `cmd` with `tests/golden/cli-<name>.txt`.
 #[track_caller]
@@ -208,6 +209,10 @@ fn value_type(arg: &Arg) -> String {
         .map(|v| v.get_name().to_owned())
         .collect();
     let id = arg.get_value_parser().type_id();
+    // `true` and `false` are the choices of every `bool`.
+    if !choices.is_empty() && id != TypeId::of::<bool>() {
+        return choices.join("|");
+    }
     for (known, name) in [
         (TypeId::of::<bool>(), "bool"),
         (TypeId::of::<String>(), "text"),
@@ -227,11 +232,7 @@ fn value_type(arg: &Arg) -> String {
             return name.to_owned();
         }
     }
-    if choices.is_empty() {
-        "other".to_owned()
-    } else {
-        choices.join("|")
-    }
+    "other".to_owned()
 }
 
 /// What a flag with an optional value gets when it is given without one. clap has no getter for it,

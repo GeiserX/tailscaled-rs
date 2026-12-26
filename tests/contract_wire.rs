@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tailscale::NetfilterMode;
 use tailscaled_rs::localapi::*;
-use tailscaled_rs::prefs::{LinuxNetfilterEdit, Prefs};
+use tailscaled_rs::prefs::{LinuxNetfilterEdit, Prefs, is_synology};
 
 /// The name of each variant, from a `match` that has to name them all.
 macro_rules! variants {
@@ -982,7 +982,7 @@ const HEADER: &str = "\
 #[test]
 fn golden_localapi_requests() {
     use ConflictPolicy::*;
-    let text = HEADER.to_owned()
+    let mut text = HEADER.to_owned()
         + &describe("cmd", &requests(), request_name, REQUESTS)
         + &values(
             "file_get_dir .conflict",
@@ -1006,6 +1006,14 @@ fn golden_localapi_requests() {
             netfilter_name,
             NETFILTER,
         );
+    if is_synology() {
+        // The one default that depends on the host. The file has the default of the other hosts.
+        let [off, on] = ["off", "on"].map(|mode| {
+            format!("check_prefs .prefs.netfilter_mode = \"nodivert\"  optional, then \"{mode}\"\n")
+        });
+        assert!(text.contains(&off), "{text}");
+        text = text.replace(&off, &on);
+    }
     golden::check("localapi-requests.txt", &text);
 }
 

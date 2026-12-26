@@ -14,7 +14,7 @@ mod golden;
 
 use serde_json::Value;
 use tailscale::NetfilterMode;
-use tailscaled_rs::prefs::Prefs;
+use tailscaled_rs::prefs::{Prefs, is_synology};
 
 /// No `..Default::default()`: a new setting does not compile until it is here.
 fn every_setting() -> Prefs {
@@ -83,7 +83,14 @@ async fn golden_prefs_file_keeps_every_setting() {
 #[tokio::test]
 async fn golden_prefs_defaults_fill_missing_keys() {
     let empty = loaded("empty", "{}").await;
-    golden::check("prefs-default.json", &saved("default", &empty).await);
+    let mut text = saved("default", &empty).await;
+    if is_synology() {
+        // The one default that depends on the host. The file has the default of the other hosts.
+        let [off, on] = ["off", "on"].map(|mode| format!("\"netfilter_mode\": \"{mode}\""));
+        assert!(text.contains(&off), "{text}");
+        text = text.replace(&off, &on);
+    }
+    golden::check("prefs-default.json", &text);
 
     // One key at a time: the other keys keep their value, and this one gets its default.
     let all: Value = serde_json::to_value(every_setting()).unwrap();

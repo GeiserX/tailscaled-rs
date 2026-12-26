@@ -56,8 +56,12 @@ fn golden_environment_variables() {
                         .any(|p| name.starts_with(p))
                         || name.ends_with("_PROXY")
                         || *name == "LANG");
+                // The proxy variables also have a name in small letters.
+                let proxy = name
+                    .strip_suffix("_proxy")
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase()));
                 let read = ["var(", "var_os("].iter().any(|r| before.ends_with(r));
-                if (ours || read) && !before.ends_with("env!(") {
+                if (ours || proxy || read) && !before.ends_with("env!(") {
                     names.insert((*name).to_owned());
                 }
             }
@@ -99,6 +103,8 @@ fn tnet(args: &[&str]) -> (Output, Vec<Value>) {
         .arg("--socket")
         .arg(&socket)
         .args(args)
+        // `up` puts this key in its request.
+        .env_remove("TS_AUTH_KEY")
         .output()
         .expect("run tnet");
     let _ = std::fs::remove_file(&socket);

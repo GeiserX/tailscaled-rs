@@ -226,29 +226,45 @@ pub(crate) fn body_of(start: &str) -> String {
     bodies.remove(0)
 }
 
-/// The text of each function outside an `impl`, by name, with the file it is in.
+/// The text of each function outside an `impl`, by name, with the file it is in. A function in a
+/// `mod x { … }` counts. It relies on rustfmt for the indents.
 pub(crate) fn functions() -> BTreeMap<String, Vec<(String, String)>> {
     let mut functions: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for source in sources() {
         let mask = masked(&source.code);
         let mut lines = source.code.lines().zip(mask.lines());
+        // The indent of what is directly in the file or in the open `mod x { … }`.
+        let mut indent = String::new();
         while let Some((line, mask)) = lines.next() {
+            let here = mask.strip_prefix(&indent);
+            if !here.is_some_and(|l| l.starts_with(|c: char| c != ' ')) {
+                // The end of the module, or something inside another item.
+                if indent
+                    .strip_suffix("    ")
+                    .is_some_and(|out| mask.trim_end() == format!("{out}}}"))
+                {
+                    indent.truncate(indent.len() - 4);
+                }
+                continue;
+            }
             let mut item = without_visibility(mask);
+            if item.starts_with("mod ") && item.trim_end().ends_with('{') {
+                indent += "    ";
+                continue;
+            }
             for word in ["const ", "async ", "unsafe "] {
                 item = item.strip_prefix(word).unwrap_or(item);
             }
             let Some(rest) = item.strip_prefix("fn ") else {
                 continue;
             };
-            if mask.starts_with(' ') {
-                continue;
-            }
             let name: String = rest.chars().take_while(|c| is_word(*c)).collect();
             let mut body = format!("{line}\n");
+            let close = format!("{indent}}}");
             if !mask.trim_end().ends_with('}') {
                 for (l, _) in lines
                     .by_ref()
-                    .take_while(|(_, mask)| mask.trim_end() != "}")
+                    .take_while(|(_, mask)| mask.trim_end() != close)
                 {
                     body += l;
                     body.push('\n');
@@ -274,6 +290,39 @@ pub(crate) fn has_word(code: &str, word: &str) -> bool {
     })
 }
 
+/// Each `use` of the file `path`, on one line.
+fn uses(sources: &[Source], path: &str) -> Vec<String> {
+    let source = sources.iter().find(|s| s.path == path);
+    let code = masked(&source.expect("a file of src/").code);
+    let mut uses = Vec::new();
+    let mut lines = code.lines();
+    while let Some(line) = lines.next() {
+        if without_visibility(line).starts_with("use ") {
+            let mut item = line.to_owned();
+            while !item.contains(';') {
+                item += lines.next().expect("the end of a `use`");
+            }
+            uses.push(item);
+        }
+    }
+    uses
+}
+
+/// The names in each `use` of the file `path` that takes something from a module `fs`, such as `disk`
+/// in `use std::fs as disk;`. A `use` that also takes other things gives their names too.
+pub(crate) fn imported_from_fs(sources: &[Source], path: &str) -> Vec<String> {
+    let uses = uses(sources, path);
+    let from_fs = uses.iter().filter(|item| has_word(item, "fs"));
+    let names = from_fs.flat_map(|item| item.split(|c| !is_word(c) && c != '*'));
+    let no_name = [
+        "", "pub", "crate", "use", "std", "tokio", "fs", "self", "as",
+    ];
+    names
+        .filter(|n| !no_name.contains(n))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The functions that `body`, from the file `path`, can call: each one that it names, from the same file or
 /// through an import or a path such as `routes::name`. A method and `Type::name` are not followed.
 pub(crate) fn called_in(
@@ -282,20 +331,13 @@ pub(crate) fn called_in(
     path: &str,
     body: &str,
 ) -> Vec<(String, String)> {
-    let source = sources.iter().find(|s| s.path == path);
-    let code = masked(&source.expect("a file of src/").code);
-    let mut imported = Vec::new();
-    let mut lines = code.lines();
-    while let Some(line) = lines.next() {
-        if without_visibility(line).starts_with("use ") {
-            let mut item = line.to_owned();
-            while !item.contains(';') {
-                item += lines.next().expect("the end of a `use`");
-            }
-            imported.extend(item.split(|c| !is_word(c) && c != '*').map(str::to_owned));
-        }
-    }
-    let imports = |name: &str| imported.iter().any(|i| i == name || i == "*");
+    let uses = uses(sources, path);
+    let imports = |name: &str| {
+        let mut words = uses
+            .iter()
+            .flat_map(|u| u.split(|c| !is_word(c) && c != '*'));
+        words.any(|w| w == name || w == "*")
+    };
 
     let body = masked(body);
     let mut called = Vec::new();
