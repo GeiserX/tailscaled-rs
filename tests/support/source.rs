@@ -308,22 +308,10 @@ fn uses(sources: &[Source], path: &str) -> Vec<String> {
     uses
 }
 
-/// The names in each `use` of the file `path` that takes something from a module `fs`, such as `disk`
-/// in `use std::fs as disk;`. A `use` that also takes other things gives their names too.
-pub(crate) fn imported_from_fs(sources: &[Source], path: &str) -> Vec<String> {
-    let uses = uses(sources, path);
-    let from_fs = uses.iter().filter(|item| has_word(item, "fs"));
-    // What is before a `::` is only the way to the name.
-    let parts = from_fs.flat_map(|item| item.split([',', '{', '}', ';']));
-    let names = parts.flat_map(|part| {
-        let last = part.rsplit("::").next().unwrap_or_default();
-        last.split(|c| !is_word(c) && c != '*')
-    });
-    let no_name = ["", "pub", "crate", "use", "self", "as"];
-    names
-        .filter(|n| !no_name.contains(n))
-        .map(str::to_owned)
-        .collect()
+/// The first `use` of the file `path` that names a module `fs`.
+pub(crate) fn fs_import(sources: &[Source], path: &str) -> Option<String> {
+    let mut uses = uses(sources, path).into_iter();
+    uses.find(|item| has_word(item, "fs"))
 }
 
 /// The functions that `body`, from the file `path`, can call: each one that it names, from the same file or
