@@ -24,9 +24,19 @@ pub(crate) type Access = rustix::fs::Access;
 
 /// Whether this process may do `access` to `path`, asked for the effective user id: the answer of the
 /// kernel, with group membership and ACLs in it. Nothing is opened or changed.
+///
+/// Do not replace this call of the C library with `rustix::fs::accessat`. Linux before 5.8 has no
+/// `faccessat2`, and a seccomp filter can block it (`ENOSYS`). If the real and the effective id also
+/// differ, `rustix` gives an error, and the daemon would refuse a key directory that it can use. glibc
+/// works out the answer.
 pub(crate) fn access_as_euid(path: &std::path::Path, access: Access) -> std::io::Result<()> {
-    let flags = rustix::fs::AtFlags::EACCESS;
-    Ok(rustix::fs::accessat(rustix::fs::CWD, path, access, flags)?)
+    let path = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
+    let mode = access.bits() as c_int;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call, which only reads it.
+    match unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// The start size of the buffer for an account record, and the largest one tried.
