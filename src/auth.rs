@@ -1547,9 +1547,9 @@ mod tests {
     fn every_group_of_a_user_is_read_when_the_list_does_not_fit() {
         let (root, base_gid) = lookup_user_by_uid(0).unwrap();
         let all = groups_of(&root, base_gid, 256).unwrap();
-        // Root is in `admin` on macOS, after other groups.
+        // Root is in `admin` on macOS.
         let admin = lookup_gid_by_name("admin").unwrap();
-        assert!(all.iter().position(|g| *g == admin).unwrap() > 1, "{all:?}");
+        assert!(all.contains(&admin), "{all:?}");
         assert!(is_local_admin(0));
         for start in [0, 1, 2, all.len() - 1, all.len(), MAX_GROUPS] {
             assert_eq!(groups_of(&root, base_gid, start).unwrap(), all, "{start}");

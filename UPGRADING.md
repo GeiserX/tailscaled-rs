@@ -87,11 +87,16 @@ or a TLS-terminated port of the node also run on after a change, as before. `tne
 Before, the daemon read a damaged `profiles.json` in the state directory as an empty list, and the next
 change wrote that list to the disk, so all other profiles were gone from `tnet switch --list`. Now the
 file stays as it is. `tnet switch`, `tnet login` and `tnet set --nickname` fail and name the file, and the
-node stays connected.
+node stays connected. `tnet set --nickname` still saves the nickname and the other settings of the same
+command. Only the name in the list stays the old one, so run `tnet set --nickname` again after the repair.
 
 - To go on, repair the file. If you cannot, move it away and run `tnet switch --new <id>` for each
   directory `profiles/<id>` in the state directory. The prefs and the keys are still there. For the
   active profile the answer is `already on profile`, and the profile is in the list again.
+- If the answer is that another profile already exists, that profile has the id as its nickname. Switch
+  to that profile, run `tnet set --nickname=`, and run `tnet switch --new <id>` again.
+- The other profiles are in the list without their nicknames. To set one again, switch to the profile
+  and run `tnet set --nickname=<name>`.
 - Each other `tnet switch --new <id>` disconnects the node and makes that profile the active one. At the
   end, run `tnet switch <id>` for the profile that you want, and then `tnet up`.
 - If the daemon cannot read `current-profile`, it no longer starts. Before, it started as the default

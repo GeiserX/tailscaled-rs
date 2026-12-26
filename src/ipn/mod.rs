@@ -20429,6 +20429,16 @@ mod tests {
 
         // From here on it is a listed profile, so `--new` refuses it.
         be.create_profile("work").await.unwrap_err();
+
+        // Its nickname hides an unlisted profile with that id, until the user clears the nickname.
+        be.create_profile("Office").await.unwrap_err();
+        let clear = SetOptions {
+            nickname: Some(None),
+            ..SetOptions::default()
+        };
+        assert!(be.begin_set(clear).await.unwrap().rename_error.is_none());
+        be.create_profile("Office").await.unwrap();
+        assert_eq!(be.current_profile_id(), "Office");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
