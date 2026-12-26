@@ -8694,9 +8694,10 @@ impl Backend {
     }
 
     /// Whether a confirmation by the control server would say something new about this profile: that
-    /// it has logged in, or that the server named after its settings were lost is the right one.
+    /// it has logged in, or that the server saved after its settings were lost is the right one.
     fn awaits_enrolment(&self) -> bool {
-        !self.prefs.has_logged_in || self.prefs.control_server_lost
+        !self.prefs.has_logged_in
+            || (self.prefs.control_server_lost && self.prefs.control_url.is_some())
     }
 
     /// The state of the device that is up, `None` without one.
@@ -8722,7 +8723,8 @@ impl Backend {
             return Ok(());
         }
         self.prefs.has_logged_in = true;
-        self.prefs.control_server_lost = false;
+        // `TS_CONTROL_URL` is not saved. A start without it must still ask for the server.
+        self.prefs.control_server_lost &= self.prefs.control_url.is_none();
         self.login_unsaved = true;
         self.persist_prefs()
             .await
@@ -20783,6 +20785,50 @@ mod tests {
             let mut be = Backend::load(&dir).await.unwrap();
             assert!(!be.prefs.control_server_lost, "teardown: {teardown}");
             be.begin_up(reset(), None).await.unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_from_the_environment_is_known_only_while_it_is_set() {
+        use tailscale::DeviceState;
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-env-{}", std::process::id()));
+        let own = "https://hs.example.com/";
+        let env = |url: Option<&str>| {
+            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = url.map(|url| url.parse().unwrap()));
+        };
+        let confirm = async |be: &mut Backend, opts| {
+            let up = be.begin_up(opts, None).await.unwrap();
+            assert_eq!(up.config.control_server_url.as_str(), own);
+            be.test_device_states
+                .lock()
+                .unwrap()
+                .push_back(DeviceState::Running);
+            be.down(alwayson::Actor::Daemon).await.unwrap();
+        };
+        // The second file is damaged, and still says that there was no login.
+        let unfinished = br#"{"control_url":7,"has_logged_in":false}"#;
+        for left in [None, Some(&unfinished[..])] {
+            profile_left_with(&dir, left).await;
+
+            // The variable names the server, and the server confirms the login. Nothing saves its name.
+            env(Some(own));
+            let mut be = Backend::load(&dir).await.unwrap();
+            confirm(&mut be, UpOptions::default()).await;
+            env(None);
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(be.prefs.has_logged_in);
+            assert!(!be.awaits_enrolment(), "there is nothing more to record");
+            let refused = be.begin_up(UpOptions::default(), None).await;
+            assert_server_unknown(refused, "without the variable");
+
+            // With the variable it goes on, and a saved name ends the question.
+            env(Some(own));
+            confirm(&mut be, UpOptions::default()).await;
+            env(None);
+            confirm(&mut be, up_to(own)).await;
+            let be = Backend::load(&dir).await.unwrap();
+            assert!(!be.prefs.control_server_lost);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
