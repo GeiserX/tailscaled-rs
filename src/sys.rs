@@ -19,13 +19,14 @@ pub fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-pub(crate) use rustix::fs::Access;
+// No `use` of `fs` in this file: `tests/hostreap_touches_no_files.rs` says why.
+pub(crate) type Access = rustix::fs::Access;
 
 /// Whether this process may do `access` to `path`, asked for the effective user id: the answer of the
 /// kernel, with group membership and ACLs in it. Nothing is opened or changed.
 pub(crate) fn access_as_euid(path: &std::path::Path, access: Access) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, accessat};
-    Ok(accessat(CWD, path, access, AtFlags::EACCESS)?)
+    let flags = rustix::fs::AtFlags::EACCESS;
+    Ok(rustix::fs::accessat(rustix::fs::CWD, path, access, flags)?)
 }
 
 /// The start size of the buffer for an account record, and the largest one tried.
