@@ -5784,14 +5784,12 @@ impl Backend {
                 .await?
         } else {
             let mut meta = profile::load_profiles_file(&self.state_dir).await?;
-            // The current profile is taken even when it is not listed, so its files are never cleared
-            // and the new id does not hide its nickname.
+            // The current profile is taken even when it is not listed, so its files are never cleared.
             meta.profiles
                 .entry(self.current_profile.clone())
-                .or_insert_with(|| profile::ProfileMeta {
-                    name: self.prefs.node_nickname.clone().unwrap_or_default(),
-                });
-            let id = profile::unused_profile_id(&self.state_dir, &meta, draw)
+                .or_default();
+            let nickname = self.prefs.node_nickname.as_deref();
+            let id = profile::unused_profile_id(&self.state_dir, &meta, nickname, draw)
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
             self.remove_profile_files(&id).await?;
@@ -20542,19 +20540,15 @@ mod tests {
     async fn a_new_profile_does_not_hide_a_nickname_that_the_list_lost() {
         use tailscale::DeviceState;
         let dir = std::env::temp_dir().join(format!("tailnetd-hide-nick-{}", std::process::id()));
-        // The profile with the nickname, if its login is saved, and what its device says in turn.
-        let cases: [(&str, bool, &[DeviceState]); 4] = [
-            ("work", true, &[]),
-            ("default", true, &[]),
-            ("work", false, &[DeviceState::Running]),
-            // The login is confirmed only while the switch tears the device down.
-            (
-                "work",
-                false,
-                &[DeviceState::Connecting, DeviceState::Running],
-            ),
+        // The profile with the nickname, what the list still has of it, and if its login is saved. If
+        // not, only its device confirms it.
+        let cases = [
+            ("work", None, true),
+            ("work", None, false),
+            ("work", Some("old"), true),
+            ("default", None, true),
         ];
-        for (n, (id, saved, states)) in cases.into_iter().enumerate() {
+        for (n, (id, listed, saved)) in cases.into_iter().enumerate() {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let mut be = Backend::load(&dir).await.unwrap();
@@ -20564,19 +20558,23 @@ mod tests {
             be.prefs.node_nickname = Some("cafe".into());
             be.prefs.has_logged_in = saved;
             be.persist_prefs().await.unwrap();
-            let _ = std::fs::remove_file(profile::profiles_file_path(&dir));
+            let mut meta = profile::ProfilesFile::default();
+            if let Some(name) = listed {
+                let name = name.to_string();
+                meta.profiles
+                    .insert(id.into(), profile::ProfileMeta { name });
+            }
+            profile::save_profiles_file(&dir, &meta).await.unwrap();
+            if !saved {
+                *be.test_device_states.lock().unwrap() = [DeviceState::Running].into();
+            }
 
             // An id that the user chooses.
-            *be.test_device_states.lock().unwrap() = states.to_vec().into();
             let err = be.create_profile("cafe").await.expect_err("it is taken");
             assert!(format!("{err:#}").contains("nickname"), "case {n}: {err:#}");
             assert_eq!(be.current_profile_id(), id, "case {n}");
 
-            // An id that is drawn. Without a login, the profile is reset instead.
-            if states.first() == Some(&DeviceState::Connecting) {
-                continue;
-            }
-            *be.test_device_states.lock().unwrap() = states.to_vec().into();
+            // An id that is drawn.
             let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
             be.switch_to_empty_profile_drawing(false, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
@@ -20584,7 +20582,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(be.current_profile_id(), "1234", "case {n}");
-            if id != "default" {
+            if id == "work" && listed.is_none() {
                 be.switch_profile("cafe").await.unwrap();
                 assert_eq!(be.current_profile_id(), id, "case {n}");
             }

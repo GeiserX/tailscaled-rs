@@ -148,17 +148,23 @@ pub(super) fn no_profile_named(target: &str) -> String {
 /// (`ipn/ipnlocal/profiles.go:494-498`), which formats two random bytes as four lowercase hex
 /// digits and draws again while the id is already known.
 ///
-/// "Known" is wider here than in Go: an id that equals another profile's nickname is skipped too,
-/// because [`resolve_target_to_id`] matches ids first and a new id would shadow that profile for
-/// every later `switch`, and so is an id that equals a listed one ignoring ASCII case, because the
-/// two would share a directory on a case-insensitive file system. An id that has a directory under
-/// `state_dir` is skipped as well: it can be a saved profile that the list does not have, for example
-/// while the user makes a lost `profiles.json` again. Go loops without bound; this gives up after a fixed number of draws and returns `None`,
-/// so a hand-edited map cannot hang the daemon. `draw` supplies the random bytes, so the loop is
-/// testable without an entropy source.
+/// "Known" is wider here than in Go. Three more kinds of id are skipped:
+///
+/// - One that equals a nickname, because [`resolve_target_to_id`] matches ids first and the new id
+///   would shadow that profile for every later `switch`. `nickname` is the one in the prefs of the
+///   current profile: the list can lack it or have an older one.
+/// - One that equals a listed id ignoring ASCII case, because the two would share a directory on a
+///   case-insensitive file system.
+/// - One that has a directory under `state_dir`. It can be a saved profile that the list does not
+///   have, for example while the user makes a lost `profiles.json` again.
+///
+/// Go loops without bound. This gives up after a fixed number of draws and returns `None`, so a
+/// hand-edited map cannot hang the daemon. `draw` supplies the random bytes, so the loop is testable
+/// without an entropy source.
 pub(super) fn unused_profile_id<E>(
     state_dir: &Path,
     meta: &ProfilesFile,
+    nickname: Option<&str>,
     mut draw: impl FnMut() -> Result<[u8; 2], E>,
 ) -> Result<Option<String>, E> {
     for _ in 0..256 {
@@ -171,7 +177,10 @@ pub(super) fn unused_profile_id<E>(
                 .try_exists()
                 .unwrap_or(true)
         };
-        if resolve_target_to_id(&id, meta).is_none() && !has_files() {
+        if resolve_target_to_id(&id, meta).is_none()
+            && nickname != Some(id.as_str())
+            && !has_files()
+        {
             return Ok(Some(id));
         }
     }
@@ -363,7 +372,7 @@ mod tests {
         );
         // `beef` is an id and `0a0b` is a nickname, so both draws are skipped.
         let mut draws = [[0xbe, 0xef], [0x0a, 0x0b], [0x01, 0x2c]].into_iter();
-        let id = unused_profile_id(nowhere, &meta, || {
+        let id = unused_profile_id(nowhere, &meta, None, || {
             Ok::<_, ()>(draws.next().expect("drew too often"))
         });
         assert_eq!(id, Ok(Some("012c".to_string())));
@@ -371,12 +380,12 @@ mod tests {
 
         // A source that only ever repeats a taken id gives up instead of looping forever.
         assert_eq!(
-            unused_profile_id(nowhere, &meta, || Ok::<_, ()>([0xbe, 0xef])),
+            unused_profile_id(nowhere, &meta, None, || Ok::<_, ()>([0xbe, 0xef])),
             Ok(None)
         );
         // A failed draw is returned, not retried.
         assert_eq!(
-            unused_profile_id(nowhere, &meta, || Err("no entropy")),
+            unused_profile_id(nowhere, &meta, None, || Err("no entropy")),
             Err("no entropy")
         );
     }
@@ -668,14 +677,14 @@ mod tests {
         let mut meta = ProfilesFile::default();
         meta.profiles.insert("ABCD".into(), ProfileMeta::default());
         let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
-        let id = unused_profile_id(nowhere, &meta, || {
+        let id = unused_profile_id(nowhere, &meta, None, || {
             Ok::<_, ()>(draws.next().expect("drew too often"))
         });
         assert_eq!(id, Ok(Some("1234".to_string())));
 
         // Repeating only a case-colliding draw gives up rather than returning it.
         assert_eq!(
-            unused_profile_id(nowhere, &meta, || Ok::<_, ()>([0xab, 0xcd])),
+            unused_profile_id(nowhere, &meta, None, || Ok::<_, ()>([0xab, 0xcd])),
             Ok(None)
         );
     }
