@@ -294,12 +294,14 @@ pub async fn serve_with_ready(
             return Err(err);
         }
     }
+    // Before the lock below: a task that holds it must not hold back the message to systemd. A client
+    // that connects now waits in the queue of the socket.
+    ready();
     backend
         .lock()
         .await
         .set_localapi_socket_path(socket_path.to_path_buf());
     tracing::info!(socket = %socket_path.display(), "LocalAPI listening");
-    ready();
 
     // Build the auth policy ONCE (it captures the daemon's effective uid); reused for every peer.
     let policy = AuthPolicy::from_current_process();
@@ -6678,6 +6680,28 @@ mod tests {
             .unwrap();
         assert_eq!(get_cfg(&backend).await, tcp_cfg(9000, "127.0.0.1:6000"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `ready` runs when the socket takes connections, also while another task holds the backend.
+    #[tokio::test]
+    async fn ready_runs_with_the_socket_open_and_the_backend_busy() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let busy = backend.lock().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = serve_with_ready(&sock, Arc::clone(&backend), std::future::pending(), || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        });
+        let connected = tokio::select! {
+            r = server => panic!("the server stopped: {r:?}"),
+            r = tokio::time::timeout(std::time::Duration::from_secs(10), rx) => r,
+        };
+        drop(busy);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(connected.expect("ready waits for the backend").unwrap());
     }
 
     #[tokio::test]

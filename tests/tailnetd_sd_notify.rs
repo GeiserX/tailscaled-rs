@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/full_notify_queue.rs"]
+mod full_notify_queue;
+use full_notify_queue::{FullQueue, assert_ready, localapi_answers};
+
 /// A daemon on a state directory of its own. It is stopped and its directory removed on drop.
 struct Daemon {
     child: Child,
@@ -47,15 +51,6 @@ impl Drop for Daemon {
     }
 }
 
-fn assert_ready(systemd: &UnixDatagram) {
-    systemd
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let mut message = [0u8; 64];
-    let n = systemd.recv(&mut message).expect("a message from tailnetd");
-    assert_eq!(&message[..n], b"READY=1\n");
-}
-
 #[test]
 fn a_socket_with_a_path_gets_the_message() {
     let dir = dir_of("path");
@@ -75,48 +70,50 @@ fn an_abstract_socket_gets_the_message() {
 }
 
 /// systemd starts the services that wait for `tailnetd` when it gets the message, so `tnet` has to work
-/// by then. The queue of this systemd is full, so `tailnetd` waits with its message in hand.
+/// by then. The queue of this systemd is full, so the message waits. The LocalAPI answers all the same.
 #[test]
 fn the_localapi_answers_before_the_message() {
     let dir = dir_of("order");
-    let (path, localapi) = (dir.join("notify"), dir.join("s"));
-    let systemd = UnixDatagram::bind(&path).unwrap();
-    let mut waiting = 0;
-    let mut senders = Vec::new();
+    let (notify, localapi) = (dir.join("notify"), dir.join("s"));
+    let systemd = FullQueue::new(&notify);
+    let _daemon = Daemon::start(dir, notify.as_os_str());
+    assert!(localapi_answers(&localapi, Duration::from_secs(30)));
+    systemd.read_until_ready();
+}
+
+/// SIGTERM is a clean stop also while the message waits. Without its handler the signal ends the
+/// process at once, and the exit is not a success.
+#[test]
+fn a_stop_does_not_wait_for_the_message() {
+    const SIGTERM: u32 = 15;
+    let dir = dir_of("stop");
+    let notify = dir.join("notify");
+    let _systemd = FullQueue::new(&notify);
+    let mut daemon = Daemon::start(dir, notify.as_os_str());
+    let pid = daemon.child.id();
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        // The buffer of one sender can be too small to fill the queue. It is full when a new sender
-        // cannot send its first message, as `tailnetd` is one.
-        let sender = UnixDatagram::unbound().unwrap();
-        sender.set_nonblocking(true).unwrap();
-        let mut sent = 0;
-        let full = loop {
-            match sender.send_to(b"STATUS=\n", &path) {
-                Ok(_) => sent += 1,
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
-        if sent == 0 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+        let caught = u64::from_str_radix(caught.unwrap().trim(), 16).unwrap();
+        if caught & (1 << (SIGTERM - 1)) != 0 {
             break;
         }
-        waiting += sent;
-        senders.push(sender);
-    }
-
-    let mut daemon = Daemon::start(dir, path.as_os_str());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while let Err(e) = UnixStream::connect(&localapi) {
-        assert_eq!(daemon.child.try_wait().unwrap(), None);
-        assert!(
-            Instant::now() < deadline,
-            "tailnetd reports that it is up, and its socket is not open: {e}"
-        );
+        assert!(Instant::now() < deadline, "no handler for SIGTERM");
         std::thread::sleep(Duration::from_millis(20));
     }
-    for _ in 0..waiting {
-        systemd.recv(&mut [0u8; 64]).unwrap();
-    }
-    assert_ready(&systemd);
+    let sent = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
+    let exit = loop {
+        if let Some(exit) = daemon.child.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "tailnetd does not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit.success(), "{exit}");
 }
 
 /// A message that cannot be sent is no reason to stop.
