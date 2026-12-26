@@ -110,7 +110,13 @@ the repair.
 - Each other `tnet switch --new <id>` disconnects the node and makes that profile the active one. At the
   end, run `tnet switch <id>` for the profile that you want, and then `tnet up`.
 - If the daemon cannot read `current-profile`, it no longer starts. Before, it started as the default
-  profile, which can be another node. Make the file readable, or remove it to start as the default profile.
+  profile, which can be another node. Make the file readable, or write `default` into it to start as the
+  default profile.
+- If `current-profile` is missing or empty and there is another profile than the default one, or if the
+  file holds something that is not a profile id, the daemon starts a new, empty profile, as Go does. The
+  node is then not connected. All other profiles are still there: run `tnet switch --list`, then
+  `tnet switch <id>` as root, and then `tnet up`. A node that has only the default profile still starts
+  without the file.
 
 ### Linux nodes in TUN mode manage the firewall
 

@@ -5050,11 +5050,38 @@ async fn key_file_has_node_key(key_path: &std::path::Path) -> bool {
 }
 
 impl Backend {
+    /// The id of a new, empty profile for a daemon whose `current-profile` is lost. The pointer gets it,
+    /// so a login on this profile is still there after a restart. Like every new profile, it is listed
+    /// once it has logged in.
+    async fn start_empty_profile(state_dir: &std::path::Path) -> Result<String> {
+        // A damaged list does not stop the start. An id that has a directory is not drawn anyway.
+        let meta = profile::load_profiles_file(state_dir)
+            .await
+            .unwrap_or_default();
+        let taken = |id: &str| profile::resolve_target_to_id(id, &meta).is_some();
+        let id = profile::unused_profile_id(state_dir, taken, || {
+            let mut bytes = [0u8; 2];
+            getrandom::fill(&mut bytes).map(|()| bytes)
+        })
+        .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
+        .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
+        let path = profile::current_profile_path(state_dir);
+        tracing::warn!(path = %path.display(), profile = %id,
+            "profile: current-profile is lost, so the daemon starts a new, empty profile; \
+             `tnet switch --list` shows the others, and `tnet switch <id>` goes back to one");
+        // Not fatal, as in Go (`SwitchToProfile`, `ipn/ipnlocal/profiles.go`).
+        if let Err(e) = profile::save_current_profile(state_dir, &id).await {
+            tracing::warn!(error = %e, path = %path.display(), "profile: cannot save the pointer");
+        }
+        Ok(id)
+    }
+
     /// Construct a backend from a state directory, loading the current profile's persisted prefs.
     ///
-    /// The active profile is read from the `current-profile` pointer (absent ⇒ `"default"`, which is
-    /// the legacy top-level `prefs.json`/`node.key.json` layout — so a pre-profiles state dir loads
-    /// exactly as before). Per-profile paths come from [`profile::profile_paths`].
+    /// The active profile is read from the `current-profile` pointer. A pre-profiles state dir has none
+    /// and loads as `"default"`, the legacy top-level `prefs.json`/`node.key.json` layout. If the
+    /// pointer is lost, a new, empty profile is started ([`profile::load_current_profile`]). Per-profile
+    /// paths come from [`profile::profile_paths`].
     pub async fn load(state_dir: &std::path::Path) -> Result<Self> {
         let current_profile = profile::load_current_profile(state_dir)
             .await
@@ -5064,6 +5091,10 @@ impl Backend {
                     profile::current_profile_path(state_dir).display()
                 )
             })?;
+        let current_profile = match current_profile {
+            Some(id) => id,
+            None => Self::start_empty_profile(state_dir).await?,
+        };
         let (prefs_path, key_path) = profile::profile_paths(state_dir, &current_profile);
         // `ever_configured` distinguishes a never-touched node (`NoState`) from one explicitly
         // brought down (`Stopped`), and must survive a daemon restart. It is derived from the
@@ -6077,6 +6108,15 @@ impl Backend {
         let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
             .await
             .with_context(|| format!("loading prefs for profile {target:?}"))?;
+
+        // Before the first named profile exists, `current-profile` can be missing. Write it now: a daemon
+        // that is killed before step (2) would otherwise find a named profile and no pointer, and start
+        // an empty profile.
+        if self.current_profile == profile::DEFAULT_PROFILE_ID {
+            profile::save_current_profile(&self.state_dir, profile::DEFAULT_PROFILE_ID)
+                .await
+                .with_context(|| "persisting current-profile pointer")?;
+        }
 
         // (0) When carrying the outgoing profile's operator grant onto a new empty profile,
         // durably save the new profile's defaults + carried operator BEFORE registering or
@@ -21239,6 +21279,107 @@ mod tests {
         }
         std::fs::remove_dir(&stuck).unwrap();
         be.delete_profile("home").await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A state directory with the default profile logged in on `default.example`.
+    async fn logged_in_default(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ptr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.hostname = Some("default-host".into());
+        be.prefs.has_logged_in = true;
+        be.persist_prefs().await.unwrap();
+        dir
+    }
+
+    /// Without a usable pointer the daemon must not come up as the default profile while another one
+    /// could be meant: it starts a new, empty one, as Go does (`newProfileManagerWithGOOS`,
+    /// `ipn/ipnlocal/profiles.go:964-987`), and stays on it after a restart.
+    #[tokio::test]
+    async fn a_lost_current_profile_starts_an_empty_one() {
+        // `None` removes the file. The bool says whether there is a second profile, `work`.
+        let cases: [(&str, bool, Option<&[u8]>); 6] = [
+            ("gone", true, None),
+            ("cut", true, Some(b"")),
+            ("bad", true, Some(b"../evil")),
+            ("line", true, Some(b"\n")),
+            ("alone-nul", false, Some(b"\0\0\0\0")),
+            ("alone-bad", false, Some(b"a/b")),
+        ];
+        for (name, work, content) in cases {
+            let dir = logged_in_default(name).await;
+            if work {
+                let mut be = Backend::load(&dir).await.unwrap();
+                be.create_profile("work").await.unwrap();
+            }
+            let pointer = profile::current_profile_path(&dir);
+            match content {
+                Some(content) => std::fs::write(&pointer, content).unwrap(),
+                None => std::fs::remove_file(&pointer).unwrap(),
+            }
+
+            let mut be = Backend::load(&dir).await.unwrap();
+            let id = be.current_profile.clone();
+            assert!(!["default", "work"].contains(&id.as_str()), "{name}: {id}");
+            assert_eq!(be.prefs.hostname, None, "{name}");
+            assert!(!be.prefs.has_logged_in && !be.wants_running(), "{name}");
+            // The same one after a restart, so a login on it is not lost.
+            let again = Backend::load(&dir).await.unwrap();
+            assert_eq!(again.current_profile, id, "{name}");
+            // The profile of before is still there.
+            be.switch_profile("default").await.unwrap();
+            assert_eq!(be.prefs.hostname.as_deref(), Some("default-host"), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A state directory from before the profiles has no pointer, and its node must stay the same one.
+    /// So must a default profile that has a nickname, and one whose pointer was cut to nothing.
+    #[tokio::test]
+    async fn a_default_profile_alone_needs_no_pointer() {
+        for name in ["legacy", "nickname", "cut-alone"] {
+            let dir = logged_in_default(name).await;
+            if name == "nickname" {
+                let be = Backend::load(&dir).await.unwrap();
+                be.rename_current_profile("home").await.unwrap();
+                assert!(profile::profiles_file_path(&dir).exists());
+            }
+            if name == "cut-alone" {
+                std::fs::write(profile::current_profile_path(&dir), b"").unwrap();
+            }
+            let be = Backend::load(&dir).await.unwrap();
+            assert_eq!(be.current_profile, "default", "{name}");
+            assert_eq!(be.prefs.hostname.as_deref(), Some("default-host"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A new node too.
+        let dir = std::env::temp_dir().join(format!("tailnetd-ptr-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            Backend::load(&dir).await.unwrap().current_profile,
+            "default"
+        );
+    }
+
+    /// The first switch away from `default` lists the new profile before it moves the pointer. A
+    /// daemon that is killed in between must still start as `default`.
+    #[tokio::test]
+    async fn a_first_switch_that_was_cut_off_leaves_the_default_profile() {
+        let dir = logged_in_default("killed").await;
+        let mut be = Backend::load(&dir).await.unwrap();
+        // The list cannot be replaced, so the switch ends after its first write.
+        std::fs::create_dir_all(profile::profiles_file_path(&dir)).unwrap();
+        be.activate_profile("work", true, None).await.unwrap_err();
+        std::fs::remove_dir(profile::profiles_file_path(&dir)).unwrap();
+        // What the killed daemon leaves: the new profile is listed, the pointer has not moved.
+        let mut meta = profile::ProfilesFile::default();
+        meta.profiles.insert("work".into(), Default::default());
+        profile::save_profiles_file(&dir, &meta).await.unwrap();
+        let be = Backend::load(&dir).await.unwrap();
+        assert_eq!(be.current_profile, "default");
+        assert_eq!(be.prefs.hostname.as_deref(), Some("default-host"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

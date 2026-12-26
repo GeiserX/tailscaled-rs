@@ -15,7 +15,7 @@
 //! <state_dir>/profiles/<id>/node.key.json   ← a named profile's node key
 //! <state_dir>/profiles/<id>/netmap-cache/   ← a named profile's netmap cache + TKA chain dir
 //! <state_dir>/profiles.json         ← metadata map: { "<id>": { "name": "<display>" } }
-//! <state_dir>/current-profile       ← the current profile id (absent ⇒ "default")
+//! <state_dir>/current-profile       ← the current profile id (see `load_current_profile`)
 //! ```
 //!
 //! This mirrors Go's design where the device **machine key is shared** and only the **prefs blob
@@ -257,28 +257,55 @@ pub(super) fn profiles_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join("profiles.json")
 }
 
-/// Read the current profile id from the pointer file. A missing file means the default profile, so a
-/// fresh or legacy daemon is on the legacy top-level layout. So does a file without a valid id. A
-/// file that cannot be read is an error, as in Go (`readAutoStartKey`,
-/// `ipn/ipnlocal/profiles.go:911-923`): the node must not come up as another profile.
-pub(super) async fn load_current_profile(state_dir: &Path) -> std::io::Result<String> {
+/// Read the current profile id from the pointer file. `None` means that the pointer is lost, and the
+/// daemon must start a new, empty profile: it cannot know which one was active, and another one can be
+/// another node. Go does the same (`newProfileManagerWithGOOS`, `ipn/ipnlocal/profiles.go:964-987`).
+///
+/// A legacy or new state directory has no pointer either. It has no named profile, so there a missing
+/// or zero-length file means the default profile. A file that cannot be read is an error, as in Go
+/// (`readAutoStartKey`, `ipn/ipnlocal/profiles.go:911-923`).
+pub(super) async fn load_current_profile(state_dir: &Path) -> std::io::Result<Option<String>> {
     let path = current_profile_path(state_dir);
-    let id = match tokio::fs::read(&path).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DEFAULT_PROFILE_ID.to_string());
-        }
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    if is_valid_profile_id(&id) {
-        return Ok(id);
+    if bytes.is_empty() {
+        let lost = has_named_profile(state_dir).await?;
+        return Ok((!lost).then(|| DEFAULT_PROFILE_ID.to_string()));
     }
-    tracing::warn!(path = %path.display(), "profile: current-profile holds no valid profile id; using the default profile");
-    Ok(DEFAULT_PROFILE_ID.to_string())
+    let id = String::from_utf8_lossy(&bytes).trim().to_string();
+    Ok(is_valid_profile_id(&id).then_some(id))
 }
 
-/// Persist the current profile pointer. A cut pointer would be read back as invalid and fall back to
-/// the default profile, losing the active selection.
+/// Whether there is a profile other than the default one: in the list, or as a directory, because the
+/// list can be lost or damaged.
+async fn has_named_profile(state_dir: &Path) -> std::io::Result<bool> {
+    match load_profiles_file(state_dir).await {
+        Ok(meta) if meta.profiles.keys().any(|id| id != DEFAULT_PROFILE_ID) => return Ok(true),
+        Ok(_) => {}
+        // A profile that has prefs or a key also has a directory.
+        Err(e) => tracing::warn!("profile: looking for profile directories only: {e:#}"),
+    }
+    let mut dirs = match tokio::fs::read_dir(state_dir.join("profiles")).await {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    while let Some(entry) = dirs.next_entry().await? {
+        let name = entry.file_name();
+        let is_profile = name
+            .to_str()
+            .is_some_and(|id| id != DEFAULT_PROFILE_ID && is_valid_profile_id(id));
+        if is_profile && entry.file_type().await?.is_dir() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Persist the current profile pointer. A cut pointer would lose the active selection.
 pub(super) async fn save_current_profile(state_dir: &Path, id: &str) -> std::io::Result<()> {
     tokio::fs::create_dir_all(state_dir).await?;
     crate::atomicfile::write(&current_profile_path(state_dir), id.as_bytes()).await
@@ -404,20 +431,53 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         // Missing pointer → default.
         assert_eq!(
-            load_current_profile(&dir).await.unwrap(),
-            DEFAULT_PROFILE_ID
+            load_current_profile(&dir).await.unwrap().as_deref(),
+            Some(DEFAULT_PROFILE_ID)
         );
         // Round-trip a real id.
         save_current_profile(&dir, "work").await.unwrap();
-        assert_eq!(load_current_profile(&dir).await.unwrap(), "work");
-        // A garbage pointer falls back to default (never an invalid path component).
+        assert_eq!(
+            load_current_profile(&dir).await.unwrap().as_deref(),
+            Some("work")
+        );
+        // A garbage pointer names no profile (never an invalid path component).
         tokio::fs::write(current_profile_path(&dir), b"../evil")
             .await
             .unwrap();
-        assert_eq!(
-            load_current_profile(&dir).await.unwrap(),
-            DEFAULT_PROFILE_ID
-        );
+        assert_eq!(load_current_profile(&dir).await.unwrap(), None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Without a pointer, a named profile counts from the list or from its directory alone, and also
+    /// when the list is damaged. The default profile and stray files do not count.
+    #[tokio::test]
+    async fn a_missing_pointer_looks_for_named_profiles() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-prof-named-{}", std::process::id()));
+        let cases: [(&str, Option<&str>, bool); 7] = [
+            (r#"{"profiles":{}}"#, None, false),
+            (r#"{"profiles":{"default":{"name":"home"}}}"#, None, false),
+            (r#"{"profiles":{"work":{}}}"#, None, true),
+            (r#"{"profiles":{}}"#, Some("work"), true),
+            ("{", Some("work"), true),
+            ("{", None, false),
+            (r#"{"profiles":{}}"#, Some(".DS_Store"), false),
+        ];
+        for (list, name, named) in cases {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(dir.join("profiles"))
+                .await
+                .unwrap();
+            tokio::fs::write(profiles_file_path(&dir), list)
+                .await
+                .unwrap();
+            if let Some(name) = name {
+                tokio::fs::create_dir(dir.join("profiles").join(name))
+                    .await
+                    .unwrap();
+            }
+            let id = load_current_profile(&dir).await.unwrap();
+            assert_eq!(id.is_none(), named, "{list} {name:?}");
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
