@@ -282,6 +282,7 @@ mod tests {
             // --- EXEMPT (not up-managed; never guarded, never reset by --reset) ---
             want_running: _, // lifecycle — `up`/`down` own it directly, not a revertable setting.
             logged_out: _,   // lifecycle — `up`/`logout` own it directly.
+            control_server_lost: _, // what a load found out — no setting.
             // EXEMPT despite being `up`-settable (`up --ephemeral`): it is a REGISTRATION-TIME
             // intent the engine only honors on a fresh register (a no-op on an already-registered
             // node), and our `up` is a PATCH merge (an unmentioned `ephemeral` is left untouched, never

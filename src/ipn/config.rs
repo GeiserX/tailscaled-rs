@@ -912,6 +912,18 @@ pub(super) fn control_server(control_url: Option<&str>) -> Result<url::Url> {
     }
 }
 
+/// Whether anything names the server that [`control_server`] gives for this
+/// [`Prefs::control_url`], so that it is not just the engine default. The engine ignores a
+/// `TS_CONTROL_URL` that is no URL.
+pub(super) fn names_control_server(control_url: Option<&str>) -> bool {
+    #[cfg(test)]
+    if super::tests::ENV_CONTROL_URL.with(|u| u.borrow().is_some()) {
+        return true;
+    }
+    control_url.is_some()
+        || std::env::var("TS_CONTROL_URL").is_ok_and(|url| url::Url::parse(&url).is_ok())
+}
+
 /// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
 /// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
 /// legacy one with a rename, and that rename could land over a key the node-key writer has just

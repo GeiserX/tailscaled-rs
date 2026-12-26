@@ -1578,7 +1578,7 @@ async fn run_enrolment_loop(
         let (generation, unsaved, state) = {
             let be = backend.lock().await;
             lifecycle.borrow_and_update();
-            let state = (!be.prefs.has_logged_in).then(|| states(&be)).flatten();
+            let state = be.awaits_enrolment().then(|| states(&be)).flatten();
             (be.generation, be.login_unsaved, state)
         };
         let confirmed = async {
@@ -7341,6 +7341,27 @@ impl Backend {
             && self.keeps_control_server(opts, true)
     }
 
+    /// Refuse a bring-up of a profile that lost its settings
+    /// ([`Prefs::control_server_lost`](crate::prefs::Prefs::control_server_lost)) unless the command,
+    /// the saved prefs, the policy or `TS_CONTROL_URL` names the control server. The default server
+    /// would get the node's public key, and an auth key that was meant for another one. Go has no
+    /// such state: it keeps the prefs and the key in one value (`ipn/ipnlocal/profiles.go:350-405`).
+    fn check_control_server_known(&self, opts: &UpOptions) -> Result<()> {
+        if !self.prefs.control_server_lost {
+            return Ok(());
+        }
+        let mut after = self.prefs_after_up(opts);
+        self.apply_sys_policy_to(&mut after, syspolicy::PolicyOverrides::default());
+        if config::names_control_server(after.control_url.as_deref()) {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "the settings of this profile were lost, so its control server is not known. Run \
+             \"tnet up --login-server <URL>\" with your own server, or with \
+             https://controlplane.tailscale.com if you used Tailscale's."
+        ))
+    }
+
     async fn begin_up_checked(
         &mut self,
         mut opts: UpOptions,
@@ -7371,6 +7392,7 @@ impl Backend {
                 "the control server URL contains {placeholder}: replace it with the real credentials"
             ));
         }
+        self.check_control_server_known(&opts)?;
         // PRE-VALIDATE the advertised route SET FIRST — before tearing down the device, mutating, or
         // persisting prefs. Same persist-before-validate gap as `begin_set`: `build_config` (below,
         // the final authority on the CIDR parse) only rejects a malformed CIDR AFTER `stop_device` +
@@ -8440,6 +8462,8 @@ impl Backend {
         let wiped = self.discard_node_key_file().await;
         if wiped.is_ok() {
             self.forget_unsaved_key(&self.key_path);
+            // Without the old key the profile is a new node, which may go to any server.
+            self.prefs.control_server_lost = false;
         }
         wiped
     }
@@ -8669,6 +8693,12 @@ impl Backend {
                 .is_some_and(|state| confirms_enrolment(&state))
     }
 
+    /// Whether a confirmation by the control server would say something new about this profile: that
+    /// it has logged in, or that the server named after its settings were lost is the right one.
+    fn awaits_enrolment(&self) -> bool {
+        !self.prefs.has_logged_in || self.prefs.control_server_lost
+    }
+
     /// The state of the device that is up, `None` without one.
     fn current_device_state(&self) -> Option<tailscale::DeviceState> {
         #[cfg(test)]
@@ -8688,10 +8718,11 @@ impl Backend {
     /// [`enrolment_loop`] tries again: until the file says it, the next daemon takes the profile for
     /// one that never logged in, and its `login` would discard the key.
     async fn record_enrolment(&mut self) -> Result<()> {
-        if self.prefs.has_logged_in && !self.login_unsaved {
+        if !self.awaits_enrolment() && !self.login_unsaved {
             return Ok(());
         }
         self.prefs.has_logged_in = true;
+        self.prefs.control_server_lost = false;
         self.login_unsaved = true;
         self.persist_prefs()
             .await
@@ -10533,8 +10564,12 @@ impl Backend {
             self.current_netmap_name().await;
         }
         // The same for its login. Checked after the query above, during which it can be confirmed.
+        let confirmed = |be: &Self| {
+            be.current_device_state()
+                .is_some_and(|state| confirms_enrolment(&state))
+        };
         if keep_login
-            && self.is_enrolled()
+            && (self.login_unsaved || (self.awaits_enrolment() && confirmed(self)))
             && let Err(e) = self.record_enrolment().await
         {
             tracing::warn!("{e:#}");
@@ -20517,6 +20552,346 @@ mod tests {
             be.switch_profile("default").await.unwrap();
             assert!(be.has_node_key, "{name}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A state directory with a node key and, if given, this `prefs.json`. Returns the public key.
+    async fn profile_left_with(
+        dir: &std::path::Path,
+        prefs: Option<&[u8]>,
+    ) -> tailscale::keys::NodePublicKey {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        if let Some(prefs) = prefs {
+            std::fs::write(dir.join("prefs.json"), prefs).unwrap();
+        }
+        let key = throwaway_key(dir, "node.key.json").await;
+        key.node_key.public_key()
+    }
+
+    const OWN_SERVER_PREFS: &[u8] =
+        br#"{"control_url":"https://hs.example.com","has_logged_in":true,"hostname":"h"}"#;
+    const FAKE_AUTH_KEY: &str = "tskey-auth-FAKE";
+
+    fn up_to(server: &str) -> UpOptions {
+        UpOptions {
+            control_url: Some(server.into()),
+            ..UpOptions::default()
+        }
+    }
+
+    fn assert_server_unknown<T>(refused: Result<T>, what: &str) {
+        let err = refused.err().unwrap_or_else(|| panic!("{what}: allowed"));
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("control server is not known") && err.contains("--login-server <URL>"),
+            "{what}: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_settings_never_send_the_key_and_an_auth_key_to_the_default_server() {
+        // Go cannot lose the control server and keep the key: both are one value
+        // (`ipn/ipnlocal/profiles.go:350-405`).
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-server-{}", std::process::id()));
+        let whole = OWN_SERVER_PREFS;
+        let cases: [(&str, Option<&[u8]>); 5] = [
+            ("missing", None),
+            ("empty", Some(b"")),
+            ("cut", Some(&whole[..60])),
+            ("zero bytes", Some(&[0; 40])),
+            (
+                "another type",
+                Some(br#"{"control_url":7,"has_logged_in":true}"#),
+            ),
+        ];
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(FAKE_AUTH_KEY.into()));
+        for (name, left) in cases {
+            for set in [false, true] {
+                let name = format!("{name}, set: {set}");
+                let old = profile_left_with(&dir, left).await;
+                let mut be = Backend::load(&dir).await.unwrap();
+                if set {
+                    // A `set` saves the defaults over the damage. The next daemon must still know.
+                    let shields = SetOptions {
+                        shields_up: Some(true),
+                        ..SetOptions::default()
+                    };
+                    be.begin_set(shields).await.unwrap();
+                    be = Backend::load(&dir).await.unwrap();
+                    assert!(be.prefs.shields_up, "{name}");
+                }
+                let saved = std::fs::read(dir.join("prefs.json")).ok();
+                let reset = UpOptions {
+                    reset: true,
+                    ..UpOptions::default()
+                };
+                let force = UpOptions {
+                    force_reauth: true,
+                    ..UpOptions::default()
+                };
+                for opts in [UpOptions::default(), reset, force] {
+                    let what = format!("{name}, {opts:?}");
+                    match be.begin_up(opts, None).await {
+                        Ok(up) => panic!(
+                            "{what}: to {}, old key: {}, auth key: {:?}",
+                            up.config.control_server_url,
+                            up.config.key_state.node_key.public_key() == old,
+                            up.config.auth_key
+                        ),
+                        refused => assert_server_unknown(refused, &what),
+                    }
+                }
+                assert_server_unknown(be.begin_rebuild(None, UpOrigin::Daemon).await, &name);
+                assert!(!be.prefs.want_running, "{name}");
+                assert_eq!(
+                    std::fs::read(dir.join("prefs.json")).ok(),
+                    saved,
+                    "{name}: a refusal saves nothing"
+                );
+
+                let up = be
+                    .begin_up(up_to("https://hs.example.com"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    up.config.control_server_url.as_str(),
+                    "https://hs.example.com/"
+                );
+                assert_eq!(up.config.key_state.node_key.public_key(), old, "{name}");
+            }
+        }
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_config_file_without_a_server_does_not_connect_a_profile_that_lost_its_settings() {
+        // The path of a boot with `--config`: the file is merged and saved, and then the daemon
+        // brings the node up with the auth key from the file, or with the one in the environment.
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-boot-{}", std::process::id()));
+        let file = dir.join("config.json");
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        for from_env in [false, true] {
+            for left in [None, Some(&OWN_SERVER_PREFS[..60])] {
+                profile_left_with(&dir, left).await;
+                let key = std::fs::read(dir.join("node.key.json")).unwrap();
+                let mut config = serde_json::json!({ "version": "alpha0", "hostname": "h" });
+                if from_env {
+                    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(FAKE_AUTH_KEY.into()));
+                } else {
+                    config["AuthKey"] = FAKE_AUTH_KEY.into();
+                }
+                std::fs::write(&file, config.to_string()).unwrap();
+                let source = crate::conffile::ConfigSource::File(file.clone());
+
+                let mut be = Backend::load(&dir).await.unwrap();
+                let config = crate::conffile::load(&source).unwrap();
+                let auth_key = be.apply_config(&config).await.unwrap();
+                assert_eq!(auth_key.is_some(), !from_env);
+                assert!(be.wants_running(), "the boot goes on to the bring-up");
+                let refused = be.up(auth_key, UpOptions::default()).await;
+                let builds = recorded_builds(&cache);
+                assert!(
+                    builds.is_empty(),
+                    "to {}, with the auth key: {}",
+                    builds[0].control,
+                    builds[0].authkey == Some(secret_marker(FAKE_AUTH_KEY))
+                );
+                assert_server_unknown(refused, "boot");
+                assert_eq!(std::fs::read(dir.join("node.key.json")).unwrap(), key);
+
+                // The merge saved a whole file. The next boot, without `--config`, still knows.
+                let mut be = Backend::load(&dir).await.unwrap();
+                assert!(be.wants_running());
+                assert_server_unknown(be.up(None, UpOptions::default()).await, "next boot");
+                assert!(recorded_builds(&cache).is_empty());
+
+                // A file that names the server is an answer.
+                let config = r#"{"version":"alpha0","ServerURL":"https://hs.example.com"}"#;
+                std::fs::write(&file, config).unwrap();
+                let config = crate::conffile::load(&source).unwrap();
+                be.apply_config(&config).await.unwrap();
+                let up = be.begin_up(UpOptions::default(), None).await.unwrap();
+                assert_eq!(
+                    up.config.control_server_url.as_str(),
+                    "https://hs.example.com/"
+                );
+                ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_confirmed_login_ends_the_question_for_the_control_server() {
+        use tailscale::DeviceState;
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-named-{}", std::process::id()));
+        let reset = || UpOptions {
+            reset: true,
+            ..UpOptions::default()
+        };
+        for teardown in [false, true] {
+            profile_left_with(&dir, None).await;
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.begin_up(up_to("https://typo.example.com"), None)
+                .await
+                .unwrap();
+            be.test_device_states
+                .lock()
+                .unwrap()
+                .push_back(DeviceState::Connecting);
+            be.down(alwayson::Actor::Daemon).await.unwrap();
+
+            // The server never answered. Its name is saved, so a plain `up` goes on with it, and
+            // without it the question is open again.
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_server_unknown(be.begin_up(reset(), None).await, "after a failed try");
+            let up = be.begin_up(UpOptions::default(), None).await.unwrap();
+            assert_eq!(
+                up.config.control_server_url.as_str(),
+                "https://typo.example.com/"
+            );
+            be.begin_up(up_to("https://hs.example.com"), None)
+                .await
+                .unwrap();
+
+            if teardown {
+                // The confirmation arrives just before the node goes down.
+                be.test_device_states
+                    .lock()
+                    .unwrap()
+                    .push_back(DeviceState::Running);
+                be.down(alwayson::Actor::Daemon).await.unwrap();
+            } else {
+                let mut saved = be.watch_prefs();
+                let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+                let feed = tokio::sync::watch::channel(DeviceState::Connecting).0;
+                let states = feed.clone();
+                let recording = tokio::spawn(run_enrolment_loop(backend.clone(), move |_| {
+                    Some(states.subscribe())
+                }));
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(backend.lock().await.prefs.control_server_lost);
+                feed.send_replace(DeviceState::Running);
+                tokio::time::timeout(std::time::Duration::from_secs(10), saved.changed())
+                    .await
+                    .expect("the confirmation is recorded")
+                    .unwrap();
+                recording.abort();
+            }
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(!be.prefs.control_server_lost, "teardown: {teardown}");
+            be.begin_up(reset(), None).await.unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_key_may_go_to_any_server() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-rekey-{}", std::process::id()));
+        for how in ["logout", "force-reauth", "the key file is gone"] {
+            let old = profile_left_with(&dir, Some(b"")).await;
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(be.prefs.control_server_lost);
+            match how {
+                "logout" => be.logout(alwayson::Actor::Daemon).await.unwrap(),
+                "force-reauth" => {
+                    let opts = UpOptions {
+                        force_reauth: true,
+                        ..up_to("https://hs.example.com")
+                    };
+                    be.begin_up(opts, None).await.unwrap();
+                }
+                _ => {
+                    be.persist_prefs().await.unwrap();
+                    std::fs::remove_file(dir.join("node.key.json")).unwrap();
+                }
+            }
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(!be.prefs.control_server_lost, "{how}");
+            let opts = UpOptions {
+                reset: true,
+                ..UpOptions::default()
+            };
+            let up = be.begin_up(opts, None).await.unwrap();
+            assert_ne!(up.config.key_state.node_key.public_key(), old, "{how}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_profile_whose_control_server_is_known_is_not_asked_for_it() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-known-srv-{}", std::process::id()));
+        let own = "https://hs.example.com/";
+        let default = tailscale::Config::default().control_server_url;
+        let default = default.as_str();
+        let before_v0_41_0: &[u8] = br#"{"control_url":"https://hs.example.com"}"#;
+        let cases: [(&str, Option<&[u8]>, &str); 6] = [
+            ("intact", Some(OWN_SERVER_PREFS), own),
+            ("before v0.41.0", Some(before_v0_41_0), own),
+            ("before v0.41.0, default server", Some(b"{}"), default),
+            ("a new node", None, default),
+            ("lost, TS_CONTROL_URL", None, own),
+            ("lost, policy", None, own),
+        ];
+        for (name, left, server) in cases {
+            profile_left_with(&dir, left).await;
+            if name == "a new node" {
+                std::fs::remove_file(dir.join("node.key.json")).unwrap();
+            }
+            let mut be = Backend::load(&dir).await.unwrap();
+            if name.ends_with("TS_CONTROL_URL") {
+                ENV_CONTROL_URL.with(|u| *u.borrow_mut() = Some(own.parse().unwrap()));
+            }
+            if name.ends_with("policy") {
+                let policy = serde_json::json!({ "LoginURL": own }).to_string();
+                be.test_sys_policy = Some(syspolicy::resolve_json_for_test(&policy).unwrap());
+            }
+            let up = be.begin_up(UpOptions::default(), None).await;
+            let up = up.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(up.config.control_server_url.as_str(), server, "{name}");
+            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_automatic_reconnect_guesses_the_server_of_a_profile_that_lost_its_settings() {
+        // The two bring-ups that nobody watches: the retry on SIGHUP, and the timer of the always-on
+        // policy. Each runs here through the function that the daemon calls.
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-auto-{}", std::process::id()));
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(FAKE_AUTH_KEY.into()));
+        for always_on in [false, true] {
+            for server in [None, Some("http://127.0.0.1:9/")] {
+                BUILDS.lock().unwrap().retain(|(built, _)| built != &cache);
+                profile_left_with(&dir, None).await;
+                let mut be = Backend::load(&dir).await.unwrap();
+                be.prefs.control_url = server.map(Into::into);
+                let backend = if always_on {
+                    permitted_disconnect(&mut be, Some(Duration::ZERO));
+                    let armed = be.reconnect_tx.borrow().clone().expect("armed");
+                    let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+                    reconnect_now(&backend, &armed).await;
+                    backend
+                } else {
+                    be.prefs.want_running = true;
+                    let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+                    let _ = drive_auto_start(&backend, None).await;
+                    backend
+                };
+                // With a saved server both do connect, so the empty list is the refusal.
+                let builds: Vec<_> = recorded_builds(&cache)
+                    .into_iter()
+                    .map(|b| (b.control, b.authkey == Some(secret_marker(FAKE_AUTH_KEY))))
+                    .collect();
+                let expected: Vec<_> = server.map(|s| (s.to_string(), true)).into_iter().collect();
+                assert_eq!(builds, expected, "always-on: {always_on}, {server:?}");
+                backend.lock().await.stop_device().await;
+            }
+        }
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

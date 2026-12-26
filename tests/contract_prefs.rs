@@ -49,6 +49,8 @@ fn every_setting() -> Prefs {
         tun_name: Some("tun9".into()),
         tun_mtu: Some(1400),
         has_logged_in: true,
+        // No setting, and left out of the file unless it is `true`.
+        control_server_lost: false,
     }
 }
 
