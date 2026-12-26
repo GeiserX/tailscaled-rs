@@ -313,8 +313,13 @@ fn uses(sources: &[Source], path: &str) -> Vec<String> {
 pub(crate) fn imported_from_fs(sources: &[Source], path: &str) -> Vec<String> {
     let uses = uses(sources, path);
     let from_fs = uses.iter().filter(|item| has_word(item, "fs"));
-    let names = from_fs.flat_map(|item| item.split(|c| !is_word(c) && c != '*'));
-    let no_name = ["", "pub", "crate", "use", "std", "tokio", "self", "as"];
+    // What is before a `::` is only the way to the name.
+    let parts = from_fs.flat_map(|item| item.split([',', '{', '}', ';']));
+    let names = parts.flat_map(|part| {
+        let last = part.rsplit("::").next().unwrap_or_default();
+        last.split(|c| !is_word(c) && c != '*')
+    });
+    let no_name = ["", "pub", "crate", "use", "self", "as"];
     names
         .filter(|n| !no_name.contains(n))
         .map(str::to_owned)
