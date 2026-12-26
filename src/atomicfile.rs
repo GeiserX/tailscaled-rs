@@ -4,15 +4,16 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Write `bytes` to `path` so that a crash, a power loss or a full disk leaves either the complete
-/// old file or the complete new one (Go `atomicfile.WriteFile`).
+/// Write `bytes` to `path` so that a crash, a power loss or a full disk never leaves a cut or empty
+/// file there (Go `atomicfile.WriteFile`).
 ///
 /// The bytes go to a new file in the same directory and are synced to the disk, and only then does a
 /// rename put that file in place of `path`. Without the sync the rename could reach the disk before
-/// the bytes, and a power loss would leave an empty file. On an error the new file is removed.
+/// the bytes, and a power loss would leave an empty file. On an error the new file is removed and the
+/// old one stays.
 ///
-/// As in Go, the directory is not synced, so a power loss can undo a rename that has just returned: the
-/// old file is back, or there is no file if there was none before.
+/// As in Go, the directory is not synced, so a power loss can undo renames that have returned. `path`
+/// then holds the bytes of an earlier write, or is missing.
 ///
 /// The mode comes from the umask, and a symlink at `path` is replaced and not followed. Go takes a
 /// mode from the caller; here the state directory (`0700`) keeps other users out.

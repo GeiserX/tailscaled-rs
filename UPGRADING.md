@@ -94,9 +94,13 @@ command. Only the name in the list stays the old one, so run `tnet set --nicknam
   directory `profiles/<id>` in the state directory. The prefs and the keys are still there. For the
   active profile the answer is `already on profile`, and the profile is in the list again.
 - If the answer is that a profile with another id already exists, read what it says about upper and lower
-  case. If it says that the two ids are the same profile, rename the directory, for example `DEFAULT` to
-  `old-default`, and use the new name as the id. If it does not, that profile has the id as its nickname:
-  switch to it, run `tnet set --nickname=`, and run `tnet switch --new <id>` again.
+  case. If it says nothing about that, the other profile has the id as its nickname: switch to it, run
+  `tnet set --nickname=`, and run `tnet switch --new <id>` again. If it says that the two ids are the same
+  profile, the directory needs another name. Never rename a directory that the daemon uses:
+  1. If that profile is the active one, run `tnet switch default`.
+  2. Stop the daemon.
+  3. Rename the directory, for example `profiles/DEFAULT` to `profiles/old-default`.
+  4. Start the daemon and run `tnet switch --new old-default`.
 - The other profiles are in the list without their nicknames. To set one again, switch to the profile
   and run `tnet set --nickname=<name>`.
 - Each other `tnet switch --new <id>` disconnects the node and makes that profile the active one. At the
