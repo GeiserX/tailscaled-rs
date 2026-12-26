@@ -27,6 +27,12 @@ fn the_startup_cleanup_touches_no_files() {
     let mut next = 0;
     while let Some((path, name)) = pass.get(next).cloned() {
         next += 1;
+        // An import can give a file call any name, so none is allowed beside a part of the cleanup.
+        let import = source::fs_import(&sources, &path);
+        assert!(
+            import.is_none(),
+            "{path} has {import:?}, and the startup cleanup calls `{name}` there"
+        );
         for (_, body) in functions[&name].iter().filter(|(p, _)| *p == path) {
             let code = source::masked(body);
             for file_call in [
@@ -43,13 +49,6 @@ fn the_startup_cleanup_touches_no_files() {
                 assert!(
                     !source::has_word(&code, file_call),
                     "`{name}` in {path} uses `{file_call}`, and the startup cleanup calls it"
-                );
-            }
-            for name_in_use in source::imported_from_fs(&sources, &path) {
-                assert!(
-                    name_in_use != "*" && !source::has_word(&code, &name_in_use),
-                    "{path} imports `{name_in_use}` with something of `fs`, and `{name}` can use it. \
-                     The startup cleanup calls `{name}`"
                 );
             }
             for called in source::called_in(&sources, &functions, &path, body) {
