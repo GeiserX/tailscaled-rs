@@ -5709,7 +5709,12 @@ impl Backend {
         // directory on a case-insensitive file system. An unlisted current profile is caught by
         // `activate_profile`, which lists it and answers `AlreadyCurrent`, case ignored too.
         let meta = profile::load_profiles_file(&self.state_dir).await?;
-        if let Some(existing) = profile::resolve_target_to_id(id, &meta) {
+        if let Some(existing) = self.profile_that_has(id, &meta) {
+            if existing == self.current_profile && self.prefs.node_nickname.as_deref() == Some(id) {
+                return Err(anyhow!(
+                    "{id:?} is the nickname of the current profile, {existing:?}; choose another id"
+                ));
+            }
             let case_note = if existing != id && existing.eq_ignore_ascii_case(id) {
                 " (profile ids that differ only in case are the same profile)"
             } else {
@@ -5719,16 +5724,22 @@ impl Backend {
                 "profile {existing:?} already exists{case_note}; switch to it without --new"
             ));
         }
-        // The list can lack the current profile or its nickname, and the switch can add them.
-        if self.prefs.node_nickname.as_deref() == Some(id)
-            && !profile::same_profile(id, &self.current_profile)
-        {
-            return Err(anyhow!(
-                "{id:?} is the nickname of the current profile, {:?}; choose another id",
-                self.current_profile
-            ));
-        }
         self.activate_profile(id, true, None).await
+    }
+
+    /// The profile that already has `id`, as its id or as its nickname. This is the one check for the
+    /// id of every new profile, chosen or drawn: ids win over nicknames in
+    /// [`profile::resolve_target_to_id`], so a new profile with that id would hide the other one.
+    ///
+    /// Both places that keep a nickname count: the list in `meta`, and the prefs of the current
+    /// profile, because the list can lack that nickname or have an older one. The id of the current
+    /// profile itself is only looked up in the list, so that
+    /// [`create_profile`](Backend::create_profile) can list a current profile that is missing there.
+    fn profile_that_has(&self, id: &str, meta: &profile::ProfilesFile) -> Option<String> {
+        let is_nickname = self.prefs.node_nickname.as_deref() == Some(id)
+            && !profile::same_profile(id, &self.current_profile);
+        profile::resolve_target_to_id(id, meta)
+            .or_else(|| is_nickname.then(|| self.current_profile.clone()))
     }
 
     /// Switch to a new, empty profile: Go's `LocalBackend.NewProfile` (`profileManager.
@@ -5788,8 +5799,8 @@ impl Backend {
             meta.profiles
                 .entry(self.current_profile.clone())
                 .or_default();
-            let nickname = self.prefs.node_nickname.as_deref();
-            let id = profile::unused_profile_id(&self.state_dir, &meta, nickname, draw)
+            let taken = |id: &str| self.profile_that_has(id, &meta).is_some();
+            let id = profile::unused_profile_id(&self.state_dir, taken, draw)
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
             self.remove_profile_files(&id).await?;
