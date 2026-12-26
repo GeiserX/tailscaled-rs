@@ -96,9 +96,12 @@ fn a_start_on_macos_does_not_advise_the_opt_out() {
             .map_while(Result::ok)
             .try_for_each(|line| sender.send(line))
     });
-    // Without the line, the test fails below and does not wait for ever.
+    // One deadline for all lines. Without the line, the test fails below and does not wait for ever.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut log = Vec::new();
-    while let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(30)) {
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+        && let Ok(line) = lines.recv_timeout(left)
+    {
         let last = line.contains("applied best-effort process hardening");
         log.push(line);
         if last {
