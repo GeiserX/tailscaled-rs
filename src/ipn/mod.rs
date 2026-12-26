@@ -5708,10 +5708,6 @@ impl Backend {
         // The resolver also matches ids ignoring ASCII case: `Work` and `work` would share a
         // directory on a case-insensitive file system. An unlisted current profile is caught by
         // `activate_profile`, which lists it and answers `AlreadyCurrent`, case ignored too.
-        // Any other id must not hide the nickname of a current profile that the list lost.
-        if !profile::same_profile(id, &self.current_profile) {
-            self.register_current_profile().await?;
-        }
         let meta = profile::load_profiles_file(&self.state_dir).await?;
         if let Some(existing) = profile::resolve_target_to_id(id, &meta) {
             let case_note = if existing != id && existing.eq_ignore_ascii_case(id) {
@@ -5721,6 +5717,15 @@ impl Backend {
             };
             return Err(anyhow!(
                 "profile {existing:?} already exists{case_note}; switch to it without --new"
+            ));
+        }
+        // The list can lack the current profile or its nickname, and the switch can add them.
+        if self.prefs.node_nickname.as_deref() == Some(id)
+            && !profile::same_profile(id, &self.current_profile)
+        {
+            return Err(anyhow!(
+                "{id:?} is the nickname of the current profile, {:?}; choose another id",
+                self.current_profile
             ));
         }
         self.activate_profile(id, true, None).await
@@ -5778,13 +5783,14 @@ impl Backend {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
-            // The new id must not hide the nickname of a current profile that the list lost.
-            self.register_current_profile().await?;
             let mut meta = profile::load_profiles_file(&self.state_dir).await?;
-            // The current profile is taken even when it is not listed, so its files are never cleared.
+            // The current profile is taken even when it is not listed, so its files are never cleared
+            // and the new id does not hide its nickname.
             meta.profiles
                 .entry(self.current_profile.clone())
-                .or_default();
+                .or_insert_with(|| profile::ProfileMeta {
+                    name: self.prefs.node_nickname.clone().unwrap_or_default(),
+                });
             let id = profile::unused_profile_id(&self.state_dir, &meta, draw)
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
@@ -20533,37 +20539,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_profile_does_not_hide_the_nickname_of_an_unlisted_one() {
+    async fn a_new_profile_does_not_hide_a_nickname_that_the_list_lost() {
+        use tailscale::DeviceState;
         let dir = std::env::temp_dir().join(format!("tailnetd-hide-nick-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut be = Backend::load(&dir).await.unwrap();
-        be.create_profile("work").await.unwrap();
-        be.prefs.node_nickname = Some("cafe".into());
-        be.prefs.has_logged_in = true;
-        be.persist_prefs().await.unwrap();
-        std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
+        // The profile with the nickname, if its login is saved, and what its device says in turn.
+        let cases: [(&str, bool, &[DeviceState]); 4] = [
+            ("work", true, &[]),
+            ("default", true, &[]),
+            ("work", false, &[DeviceState::Running]),
+            // The login is confirmed only while the switch tears the device down.
+            (
+                "work",
+                false,
+                &[DeviceState::Connecting, DeviceState::Running],
+            ),
+        ];
+        for (n, (id, saved, states)) in cases.into_iter().enumerate() {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut be = Backend::load(&dir).await.unwrap();
+            if id != "default" {
+                be.create_profile(id).await.unwrap();
+            }
+            be.prefs.node_nickname = Some("cafe".into());
+            be.prefs.has_logged_in = saved;
+            be.persist_prefs().await.unwrap();
+            let _ = std::fs::remove_file(profile::profiles_file_path(&dir));
 
-        // An id that the user chooses. The refusal names the profile, and `switch` finds it.
-        let err = be.create_profile("cafe").await.unwrap_err();
-        assert!(
-            format!("{err:#}").contains("\"work\" already exists"),
-            "{err:#}"
-        );
-        let on_work = SwitchOutcome::AlreadyCurrent { id: "work".into() };
-        assert_eq!(be.switch_profile("cafe").await.unwrap(), on_work);
+            // An id that the user chooses.
+            *be.test_device_states.lock().unwrap() = states.to_vec().into();
+            let err = be.create_profile("cafe").await.expect_err("it is taken");
+            assert!(format!("{err:#}").contains("nickname"), "case {n}: {err:#}");
+            assert_eq!(be.current_profile_id(), id, "case {n}");
 
-        // An id that is drawn.
-        std::fs::remove_file(profile::profiles_file_path(&dir)).unwrap();
-        let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
-        be.switch_to_empty_profile_drawing(false, || {
-            Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
-        })
-        .await
-        .unwrap();
-        assert_eq!(be.current_profile_id(), "1234");
-        be.switch_profile("cafe").await.unwrap();
-        assert_eq!(be.current_profile_id(), "work");
+            // An id that is drawn. Without a login, the profile is reset instead.
+            if states.first() == Some(&DeviceState::Connecting) {
+                continue;
+            }
+            *be.test_device_states.lock().unwrap() = states.to_vec().into();
+            let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
+            be.switch_to_empty_profile_drawing(false, || {
+                Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(be.current_profile_id(), "1234", "case {n}");
+            if id != "default" {
+                be.switch_profile("cafe").await.unwrap();
+                assert_eq!(be.current_profile_id(), id, "case {n}");
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
