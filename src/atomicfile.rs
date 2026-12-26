@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// rename put that file in place of `path`. Without the sync the rename could reach the disk before
 /// the bytes, and a power loss would leave an empty file. On an error the new file is removed.
 ///
+/// As in Go, the directory is not synced, so a power loss can undo a rename that has just returned: the
+/// old file is back, or there is no file if there was none before.
+///
 /// The mode comes from the umask, and a symlink at `path` is replaced and not followed. Go takes a
 /// mode from the caller; here the state directory (`0700`) keeps other users out.
 pub(crate) async fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
