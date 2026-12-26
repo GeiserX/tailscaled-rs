@@ -52,6 +52,8 @@ pub mod conffile;
 pub mod debugmode;
 pub mod debugserver;
 pub mod envknob;
+#[cfg(unix)]
+pub mod fdlimit;
 pub mod featureknob;
 pub mod goduration;
 pub mod hardening;
