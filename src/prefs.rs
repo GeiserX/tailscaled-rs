@@ -389,8 +389,8 @@ pub struct Prefs {
     /// control server the key belongs to. Set by [`Prefs::load_profile`]. While it is set, a
     /// bring-up needs a named server (`Backend::check_control_server_known`), or the key and an auth
     /// key from the environment would go to the default one. It is saved with the prefs, so a `set`
-    /// over the damaged file does not hide the loss. It ends when a control server that is saved in
-    /// `control_url` confirms the login, or with the key.
+    /// over the damaged file does not hide the loss. It ends only with the key: a confirmed login
+    /// does not say that the saved server is the one that confirmed it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control_server_lost: bool,
 }

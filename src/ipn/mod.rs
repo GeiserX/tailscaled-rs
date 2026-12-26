@@ -1578,7 +1578,7 @@ async fn run_enrolment_loop(
         let (generation, unsaved, state) = {
             let be = backend.lock().await;
             lifecycle.borrow_and_update();
-            let state = be.awaits_enrolment().then(|| states(&be)).flatten();
+            let state = (!be.prefs.has_logged_in).then(|| states(&be)).flatten();
             (be.generation, be.login_unsaved, state)
         };
         let confirmed = async {
@@ -8693,13 +8693,6 @@ impl Backend {
                 .is_some_and(|state| confirms_enrolment(&state))
     }
 
-    /// Whether a confirmation by the control server would say something new about this profile: that
-    /// it has logged in, or that the server saved after its settings were lost is the right one.
-    fn awaits_enrolment(&self) -> bool {
-        !self.prefs.has_logged_in
-            || (self.prefs.control_server_lost && self.prefs.control_url.is_some())
-    }
-
     /// The state of the device that is up, `None` without one.
     fn current_device_state(&self) -> Option<tailscale::DeviceState> {
         #[cfg(test)]
@@ -8719,12 +8712,10 @@ impl Backend {
     /// [`enrolment_loop`] tries again: until the file says it, the next daemon takes the profile for
     /// one that never logged in, and its `login` would discard the key.
     async fn record_enrolment(&mut self) -> Result<()> {
-        if !self.awaits_enrolment() && !self.login_unsaved {
+        if self.prefs.has_logged_in && !self.login_unsaved {
             return Ok(());
         }
         self.prefs.has_logged_in = true;
-        // `TS_CONTROL_URL` is not saved. A start without it must still ask for the server.
-        self.prefs.control_server_lost &= self.prefs.control_url.is_none();
         self.login_unsaved = true;
         self.persist_prefs()
             .await
@@ -10566,12 +10557,8 @@ impl Backend {
             self.current_netmap_name().await;
         }
         // The same for its login. Checked after the query above, during which it can be confirmed.
-        let confirmed = |be: &Self| {
-            be.current_device_state()
-                .is_some_and(|state| confirms_enrolment(&state))
-        };
         if keep_login
-            && (self.login_unsaved || (self.awaits_enrolment() && confirmed(self)))
+            && self.is_enrolled()
             && let Err(e) = self.record_enrolment().await
         {
             tracing::warn!("{e:#}");
@@ -20725,110 +20712,98 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A confirmed login says that a server knows the key. It does not say that the saved server is
+    /// that one, so the question stays open until the key is gone.
     #[tokio::test]
-    async fn only_a_confirmed_login_ends_the_question_for_the_control_server() {
+    async fn a_confirmed_login_does_not_end_the_question_for_the_control_server() {
         use tailscale::DeviceState;
         let dir = std::env::temp_dir().join(format!("tailnetd-lost-named-{}", std::process::id()));
+        let own = "https://hs.example.com/";
         let reset = || UpOptions {
             reset: true,
             ..UpOptions::default()
         };
-        for teardown in [false, true] {
-            profile_left_with(&dir, None).await;
+        // The second file is damaged, and still says that there was no login.
+        let unfinished = br#"{"control_url":7,"has_logged_in":false}"#;
+        for left in [None, Some(&unfinished[..])] {
+            let old = profile_left_with(&dir, left).await;
             let mut be = Backend::load(&dir).await.unwrap();
-            be.begin_up(up_to("https://typo.example.com"), None)
-                .await
-                .unwrap();
-            be.test_device_states
-                .lock()
-                .unwrap()
-                .push_back(DeviceState::Connecting);
-            be.down(alwayson::Actor::Daemon).await.unwrap();
-
-            // The server never answered. Its name is saved, so a plain `up` goes on with it, and
-            // without it the question is open again.
-            let mut be = Backend::load(&dir).await.unwrap();
-            assert_server_unknown(be.begin_up(reset(), None).await, "after a failed try");
-            let up = be.begin_up(UpOptions::default(), None).await.unwrap();
-            assert_eq!(
-                up.config.control_server_url.as_str(),
-                "https://typo.example.com/"
-            );
-            be.begin_up(up_to("https://hs.example.com"), None)
-                .await
-                .unwrap();
-
-            if teardown {
-                // The confirmation arrives just before the node goes down.
-                be.test_device_states
-                    .lock()
-                    .unwrap()
-                    .push_back(DeviceState::Running);
-                be.down(alwayson::Actor::Daemon).await.unwrap();
-            } else {
-                let mut saved = be.watch_prefs();
-                let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
-                let feed = tokio::sync::watch::channel(DeviceState::Connecting).0;
-                let states = feed.clone();
-                let recording = tokio::spawn(run_enrolment_loop(backend.clone(), move |_| {
-                    Some(states.subscribe())
-                }));
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                assert!(backend.lock().await.prefs.control_server_lost);
-                feed.send_replace(DeviceState::Running);
-                tokio::time::timeout(std::time::Duration::from_secs(10), saved.changed())
-                    .await
-                    .expect("the confirmation is recorded")
-                    .unwrap();
-                recording.abort();
-            }
-            let mut be = Backend::load(&dir).await.unwrap();
-            assert!(!be.prefs.control_server_lost, "teardown: {teardown}");
-            be.begin_up(reset(), None).await.unwrap();
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_server_from_the_environment_is_known_only_while_it_is_set() {
-        use tailscale::DeviceState;
-        let dir = std::env::temp_dir().join(format!("tailnetd-lost-env-{}", std::process::id()));
-        let own = "https://hs.example.com/";
-        let env = |url: Option<&str>| {
-            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = url.map(|url| url.parse().unwrap()));
-        };
-        let confirm = async |be: &mut Backend, opts| {
-            let up = be.begin_up(opts, None).await.unwrap();
-            assert_eq!(up.config.control_server_url.as_str(), own);
+            be.begin_up(up_to(own), None).await.unwrap();
             be.test_device_states
                 .lock()
                 .unwrap()
                 .push_back(DeviceState::Running);
             be.down(alwayson::Actor::Daemon).await.unwrap();
-        };
-        // The second file is damaged, and still says that there was no login.
-        let unfinished = br#"{"control_url":7,"has_logged_in":false}"#;
-        for left in [None, Some(&unfinished[..])] {
-            profile_left_with(&dir, left).await;
 
-            // The variable names the server, and the server confirms the login. Nothing saves its name.
-            env(Some(own));
-            let mut be = Backend::load(&dir).await.unwrap();
-            confirm(&mut be, UpOptions::default()).await;
-            env(None);
+            // The name is saved, so daily use does not ask again.
             let mut be = Backend::load(&dir).await.unwrap();
             assert!(be.prefs.has_logged_in);
-            assert!(!be.awaits_enrolment(), "there is nothing more to record");
-            let refused = be.begin_up(UpOptions::default(), None).await;
-            assert_server_unknown(refused, "without the variable");
+            let up = be.begin_up(UpOptions::default(), None).await.unwrap();
+            assert_eq!(up.config.control_server_url.as_str(), own);
+            assert_eq!(up.config.key_state.node_key.public_key(), old);
+            // `--reset` drops it, each time.
+            assert_server_unknown(be.begin_up(reset(), None).await, "reset");
+            let named = UpOptions {
+                reset: true,
+                ..up_to(own)
+            };
+            be.begin_up(named, None).await.unwrap();
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_server_unknown(be.begin_up(reset(), None).await, "the next reset");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-            // With the variable it goes on, and a saved name ends the question.
-            env(Some(own));
-            confirm(&mut be, UpOptions::default()).await;
+    /// `TS_CONTROL_URL` names server A, and a reload saves server B while the device on A is up. The
+    /// login that A confirmed says nothing about B, and nothing saves the name of A.
+    #[tokio::test]
+    async fn a_server_from_the_environment_never_ends_the_question() {
+        use tailscale::DeviceState;
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-env-{}", std::process::id()));
+        let env = |url: Option<&str>| {
+            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = url.map(|url| url.parse().unwrap()));
+        };
+        let to_b = r#"{"version":"alpha0","ServerURL":"https://b.example.com"}"#;
+        let to_b_and_stop =
+            r#"{"version":"alpha0","ServerURL":"https://b.example.com","Enabled":false}"#;
+        for reload in [None, Some(to_b), Some(to_b_and_stop)] {
+            profile_left_with(&dir, None).await;
+            env(Some("https://a.example.com"));
+            let mut be = Backend::load(&dir).await.unwrap();
+            let up = be.begin_up(UpOptions::default(), None).await.unwrap();
+            assert_eq!(
+                up.config.control_server_url.as_str(),
+                "https://a.example.com/"
+            );
+            be.test_device_states
+                .lock()
+                .unwrap()
+                .push_back(DeviceState::Running);
+            if let Some(file) = reload {
+                use_config(&mut be, &dir, file);
+                // The reload stops a node that is up or on its way up.
+                be.building_generation = Some(be.generation);
+                be.reload_config().await.unwrap();
+            }
+            // The teardown of a `down`, or of the rebuild after the reload.
+            be.stop_device().await;
             env(None);
-            confirm(&mut be, up_to(own)).await;
-            let be = Backend::load(&dir).await.unwrap();
-            assert!(!be.prefs.control_server_lost);
+
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(be.prefs.has_logged_in, "{reload:?}");
+            assert_eq!(be.prefs.control_url.is_some(), reload.is_some());
+            let reset = UpOptions {
+                reset: true,
+                ..UpOptions::default()
+            };
+            assert_server_unknown(be.begin_up(reset, None).await, &format!("{reload:?}"));
+            if reload.is_none() {
+                let refused = be.begin_up(UpOptions::default(), None).await;
+                assert_server_unknown(refused, "a start without the variable");
+                env(Some("https://a.example.com"));
+                be.begin_up(UpOptions::default(), None).await.unwrap();
+                env(None);
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

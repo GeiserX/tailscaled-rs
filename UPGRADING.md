@@ -156,6 +156,8 @@ and `tnet up` asks for the server.
 - A node that starts with `--config` can have the server in that file (`ServerURL`). `TS_CONTROL_URL` and the
   `LoginURL` policy are answers too. The daemon does not save `TS_CONTROL_URL`, so it asks again if a later
   start does not have it.
+- The daemon asks for as long as the node has this key and no server is named. `tnet up --reset` drops the
+  saved server, so give it `--login-server` too. A new key ends this, for example after `tnet logout`.
 - The other settings are also gone. `tnet get` shows what the node uses now, so set yours again. It does
   not show all of them: `--tun-name` and `--tun-mtu` are missing there.
 - If an older version already saved new settings over the damage, the daemon cannot see the loss. Before
