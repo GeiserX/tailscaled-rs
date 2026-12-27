@@ -7493,6 +7493,19 @@ impl Backend {
         if config::names_control_server(after.control_url.as_deref()) {
             return Ok(());
         }
+        // A locked node refuses the command below, and a reload of the config file does not start a
+        // node that is down.
+        if self.config_locked {
+            let log_in = if self.has_node_key {
+                ""
+            } else {
+                " The node must also log in, so the file needs an \"AuthKey\" too."
+            };
+            return Err(anyhow!(
+                "{what} its control server is not known. The config file is locked, so add \
+                 \"ServerURL\" to that file and restart tailnetd.{log_in}"
+            ));
+        }
         Err(anyhow!(
             "{what} its control server is not known. Run \
              \"tnet up --login-server <URL>\" with your own server, or with \
@@ -20744,6 +20757,18 @@ mod tests {
         );
     }
 
+    /// The refusal on a locked node, which must not name a command that the lock refuses.
+    fn assert_config_file_needs_server<T>(refused: Result<T>, auth_key: bool, what: &str) {
+        let err = refused.err().unwrap_or_else(|| panic!("{what}: allowed"));
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("add \"ServerURL\" to that file and restart tailnetd")
+                && !err.contains("tnet up"),
+            "{what}: {err}"
+        );
+        assert_eq!(err.contains("\"AuthKey\""), auth_key, "{what}: {err}");
+    }
+
     #[tokio::test]
     async fn lost_settings_never_send_the_key_and_an_auth_key_to_the_default_server() {
         // Go cannot lose the control server and keep the key: both are one value
@@ -20853,7 +20878,7 @@ mod tests {
                     builds[0].control,
                     builds[0].authkey == Some(secret_marker(FAKE_AUTH_KEY))
                 );
-                assert_server_unknown(refused, "boot");
+                assert_config_file_needs_server(refused, false, "boot");
                 assert_eq!(std::fs::read(dir.join("node.key.json")).unwrap(), key);
 
                 // The merge saved a whole file. The next boot, without `--config`, still knows.
@@ -20867,13 +20892,89 @@ mod tests {
                 std::fs::write(&file, config).unwrap();
                 let config = crate::conffile::load(&source).unwrap();
                 be.apply_config(&config).await.unwrap();
-                let up = be.begin_up(UpOptions::default(), None).await.unwrap();
+                let up = be
+                    .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     up.config.control_server_url.as_str(),
                     "https://hs.example.com/"
                 );
                 ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
             }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The way out for a node that lost its settings and runs with a config file. Nothing is built, so
+    /// nothing is sent, until a server is named, and then only that server hears from the node.
+    #[tokio::test]
+    async fn a_node_with_a_config_file_connects_only_to_the_server_that_is_named_after_a_loss() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-lost-lock-{}", std::process::id()));
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        // Nobody listens there.
+        let own = "http://127.0.0.1:9/";
+        let controls = || -> Vec<String> {
+            recorded_builds(&cache)
+                .into_iter()
+                .map(|b| b.control)
+                .collect()
+        };
+        for locked in [true, false] {
+            BUILDS.lock().unwrap().retain(|(built, _)| built != &cache);
+            profile_left_with(&dir, None).await;
+            let file = |server: Option<&str>| {
+                let mut config =
+                    serde_json::json!({ "version": "alpha0", "AuthKey": FAKE_AUTH_KEY });
+                if !locked {
+                    config["Locked"] = false.into();
+                }
+                if let Some(server) = server {
+                    config["ServerURL"] = server.into();
+                }
+                std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            };
+            let source = crate::conffile::ConfigSource::File(dir.join("config.json"));
+            // What a start of the daemon does.
+            let start = async || {
+                let mut be = Backend::load(&dir).await.unwrap();
+                be.set_config_source(source.clone());
+                let config = crate::conffile::load(&source).unwrap();
+                let auth_key = be.apply_config(&config).await.unwrap();
+                assert!(be.wants_running());
+                let started = be.up(auth_key, UpOptions::default()).await;
+                (be, started)
+            };
+
+            file(None);
+            let (mut be, started) = start().await;
+            if !locked {
+                assert_server_unknown(started, "start, not locked");
+                assert_eq!(controls(), [""; 0], "not locked");
+                let up = be.begin_up(up_to(own), None).await.unwrap();
+                assert_eq!(up.config.control_server_url.as_str(), own);
+                continue;
+            }
+            assert_config_file_needs_server(started, false, "start");
+            let user = be.begin_up(UpOptions::default(), None).await;
+            assert_config_file_needs_server(user, false, "`up` by a user");
+            let locked_out = |refused: Result<PendingUp>| {
+                assert_eq!(format!("{:#}", refused.err().unwrap()), CONFIG_LOCKED);
+            };
+            locked_out(be.begin_up(up_to(own), None).await);
+
+            // A reload takes the server and does not start a node that is down.
+            file(Some(own));
+            assert_eq!(
+                be.reload_config().await.unwrap(),
+                Some(ReloadAction::PersistedOnly)
+            );
+            assert!(be.device.is_none());
+            locked_out(be.begin_up(UpOptions::default(), None).await);
+            assert_eq!(controls(), [""; 0], "before the restart");
+
+            let _ = start().await;
+            assert_eq!(controls(), [own], "after the restart");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -21550,7 +21651,7 @@ mod tests {
             let config = crate::conffile::load(&source).unwrap();
             let key = be.apply_config(&config).await.unwrap();
             assert!(key.is_some() && be.wants_running());
-            assert_server_unknown(be.up(key, UpOptions::default()).await, &what);
+            assert_config_file_needs_server(be.up(key, UpOptions::default()).await, true, &what);
 
             // A restart, without the config.
             let mut be = Backend::load(&dir).await.unwrap();
