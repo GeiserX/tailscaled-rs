@@ -30,6 +30,39 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 ## [0.73.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.72.0...v0.73.0) (2026-12-27)
 
 
+### A node that lost its settings now asks for its control server
+
+This matters if you use your own control server.
+
+A profile has a settings file and a key file. Before this release, if the settings were missing or damaged, for example after a power failure, the daemon connected to Tailscale's default server. That server then got the public key of the node. It also got the auth key, if one came from `--config`, `TS_AUTHKEY` or `TS_AUTH_KEY`. Private keys were not sent.
+
+#### Fixed in 0.73.0
+
+- If the settings of a profile are missing or damaged, the node stays down until you name its control server. There is one exception: see "a node that lost everything" below.
+- The same applies if the daemon no longer knows which profile was active and starts a new one.
+- After a power failure while the daemon starts or makes such a profile, or during the first connection of a new profile, the daemon now asks in more cases.
+
+To connect again, run `tnet up --login-server <URL>`. `UPGRADING.md` has the details.
+
+An older release does not have this protection. Before you go back to one, name your control server for the daemon, as `UPGRADING.md` describes.
+
+#### Not fixed in 0.73.0
+
+The settings and the key are still two files. The power can fail just after you change the control server of a profile. The disk can then keep the new version of one file and the old version of the other. Both files are valid, so the daemon cannot see the problem. Earlier releases have the same limit. These four cases are known:
+
+1. You log out or log in again, and connect to another server with a new key. If only the settings go back to the old version, the new public key can go to the earlier server. So can an auth key from `--config` or the environment. The earlier server can be Tailscale's default one.
+2. The same change, but only the key goes back to the old version. The public key of the old node can then go to the new server.
+3. An older release logged the profile out from Tailscale's default server, and after the upgrade you connect it to your own server for the first time. If only the settings go back, the new public key and an auth key can go to the default server, as in case 1.
+4. The configuration file names one server, and your first `tnet up` names another one. If only the settings go back, the new public key and an auth key can go to the server in the configuration file.
+
+The private key of the node is not sent in any of these cases. The sensitive part is the auth key, because it is a secret. In cases 1, 3 and 4, an auth key from `--config` or the environment can go to the wrong server. In cases 1 and 3, that server can be Tailscale's default one. In case 2, only the public key of the old node goes to a server that it was not made for.
+
+**A node that lost everything.** If a node only ever had one profile, and both its settings and its key are gone, it looks like a new installation. It then connects to Tailscale's default server, unless you name another one. That server gets the new public key, and an auth key if there is one. Set `TS_CONTROL_URL`, or name your server in the `--config` file or the policy, to prevent this.
+
+If you use your own server, you can set `TS_CONTROL_URL` to its URL in the environment of `tailnetd`. It must be a valid URL, because the daemon ignores another value. The daemon uses this server when the profile has no saved one and no `LoginURL` policy is set. If the old settings name no server, nothing then goes to the default server. A saved server is used before `TS_CONTROL_URL`, so this does not help if the old settings name another server.
+
+After a power failure during such a change, look at `control_url` in the `prefs.json` of the profile. `null` means that no server is saved. If the value is wrong, run `tnet up --force-reauth --login-server <URL>`. The node then gets a new key and uses the named server. If the profile has other settings, `tnet` first prints the full command to use. The node can connect by itself when the daemon starts, so this check can come too late.
+
 ### ⚠ BREAKING CHANGES
 
 * **router:** a Linux node in TUN mode now manages the ts-* firewall chains. `tnet set --netfilter-mode=off` keeps the old behaviour. A TUN host needs iptables or nft for every other mode.
@@ -102,12 +135,12 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 * **login:** check a drawn id against the nickname in the prefs too ([d09367c](https://github.com/GeiserX/tailscaled-rs/commit/d09367c7525ca6e126cb92ad73b44c5b25d2f915))
 * **login:** check a new id against the nickname in the prefs ([f7e6811](https://github.com/GeiserX/tailscaled-rs/commit/f7e681105f5e9b900b1e6d29b863733a0f3d2a97))
 * **login:** do not count a key as saved when its save was given up ([fba2c6d](https://github.com/GeiserX/tailscaled-rs/commit/fba2c6de2313ff424d733008b676eb71e4a96561))
-* **login:** hide secrets in the reason of a failed login ([0eaeafb](https://github.com/GeiserX/tailscaled-rs/commit/0eaeafb9a52f1427ad4f3d569ed9451533591228))
+* **login:** mask auth keys and URL passwords in the reason of a failed login ([0eaeafb](https://github.com/GeiserX/tailscaled-rs/commit/0eaeafb9a52f1427ad4f3d569ed9451533591228))
 * **login:** keep the nickname of an unlisted profile free ([d19c0ab](https://github.com/GeiserX/tailscaled-rs/commit/d19c0ab14835acdec0513776b0f0a77456b89bbc))
 * **login:** list a profile before the node leaves it ([0cea613](https://github.com/GeiserX/tailscaled-rs/commit/0cea613620da11276b462d4a5cab6450364f2ff9))
-* **login:** never discard the key of a profile whose prefs were lost ([ae2e00d](https://github.com/GeiserX/tailscaled-rs/commit/ae2e00d5d35d24419f7f33dd966e7863b6470dab))
+* **login:** do not reuse a profile whose prefs were lost for a new login ([ae2e00d](https://github.com/GeiserX/tailscaled-rs/commit/ae2e00d5d35d24419f7f33dd966e7863b6470dab))
 * **login:** record a login only when the control server confirms it ([0504192](https://github.com/GeiserX/tailscaled-rs/commit/0504192848fdc3cf97dec7a6a9d7dcaaa4b426b4))
-* **login:** report a new login only when its key is on disk ([451aacf](https://github.com/GeiserX/tailscaled-rs/commit/451aacf726dfb7f74e3ff156a26560600a4ebed5))
+* **login:** wait up to five seconds for the new key to be on disk before a login is reported ([451aacf](https://github.com/GeiserX/tailscaled-rs/commit/451aacf726dfb7f74e3ff156a26560600a4ebed5))
 * **login:** wait for the key of this login, not of one before it ([d532ca6](https://github.com/GeiserX/tailscaled-rs/commit/d532ca6d20763520a4f468ef3b616226d10198fa))
 * **macos:** clean up DNS settings of a crashed node at every start ([a759df3](https://github.com/GeiserX/tailscaled-rs/commit/a759df3461f22e70adbcfeb038cbf1d2dc32fa9e))
 * **macos:** do not read IPv6 routes with the width of the IPv4 table ([4386e35](https://github.com/GeiserX/tailscaled-rs/commit/4386e35e1d75513518f61c5b83d34fb92c623ec1))
@@ -118,13 +151,13 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 * **netcheck:** send no UDP from a node limited to TCP on port 443 ([626c45c](https://github.com/GeiserX/tailscaled-rs/commit/626c45c7cfc173e1525cb5380fb20e00cf710b71))
 * **ping:** print Go's lines for --tsmp --peerapi and for a peer without a path ([2a82f03](https://github.com/GeiserX/tailscaled-rs/commit/2a82f0336f9bb20f42927dcb91e2077aeff744b6))
 * **prefs:** see an exit node in any spelling of the default routes ([a8c439b](https://github.com/GeiserX/tailscaled-rs/commit/a8c439bba4606a32b0d2bddab2a86149cf8a773e))
-* **profile:** do not start as another node when current-profile is lost ([854f536](https://github.com/GeiserX/tailscaled-rs/commit/854f536921daa14d53bd02f44effc40d22ffbf4d))
+* **profile:** start a new profile if current-profile is lost and there are other profiles ([854f536](https://github.com/GeiserX/tailscaled-rs/commit/854f536921daa14d53bd02f44effc40d22ffbf4d))
 * **profile:** keep the login and the policy key right after a loss ([4b5bbff](https://github.com/GeiserX/tailscaled-rs/commit/4b5bbff927e2474ff0ebeff0cc374ed7ad123c52))
-* **profile:** send no auth key to a guessed server after a loss ([9b8c95b](https://github.com/GeiserX/tailscaled-rs/commit/9b8c95b4216b218a3d4d3c28d1a1b8963aa1b0f8))
-* **profiles:** keep a new profile's first key from the default server after a power failure ([75f18de](https://github.com/GeiserX/tailscaled-rs/commit/75f18de42a68bfe6301da5bc8847fb3a33016642))
-* **profiles:** keep asking for a named server if a power failure undoes a save ([f8565e0](https://github.com/GeiserX/tailscaled-rs/commit/f8565e002fac7a5f354ef0fab4744288d1e2dead))
-* **profiles:** never give a new login the files of a saved profile ([af4cc56](https://github.com/GeiserX/tailscaled-rs/commit/af4cc56ba5481088673c3f743b28df3652bcb8e6))
-* **profiles:** remove a profile completely when a temporary file stays ([3361ec8](https://github.com/GeiserX/tailscaled-rs/commit/3361ec8ff133206430e355f16d3356071925ff2a))
+* **profile:** ask for the control server after current-profile is lost ([9b8c95b](https://github.com/GeiserX/tailscaled-rs/commit/9b8c95b4216b218a3d4d3c28d1a1b8963aa1b0f8))
+* **profiles:** ask for the control server of a new profile in more cases after a power failure ([75f18de](https://github.com/GeiserX/tailscaled-rs/commit/75f18de42a68bfe6301da5bc8847fb3a33016642))
+* **profiles:** keep asking for the control server in more cases after a power failure ([f8565e0](https://github.com/GeiserX/tailscaled-rs/commit/f8565e002fac7a5f354ef0fab4744288d1e2dead))
+* **profiles:** do not give a new login an id that already has a directory ([af4cc56](https://github.com/GeiserX/tailscaled-rs/commit/af4cc56ba5481088673c3f743b28df3652bcb8e6))
+* **profiles:** remove the settings and the key of a profile even if a temporary file stays ([3361ec8](https://github.com/GeiserX/tailscaled-rs/commit/3361ec8ff133206430e355f16d3356071925ff2a))
 * **profiles:** remove the key of a profile before its prefs ([884887b](https://github.com/GeiserX/tailscaled-rs/commit/884887b07e9a7a25f622e467560bf6c8dd27b4a9))
 * **serve:** count the quiet time of a forwarded connection from its last byte ([de99d28](https://github.com/GeiserX/tailscaled-rs/commit/de99d289655933b4e8dfdccbd131923b34d648c8))
 * **serve:** keep connections open while they last and are allowed ([87e1482](https://github.com/GeiserX/tailscaled-rs/commit/87e1482e70b71f2aaf2076e1707898ce224db96a))
@@ -132,16 +165,16 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 * **serve:** start serve, Funnel and SSH when the node comes up late ([739ce90](https://github.com/GeiserX/tailscaled-rs/commit/739ce90640bdf5dcc0c071d4282d1fd87b4aa65a))
 * **ssh:** check the host, the paths and the program that tnet ssh uses ([ebf714c](https://github.com/GeiserX/tailscaled-rs/commit/ebf714c2fd21aa3f956b00672ab58b5ee48305c5))
 * **ssh:** refuse --ssh where the daemon cannot change the user ([b8588c0](https://github.com/GeiserX/tailscaled-rs/commit/b8588c04b95be7e241e2b83d7f2db2bff63e0882))
-* **state:** keep the prefs and profiles through a power loss or a damaged file ([81c6065](https://github.com/GeiserX/tailscaled-rs/commit/81c6065bb63100000bcf52bf8abed3a10659315f))
+* **state:** sync the prefs, the profile list and the Serve config to the disk, and leave a damaged list alone ([81c6065](https://github.com/GeiserX/tailscaled-rs/commit/81c6065bb63100000bcf52bf8abed3a10659315f))
 * **status:** leave out update warnings that are not about this daemon ([b47725d](https://github.com/GeiserX/tailscaled-rs/commit/b47725dcd6285479f2eaade00f774cf29cc64fd6))
 * **status:** warn about unaccepted routes only for the router that serves them ([3f61f89](https://github.com/GeiserX/tailscaled-rs/commit/3f61f8971bf6b481639e54a25b39924407382602))
 * stop a warning on macOS that nobody can act on ([7fc8276](https://github.com/GeiserX/tailscaled-rs/commit/7fc8276023453fd2fd9489a63eba45e9da750235))
 * **systemd:** let the TUN unit set its firewall rules and use IPv6 ([f7d139e](https://github.com/GeiserX/tailscaled-rs/commit/f7d139e38d8e29c7d785e34bbff591b90c628bd8))
 * **up:** ask again for a control server that only the environment named ([3a2c226](https://github.com/GeiserX/tailscaled-rs/commit/3a2c2266b863246d4015d8ec19e91241833d3115))
 * **up:** judge a kept node key by the server that the policy sets ([8e4a75e](https://github.com/GeiserX/tailscaled-rs/commit/8e4a75edc7d273ec6b85ebc7d2e92470e0584d45))
-* **up:** keep a node key only for the control server it was made with ([49dd356](https://github.com/GeiserX/tailscaled-rs/commit/49dd35698b3ced110054c8e54703150681418293))
-* **up:** keep asking for the control server until the old key is gone ([01ba345](https://github.com/GeiserX/tailscaled-rs/commit/01ba3454170de1ca6ed2e2d1cd84a4b4e81765ce))
-* **up:** never connect a profile that lost its settings to a guessed server ([09c6338](https://github.com/GeiserX/tailscaled-rs/commit/09c6338bb745e48f5068d04efa1e0655162027ab))
+* **up:** ask for --force-reauth in more cases when the control server changes ([49dd356](https://github.com/GeiserX/tailscaled-rs/commit/49dd35698b3ced110054c8e54703150681418293))
+* **up:** remember that the settings of a profile were lost until its old key is gone ([01ba345](https://github.com/GeiserX/tailscaled-rs/commit/01ba3454170de1ca6ed2e2d1cd84a4b4e81765ce))
+* **up:** ask for the control server if the settings of a profile are lost but its key is not ([09c6338](https://github.com/GeiserX/tailscaled-rs/commit/09c6338bb745e48f5068d04efa1e0655162027ab))
 * **watch:** keep the client version when the node goes down ([3ab5618](https://github.com/GeiserX/tailscaled-rs/commit/3ab5618868e2af9d2ba437d19027f4bac0678a22))
 * **watch:** leave Tailscale's update offers out of health frames ([9eb55c2](https://github.com/GeiserX/tailscaled-rs/commit/9eb55c21dd30279c3d89b1f9e8506473ef2bcc4c))
 * **watch:** send all that a watch asked for in its first frame ([e34c2b5](https://github.com/GeiserX/tailscaled-rs/commit/e34c2b5aa32b320f5f0a4362804d80255c1e8e18))
