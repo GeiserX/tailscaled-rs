@@ -191,10 +191,14 @@ and `tnet up` asks for the server.
 - A node that starts with `--config` can have the server in that file (`ServerURL`). `TS_CONTROL_URL` and the
   `LoginURL` policy are answers too. The daemon does not save `TS_CONTROL_URL`, so it asks again if a later
   start does not have it.
-- The daemon cannot see the loss if a node only ever had one profile, and both its settings and its key are
-  gone. The node then looks like a new installation. It connects to Tailscale's default server, unless you
-  name another one. That server gets the new public key, and an auth key if there is one. To prevent this,
-  set `TS_CONTROL_URL`, or name your server in the `--config` file or the policy.
+- The daemon cannot see the loss if the settings file, the key and the file `current-profile` are all missing.
+  The node then looks like a new installation and connects to Tailscale's default server, unless you name
+  another one. It does that at `tnet up`. If it has a `--config` file or the `AlwaysOn.Enabled` policy, it
+  does it when the daemon starts. That server gets the new public key, and an auth key if there is one. To
+  prevent this, set `TS_CONTROL_URL`, or name your server in the `--config` file or the policy.
+- A damaged or cut settings file is still noticed. A node that logged in before 0.73.0 and never used another
+  profile has no `current-profile`, and the upgrade does not add it. For such a node it is enough that the
+  other two files are missing.
 - The daemon asks for as long as the node has this key and no server is named. `tnet up --reset` drops the
   saved server, so give it `--login-server` too. A new key ends this, for example after `tnet logout`.
 - The other settings are also gone. `tnet get` shows what the node uses now, so set yours again. It does
