@@ -40,7 +40,13 @@ unsafe extern "C" {
 /// user or runs code before `exec`, so each SSH session. Go does it for all children. Here the others,
 /// the network tools such as `ip`, start through `posix_spawn`, which has no such step, and keep the
 /// raised limit.
+///
+/// Only the first raise of a process counts. A later call changes nothing and gives `None`, because the
+/// children get back the limits from before the first one.
 pub fn raise() -> io::Result<Option<Raised>> {
+    if RAISED.get().is_some() {
+        return Ok(None);
+    }
     let from = getrlimit(Resource::Nofile);
     let Some(soft) = from.current else {
         return Ok(None);
@@ -53,6 +59,9 @@ pub fn raise() -> io::Result<Option<Raised>> {
     let mut target = hard - 1;
     if let Some(max) = max_files_per_process() {
         target = target.min(max);
+    }
+    if target <= soft {
+        return Ok(None);
     }
     let to = Rlimit {
         current: Some(target),
