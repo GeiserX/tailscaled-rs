@@ -422,7 +422,10 @@ async fn relative_source_reaches_the_daemon_absolute() {
 async fn an_unresolvable_file_does_not_stop_the_batch() {
     let sock = unique_temp_path("filecp-nocwd", ".sock");
     let listener = UnixListener::bind(&sock).unwrap();
-    let dir = unique_temp_path("filecp-nocwd-dir", "");
+    // In a directory of its own: macOS looks for a deleted working directory by reading its whole parent,
+    // and in a full temp directory that takes seconds.
+    let parent = unique_temp_path("filecp-nocwd-dir", "");
+    let dir = parent.join("gone");
     std::fs::create_dir_all(&dir).unwrap();
     let file = unique_temp_path("filecp-nocwd", ".txt");
     std::fs::write(&file, b"x").unwrap();
@@ -457,7 +460,7 @@ async fn an_unresolvable_file_does_not_stop_the_batch() {
     let (out, exited) = finish_child(child, deadline).await;
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&parent);
     let sent = sent.unwrap_or_else(|_| panic!("the absolute file was not sent: {out:?}"));
     assert_eq!(std::path::Path::new(&sent), file);
     assert!(exited && out.status.code() == Some(1), "{out:?}");
