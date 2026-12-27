@@ -49,10 +49,11 @@ fn every_setting() -> Prefs {
         tun_name: Some("tun9".into()),
         tun_mtu: Some(1400),
         has_logged_in: true,
-        // No setting, and left out of the file unless it is `true`.
-        no_key: false,
-        control_server_lost: false,
-        started_after_loss: false,
+        // Only this port has these three. Go keeps the prefs and the key in one value and needs no marks,
+        // so no Go value stands behind them in the golden file. They are left out unless they are `true`.
+        no_key: true,
+        control_server_lost: true,
+        started_after_loss: true,
     }
 }
 
