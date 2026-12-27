@@ -7139,7 +7139,7 @@ mod tests {
         // `tnet login` on a profile that never logged in resets it in place (Go
         // `SwitchToProfile` with `defaultPrefs`), a profile change like any other.
         let (dir, backend) = fg_backend("reset-profile").await;
-        std::fs::write(dir.join("prefs.json"), b"{}").unwrap();
+        std::fs::write(dir.join("prefs.json"), br#"{"hostname":"unfinished"}"#).unwrap();
         let mut be = Backend::load(&dir).await.unwrap();
         be.set_netmap_name_for_test("host.tail1.ts.net");
         *backend.lock().await = be;
