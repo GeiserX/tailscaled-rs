@@ -139,6 +139,11 @@ the repair.
      in `TS_CONTROL_URL`. The policy is used before the config file, and both before a saved server.
      `TS_CONTROL_URL` is used only if no other server is named or saved. It must be a full URL, for example
      `https://hs.example.com`. An older release ignores any other value and uses Tailscale's server.
+     The older release must also read the place that you use:
+     - `ServerURL`: since 0.41.0.
+     - `LoginURL`: since 0.59.0. A release before that can show the policy, but does not use it.
+     - `TS_CONTROL_URL` in `/etc/tailnetd/tailnetd-env.txt` (macOS): since 0.57.0.
+     - `TS_CONTROL_URL` in `/etc/default/tailnetd` (Linux with systemd): since 0.51.0.
   2. Run `tnet switch <id>` to a profile that has logged in, if there is one. Do not rely on this step
      alone, because a power failure can undo the switch.
 
