@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.73.0
 
 ### `tnet install` installs the daemon
 
@@ -191,6 +191,10 @@ and `tnet up` asks for the server.
 - A node that starts with `--config` can have the server in that file (`ServerURL`). `TS_CONTROL_URL` and the
   `LoginURL` policy are answers too. The daemon does not save `TS_CONTROL_URL`, so it asks again if a later
   start does not have it.
+- The daemon cannot see the loss if a node only ever had one profile, and both its settings and its key are
+  gone. The node then looks like a new installation. It connects to Tailscale's default server, unless you
+  name another one. That server gets the new public key, and an auth key if there is one. To prevent this,
+  set `TS_CONTROL_URL`, or name your server in the `--config` file or the policy.
 - The daemon asks for as long as the node has this key and no server is named. `tnet up --reset` drops the
   saved server, so give it `--login-server` too. A new key ends this, for example after `tnet logout`.
 - The other settings are also gone. `tnet get` shows what the node uses now, so set yours again. It does
