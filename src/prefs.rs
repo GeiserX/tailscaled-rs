@@ -381,6 +381,12 @@ pub struct Prefs {
     /// then asks the key file.
     #[serde(default)]
     pub has_logged_in: bool,
+    /// No node key belongs to these prefs yet. A bring-up saves the prefs without it, together with the
+    /// control server, before it makes the key. So a key beside prefs that still say it is from other
+    /// prefs: a power failure has undone one of the two files ([`Prefs::load_profile`]). Go keeps the
+    /// key and the prefs in one value. The file of an older release never says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_key: bool,
     /// The settings of this profile were lost while its node key was kept, so nothing says which
     /// control server the key belongs to. Set by [`Prefs::load_profile`]. While it is set, a
     /// bring-up needs a named server (`Backend::check_control_server_known`), or the key and an auth
@@ -434,6 +440,7 @@ impl Default for Prefs {
             tun_name: None,
             tun_mtu: None,
             has_logged_in: false,
+            no_key: false,
             control_server_lost: false,
             started_after_loss: false,
         }
@@ -547,6 +554,14 @@ impl Prefs {
         self.exit_node.clone()
     }
 
+    /// The prefs of a new profile.
+    pub(crate) fn new_profile() -> Self {
+        Self {
+            no_key: true,
+            ..Self::default()
+        }
+    }
+
     /// Load prefs from `path`. A missing file yields [`Prefs::default`]; a malformed file is
     /// treated as default rather than failing the daemon (the node simply starts unconfigured).
     pub async fn load(path: &Path) -> std::io::Result<Self> {
@@ -572,8 +587,10 @@ impl Prefs {
         let has_key = tokio::fs::try_exists(key_path).await.unwrap_or(true);
         let lost = prefs.is_none();
         let mut prefs = prefs.unwrap_or_default();
-        prefs.has_logged_in = says.unwrap_or(has_key);
-        prefs.control_server_lost = has_key && (lost || prefs.control_server_lost);
+        // Damaged prefs can still say it, but without a key there is no login.
+        prefs.has_logged_in = says.unwrap_or(has_key) && (has_key || !lost);
+        prefs.control_server_lost = has_key && (lost || prefs.no_key || prefs.control_server_lost);
+        prefs.no_key = !has_key;
         prefs.started_after_loss |= lost && !has_key;
         if says.is_none() && prefs.has_logged_in {
             tracing::warn!(

@@ -282,6 +282,7 @@ mod tests {
             // --- EXEMPT (not up-managed; never guarded, never reset by --reset) ---
             want_running: _, // lifecycle — `up`/`down` own it directly, not a revertable setting.
             logged_out: _,   // lifecycle — `up`/`logout` own it directly.
+            no_key: _,       // about the key file.
             control_server_lost: _, // what a load found out — no setting.
             started_after_loss: _, // the same.
             // EXEMPT despite being `up`-settable (`up --ephemeral`): it is a REGISTRATION-TIME

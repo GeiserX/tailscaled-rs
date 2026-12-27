@@ -50,6 +50,7 @@ fn every_setting() -> Prefs {
         tun_mtu: Some(1400),
         has_logged_in: true,
         // No setting, and left out of the file unless it is `true`.
+        no_key: false,
         control_server_lost: false,
         started_after_loss: false,
     }
