@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## 0.73.0
+## Unreleased
 
 ### The system policy can require an exit node by its ID
 
@@ -16,6 +16,13 @@ node is unknown or gone, the node drops the traffic that belongs to it, as Go do
 - `tnet up` and `tnet set` now refuse `--exit-node` when the policy has `ExitNodeID` or `ExitNodeIP` with any
   value. Set `ExitNode.AllowOverride` to let users choose another exit node.
 - `exitNode` in the config file now also takes a stable node ID. Names and addresses work as before.
+- If you go back to 0.73.0 or older while the policy has `ExitNodeID`, the traffic of the node leaves directly,
+  without the exit node. An older release does not use that key, and does not know the ID that this one saved.
+  Before you go back:
+  1. In the policy, replace `ExitNodeID` with `ExitNodeIP`, the tailnet address of the exit node. Do not keep
+     both: an older release then uses neither.
+  2. Restart `tailnetd` and check that `tnet status` shows this exit node.
+  3. Install the older release, and check the exit node again.
 - In the library, `Prefs` has a new field `exit_node_id`. Use `Prefs::exit_node_choice` and
   `Prefs::set_exit_node_choice` instead of the single fields.
 
@@ -26,7 +33,16 @@ While `tailnetd` runs with `--config`, users can no longer change the node with 
 file; config file is locked", as in Go. Before, the change was accepted and the next start undid it.
 
 - To keep the old behaviour, add `"Locked": false` to the config file.
-- To change a locked node, edit the config file and run `tnet reload-config`.
+- To change a locked node, edit the config file and run `tnet reload-config`. That does not start a node that
+  is down. To start it, restart `tailnetd`.
+- If a locked node lost its settings, it can ask for its control server, as "A profile that lost its settings
+  asks for its control server" below describes. It refuses `tnet up --login-server`. Put the server in
+  `ServerURL` in the config file and restart `tailnetd`.
+- If the key of the node is gone too, the node must also log in. Put an auth key in `AuthKey` in the config file
+  before the restart. Or set `"Locked": false` there, restart `tailnetd` and run `tnet up`.
+- The node does not ask if the settings file, the key and the file `current-profile` are all missing. It then
+  looks like a new installation and connects to Tailscale's default server when the daemon starts. If you use
+  another server, always have `ServerURL` in the config file.
 
 ### Policy keys without effect are reported
 
@@ -52,6 +68,8 @@ the routes and dropped the traffic.
 - Look at the routes that your nodes advertise (`tnet get advertise-routes`). Peers can now reach these networks
   if the routes are approved and the access rules of the tailnet allow it.
 - An exit node still forwards no internet traffic for its peers.
+
+## 0.73.0
 
 ### `tnet install` installs the daemon
 
