@@ -123,6 +123,13 @@ the repair.
   named server, also with an auth key from `TS_AUTH_KEY`, the `--config` file or the system policy. The
   name can also come from `ServerURL` in the `--config` file, `LoginURL` in the policy or
   `TS_CONTROL_URL`.
+- The daemon also asks for a named server if the active profile has no login key and its settings
+  (`prefs.json`) are missing or damaged, for example after a power failure. Nothing then says which
+  server the profile belongs to. A new installation is not affected: its first login works with only an
+  auth key, as before.
+- An older release did not save the settings of a new profile until you used it. So the daemon can ask
+  once for a profile that you made with an older release and never used. Run
+  `tnet up --login-server <URL>` as above. Nothing is lost.
 - When the daemon starts or tries again by itself, it no longer uses the `AuthKey` of the system policy for
   a profile without a login if another profile has logged in, as Go does at a start. `tnet up` on that
   profile still uses the key.

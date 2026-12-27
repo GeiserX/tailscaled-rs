@@ -132,7 +132,7 @@ pub fn format_auto_exit_node_string(expr: &str) -> String {
 /// to [`Prefs::default`], so adding fields in future releases stays backward-compatible with older
 /// files (and forward-compatible — an old daemon ignores unknown fields).
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     /// Whether the node should be connected — the spine of `up` vs `down`.
@@ -389,8 +389,9 @@ pub struct Prefs {
     /// does not say that the saved server is the one that confirmed it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control_server_lost: bool,
-    /// The daemon started this profile because it could not tell which profile was active, so nothing
-    /// says which control server the user means. While it is set, a bring-up needs a named server, as
+    /// The daemon started this profile because it could not tell which profile was active, or the
+    /// profile has neither prefs nor a key any more ([`Prefs::load_profile`]). So nothing says which
+    /// control server the user means. While it is set, a bring-up needs a named server, as
     /// for [`control_server_lost`](Prefs::control_server_lost): an auth key from the `--config` file,
     /// the policy or the environment would go to the default one. It ends with the first confirmed
     /// login. Go has no such rule (`Prefs.ControlURLOrDefault`, `ipn/prefs.go:802-815`).
@@ -564,6 +565,8 @@ impl Prefs {
     ///
     /// If `path` is missing or damaged beside a key, its control server is lost too
     /// ([`control_server_lost`](Prefs::control_server_lost)). An old file that is whole still has it.
+    /// Without a key, the profile counts as one after a loss
+    /// ([`started_after_loss`](Prefs::started_after_loss)). Only the caller can know that it is new.
     pub(crate) async fn load_profile(path: &Path, key_path: &Path) -> std::io::Result<Self> {
         let (prefs, says) = Self::read(path).await?;
         let has_key = tokio::fs::try_exists(key_path).await.unwrap_or(true);
@@ -571,6 +574,7 @@ impl Prefs {
         let mut prefs = prefs.unwrap_or_default();
         prefs.has_logged_in = says.unwrap_or(has_key);
         prefs.control_server_lost = has_key && (lost || prefs.control_server_lost);
+        prefs.started_after_loss |= lost && !has_key;
         if says.is_none() && prefs.has_logged_in {
             tracing::warn!(
                 path = %path.display(),

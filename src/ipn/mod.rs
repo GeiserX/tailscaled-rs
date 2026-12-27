@@ -4566,9 +4566,9 @@ pub struct Backend {
     /// install in [`finish_up`](Backend::finish_up) and **aborted + awaited** in
     /// [`stop_device`](Backend::stop_device) before the device stops. `None` when down.
     monitor_task: Option<tokio::task::JoinHandle<()>>,
-    /// Whether the node has ever been configured (brought `up`/`down`), distinguishing a fresh
-    /// `NoState` from an explicit `Stopped`. Persists across restarts: it is derived in
-    /// [`Backend::load`] from whether the prefs file exists on disk, not from the live process.
+    /// Whether the profile has anything that a new one does not have, so that a `login` must empty it
+    /// first ([`reset_to_empty_profile`](Backend::reset_to_empty_profile)). A load compares the
+    /// profile with a new one ([`is_configured`]), because a new profile has a prefs file too.
     ever_configured: bool,
     /// Monotonic lifecycle generation, bumped on every `up`/`down`. Used by the concurrent
     /// `begin_up`/`finish_up` split (see [`Backend::begin_up`]): the slow `Device::new` runs without
@@ -5049,6 +5049,27 @@ async fn key_file_has_node_key(key_path: &std::path::Path) -> bool {
     }
 }
 
+/// Which profile [`Backend::activate_profile`] switches to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activate {
+    /// One that exists. If it has no prefs, they were lost.
+    Known,
+    /// A new one. `tnet login` lists it only once it has logged in, so `list` is false there.
+    New { list: bool },
+}
+
+/// Whether there is certainly no file at `path`.
+async fn is_missing(path: &std::path::Path) -> bool {
+    matches!(tokio::fs::try_exists(path).await, Ok(false))
+}
+
+/// Whether a loaded profile differs from a new one ([`Backend::ever_configured`]). Go compares the
+/// prefs, which hold the node key there, with the default ones (`SwitchToProfile`,
+/// `ipn/ipnlocal/profiles.go:148`).
+async fn is_configured(prefs: &Prefs, key_path: &std::path::Path) -> bool {
+    *prefs != Prefs::default() || !is_missing(key_path).await
+}
+
 impl Backend {
     /// The id of a new, empty profile for a daemon whose `current-profile` is lost. The pointer gets it,
     /// so a login on this profile is still there after a restart. Like every new profile, it is listed
@@ -5065,9 +5086,9 @@ impl Backend {
         })
         .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
         .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
-        // The mark is saved before the pointer. Without it a restart would take this profile for a
-        // usual new one, and a bring-up could go to the default control server. If the save fails, the
-        // pointer stays lost, and the next start comes here again.
+        // The mark is saved before the pointer. If a power failure undoes this save, the next start
+        // finds a pointer to a profile without prefs, and marks it again ([`Prefs::load_profile`]). If
+        // the save fails, the pointer stays lost, and the next start comes here again.
         let marked = Prefs {
             started_after_loss: true,
             ..Prefs::default()
@@ -5105,27 +5126,23 @@ impl Backend {
                     profile::current_profile_path(state_dir).display()
                 )
             })?;
-        let pointer_lost = current_profile.is_none();
         let current_profile = match current_profile {
             Some(id) => id,
             None => Self::start_empty_profile(state_dir).await?,
         };
         let (prefs_path, key_path) = profile::profile_paths(state_dir, &current_profile);
-        // `ever_configured` distinguishes a never-touched node (`NoState`) from one explicitly
-        // brought down (`Stopped`), and must survive a daemon restart. It is derived from the
-        // *existence* of the prefs file rather than from prefs contents: `down()` persists prefs with
-        // `want_running = false` (and not `logged_out`), so a contents-based test
-        // (`want_running || logged_out`) would read `false` after an up→down→restart and the node
-        // would wrongly fall back to `NoState`. A fresh node has never written prefs, so the file is
-        // absent; once `up`/`down` runs, the file exists — exactly the "configured before" signal we
-        // need. (`Prefs::load` returns the default for a missing file, so the file's presence, not
-        // its contents, is the load-bearing signal — hence we probe it before loading.)
-        let ever_configured = tokio::fs::try_exists(&prefs_path).await.unwrap_or(false);
         let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
             .await
             .with_context(|| format!("loading prefs from {}", prefs_path.display()))?;
-        // Also if the file could not be saved.
-        prefs.started_after_loss |= pointer_lost;
+        // A new installation has no prefs, and no pointer either: the prefs of a profile are saved
+        // before a pointer names it.
+        if current_profile == profile::DEFAULT_PROFILE_ID
+            && is_missing(&prefs_path).await
+            && is_missing(&profile::current_profile_path(state_dir)).await
+        {
+            prefs.started_after_loss = false;
+        }
+        let ever_configured = is_configured(&prefs, &key_path).await;
         let (lifecycle_tx, _) = tokio::sync::watch::channel(0u64);
         let (prefs_tx, _) = tokio::sync::watch::channel(PrefsTick::default());
         // No suggestion has been computed yet this process — the cell starts at Go's zero value, so
@@ -5262,10 +5279,8 @@ impl Backend {
     ///
     /// It mutates prefs and **does not persist**. On the write paths the caller persists a moment
     /// later anyway, so the policy's values are durable. On a profile load there is deliberately
-    /// nothing to persist: writing at boot would create a `prefs.json` for a node that has never been
-    /// configured, and this daemon derives `ever_configured` from that file's existence — so merely
-    /// dropping a policy file on a fresh host would turn its next `NoState` into `Stopped`. The
-    /// in-memory values are what `status`, `get` and the next bring-up all read, so nothing is lost
+    /// nothing to persist: the values are the administrator's, and a later start without the policy must
+    /// not find them in `prefs.json` as the user's own. The in-memory values are what `status`, `get` and the next bring-up all read, so nothing is lost
     /// by waiting for a real write.
     ///
     /// It carries the backend's standing exemptions into the apply
@@ -5731,7 +5746,8 @@ impl Backend {
         let meta = profile::load_profiles_file(&self.state_dir).await?;
         let resolved = profile::resolve_target_to_id(target, &meta)
             .ok_or_else(|| anyhow!(profile::no_profile_named(target)))?;
-        self.activate_profile(&resolved, true, None).await
+        self.activate_profile(&resolved, Activate::Known, None)
+            .await
     }
 
     /// Create profile `id` and switch to it — the explicit form of what `switch` used to do by
@@ -5772,7 +5788,8 @@ impl Backend {
                 "profile {existing:?} already exists{case_note}; switch to it without --new"
             ));
         }
-        self.activate_profile(id, true, None).await
+        self.activate_profile(id, Activate::New { list: true }, None)
+            .await
     }
 
     /// The profile that already has `id`, as its id or as its nickname. This is the one check for the
@@ -5855,7 +5872,7 @@ impl Backend {
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
             self.remove_profile_files(&id).await?;
-            self.activate_profile(&id, false, prev_operator.as_deref())
+            self.activate_profile(&id, Activate::New { list: false }, prev_operator.as_deref())
                 .await?
         };
         Ok(outcome)
@@ -5867,10 +5884,11 @@ impl Backend {
     /// control URL and nickname an unfinished `up` left are gone before the `login` that follows.
     ///
     /// Go reports no change only when the profile and its prefs already equal the empty ones. Here
-    /// that is a profile with no prefs file, no name and no device, which is answered as
+    /// that is a profile with default prefs, no key, no name and no device, which is answered as
     /// [`SwitchOutcome::AlreadyCurrent`] with nothing torn down or written. Otherwise the device is
-    /// torn down (Go's `resetForProfileChangeLocked`), the prefs file is removed so the profile reads
-    /// exactly as a new one does, and its name is cleared.
+    /// torn down (Go's `resetForProfileChangeLocked`), the prefs of a new profile are saved over the
+    /// old ones, and its name is cleared. The file is not removed: the pointer names this profile, and
+    /// a missing file would then count as lost ([`Prefs::load_profile`]).
     ///
     /// The node key goes first. A key without a prefs file counts as a login
     /// ([`Prefs::load_profile`]), so the prefs, which say that there was none, must outlive it. A key
@@ -5923,25 +5941,10 @@ impl Backend {
         if let Some(op) = keep_operator {
             next_prefs.operator_user = Some(op.to_string());
         }
-        let has_kept_prefs = next_prefs.tun_enabled
-            || next_prefs.tun_name.is_some()
-            || next_prefs.tun_mtu.is_some()
-            || next_prefs.operator_user.is_some()
-            || next_prefs.started_after_loss;
-        if has_kept_prefs {
-            // Persist the kept host TUN settings, carried operator grant and mark atomically so an
-            // in-place reset cannot wipe them on disk if the daemon restarts before a later `up`.
-            next_prefs
-                .save(&self.prefs_path)
-                .await
-                .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
-        } else {
-            match tokio::fs::remove_file(&self.prefs_path).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("removing {}: {e}", self.prefs_path.display())),
-            }
-        }
+        next_prefs
+            .save(&self.prefs_path)
+            .await
+            .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
         self.end_profile_foreground_serves(&self.current_profile.clone());
         self.prefs = next_prefs;
         self.login_unsaved = false;
@@ -6074,15 +6077,16 @@ impl Backend {
     /// passes a [`profile::resolve_target_to_id`] result (which only ever returns validated ids) and
     /// [`create_profile`](Backend::create_profile) validates before calling.
     ///
-    /// `register` is false only for a new profile from
-    /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as), which is listed once it has
-    /// logged in rather than now.
+    /// The prefs of a profile are saved before `current-profile` names it. So a pointer to a profile
+    /// with no prefs and no key means that they were lost, and [`Prefs::load_profile`] can tell a loss
+    /// from a new profile.
     async fn activate_profile(
         &mut self,
         target: &str,
-        register: bool,
+        how: Activate,
         carry_operator: Option<&str>,
     ) -> Result<SwitchOutcome> {
+        let register = how != Activate::New { list: false };
         if profile::same_profile(target, &self.current_profile) {
             // Already on it: nothing is torn down. Say so — reporting this as a switch would claim a
             // teardown that never happened (Go: `Already on account %q`). The caller can still list a
@@ -6122,7 +6126,6 @@ impl Backend {
         // profile (matching the unchanged on-disk pointer) rather than diverging — in-memory ahead
         // of disk.
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, target);
-        let ever_configured = tokio::fs::try_exists(&prefs_path).await.unwrap_or(false);
         // Re-derive the node-key cache for the TARGET profile (we are about to repoint `key_path` at
         // its key file). Computed here, into a local, alongside the other target state so it is only
         // committed to `self` after every fallible write succeeds (the D1 ordering above).
@@ -6130,32 +6133,47 @@ impl Backend {
         let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
             .await
             .with_context(|| format!("loading prefs for profile {target:?}"))?;
+        // Files that an earlier profile with this id left are not new: damaged prefs, or a key.
+        let is_new =
+            how != Activate::Known && is_missing(&prefs_path).await && is_missing(&key_path).await;
+        if is_new {
+            prefs.started_after_loss = false;
+        }
+        let ever_configured = is_configured(&prefs, &key_path).await;
 
         // Before the first named profile exists, `current-profile` can be missing. Write it now: a daemon
         // that is killed before step (2) would otherwise find a named profile and no pointer, and start
-        // an empty profile.
+        // an empty profile. A default profile that was never used gets its prefs first.
         if self.current_profile == profile::DEFAULT_PROFILE_ID {
+            if is_missing(&self.prefs_path).await && is_missing(&self.key_path).await {
+                let unused = Prefs {
+                    started_after_loss: self.prefs.started_after_loss,
+                    ..Prefs::default()
+                };
+                unused
+                    .save(&self.prefs_path)
+                    .await
+                    .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+            }
             profile::save_current_profile(&self.state_dir, profile::DEFAULT_PROFILE_ID)
                 .await
                 .with_context(|| "persisting current-profile pointer")?;
         }
 
-        // (0) When carrying the outgoing profile's operator grant onto a new empty profile,
-        // durably save the new profile's defaults + carried operator BEFORE registering or
-        // moving `current-profile`, and BEFORE `reconcile_sys_policy` mutates the live in-memory
-        // copy. If this write fails, the previous profile stays current on disk and in memory and
-        // the unfinished profile stays unlisted; if it succeeds, no policy-pinned pref (such as
-        // `Hostname`) is baked into `prefs.json`.
+        // (0) Save the prefs of a new profile, with the operator grant of the outgoing one, before the
+        // list and the pointer name it, and before `reconcile_sys_policy` changes the copy in memory: a
+        // value of the policy must not get into `prefs.json`. If this fails, the old profile stays
+        // current, on the disk and in memory.
         let mut carried_operator = false;
-        if prefs.operator_user.is_none()
-            && let Some(op) = carry_operator
-        {
-            prefs.operator_user = Some(op.to_string());
+        if is_new {
+            if let Some(op) = carry_operator {
+                prefs.operator_user = Some(op.to_string());
+                carried_operator = true;
+            }
             prefs
                 .save(&prefs_path)
                 .await
                 .with_context(|| format!("saving prefs to {}", prefs_path.display()))?;
-            carried_operator = true;
         }
 
         // (1) Register the target in profiles.json (so `--list` shows it) if it is a new named
@@ -7372,8 +7390,8 @@ impl Backend {
     }
 
     /// Refuse a bring-up of a profile that lost its settings
-    /// ([`Prefs::control_server_lost`](crate::prefs::Prefs::control_server_lost)), or that the daemon
-    /// started because `current-profile` was lost
+    /// ([`Prefs::control_server_lost`](crate::prefs::Prefs::control_server_lost)), or that has none
+    /// after a loss
     /// ([`Prefs::started_after_loss`](crate::prefs::Prefs::started_after_loss)), unless the command,
     /// the saved prefs, the policy or `TS_CONTROL_URL` names the control server. The default server
     /// would get the node's public key, and an auth key that was meant for another one. Go has no
@@ -7382,7 +7400,7 @@ impl Backend {
         let what = if self.prefs.control_server_lost {
             "the settings of this profile were lost, so"
         } else if self.prefs.started_after_loss {
-            "the file \"current-profile\" was lost and this is a new profile, so"
+            "this profile has no saved settings, or the file \"current-profile\" was lost, so"
         } else {
             return Ok(());
         };
@@ -10809,8 +10827,7 @@ impl Backend {
     ///
     /// * **Nothing is written when nothing changed.** The overwhelmingly common case is a unit file
     ///   passing `--tun=userspace-networking` to a daemon already on the netstack; that must not
-    ///   create a `prefs.json` for a node that was never configured, because the file's existence is
-    ///   itself state (the daemon derives `ever_configured` from it).
+    ///   create a `prefs.json` for a node that was never configured.
     /// * **`ever_configured` is not set** even when it does write. Choosing a data path on the
     ///   command line is not the deliberate "this node is configured" act that `up` or `--config` is.
     ///
@@ -21163,7 +21180,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!dir.join("node.key.json").exists());
-        assert!(!dir.join("prefs.json").exists());
+        let emptied = Prefs::load(&dir.join("prefs.json")).await.unwrap();
+        assert_eq!(emptied, Prefs::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -21233,7 +21251,10 @@ mod tests {
         // `login` on a profile that has not logged in does not list it.
         be.ever_configured = false;
         assert_eq!(be.switch_to_empty_profile().await.unwrap(), on_work);
-        let not_asked = be.activate_profile("work", false, None).await.unwrap();
+        let not_asked = be
+            .activate_profile("work", Activate::New { list: false }, None)
+            .await
+            .unwrap();
         assert_eq!(not_asked, on_work);
         assert_eq!(be.list_profiles().await.len(), 1, "only the default");
 
@@ -21462,6 +21483,275 @@ mod tests {
         ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
     }
 
+    type Files = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+
+    /// Every file below `dir`, by its path there.
+    fn files_in(dir: &std::path::Path) -> Files {
+        let (mut files, mut dirs) = (Files::new(), vec![dir.to_path_buf()]);
+        while let Some(next) = dirs.pop() {
+            for entry in std::fs::read_dir(next).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let name = path.strip_prefix(dir).unwrap().to_path_buf();
+                    files.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// The control server that a start on `files` lets an auth key from the environment go to, without
+    /// a named one. `None` if the daemon refuses.
+    async fn server_after_a_start(files: &Files) -> Option<String> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tailnetd-undone-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in files {
+            std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(FAKE_AUTH_KEY.into()));
+        let mut be = Backend::load(&dir).await.unwrap();
+        let up = be.begin_up(UpOptions::default(), None).await;
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+        match up {
+            Ok(up) => Some(up.config.control_server_url.to_string()),
+            Err(e) => {
+                assert_server_unknown::<()>(Err(e), "another reason");
+                None
+            }
+        }
+    }
+
+    /// A power failure can undo any of the renames of an operation, in any order. This gives each state
+    /// that can be left, with the names of the files that are undone. The first is the complete one.
+    fn states_after_a_power_failure(before: &Files, after: &Files) -> Vec<(String, Files)> {
+        let names: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+        let changed: Vec<_> = names
+            .into_iter()
+            .filter(|name| before.get(*name) != after.get(*name))
+            .collect();
+        assert!((1..8).contains(&changed.len()), "{changed:?}");
+        (0..1u32 << changed.len())
+            .map(|undone| {
+                let (mut files, mut what) = (after.clone(), Vec::new());
+                for (_, name) in changed
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| undone & (1 << i) != 0)
+                {
+                    what.push(name.display().to_string());
+                    match before.get(*name) {
+                        Some(old) => files.insert((*name).clone(), old.clone()),
+                        None => files.remove(*name),
+                    };
+                }
+                (format!("undone: {what:?}"), files)
+            })
+            .collect()
+    }
+
+    /// After a loss, no power failure lets an auth key go to a server that nobody named.
+    #[tokio::test]
+    async fn no_power_failure_hides_a_loss() {
+        let own = "https://hs.example.com/";
+        for pointer in [None, Some(&b""[..]), Some(b"a/b")] {
+            let dir = logged_in_default("power-loss").await;
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.create_profile("work").await.unwrap();
+            let path = profile::current_profile_path(&dir);
+            match pointer {
+                None => std::fs::remove_file(&path).unwrap(),
+                Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            }
+            let lost = files_in(&dir);
+            let mut be = Backend::load(&dir).await.unwrap();
+            let started = files_in(&dir);
+            be.switch_to_empty_profile().await.unwrap();
+            let emptied = files_in(&dir);
+            be.begin_up(up_to(own), None).await.unwrap();
+            be.record_enrolment().await.unwrap();
+            let logged_in = files_in(&dir);
+            std::fs::remove_dir_all(dir).unwrap();
+
+            let mut steps = vec![("start", &lost, &started), ("login", &lost, &logged_in)];
+            // Emptying a profile that has only the mark changes no file here.
+            if started != emptied {
+                steps.push(("empty", &started, &emptied));
+            }
+            steps.push(("up", &started, &logged_in));
+            for (step, before, after) in steps {
+                for (undone, files) in states_after_a_power_failure(before, after) {
+                    let server = server_after_a_start(&files).await;
+                    assert!(
+                        server.as_deref().is_none_or(|server| server == own),
+                        "pointer {pointer:?}, {step}, {undone}: {server:?}"
+                    );
+                }
+            }
+            assert_eq!(server_after_a_start(&logged_in).await.as_deref(), Some(own));
+        }
+    }
+
+    /// The usual ways to a new profile are no loss, so its first bring-up needs no named server. A state
+    /// in which the pointer names a profile without prefs is always one, whichever profile it is.
+    #[tokio::test]
+    async fn a_new_profile_is_not_taken_for_a_lost_one() {
+        let default_server = Some("https://controlplane.tailscale.com/".to_string());
+        let empty = Files::new();
+        assert_eq!(server_after_a_start(&empty).await, default_server, "new");
+        // Not new: a file is there, or was.
+        for (name, bytes) in [
+            ("prefs.json", "{"),
+            ("prefs.json", ""),
+            ("current-profile", ""),
+        ] {
+            let files = Files::from([(name.into(), bytes.into())]);
+            assert_eq!(server_after_a_start(&files).await, None, "{name} {bytes:?}");
+        }
+
+        for case in [
+            "create",
+            "create from unused",
+            "login",
+            "login again",
+            "back to unused",
+            "empty named",
+            "empty default",
+        ] {
+            let dir = logged_in_default("power-normal").await;
+            if case.ends_with("unused") {
+                std::fs::remove_file(dir.join("prefs.json")).unwrap();
+            }
+            let mut be = Backend::load(&dir).await.unwrap();
+            let unfinished = UpOptions {
+                hostname: Some("unfinished".into()),
+                ..up_to("https://hs.example.com/")
+            };
+            let before = match case {
+                "login again" => {
+                    be.switch_to_empty_profile().await.unwrap();
+                    files_in(&dir)
+                }
+                "empty named" => {
+                    be.create_profile("work").await.unwrap();
+                    be.begin_up(unfinished, None).await.unwrap();
+                    files_in(&dir)
+                }
+                "empty default" => {
+                    be.create_profile("work").await.unwrap();
+                    be.switch_profile("default").await.unwrap();
+                    be.prefs.has_logged_in = false;
+                    be.begin_up(unfinished, None).await.unwrap();
+                    files_in(&dir)
+                }
+                _ => files_in(&dir),
+            };
+            match case {
+                "create" | "create from unused" => {
+                    be.create_profile("work").await.unwrap();
+                }
+                "back to unused" => {
+                    be.create_profile("work").await.unwrap();
+                    be.switch_profile("default").await.unwrap();
+                }
+                "login again" => {
+                    // As after a restart in between.
+                    be = Backend::load(&dir).await.unwrap();
+                    be.prefs.hostname = Some("unfinished".into());
+                    be.ever_configured = true;
+                    be.switch_to_empty_profile().await.unwrap();
+                }
+                _ => {
+                    be.switch_to_empty_profile().await.unwrap();
+                }
+            }
+            let after = files_in(&dir);
+            let current = be.current_profile.clone();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(server_after_a_start(&after).await, default_server, "{case}");
+
+            // The loss of the prefs of that profile, however it came to be.
+            let (prefs, key) = profile::profile_paths(std::path::Path::new(""), &current);
+            assert!(
+                after.contains_key(&prefs) && !after.contains_key(&key),
+                "{case}"
+            );
+            for damaged in [None, Some(&b""[..]), Some(b"{"), Some(b"\0\0")] {
+                let mut files = after.clone();
+                files.remove(&prefs);
+                files.extend(damaged.map(|bytes| (prefs.clone(), bytes.to_vec())));
+                let server = server_after_a_start(&files).await;
+                assert_eq!(server, None, "{case}, prefs {damaged:?}");
+            }
+            if before == after {
+                continue;
+            }
+            for (undone, files) in states_after_a_power_failure(&before, &after) {
+                let server = server_after_a_start(&files).await;
+                let named = files
+                    .get(std::path::Path::new("current-profile"))
+                    .map(|id| {
+                        profile::profile_paths("".as_ref(), std::str::from_utf8(id).unwrap())
+                    });
+                if named.is_some_and(|(prefs, key)| {
+                    !files.contains_key(&prefs) && !files.contains_key(&key)
+                }) {
+                    assert_eq!(server, None, "{case}, {undone}");
+                }
+            }
+        }
+    }
+
+    /// `tnet switch` to a profile whose prefs are lost is no way around the rule.
+    #[tokio::test]
+    async fn a_switch_to_a_profile_without_prefs_needs_a_named_control_server() {
+        for id in ["default", "work"] {
+            let dir = logged_in_default("switch-lost").await;
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.create_profile("work").await.unwrap();
+            be.create_profile("other").await.unwrap();
+            std::fs::remove_file(profile::profile_paths(&dir, id).0).unwrap();
+            be.switch_profile(id).await.unwrap();
+            assert_server_unknown(be.begin_up(UpOptions::default(), None).await, id);
+            // The mark is kept when the profile is left and when the prefs are saved.
+            be.switch_profile("other").await.unwrap();
+            be.switch_profile(id).await.unwrap();
+            be.persist_prefs().await.unwrap();
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_server_unknown(be.begin_up(UpOptions::default(), None).await, id);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The prefs of a new profile are saved at once, and that alone gives a `login` nothing to empty, also
+    /// after a restart. Go compares the prefs with the default ones (`SwitchToProfile`,
+    /// `ipn/ipnlocal/profiles.go:148`).
+    #[tokio::test]
+    async fn a_login_on_an_unused_profile_has_nothing_to_empty_after_a_restart() {
+        let dir = logged_in_default("unused-login").await;
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        let on_work = SwitchOutcome::AlreadyCurrent { id: "work".into() };
+        assert_eq!(be.switch_to_empty_profile().await.unwrap(), on_work);
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert!(dir.join("profiles/work/prefs.json").exists());
+        assert_eq!(be.switch_to_empty_profile().await.unwrap(), on_work);
+
+        // A key that an unfinished login left is something to empty.
+        throwaway_key(&dir.join("profiles/work"), "node.key.json").await;
+        let mut be = Backend::load(&dir).await.unwrap();
+        let emptied = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(emptied, SwitchOutcome::Switched { .. }));
+        assert!(!dir.join("profiles/work/node.key.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// If the new profile cannot be saved, the pointer is not written either. A pointer to a profile
     /// without the mark would let the next start go to the default control server.
     #[cfg(unix)]
@@ -21567,7 +21857,9 @@ mod tests {
         let mut be = Backend::load(&dir).await.unwrap();
         // The list cannot be replaced, so the switch ends after its first write.
         std::fs::create_dir_all(profile::profiles_file_path(&dir)).unwrap();
-        be.activate_profile("work", true, None).await.unwrap_err();
+        be.activate_profile("work", Activate::New { list: true }, None)
+            .await
+            .unwrap_err();
         std::fs::remove_dir(profile::profiles_file_path(&dir)).unwrap();
         // What the killed daemon leaves: the new profile is listed, the pointer has not moved.
         let mut meta = profile::ProfilesFile::default();
