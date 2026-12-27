@@ -4568,7 +4568,7 @@ pub struct Backend {
     monitor_task: Option<tokio::task::JoinHandle<()>>,
     /// Whether the profile has anything that a new one does not have, so that a `login` must empty it
     /// first ([`reset_to_empty_profile`](Backend::reset_to_empty_profile)). A load compares the
-    /// profile with a new one ([`is_configured`]), because a new profile has a prefs file too.
+    /// prefs with those of a new profile, as Go does (`SwitchToProfile`, `ipn/ipnlocal/profiles.go:148`).
     ever_configured: bool,
     /// Monotonic lifecycle generation, bumped on every `up`/`down`. Used by the concurrent
     /// `begin_up`/`finish_up` split (see [`Backend::begin_up`]): the slow `Device::new` runs without
@@ -5063,13 +5063,6 @@ async fn is_missing(path: &std::path::Path) -> bool {
     matches!(tokio::fs::try_exists(path).await, Ok(false))
 }
 
-/// Whether a loaded profile differs from a new one ([`Backend::ever_configured`]). Go compares the
-/// prefs, which hold the node key there, with the default ones (`SwitchToProfile`,
-/// `ipn/ipnlocal/profiles.go:148`).
-async fn is_configured(prefs: &Prefs, key_path: &std::path::Path) -> bool {
-    *prefs != Prefs::default() || !is_missing(key_path).await
-}
-
 impl Backend {
     /// The id of a new, empty profile for a daemon whose `current-profile` is lost. The pointer gets it,
     /// so a login on this profile is still there after a restart. Like every new profile, it is listed
@@ -5142,7 +5135,7 @@ impl Backend {
         {
             prefs.started_after_loss = false;
         }
-        let ever_configured = is_configured(&prefs, &key_path).await;
+        let ever_configured = prefs != Prefs::new_profile();
         let (lifecycle_tx, _) = tokio::sync::watch::channel(0u64);
         let (prefs_tx, _) = tokio::sync::watch::channel(PrefsTick::default());
         // No suggestion has been computed yet this process — the cell starts at Go's zero value, so
@@ -5931,7 +5924,7 @@ impl Backend {
         // A `tnet login` does not say which control server it means any more than an `up`.
         let mut next_prefs = Prefs {
             started_after_loss: self.prefs.started_after_loss,
-            ..Prefs::default()
+            ..Prefs::new_profile()
         };
         if keep_tun {
             next_prefs.tun_enabled = self.prefs.tun_enabled;
@@ -6139,7 +6132,7 @@ impl Backend {
         if is_new {
             prefs.started_after_loss = false;
         }
-        let ever_configured = is_configured(&prefs, &key_path).await;
+        let ever_configured = prefs != Prefs::new_profile();
 
         // Before the first named profile exists, `current-profile` can be missing. Write it now: a daemon
         // that is killed before step (2) would otherwise find a named profile and no pointer, and start
@@ -6148,7 +6141,7 @@ impl Backend {
             if is_missing(&self.prefs_path).await && is_missing(&self.key_path).await {
                 let unused = Prefs {
                     started_after_loss: self.prefs.started_after_loss,
-                    ..Prefs::default()
+                    ..Prefs::new_profile()
                 };
                 unused
                     .save(&self.prefs_path)
@@ -7654,6 +7647,7 @@ impl Backend {
         apply_up_options(&mut self.prefs, opts);
         self.prefs.want_running = true;
         self.prefs.logged_out = false;
+        self.prefs.no_key = false;
         self.ever_configured = true;
         // The node is being connected, so any always-on exemption a previous disconnect earned is
         // spent and its reconnect timer has nothing left to do — Go resets both on the connect edge.
@@ -8518,6 +8512,7 @@ impl Backend {
             self.forget_unsaved_key(&self.key_path);
             // Without the old key the profile is a new node, which may go to any server.
             self.prefs.control_server_lost = false;
+            self.prefs.no_key = true;
         }
         wiped
     }
@@ -21207,7 +21202,7 @@ mod tests {
             .unwrap();
         assert!(!dir.join("node.key.json").exists());
         let emptied = Prefs::load(&dir.join("prefs.json")).await.unwrap();
-        assert_eq!(emptied, Prefs::default());
+        assert_eq!(emptied, Prefs::new_profile());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -21732,6 +21727,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A key never goes to the default server from a profile that was only ever used with a named one,
+    /// whatever a power failure undoes. Each file can be as after any step, so every place that sets,
+    /// clears or keeps [`Prefs::no_key`] is between two of them.
+    #[tokio::test]
+    async fn no_power_failure_takes_a_key_to_another_server() {
+        let own = "https://hs.example.com/";
+        for id in ["default", "work"] {
+            let dir =
+                std::env::temp_dir().join(format!("tailnetd-key-{id}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut be = Backend::load(&dir).await.unwrap();
+            be.create_profile("work").await.unwrap();
+            be.switch_profile(id).await.unwrap();
+            let key = profile::profile_paths("".as_ref(), id).1;
+            let mut history = vec![("new", files_in(&dir))];
+            let steps = [
+                ("up", true),
+                ("reauth", true),
+                ("down", true),
+                ("logout", false),
+                ("set", false),
+                ("up again", true),
+                ("login", false),
+            ];
+            for (step, has_key) in steps {
+                let mut options = up_to(own);
+                match step {
+                    "down" => be.down(alwayson::Actor::Daemon).await.unwrap(),
+                    "logout" => be.logout(alwayson::Actor::Daemon).await.unwrap(),
+                    "set" => {
+                        let hostname = Some("renamed".into());
+                        let set = SetOptions {
+                            hostname,
+                            ..SetOptions::default()
+                        };
+                        be.begin_set(set).await.unwrap();
+                    }
+                    "login" => {
+                        be.switch_to_empty_profile().await.unwrap();
+                    }
+                    _ => {
+                        options.force_reauth = step == "reauth";
+                        be.begin_up(options, None).await.unwrap();
+                    }
+                }
+                let files = files_in(&dir);
+                assert_eq!(files.contains_key(&key), has_key, "{id}, {step}");
+                history.push((step, files));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+
+            for (after, (step, now)) in history.iter().enumerate() {
+                let server = server_after_a_start(now).await;
+                assert!(server.is_some(), "{id}, {step}: refused without a failure");
+                for (since, before) in history[..after].iter().filter(|(_, files)| files != now) {
+                    for (undone, files) in states_after_a_power_failure(before, now) {
+                        let server = server_after_a_start(&files).await;
+                        assert!(
+                            !files.contains_key(&key) || server.as_deref().is_none_or(|s| s == own),
+                            "{id}, {step}, undone since {since}: {undone}: {server:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same after each way to end a use of the default server: the prefs that the removal of the key
+    /// saves do not claim the next key, which is for a named server.
+    #[tokio::test]
+    async fn no_power_failure_takes_the_next_key_back_to_the_default_server() {
+        let own = "https://hs.example.com/";
+        for id in ["default", "work"] {
+            for removal in ["logout", "login"] {
+                let dir = std::env::temp_dir().join(format!(
+                    "tailnetd-next-key-{id}-{removal}-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut be = Backend::load(&dir).await.unwrap();
+                be.create_profile("work").await.unwrap();
+                be.switch_profile(id).await.unwrap();
+                be.begin_up(UpOptions::default(), None).await.unwrap();
+                if removal == "logout" {
+                    be.logout(alwayson::Actor::Daemon).await.unwrap();
+                } else {
+                    be.switch_to_empty_profile().await.unwrap();
+                }
+                let removed = files_in(&dir);
+                be.begin_up(up_to(own), None).await.unwrap();
+                let up = files_in(&dir);
+                std::fs::remove_dir_all(dir).unwrap();
+
+                let key = profile::profile_paths("".as_ref(), id).1;
+                assert!(!removed.contains_key(&key) && up.contains_key(&key));
+                for (undone, files) in states_after_a_power_failure(&removed, &up) {
+                    let server = server_after_a_start(&files).await;
+                    assert!(
+                        !files.contains_key(&key) || server.as_deref().is_none_or(|s| s == own),
+                        "{id}, {removal}, {undone}: {server:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Damaged prefs can still say that the profile has logged in. Without a key it has not, so the next
+    /// confirmed login counts, and it ends the mark.
+    #[tokio::test]
+    async fn a_login_ends_the_mark_of_damaged_prefs_that_say_logged_in() {
+        let dir = logged_in_default("says-logged-in").await;
+        let damaged = r#"{"has_logged_in":true,"hostname":7}"#;
+        std::fs::write(dir.join("prefs.json"), damaged).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert!(be.prefs.started_after_loss && !be.prefs.has_logged_in);
+        be.begin_up(up_to("https://hs.example.com/"), None)
+            .await
+            .unwrap();
+        be.record_enrolment().await.unwrap();
+        let be = Backend::load(&dir).await.unwrap();
+        assert!(be.prefs.has_logged_in && !be.prefs.started_after_loss);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `tnet switch` to a profile whose prefs are lost is no way around the rule.
