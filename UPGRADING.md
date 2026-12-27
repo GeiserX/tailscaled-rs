@@ -133,10 +133,14 @@ the repair.
 - When the daemon starts or tries again by itself, it no longer uses the `AuthKey` of the system policy for
   a profile without a login if another profile has logged in, as Go does at a start. `tnet up` on that
   profile still uses the key.
-- Before you go back to an older release, run `tnet switch <id>` to a profile that has logged in. An older
-  release does not know that the new profile needs a named server, and can send an auth key to Tailscale's.
-  If no profile has logged in, first name your server in `ServerURL` in the `--config` file, in `LoginURL`
-  in the policy or in `TS_CONTROL_URL`.
+- An older release does not know that a profile needs a named server, and can send its public key and an
+  auth key to Tailscale's. If you use your own server, do this before you go back to one:
+  1. Name your server for the daemon: in `LoginURL` in the policy, in `ServerURL` in the `--config` file or
+     in `TS_CONTROL_URL`. The policy is used before the config file, and both before a saved server.
+     `TS_CONTROL_URL` is used only if no other server is named or saved. It must be a full URL, for example
+     `https://hs.example.com`. An older release ignores any other value and uses Tailscale's server.
+  2. Run `tnet switch <id>` to a profile that has logged in, if there is one. Do not rely on this step
+     alone, because a power failure can undo the switch.
 
 ### Linux nodes in TUN mode manage the firewall
 
