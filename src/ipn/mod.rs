@@ -17295,6 +17295,32 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// An `up` and a `down` can leave prefs that equal the default ones. The key still says that the
+    /// profile was used: after a restart it is `Stopped`, not `NoState`, and a `login` has it to empty.
+    #[tokio::test]
+    async fn a_profile_that_was_up_and_down_is_not_a_new_one_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-up-down-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert!(!be.ever_configured);
+        assert_eq!(be.derive_state(false), State::NoState);
+        be.begin_up(UpOptions::default(), None).await.unwrap();
+        be.down(alwayson::Actor::Operator { reason: None })
+            .await
+            .unwrap();
+        let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
+        assert_eq!(saved, Prefs::default(), "only the key is left to tell");
+
+        let mut be = Backend::load(&dir).await.unwrap();
+        assert!(be.ever_configured);
+        assert_eq!(be.derive_state(false), State::Stopped);
+        let emptied = be.switch_to_empty_profile().await.unwrap();
+        assert!(matches!(emptied, SwitchOutcome::Switched { .. }));
+        assert!(!dir.join("node.key.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn has_persisted_node_key_false_for_malformed_file() {
         // A truncated/corrupt key file must read as "no persisted key" so the daemon falls back to
