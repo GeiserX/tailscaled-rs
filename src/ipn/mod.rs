@@ -15433,21 +15433,31 @@ mod tests {
             "GET /a%2Fb/../c?q=1 HTTP/1.1\r\nHost: host.ts.net\r\n{forged}X-Mine: kept\r\n\
              X-Forwarded-Port: 8443\r\n\r\n\
              POST /two HTTP/1.1\r\nHost: host.ts.net\r\nContent-Length: 4\r\n{forged}\r\nbody\
-             POST /three HTTP/1.1\r\nHost: host.ts.net\r\nContent-Length: 1\r\n\
-             Transfer-Encoding: chunked\r\nTrailer: X-Mine\r\n{forged}\r\n\
-             4\r\nbody\r\n0\r\n{forged}\r\n\
-             GET http://host.ts.net/four HTTP/1.1\r\nHost: other\r\n\
+             GET http://host.ts.net/three HTTP/1.1\r\nHost: other\r\n\
              Connection: close, Tailscale-Funnel-Request, X-Forwarded-For\r\n{forged}\r\n",
         );
+        // A request with both lengths is the last one of its connection (RFC 9112 section 6.1): what
+        // follows it can be a request that a proxy before us took for a part of the body.
+        let two_lengths = format!(
+            "POST /four HTTP/1.1\r\nHost: host.ts.net\r\nContent-Length: 1\r\n\
+             Transfer-Encoding: chunked\r\nTrailer: X-Mine\r\n{forged}\r\n\
+             4\r\nbody\r\n0\r\n{forged}\r\n\
+             GET /not-served HTTP/1.1\r\nHost: host.ts.net\r\n\r\n",
+        );
         let client = engine.connect(target, target).await.unwrap();
-        let said = tokio::spawn(async move { exchange(client, request.as_bytes()).await });
+        let second = engine.connect(target, target).await.unwrap();
+        let said = tokio::spawn(async move {
+            let said = exchange(client, request.as_bytes()).await;
+            (said, exchange(second, two_lengths.as_bytes()).await)
+        });
         for line in [
             "GET /a%2Fb/../c?q=1 HTTP/1.1",
             "POST /two HTTP/1.1",
-            "POST /three HTTP/1.1",
-            "GET /four HTTP/1.1",
+            "GET /three HTTP/1.1",
+            "POST /four HTTP/1.1",
         ] {
-            let request = got.recv().await.unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(5), got.recv());
+            let request = request.await.expect(line).unwrap();
             assert_eq!(request.lines().next(), Some(line), "{request}");
             assert!(!request.contains("forged"), "{request}");
             for (name, want) in [
@@ -15462,19 +15472,21 @@ mod tests {
             assert!(header(&request, "Tailscale-User-Login").is_empty());
             match line.split(' ').nth(1).unwrap() {
                 "/two" => assert!(request.ends_with("\r\n\r\nbody"), "{request}"),
-                "/three" => {
+                "/four" => {
                     assert!(header(&request, "Content-Length").is_empty(), "{request}");
                     assert!(request.ends_with("4\r\nbody\r\n0\r\n\r\n"), "{request}");
                 }
-                "/four" => {}
+                "/three" => {}
                 _ => {
                     assert_eq!(header(&request, "X-Mine"), ["kept"]);
                     assert_eq!(header(&request, "X-Forwarded-Port"), ["8443"]);
                 }
             }
         }
-        let said = said.await.unwrap();
-        assert_eq!(said.matches("HTTP/1.1 200 OK").count(), 4, "{said}");
+        let (said, last) = said.await.unwrap();
+        assert_eq!(said.matches("HTTP/1.1 200 OK").count(), 3, "{said}");
+        assert_eq!(last.matches("HTTP/1.1 200 OK").count(), 1, "{last}");
+        assert!(got.try_recv().is_err(), "nothing after both lengths");
     }
 
     #[tokio::test]
