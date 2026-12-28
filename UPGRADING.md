@@ -3,6 +3,29 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### Eight root certificates are no longer trusted
+
+The list of root certificates that is built into `tailnetd` follows the one of Mozilla for websites. These are no
+longer in it: DigiCert Trusted Root G4, QuoVadis Root CA 1 G3 and 3 G3, Buypass Class 2 and Class 3 Root CA,
+Certigna Root CA, emSign Root CA C1 and emSign ECC Root CA C3.
+
+If your own control server, DERP relay or the HTTPS backend of a Tailscale Service has a certificate from one of
+them, `tailnetd` now refuses the connection. Before you upgrade, do one of these:
+
+- Get a certificate from another authority for that server.
+- For a control server or a DERP relay, you can also put the root certificate in a PEM file and set
+  `TS_RS_EXTRA_CA_PEM=<path of the file>` in the environment of `tailnetd`. This also works for a private
+  authority. Where to set it: [packaging/README.md](packaging/README.md), section 2c. Then restart `tailnetd`. The
+  backend of a Tailscale Service does not use this file.
+
+### Funnel and Tailscale Services close some connections
+
+A request with both `Content-Length` and `Transfer-Encoding` is answered as before, and then the connection is
+closed, as RFC 9112 requires. A client that sends such requests opens a new connection for the next one. Most
+clients never send both.
+
 ## 0.74.0
 
 ### The system policy can require an exit node by its ID
