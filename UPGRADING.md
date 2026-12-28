@@ -3,6 +3,24 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### `tnet reload-config` starts a node that is down
+
+After `tnet reload-config`, a node that is down now starts if the config file does not say `"Enabled": false`.
+Before, it stayed down until `tailnetd` restarted. A locked node with a wrong setting in the file can now be
+repaired without a restart.
+
+- **A node that was stopped with `tnet down` connects again after a reload**, as in Go. To keep it down, set
+  `"Enabled": false` in the config file.
+- A node that was logged out stays logged out.
+- The `AuthKey` in the file is now used after a reload, but only if the node has no login yet. A node with a
+  login keeps it.
+- The command still prints `config reloaded` and does not wait for the start. `tnet status` shows whether the
+  start worked, and why it failed.
+- A SIGHUP to `tailnetd` works as before: it tries a failed start again with the settings that the daemon has,
+  and does not read the config file.
+
 ## 0.74.0
 
 ### The system policy can require an exit node by its ID
