@@ -1150,6 +1150,33 @@ fn id_or_name_selector<'a>(
     })
 }
 
+/// Look for a [`ExitNodeChoice::StableIdOrName`] the way the current peers call for
+/// ([`id_or_name_selector`]). It never clears the exit node: a value that matches no peer stays set,
+/// and the engine drops the traffic. `false` when the backend wanted to change the exit node itself.
+async fn reconcile_id_or_name<E: std::fmt::Display>(
+    peer_ids: impl AsyncFnOnce() -> Vec<tailscale::StableNodeId>,
+    in_use: impl FnOnce() -> Option<tailscale::ExitNodeSelector>,
+    set_exit_node: impl AsyncFnOnce(tailscale::ExitNodeSelector) -> std::result::Result<(), E>,
+    tracker: &AutoExitNodeState,
+) -> bool {
+    let Some(value) = tracker.lock().await.id_or_name.clone() else {
+        return true;
+    };
+    let Some(selector) = id_or_name_selector(&value, peer_ids().await.iter()) else {
+        return true;
+    };
+    let guard = tracker.lock().await;
+    if guard.id_or_name.as_ref() != Some(&value) || in_use().as_ref() == Some(&selector) {
+        return true;
+    }
+    match tracker.unless_wanted(set_exit_node(selector)).await {
+        Some(Err(e)) => tracing::warn!(error = %e, "exit node: could not look for it by name"),
+        Some(Ok(())) => {}
+        None => return false,
+    }
+    true
+}
+
 /// The exit-node suggestion recompute loop for one device: Go's `suggestExitNodeLocked` calls from
 /// the netmap path and from `sysPolicyChanged`, so a watcher learns of a new pick — or of the pick
 /// going away — without any client having to ask. Runs until the device's bus closes or the task is
@@ -1212,39 +1239,6 @@ struct EngineSuggestions {
     fired_refresh: Option<tokio::time::Instant>,
 }
 
-impl EngineSuggestions {
-    /// Look for a [`ExitNodeChoice::StableIdOrName`] the way the current peers call for
-    /// ([`id_or_name_selector`]). `false` when the backend wanted to change the exit node itself.
-    async fn reconcile_id_or_name(&self) -> bool {
-        let Some(value) = self.auto_tracker.lock().await.id_or_name.clone() else {
-            return true;
-        };
-        let peers = match self.device.status().await {
-            Ok(status) => status.peers,
-            Err(e) => {
-                tracing::debug!(error = %e, "exit node: could not read the peers");
-                return true;
-            }
-        };
-        let Some(selector) = id_or_name_selector(&value, peers.iter().map(|p| &p.stable_id)) else {
-            return true;
-        };
-        let guard = self.auto_tracker.lock().await;
-        if guard.id_or_name.as_ref() != Some(&value)
-            || self.device.exit_node().as_ref() == Some(&selector)
-        {
-            return true;
-        }
-        let change = change_exit_node(self.device.set_exit_node(Some(selector)));
-        match self.auto_tracker.unless_wanted(change).await {
-            Some(Err(e)) => tracing::warn!(error = %e, "exit node: could not look for it by name"),
-            Some(Ok(())) => {}
-            None => return false,
-        }
-        true
-    }
-}
-
 impl SuggestionHost for EngineSuggestions {
     type Bus = tailscale::IpnBusWatcher;
 
@@ -1263,7 +1257,21 @@ impl SuggestionHost for EngineSuggestions {
     }
 
     async fn recompute(&mut self, trigger: SuggestionTrigger) -> bool {
-        if !self.reconcile_id_or_name().await {
+        let device = &self.device;
+        let looked_up = reconcile_id_or_name(
+            async || match device.status().await {
+                Ok(status) => status.peers.into_iter().map(|p| p.stable_id).collect(),
+                Err(e) => {
+                    tracing::debug!(error = %e, "exit node: could not read the peers");
+                    Vec::new()
+                }
+            },
+            || device.exit_node(),
+            async |sel| change_exit_node(device.set_exit_node(Some(sel))).await,
+            &self.auto_tracker,
+        )
+        .await;
+        if !looked_up {
             return false;
         }
         let accepted_refresh = self.fired_refresh.take();
@@ -22916,6 +22924,54 @@ mod tests {
             (None, true),
         ] {
             assert_eq!(exit_node_differs(&prefs, in_use.as_ref()), differs);
+        }
+    }
+
+    /// The exit node stays set when no peer has the ID or the name, and when the peer that had it
+    /// leaves. The engine then drops the traffic, for an ID and for a name (its test
+    /// `unmatched_exit_node_installs_default_route_and_drops_outbound_until_cleared`). Without an exit
+    /// node, the traffic would leave directly.
+    #[tokio::test]
+    async fn an_id_or_a_name_without_a_peer_never_clears_the_exit_node() {
+        use tailscale::{ExitNodeSelector, StableNodeId};
+        let choice = ExitNodeChoice::StableIdOrName("n2".into());
+        let id = || ExitNodeSelector::StableId(StableNodeId("n2".into()));
+        let name = || ExitNodeSelector::Name("n2".into());
+        let mut tracker = AutoExitNodeTracker::default();
+        tracker.follow(Some(choice.clone()));
+        let tracker = AutoExitNodeState::from(tracker);
+        let in_use = std::cell::RefCell::new(choice.initial_selector());
+        let sets = std::cell::Cell::new(0);
+        for (peers, refuse, expected, expected_sets) in [
+            (&[][..], false, id(), 0),
+            // The peers are known, and none has the ID.
+            (&["n1"][..], false, name(), 1),
+            (&["n1"][..], false, name(), 1),
+            (&["n1", "n2"][..], false, id(), 2),
+            // The exit node leaves. A change that the engine refuses is tried again.
+            (&["n1"][..], true, id(), 3),
+            (&["n1"][..], false, name(), 4),
+            (&["n1", "n2"][..], false, id(), 5),
+            // Every peer leaves, or the peers cannot be read.
+            (&[][..], false, id(), 5),
+        ] {
+            let done = reconcile_id_or_name(
+                async || peers.iter().map(|id| StableNodeId((*id).into())).collect(),
+                || Some(in_use.borrow().clone()),
+                async |sel| {
+                    sets.set(sets.get() + 1);
+                    if refuse {
+                        return Err("refused");
+                    }
+                    *in_use.borrow_mut() = sel;
+                    Ok(())
+                },
+                &tracker,
+            )
+            .await;
+            assert!(done);
+            assert_eq!(*in_use.borrow(), expected, "peers={peers:?}");
+            assert_eq!(sets.get(), expected_sets, "peers={peers:?}");
         }
     }
 
