@@ -295,3 +295,6 @@ ts_control_noise = { package = "geiserx_ts_control_noise", git = "https://github
 
 [profile.release]
 strip = true
+# One optimized unit for all crates: smaller programs, and a slower release build.
+lto = "fat"
+codegen-units = 1
