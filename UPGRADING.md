@@ -26,6 +26,20 @@ repaired without a restart.
 - A SIGHUP to `tailnetd` still tries a failed start again with the settings that the daemon has, and does not
   read the config file. While the node is starting, it now does nothing.
 
+### `tnet switch` connects the profile that you switch to
+
+After `tnet switch <profile>`, the node now connects with that profile, as in Go. Before, it stayed down until
+`tnet up`, and on a locked node until `tailnetd` restarted.
+
+- A profile that was stopped with `tnet down` or is logged out stays down. To keep a profile down, run
+  `tnet down` in it before you switch away.
+- The switch looks at the saved settings of the profile, not at the config file. So the node also connects if the
+  file says `"Enabled": false`, as in Go. `tnet reload-config` then stops it.
+- The start uses no auth key: not `TS_AUTH_KEY`, and not the `AuthKey` of the config file or the system policy.
+- The command does not wait for the connection. `tnet status` shows it. If the start fails, the switch still
+  counts, and the reason is in the answer of the command or in `tnet status`.
+- `tnet switch --new` and `tnet login` work as before.
+
 ## 0.74.0
 
 ### The system policy can require an exit node by its ID

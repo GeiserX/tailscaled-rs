@@ -1,13 +1,13 @@
 //! The start that the daemon makes by itself, without an operator's `up`: at boot, again after a
-//! SIGHUP, and after a `reload-config` on a node that is down. All three go through
+//! SIGHUP, after a `reload-config` on a node that is down, and after a `switch`. All four go through
 //! [`Backend::begin_auto_start`], so the choice of the key and the checks are the same.
 
 use anyhow::Result;
 use secrecy::{ExposeSecret, SecretString};
 
 use super::{
-    Backend, PendingUp, UpOptions, UpOrigin, build_device, build_until_settled, config,
-    shutdown_orphan,
+    Backend, PendingUp, SwitchOutcome, UpOptions, UpOrigin, build_device, build_until_settled,
+    config, shutdown_orphan,
 };
 
 /// The start of the health warning about a start of the daemon's own that failed. `tnet status` looks
@@ -18,7 +18,7 @@ pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
 pub(super) enum StartKey {
     /// The key from the config file, or else the choice of [`Backend::begin_auto_start`].
     AsAtBoot(Option<SecretString>),
-    /// None at all: the node has a login on its control server.
+    /// None at all: the node starts with the login that it has.
     KeepLogin,
 }
 
@@ -48,6 +48,45 @@ pub async fn drive_auto_start(
         return Ok(());
     };
     finish_auto_start(backend, pending, authkey).await
+}
+
+/// `switch`: [`Backend::switch_profile`], and then the start of the target, if that profile is meant to
+/// be up and has its node key. Go does the same (`resetForProfileChangeLocked` ends with `startLocked`,
+/// `ipn/ipnlocal/local.go:8947-9006`). The start gets no auth key: a key from the environment or the
+/// policy is not meant for each profile that an operator switches to.
+///
+/// The start begins in the locked step of the switch, so a bring-up of the outgoing profile cannot come in
+/// between. As in Go, the caller does not wait for the build. `tnet status` shows how it ends.
+pub async fn drive_switch_profile(backend: &Shared, target: &str) -> Result<SwitchOutcome> {
+    let mut be = backend.lock().await;
+    let outcome = be.switch_profile(target).await?;
+    let SwitchOutcome::Switched { id, .. } = &outcome else {
+        return Ok(outcome);
+    };
+    if !be.wants_running() || !be.has_persisted_node_key().await {
+        return Ok(outcome);
+    }
+    let id = id.clone();
+    let failed = |e: &anyhow::Error| {
+        tracing::warn!(error = %format!("{e:#}"), "switch: the node did not start");
+    };
+    match be.begin_auto_start(StartKey::KeepLogin).await {
+        Ok(Some((pending, authkey))) => {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let done = finish_auto_start(&backend, pending, authkey).await;
+                done.unwrap_or_else(|e| failed(&e));
+            });
+            Ok(SwitchOutcome::Started { id, failed: None })
+        }
+        Ok(None) => Ok(outcome),
+        Err(e) => {
+            failed(&e);
+            let why = be.failed_start_health();
+            let failed = Some(why.unwrap_or_else(|| WARN_NODE_NOT_STARTED.to_string()));
+            Ok(SwitchOutcome::Started { id, failed })
+        }
+    }
 }
 
 /// Build and install what [`Backend::begin_auto_start`] began, without the lock during the build.

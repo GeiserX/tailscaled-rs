@@ -894,9 +894,12 @@ pub enum Request {
     /// device, swaps to the target profile's prefs/key, and persists the pointer. A WRITE (it changes
     /// node lifecycle + persisted state) — gated like `up`/`down`.
     ///
-    /// The `Ok` message distinguishes the three outcomes Go's CLI reports in words: already on this
-    /// profile (nothing changed), switched to a profile that still needs a login, and switched to a
-    /// registered profile that is merely down.
+    /// If the saved prefs of the target want it up, the node starts with it, as in Go. The reply does not
+    /// wait for the connection.
+    ///
+    /// The `Ok` message distinguishes the outcomes in words: already on this profile (nothing changed),
+    /// switched to a profile that starts (or why it could not), that still needs a login, or that is
+    /// meant to be down.
     ///
     /// A `target` that matches no known profile is **refused** (Go's `switchProfile`: `No profile
     /// named %q`, exit 1) — nothing is torn down on the refusal path. Creating a profile is a
