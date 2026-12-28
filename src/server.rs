@@ -5364,7 +5364,7 @@ async fn dispatch_with_operator_match(
                 // message. `--reset` opts out of the guard by construction (the operator accepts the
                 // reverts).
                 if !opts.reset {
-                    let reverts = be.up_revert_guard(&opts);
+                    let reverts = be.up_revert_guard_for_retry(&opts).await;
                     if !reverts.is_empty() {
                         return Response::RevertGuard { reverts };
                     }

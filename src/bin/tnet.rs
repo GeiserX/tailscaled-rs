@@ -15397,9 +15397,15 @@ fn explicit_up_flags(up: &UpArgs) -> ExplicitUpFlags {
 /// command line through [`mask_cli_output`] so secrets swallowed into another flag are never
 /// echoed, and appends a short note whenever `<credentials>`, a masked secret, or omitted secret
 /// flags must be filled in before running.
+///
+/// An exit node that `--exit-node` does not accept now (`exit_node_id`) is not in the command, which
+/// would fail with it. A note asks for one.
 fn format_revert_guard(explicit: &ExplicitUpFlags, reverts: &[RevertedPref]) -> String {
+    use std::fmt::Write as _;
+    let unnamed_exit = reverts.iter().find(|r| r.key == "exit_node_id");
     let mut missing: Vec<String> = reverts
         .iter()
+        .filter(|r| r.key != "exit_node_id")
         .map(|r| revert_pref_to_named_flag(&r.key, &r.value).1)
         .collect();
     missing.sort();
@@ -15415,6 +15421,14 @@ fn format_revert_guard(explicit: &ExplicitUpFlags, reverts: &[RevertedPref]) -> 
 
     let mut out = masked_cmd;
     out.push_str("\n\n");
+    if let Some(exit) = unnamed_exit {
+        let _ = writeln!(
+            out,
+            "Note: the command above leaves out your exit node {:?}, because --exit-node does not \
+             accept it now. Add --exit-node=<IP or name>, or --exit-node= to use no exit node.",
+            sanitize_for_terminal(&exit.value)
+        );
+    }
     if has_redacted_creds {
         out.push_str(
             "Note: replace <credentials> with your control server credentials before running.\n",
@@ -31651,6 +31665,33 @@ mod tests {
         assert!(verify_sha256(data, b"", "x").is_err());
         assert!(verify_sha256(data, b"not-hex  f\n", "x").is_err());
         assert!(verify_sha256(data, b"abc  short\n", "x").is_err());
+    }
+
+    #[test]
+    fn format_revert_guard_leaves_out_an_exit_node_that_up_refuses() {
+        let revert = |key: &str, value: &str| RevertedPref {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let out = format_revert_guard(
+            &ExplicitUpFlags {
+                flags: vec!["--accept-dns=false".to_string()],
+                omitted_secrets: false,
+            },
+            &[
+                revert("exit_node_id", "n1"),
+                revert("accept_routes", "true"),
+            ],
+        );
+        assert_eq!(
+            out,
+            format!(
+                "{ACCIDENTAL_UP_PREFIX} --accept-dns=false --accept-routes\n\n\
+                 Note: the command above leaves out your exit node \"n1\", because --exit-node does \
+                 not accept it now. Add --exit-node=<IP or name>, or --exit-node= to use no exit \
+                 node.\n"
+            )
+        );
     }
 
     #[test]

@@ -2030,7 +2030,8 @@ pub struct OptionalFeaturesReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RevertedPref {
     /// Stable, CLI-agnostic pref identifier (e.g. `"advertise_routes"`). The CLI maps this to its
-    /// user-facing flag name; the daemon deliberately does not know flag spellings.
+    /// user-facing flag name; the daemon deliberately does not know flag spellings. `exit_node_id` is
+    /// an exit node that an `up` would refuse now, so the operator must name another one.
     pub key: String,
     /// The current value that would be lost, rendered as the string the operator must re-supply to
     /// keep it (e.g. `"10.0.0.0/8"`, `"true"`, an exit-node selector). For a boolean pref this is
