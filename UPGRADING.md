@@ -97,8 +97,10 @@ through it, and `tnet up` left the node down. A node that was up also did not st
 - After a `tnet logout` that could not be saved, the key is gone. The node can still log in again at a restart if
   an auth key is in the environment or in the config file. Run `tnet logout` again until it reports no error.
 - Two changes are refused if they cannot be saved: a first login, and a move to another control server. Nothing is
-  sent then, and a running node keeps its connection.
-- With `--config`, `tailnetd` still does not start if it cannot save the settings, as in Go.
+  sent then, and a running node keeps its connection. A move to a server that the config file or the system policy
+  names needs no save, because the next start finds the server there.
+- With `--config`, `tailnetd` still does not start if it cannot save the settings from the config file, as in Go.
+  A changed `--tun` is used also if it cannot be saved.
 
 ## 0.73.0
 

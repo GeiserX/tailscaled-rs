@@ -4236,11 +4236,23 @@ const WARN_EXIT_NODE_NOT_IN_USE_LOCKED: &str = "The exit node in the preferences
 /// it: a node that is down but could not save that must not answer "already stopped".
 pub const WARN_SETTINGS_NOT_SAVED: &str = "The settings in use could not be saved";
 
+/// The numbers of the last saves that worked ([`Backend::saves`]) since the prefs of a profile were
+/// loaded. A switch starts a new one: a save of other prefs saves nothing of these.
+#[derive(Debug, Default)]
+struct GoodSaves {
+    /// The prefs, with or without the list of profiles.
+    prefs: std::sync::atomic::AtomicU64,
+    /// The prefs and the list of profiles.
+    all: std::sync::atomic::AtomicU64,
+}
+
 /// Why the last save of the prefs failed ([`Backend::persist_prefs`]).
 #[derive(Debug, Clone)]
 struct UnsavedPrefs {
     /// The number of that save ([`Backend::saves`]).
     save: u64,
+    /// The saves of the same prefs that worked, also later ones.
+    good_saves: std::sync::Arc<GoodSaves>,
     /// The prefs are saved, and only the list of profiles is not. A restart loses nothing then, but
     /// `tnet switch --list` does not show the profile.
     only_list: bool,
@@ -4251,6 +4263,16 @@ struct UnsavedPrefs {
 }
 
 impl UnsavedPrefs {
+    /// Whether no later save has put this right. A save always writes all prefs.
+    fn is_outstanding(&self) -> bool {
+        let good = if self.only_list {
+            &self.good_saves.all
+        } else {
+            &self.good_saves.prefs
+        };
+        good.load(std::sync::atomic::Ordering::Relaxed) < self.save
+    }
+
     /// What could not be saved, after "but" in the error of a command. `what` stands for the settings.
     fn text(&self, what: &str, lost: &str) -> String {
         let error = &self.error;
@@ -4281,19 +4303,18 @@ struct UndoSave {
 
 /// Finish a command that changed the prefs: a failed save does not stop it, but it ends with an error,
 /// after the command's own error if it has one. `failed` is the command's own failed save
-/// ([`Backend::failed_save`]). It does not matter any more if a later save worked, because a save
-/// always writes all prefs.
+/// ([`Backend::failed_save`]). It does not matter any more if a later save put it right.
 async fn report_unsaved<T>(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     failed: Option<UnsavedPrefs>,
     result: Result<T>,
 ) -> Result<T> {
     let be = backend.lock().await;
-    let Some(failed) = failed.filter(|failed| be.last_good_save < failed.save) else {
+    let Some(failed) = failed.filter(UnsavedPrefs::is_outstanding) else {
         return result;
     };
-    let retry = if be.unsaved_prefs.is_none() {
-        // A profile switch, which has loaded other prefs.
+    let switched = !std::sync::Arc::ptr_eq(&failed.good_saves, &be.good_saves);
+    let retry = if switched {
         "They are lost, because the profile was switched."
     } else if be.config_locked {
         "They are lost when tailnetd restarts. Run `tnet reload-config` to try again; that interrupts \
@@ -4302,7 +4323,10 @@ async fn report_unsaved<T>(
         "They are lost when tailnetd restarts."
     };
     Err(match result {
-        Ok(_) if be.unsaved_prefs.is_none() => {
+        Ok(_) if switched && failed.only_list => {
+            anyhow!("The new settings are saved, but {}", failed.text("", retry))
+        }
+        Ok(_) if switched => {
             anyhow!("The new settings {}", failed.text("", retry))
         }
         Ok(_) => anyhow!(
@@ -4858,8 +4882,8 @@ pub struct Backend {
     unsaved_prefs: Option<UnsavedPrefs>,
     /// How many times the prefs were saved or could not be saved.
     saves: u64,
-    /// The number of the last save that worked.
-    last_good_save: u64,
+    /// The last saves of these prefs that worked.
+    good_saves: std::sync::Arc<GoodSaves>,
     /// [`Prefs::control_url`] as the prefs file has it.
     saved_control_url: Option<String>,
     /// `ServerURL` of the config file that was applied last. The next start applies it again.
@@ -5443,7 +5467,7 @@ impl Backend {
             credentials_server: None,
             unsaved_prefs: None,
             saves: 0,
-            last_good_save: 0,
+            good_saves: Default::default(),
             saved_control_url,
             config_server: None,
             boot_attempted_up: false,
@@ -6227,6 +6251,7 @@ impl Backend {
         self.end_profile_foreground_serves(&self.current_profile.clone());
         self.saved_control_url = next_prefs.control_url.clone();
         self.unsaved_prefs = None;
+        self.good_saves = Default::default();
         self.prefs = next_prefs;
         self.login_unsaved = false;
         self.ever_configured = false;
@@ -6482,6 +6507,7 @@ impl Backend {
         self.end_profile_foreground_serves(&self.current_profile.clone());
         self.saved_control_url = prefs.control_url.clone();
         self.unsaved_prefs = None;
+        self.good_saves = Default::default();
         self.prefs = prefs;
         self.prefs_path = prefs_path;
         self.key_path = key_path;
@@ -11173,12 +11199,17 @@ impl Backend {
     fn record_save(&mut self, saved: &Result<()>, only_list: bool) {
         self.unsaved_prefs = saved.as_ref().err().map(|e| UnsavedPrefs {
             save: self.saves,
+            good_saves: self.good_saves.clone(),
             only_list,
             error: format!("{e:#}"),
             cause: e.root_cause().to_string(),
         });
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        if saved.is_ok() || only_list {
+            self.good_saves.prefs.store(self.saves, relaxed);
+        }
         if saved.is_ok() {
-            self.last_good_save = self.saves;
+            self.good_saves.all.store(self.saves, relaxed);
         }
         // Wake any prefs watchers — this is the single chokepoint every prefs mutation funnels
         // through, so one tick here covers up/set/logout/switch/reload-config, also when the save
@@ -12393,7 +12424,7 @@ mod tests {
             credentials_server: None,
             unsaved_prefs: None,
             saves: 0,
-            last_good_save: 0,
+            good_saves: Default::default(),
             saved_control_url: None,
             config_server: None,
             boot_attempted_up: false,
@@ -28401,12 +28432,17 @@ mod tests {
         let lost = set(None).await;
         be.lock().await.create_profile("work").await.unwrap();
         assert!(unsaved_warnings(&be).await.is_empty());
-        let lost = report(lost).await;
-        assert!(
-            lost.contains("could not be saved") && lost.contains("was switched"),
-            "{lost}"
-        );
-        assert!(!lost.contains("in use"), "{lost}");
+        for other_profile_saves in [false, true] {
+            if other_profile_saves {
+                assert!(set(Some("100.64.0.9")).await.is_none());
+            }
+            let lost = report(lost.clone()).await;
+            assert!(
+                lost.contains("could not be saved") && lost.contains("was switched"),
+                "{lost}"
+            );
+            assert!(!lost.contains("in use"), "{lost}");
+        }
         blocked.unblock();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -28421,7 +28457,17 @@ mod tests {
         let (be, dir, _) = node_that_is_up("list").await;
         be.lock().await.create_profile("work").await.unwrap();
         be.lock().await.prefs.has_logged_in = true;
-        let _ = std::fs::remove_file(profile::profiles_file_path(&dir));
+        let list = profile::profiles_file_path(&dir);
+        let _ = std::fs::remove_file(&list);
+        // Another command could not save the prefs before.
+        let before = {
+            let mut be = be.lock().await;
+            let blocked = BlockedPrefs::new(be.prefs_path.parent().unwrap());
+            let before = be.saves;
+            be.begin_set(exit_node(Some("100.64.0.8"))).await.unwrap();
+            blocked.unblock();
+            be.failed_save(before).expect("a failed save")
+        };
         // The list is in this folder, and the prefs of the profile are in one below it.
         let mode = |mode| std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
         mode(0o500);
@@ -28453,10 +28499,30 @@ mod tests {
         );
         let restarted = Backend::load(&dir).await.unwrap();
         assert_eq!(restarted.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+        // That saved the prefs, so the other command has nothing to report any more.
+        report_unsaved(&be, Some(before), Ok(())).await.unwrap();
 
         mode(0o700);
         drive_set(&be, exit_node(None)).await.unwrap();
         assert!(be.lock().await.unsaved_prefs.is_none());
+
+        // The profile is switched before the command ends.
+        std::fs::remove_file(&list).unwrap();
+        mode(0o500);
+        let failed = {
+            let mut be = be.lock().await;
+            let before = be.saves;
+            be.begin_set(exit_node(Some("100.64.0.9"))).await.unwrap();
+            be.failed_save(before)
+        };
+        mode(0o700);
+        be.lock().await.switch_profile("default").await.unwrap();
+        let err = report_unsaved(&be, failed, Ok(())).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with("The new settings are saved, but the list of profiles could not"),
+            "{err}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
