@@ -27,6 +27,48 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.74.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.73.0...v0.74.0) (2026-12-28)
+
+
+### Before you upgrade
+
+These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.74.0/UPGRADING.md) says what to do for each one.
+
+- **[The system policy can require an exit node](https://github.com/GeiserX/tailscaled-rs/blob/v0.74.0/UPGRADING.md#the-system-policy-can-require-an-exit-node-by-its-id).** `ExitNodeID` in the policy file is now in force. If that exit node does not exist or is not approved, the node has no internet access through the tunnel. Users can no longer choose an exit node if the policy names one, unless it has `ExitNode.AllowOverride`. Before you go back to 0.73.0 or older, follow the steps in UPGRADING.md. Otherwise the traffic leaves without the exit node.
+- **[A config file locks the node](https://github.com/GeiserX/tailscaled-rs/blob/v0.74.0/UPGRADING.md#a-config-file-locks-the-node).** While `tailnetd` runs with `--config`, commands such as `tnet up`, `down`, `set` and `logout` are refused. Add `"Locked": false` to the config file to keep the old behaviour.
+- **[A subnet router forwards traffic](https://github.com/GeiserX/tailscaled-rs/blob/v0.74.0/UPGRADING.md#a-subnet-router-forwards-traffic).** A node with `--advertise-routes` now forwards TCP and UDP to those networks. Before, it dropped that traffic. Check which routes your nodes advertise.
+- **[A node in TUN mode has a PeerAPI](https://github.com/GeiserX/tailscaled-rs/blob/v0.74.0/UPGRADING.md#a-node-in-tun-mode-has-a-peerapi).** It answers on one TCP port of the tailnet address. If the node has a Taildrop directory, peers can now send it files.
+
+### Settings that cannot be saved
+
+0.73.0 is affected. If `tailnetd` could not save its settings, for example because the disk was full, a command stopped halfway:
+
+- `tnet get` showed a new exit node, but the traffic did not go through it.
+- `tnet up` left the node down, and a node that was up did not start with the daemon.
+
+The daemon now uses the new settings all the same, as Go does. The command still ends with an error, because a restart brings the old settings back. A health warning stays until a save works.
+
+After a `tnet down` or `tnet logout` that reports this error, run the command again until it reports none. Until then, a restart can connect the node again. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.74.0/UPGRADING.md#settings-that-cannot-be-saved-are-used-until-the-restart) has the details and the exceptions.
+
+### ⚠ BREAKING CHANGES
+
+* **policy:** the library type `Prefs` has a new field, `exit_node_id`. Code that builds `Prefs` with all its fields must add it. `Prefs::exit_node_choice` and `Prefs::set_exit_node_choice` read and change the exit node.
+
+### Features
+
+* **config:** read the config from the user data of an EC2 instance ([9ca26c9](https://github.com/GeiserX/tailscaled-rs/commit/9ca26c9326690092f0b85437dc232b656860c8f7))
+* **config:** refuse changes by users while a config file is in use, as Go does by default ([a637730](https://github.com/GeiserX/tailscaled-rs/commit/a6377305cb855c85d06f5b729fd193b8669a020e))
+* **policy:** use the exit node that the system policy or the config names by ID ([cc596c1](https://github.com/GeiserX/tailscaled-rs/commit/cc596c189fc5ba9db3fd1c5ef0b1b8945eb5207c))
+* **policy:** warn about each policy key that has no effect on this daemon ([9feb3c0](https://github.com/GeiserX/tailscaled-rs/commit/9feb3c07283115fb53a45c45d6e61b7a0ab85e1e))
+* **tun:** serve the PeerAPI in TUN mode, so that peers can use it as in netstack mode ([447fcde](https://github.com/GeiserX/tailscaled-rs/commit/447fcdee0ab800607574a31b6a653529c4c77652))
+
+
+### Bug Fixes
+
+* **prefs:** use new settings also when they cannot be saved ([111388f](https://github.com/GeiserX/tailscaled-rs/commit/111388f4a2bdfefde45da235c0d37f31fc3950fa))
+* **routes:** forward the traffic for the subnet routes that the node advertises ([d9ed7f9](https://github.com/GeiserX/tailscaled-rs/commit/d9ed7f972670fd60c92dc991ac79a5fbd67be9b1))
+* start with --tun if the settings cannot be saved ([cf91d76](https://github.com/GeiserX/tailscaled-rs/commit/cf91d768156876c98d9c34a451b89c2fd1996ede))
+
 ## [0.73.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.72.0...v0.73.0) (2026-12-27)
 
 

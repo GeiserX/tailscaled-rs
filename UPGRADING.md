@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.74.0
 
 ### The system policy can require an exit node by its ID
 
