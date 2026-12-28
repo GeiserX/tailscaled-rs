@@ -7,6 +7,7 @@ control_url = null
 exit_node = null
 exit_node_id = null
 hostname = null
+login_server = null
 node_nickname = null
 operator_user = null
 taildrop_dir = null

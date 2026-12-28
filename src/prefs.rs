@@ -96,14 +96,22 @@ pub fn redact_url_credentials_in_text(text: &str) -> String {
 /// Mask every `tskey-[A-Za-z0-9_-]+` token in `s` as `tskey-XXXX...` (same length), matching Go's
 /// `sanitizeWriter` (`cmd/tailscale/cli/cli.go:606-633`).
 pub fn mask_tskey_in_output(s: &str) -> String {
-    const PREFIX: &str = "tskey-";
+    mask_after(s, "tskey-")
+}
+
+/// [`mask_tskey_in_output`], also for the keys of Headscale (`hskey-`).
+pub(crate) fn mask_auth_keys(s: &str) -> String {
+    mask_after(&mask_after(s, "tskey-"), "hskey-")
+}
+
+fn mask_after(s: &str, prefix: &str) -> String {
     let mut bytes = s.as_bytes().to_vec();
     let mut pos = 0;
     while let Some(rel) = bytes[pos..]
-        .windows(PREFIX.len())
-        .position(|w| w == PREFIX.as_bytes())
+        .windows(prefix.len())
+        .position(|w| w == prefix.as_bytes())
     {
-        let start = pos + rel + PREFIX.len();
+        let start = pos + rel + prefix.len();
         let mut i = start;
         while i < bytes.len() {
             let b = bytes[i];
@@ -387,6 +395,11 @@ pub struct Prefs {
     /// then asks the key file.
     #[serde(default)]
     pub has_logged_in: bool,
+    /// The control server that confirmed the login, without credentials. `control_url` can name another
+    /// one by now, and a login counts only for its own server (`Backend::reload_config`). `None` in the
+    /// file of an older release, and after a loss of the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_server: Option<String>,
     /// No node key belongs to these prefs yet. A bring-up saves the prefs without it, together with the
     /// control server, before it makes the key. So a key beside prefs that still say it is from other
     /// prefs: a power failure has undone one of the two files ([`Prefs::load_profile`]). Go keeps the
@@ -447,6 +460,7 @@ impl Default for Prefs {
             tun_name: None,
             tun_mtu: None,
             has_logged_in: false,
+            login_server: None,
             no_key: false,
             control_server_lost: false,
             started_after_loss: false,

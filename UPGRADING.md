@@ -14,8 +14,11 @@ repaired without a restart.
 - **A node that was stopped with `tnet down` connects again after a reload**, as in Go. To keep it down, set
   `"Enabled": false` in the config file.
 - A node that was logged out stays logged out.
-- The `AuthKey` in the file is now used after a reload, but only if the node has no login yet. A node with a
-  login keeps it.
+- The `AuthKey` in the file is now used after a reload, if the node has no login on its control server. A node
+  that already has a login there keeps it, and the key is not used.
+- If the file names another `ServerURL`, the login does not count there. A node that is down, or that still
+  waits for a login, then uses the `AuthKey` on the new server. If the settings of the node were lost, it also
+  uses the key.
 - The command still prints `config reloaded` and does not wait for the start. `tnet status` shows whether the
   start worked, and why it failed.
 - A SIGHUP to `tailnetd` works as before: it tries a failed start again with the settings that the daemon has,
