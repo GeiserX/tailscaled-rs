@@ -11211,9 +11211,13 @@ impl Backend {
     /// command ends with an error ([`report_unsaved`]), and the health warning stays until a save works.
     async fn save_prefs(&mut self) {
         if let Err(e) = self.persist_prefs().await {
-            tracing::warn!(
-                "{e:#}; the new settings are used, but a restart brings the old ones back"
-            );
+            if self.unsaved_prefs.as_ref().is_some_and(|u| u.only_list) {
+                tracing::warn!("{e:#}");
+            } else {
+                tracing::warn!(
+                    "{e:#}; the new settings are used, but a restart brings the old ones back"
+                );
+            }
         }
     }
 
@@ -11356,13 +11360,13 @@ impl Backend {
     /// * **`ever_configured` is not set** even when it does write. Choosing a data path on the
     ///   command line is not the deliberate "this node is configured" act that `up` or `--config` is.
     ///
+    /// Returns whether it saved the flag. A failed save does not stop the start, as in Go, which does not
+    /// save the flag: it is read again at each start. The health warning says that the save failed.
+    ///
     /// A resolved netstack transport leaves `tun_name`/`tun_mtu` alone — both are documented as ignored
     /// while TUN is off, so clearing them would throw away a name the operator set for the next time
     /// they enable it.
-    pub async fn apply_tun_flag(
-        &mut self,
-        transport: &crate::tunflag::TunTransport,
-    ) -> Result<bool> {
+    pub async fn apply_tun_flag(&mut self, transport: &crate::tunflag::TunTransport) -> bool {
         let (tun_enabled, tun_name) = match transport {
             crate::tunflag::TunTransport::Netstack => (false, self.prefs.tun_name.clone()),
             // `None` (Go's bare `utun` on darwin) means "let the platform default choose", which is
@@ -11370,12 +11374,12 @@ impl Backend {
             crate::tunflag::TunTransport::Tun { name } => (true, name.clone()),
         };
         if self.prefs.tun_enabled == tun_enabled && self.prefs.tun_name == tun_name {
-            return Ok(false);
+            return false;
         }
         self.prefs.tun_enabled = tun_enabled;
         self.prefs.tun_name = tun_name;
-        self.persist_prefs().await?;
-        Ok(true)
+        self.save_prefs().await;
+        self.unsaved_prefs.is_none()
     }
 
     /// Apply a declarative `--config` document over the loaded prefs and persist the result, returning
@@ -24338,8 +24342,7 @@ mod tests {
         //     never-configured node must not acquire a prefs.json just by being started.
         let changed = be
             .apply_tun_flag(&crate::tunflag::TunTransport::Netstack)
-            .await
-            .expect("applying the netstack transport cannot fail");
+            .await;
         assert!(!changed, "an unchanged transport must report no change");
         assert!(
             !be.prefs_path.exists(),
@@ -24353,8 +24356,7 @@ mod tests {
             .apply_tun_flag(&crate::tunflag::TunTransport::Tun {
                 name: Some("tailscale0".to_string()),
             })
-            .await
-            .expect("applying a TUN transport cannot fail");
+            .await;
         assert!(changed, "switching to TUN is a change");
         assert!(be.prefs.tun_enabled);
         assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
@@ -24377,8 +24379,7 @@ mod tests {
         //     name the operator set for the next time they enable it.
         let changed = be
             .apply_tun_flag(&crate::tunflag::TunTransport::Netstack)
-            .await
-            .expect("applying the netstack transport cannot fail");
+            .await;
         assert!(changed, "switching off TUN is a change");
         assert!(!be.prefs.tun_enabled);
         assert_eq!(
@@ -24391,8 +24392,7 @@ mod tests {
         //     already this daemon's spelling for "let the platform default choose".
         let changed = be
             .apply_tun_flag(&crate::tunflag::TunTransport::Tun { name: None })
-            .await
-            .expect("applying a TUN transport cannot fail");
+            .await;
         assert!(changed, "TUN with no name is a change from netstack");
         assert!(be.prefs.tun_enabled && be.prefs.tun_name.is_none());
 
@@ -28305,24 +28305,68 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// At the start, a `--config` that cannot be saved is an error, as in Go. So is a `--tun` that
-    /// changes the saved settings. One that changes nothing needs no save.
+    /// At the start, a `--config` that cannot be saved is an error, as in Go. A `--tun` is not: the node
+    /// comes up with it and shows the warning. What needs a save before a login is still refused.
     #[tokio::test]
-    async fn settings_from_the_command_line_must_be_saved_at_the_start() {
+    async fn a_start_needs_a_save_for_the_config_and_not_for_the_tun_flag() {
         use crate::tunflag::TunTransport;
         let (be, dir, _) = node_that_is_up("start").await;
-        let mut be = be.lock().await;
-        let _blocked = BlockedPrefs::new(&dir);
+        {
+            let mut be = be.lock().await;
+            be.prefs.tun_enabled = true;
+            be.persist_prefs().await.unwrap();
+            be.stop_device().await;
+        }
+        let first_login = dir.join("first-login");
+        std::fs::create_dir(&first_login).unwrap();
+        std::fs::copy(dir.join("prefs.json"), first_login.join("prefs.json")).unwrap();
+
+        // The daemon starts again. The flag asks for the data path that needs no root.
+        let mut daemon = Backend::load(&dir).await.unwrap();
+        let blocked = BlockedPrefs::new(&dir);
+        assert!(!daemon.apply_tun_flag(&TunTransport::Netstack).await);
+        assert!(!daemon.prefs_tun());
+        let key = std::fs::read(dir.join("node.key.json")).unwrap();
+        for force_reauth in [false, true] {
+            let opts = UpOptions {
+                force_reauth,
+                ..up_to("https://new.example.com")
+            };
+            let err = daemon.up(None, opts).await.unwrap_err();
+            assert!(format!("{err:#}").starts_with("up: nothing was changed"));
+            assert_eq!(std::fs::read(dir.join("node.key.json")).unwrap(), key);
+        }
+        assert!(daemon.device.is_none());
+        daemon.up(None, UpOptions::default()).await.unwrap();
+        assert!(daemon.device.is_some());
+        assert!(!daemon.prefs_tun());
+        let health = daemon.status().await.health;
+        assert!(
+            health
+                .iter()
+                .any(|h| h.starts_with(WARN_SETTINGS_NOT_SAVED)),
+            "{health:?}"
+        );
+
         let file = dir.join("c.json");
         std::fs::write(&file, r#"{"version":"alpha0"}"#).unwrap();
         let config = crate::conffile::load(&crate::conffile::ConfigSource::File(file)).unwrap();
-        let err = be.apply_config_with_tun(&config, None).await.unwrap_err();
+        let err = daemon
+            .apply_config_with_tun(&config, Some(false))
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("saving prefs to"), "{err:#}");
-        assert!(!be.apply_tun_flag(&TunTransport::Netstack).await.unwrap());
-        let tun = TunTransport::Tun { name: None };
-        let err = be.apply_tun_flag(&tun).await.unwrap_err();
-        assert!(format!("{err:#}").contains("saving prefs to"), "{err:#}");
-        be.stop_device().await;
+        blocked.unblock();
+        daemon.stop_device().await;
+
+        // A node without a key.
+        let mut daemon = Backend::load(&first_login).await.unwrap();
+        let _blocked = BlockedPrefs::new(&first_login);
+        assert!(!daemon.apply_tun_flag(&TunTransport::Netstack).await);
+        let err = daemon.up(None, UpOptions::default()).await.unwrap_err();
+        assert!(format!("{err:#}").starts_with("up: nothing was changed"));
+        assert!(daemon.device.is_none());
+        assert!(!first_login.join("node.key.json").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -28381,12 +28425,18 @@ mod tests {
         // The list is in this folder, and the prefs of the profile are in one below it.
         let mode = |mode| std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
         mode(0o500);
+        let logs = LogLines::default();
+        let log = logs.capture();
         let err = format!(
             "{:#}",
             drive_set(&be, exit_node(Some("100.64.0.9")))
                 .await
                 .unwrap_err()
         );
+        drop(log);
+        let logged = logs.text();
+        assert!(logged.contains("profiles.json"), "{logged}");
+        assert!(!logged.contains("old ones back"), "{logged}");
         assert!(
             err.starts_with(
                 "The new settings are in use, but the list of profiles could not be saved: "
