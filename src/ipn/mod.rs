@@ -8773,11 +8773,12 @@ impl Backend {
         // `WantRunning:false`, so the same `ipnauth.Disconnect` check applies), and a refusal must
         // leave the registration intact.
         self.check_disconnect_policy(actor).await?;
-        // Go answers a logout without a node key with success before it checks the lock
-        // (`ipn/ipnlocal/local.go:7602-7626`).
-        if self.has_node_key {
-            self.check_config_unlocked()?;
+        // Go answers a logout without a node key with success before it checks the lock, and changes
+        // nothing (`ipn/ipnlocal/local.go:7602-7626`).
+        if self.config_locked && !self.has_node_key {
+            return Ok(());
         }
+        self.check_config_unlocked()?;
         // Read the pre-edit intent for the same transition guard `down` uses: Go routes a logout
         // through the same `WantRunning:false` edit, so `onEditPrefsLocked` fires for it too.
         let was_running = self.prefs.want_running;
@@ -23998,7 +23999,18 @@ mod tests {
         assert!(!be.prefs.want_running);
         // Go: a logout without a node key has nothing to do, locked or not.
         be.has_node_key = false;
+        be.prefs.want_running = true;
+        be.persist_prefs().await.unwrap();
+        let state = |be: &Backend| {
+            (
+                serde_json::to_value(&be.prefs).unwrap(),
+                std::fs::read_to_string(&be.prefs_path).unwrap(),
+                be.generation,
+            )
+        };
+        let before = state(&be);
         be.logout(operator()).await.unwrap();
+        assert_eq!(state(&be), before);
 
         // A reload also unlocks. A file that cannot be read changes nothing.
         write(r#"{"version":"alpha0","Locked":false}"#);
