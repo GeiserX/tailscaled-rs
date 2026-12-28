@@ -36,6 +36,7 @@ After `tnet switch <profile>`, the node now connects with that profile, as in Go
 - The switch looks at the saved settings of the profile, not at the config file. So the node also connects if the
   file says `"Enabled": false`, as in Go. `tnet reload-config` then stops it.
 - The start uses no auth key: not `TS_AUTH_KEY`, and not the `AuthKey` of the config file or the system policy.
+  If the profile has no login on its server yet, `tnet reload-config` then uses the `AuthKey` of the config file.
 - The command does not wait for the connection. `tnet status` shows it. If the start fails, the switch still
   counts, and the reason is in the answer of the command or in `tnet status`.
 - `tnet switch --new` and `tnet login` work as before.

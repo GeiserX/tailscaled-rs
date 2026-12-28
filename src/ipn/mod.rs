@@ -7716,14 +7716,15 @@ impl Backend {
             .await
     }
 
-    /// Refuse a change by a user while the config file is locked (Go `checkPrefsLocked`,
-    /// `ipn/ipnlocal/local.go:5412-5415`, and `setServeConfigLocked`, `ipn/ipnlocal/serve.go:361-363`).
-    /// The daemon's own changes do not come here: a reload of the config file, the start at boot and a
-    /// rebuild.
+    /// Whether users cannot change the node, because the config file is locked.
     pub(crate) fn is_config_locked(&self) -> bool {
         self.config_locked
     }
 
+    /// Refuse a change by a user while the config file is locked (Go `checkPrefsLocked`,
+    /// `ipn/ipnlocal/local.go:5412-5415`, and `setServeConfigLocked`, `ipn/ipnlocal/serve.go:361-363`).
+    /// The daemon's own changes do not come here: a reload of the config file, the start at boot and a
+    /// rebuild.
     fn check_config_unlocked(&self) -> Result<()> {
         if self.config_locked {
             return Err(anyhow!(CONFIG_LOCKED));
@@ -29430,7 +29431,8 @@ mod tests {
     }
 
     /// Go starts the target of a `switch` with its saved prefs (`resetForProfileChangeLocked`). One that
-    /// was stopped or logged out stays down, and so does one without its node key.
+    /// was stopped or logged out stays down, and so does one without its node key. The always-on policy
+    /// starts a stopped one too, as at boot.
     #[tokio::test]
     async fn a_switch_starts_a_profile_that_its_settings_want_up() {
         ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
@@ -29446,6 +29448,7 @@ mod tests {
                 "(not connected — run `tnet reload-config` to connect with the settings of the config \
                  file)",
             ),
+            ("stopped, always on", false, true, connecting),
             (
                 "logged out",
                 false,
@@ -29468,7 +29471,7 @@ mod tests {
         for (state, locked, starts, says) in cases {
             let name = format!("{state}, locked: {locked}");
             let (mut be, dir, control) = backend_with_work("switch-starts", |prefs| {
-                prefs.want_running = state != "stopped";
+                prefs.want_running = !state.starts_with("stopped");
                 prefs.logged_out = state == "logged out";
             })
             .await;
@@ -29478,7 +29481,12 @@ mod tests {
                 std::fs::remove_file(key).unwrap();
             }
             be.config_locked = locked;
-            let policy = r#"{"AuthKey":"tskey-auth-POLICY"}"#;
+            let policy = match state {
+                "stopped, always on" => {
+                    r#"{"AuthKey":"tskey-auth-POLICY","AlwaysOn.Enabled":true}"#
+                }
+                _ => r#"{"AuthKey":"tskey-auth-POLICY"}"#,
+            };
             be.test_sys_policy = Some(syspolicy::resolve_json_for_test(policy).unwrap());
             let cache_dir = profile::profile_netmap_cache_dir(&dir, "work");
             let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
