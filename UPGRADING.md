@@ -58,11 +58,12 @@ them, `tailnetd` now refuses the connection. Before you upgrade, do one of these
   authority. Where to set it: [packaging/README.md](packaging/README.md), section 2c. Then restart `tailnetd`. The
   backend of a Tailscale Service does not use this file.
 
-### Funnel and Tailscale Services close some connections
+### Funnel and web Services close some connections
 
-A request with both `Content-Length` and `Transfer-Encoding` is answered as before, and then the connection is
-closed, as RFC 9112 requires. A client that sends such requests opens a new connection for the next one. Most
-clients never send both.
+Funnel and Tailscale Services for HTTP or HTTPS answer a request with both `Content-Length` and
+`Transfer-Encoding` as before, and then close the connection, as RFC 9112 requires. A client that sends such
+requests opens a new connection for the next one. Most clients never send both. A Service for TCP passes the bytes
+on, so there the backend decides when the connection closes.
 
 ## 0.74.0
 
