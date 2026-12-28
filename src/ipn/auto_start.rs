@@ -27,16 +27,22 @@ type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
 /// The auto-start against a shared [`Backend`], for the retry after a SIGHUP. No operator asked for
 /// it: it resumes the saved prefs, so a combination that only an operator's `up` is refused for does
 /// not keep the node down. Nothing starts if a `down` or a `logout` got in first: the intent is read
-/// in the locked step that begins the bring-up.
+/// in the locked step that begins the bring-up. Nothing starts either while the node starts already or
+/// is up: that start can have an auth key that this one does not have.
 pub async fn drive_auto_start(
     backend: &Shared,
     config_authkey: Option<SecretString>,
 ) -> Result<()> {
-    let begun = backend
-        .lock()
-        .await
-        .begin_auto_start(StartKey::AsAtBoot(config_authkey))
-        .await?;
+    let begun = {
+        let mut be = backend.lock().await;
+        let state = be.status_with_peers(false).await.state;
+        if be.bring_up_in_flight() || matches!(state.as_str(), "Running" | "Starting") {
+            tracing::info!("auto-start retry: the node is starting already or is up");
+            return Ok(());
+        }
+        be.begin_auto_start(StartKey::AsAtBoot(config_authkey))
+            .await?
+    };
     let Some((pending, authkey)) = begun else {
         tracing::info!("auto-start retry: the node is meant to be down by now");
         return Ok(());
