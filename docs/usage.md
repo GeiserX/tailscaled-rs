@@ -142,15 +142,18 @@ against. `set` never re-authenticates and never changes whether the node is up o
 ### The Linux firewall
 
 On Linux in TUN mode the node manages firewall rules, as Go does. They let tailnet traffic in, drop
-packets from other interfaces that claim a tailnet address, and make a subnet router or an exit node
-work without rules of your own. `up`, `login` and `set` take three flags for them. On other platforms
+packets from other interfaces that claim a tailnet address, and cover the traffic that the kernel
+forwards for the tailnet. `up`, `login` and `set` take three flags for them. On other platforms
 the flags are refused, and in netstack mode they change nothing.
 
 | Flag | Default | What it does |
 | --- | --- | --- |
-| `--snat-subnet-routes` | `true` | Traffic to your advertised routes gets this node's address as its source. With `=false` the machines there see the tailnet addresses, and need a route back to them. |
-| `--stateful-filtering` | `false` | Forwards only replies to connections that the tailnet opened. |
+| `--snat-subnet-routes` | `true` | Tailnet traffic that the kernel forwards gets this node's address as its source. |
+| `--stateful-filtering` | `false` | The kernel forwards only replies to connections that the tailnet opened. |
 | `--netfilter-mode` | `on` | `on` keeps the `ts-*` chains and calls them. `nodivert` keeps the chains, and you add the calls. `off` leaves the firewall alone. On a Synology it is always `off`. |
+
+The first two flags do not change the traffic to your advertised routes. The node makes those connections
+itself, so the machines there always see an address of this node, also with `--snat-subnet-routes=false`.
 
 `tnet set` changes the rules of a running node at once, and shutdown removes them. If the firewall
 cannot be changed, `tnet status` shows the error. A host needs `iptables` or `nft` for every mode but
@@ -202,7 +205,9 @@ address, or a peer that offers no exit was stored as a working pref and then rou
 command saying why.
 
 A node forwards TCP, UDP and ping to the routes it advertises, once the tailnet admin approves them. This
-needs no root and no IP forwarding in the kernel, because the node makes the connections itself.
+needs no root and no IP forwarding in the kernel, because the node makes the connections itself. This does not
+include `--advertise-exit-node`: the node advertises itself as an exit node, but does not forward internet
+traffic for its peers.
 
 `--advertise-routes` is validated as a **set**, together with `--advertise-exit-node`, the way Go's
 `netutil.CalcAdvertiseRoutes` validates the two (on `up`, `set`, `check-prefs` and a `--config` file

@@ -15,7 +15,9 @@ node is unknown or gone, the node drops the traffic that belongs to it, as Go do
   upgrade. Without it the node has no internet access through the tunnel.
 - `tnet up` and `tnet set` now refuse `--exit-node` when the policy has `ExitNodeID` or `ExitNodeIP` with any
   value. Set `ExitNode.AllowOverride` to let users choose another exit node.
-- `exitNode` in the config file now also takes a stable node ID. Names and addresses work as before.
+- `exitNode` in the config file now also takes a stable node ID. Names and addresses work as before. If no node
+  has that ID, the exit node with that text as its name is used. If it must be exactly the node with that ID, use
+  `ExitNodeID` in the policy file.
 - If you go back to 0.73.0 or older while the policy has `ExitNodeID`, the traffic of the node leaves directly,
   without the exit node. An older release does not use that key, and does not know the ID that this one saved.
   Before you go back:
@@ -35,6 +37,8 @@ file; config file is locked", as in Go. Before, the change was accepted and the 
 - To keep the old behaviour, add `"Locked": false` to the config file.
 - To change a locked node, edit the config file and run `tnet reload-config`. That does not start a node that
   is down. To start it, restart `tailnetd`.
+- After `tnet switch` on a locked node, the node stays down until you restart `tailnetd`. It then starts with the
+  profile that you switched to and the settings of the config file.
 - If a locked node lost its settings, it can ask for its control server, as "A profile that lost its settings
   asks for its control server" below describes. It refuses `tnet up --login-server`. Put the server in
   `ServerURL` in the config file and restart `tailnetd`.
@@ -67,6 +71,8 @@ the routes and dropped the traffic.
 
 - Look at the routes that your nodes advertise (`tnet get advertise-routes`). Peers can now reach these networks
   if the routes are approved and the access rules of the tailnet allow it.
+- The node makes these connections itself. The machines there see an address of the node as the source, also
+  with `--snat-subnet-routes=false`.
 - An exit node still forwards no internet traffic for its peers.
 
 ## 0.73.0
