@@ -37,8 +37,12 @@ file; config file is locked", as in Go. Before, the change was accepted and the 
 - To keep the old behaviour, add `"Locked": false` to the config file.
 - To change a locked node, edit the config file and run `tnet reload-config`. That does not start a node that
   is down. To start it, restart `tailnetd`.
-- After `tnet switch` on a locked node, the node stays down until you restart `tailnetd`. It then starts with the
-  profile that you switched to and the settings of the config file.
+- After `tnet switch` on a locked node, the node stays down until you restart `tailnetd`. The restart uses the
+  profile that you switched to and the settings of the config file. With `"Enabled": false` in that file, the node
+  stays down.
+- With `--config optional:<source>`, a source that cannot be read when the daemon starts counts as absent, as in
+  Go. The node then runs with its saved settings and is not locked. If the node must not run without the config,
+  leave out `optional:`.
 - If a locked node lost its settings, it can ask for its control server, as "A profile that lost its settings
   asks for its control server" below describes. It refuses `tnet up --login-server`. Put the server in
   `ServerURL` in the config file and restart `tailnetd`.

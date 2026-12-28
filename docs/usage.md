@@ -32,8 +32,9 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 #                      as in Go. Add "Locked":false to the config to allow them.
 #                      <source> is a path, or "vm:user-data" (the user data of an EC2 instance,
 #                      from its metadata service). Prefix either with
-#                      "optional:" to boot UNCONFIGURED when the source is absent instead of
-#                      failing to start; a source that is present but invalid still fails.
+#                      "optional:" to boot without the config when the source is absent or
+#                      cannot be read, instead of failing to start. The node then keeps its saved
+#                      settings and is not locked. An invalid config still fails.
 #   --version          print version and exit;  --help  full usage
 # e.g.  ./target/release/tailnetd --statedir /var/lib/tailnetd --verbose 1
 #
