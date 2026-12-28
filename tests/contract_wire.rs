@@ -449,6 +449,8 @@ fn status() -> StatusReport {
         self_ipv6: some("fd7a::1"),
         active_exit_node: some("peer"),
         active_exit_node_id: some("n1"),
+        active_exit_node_online: Some(true),
+        active_exit_node_ips: list("100.64.0.2/32"),
         magic_dns_suffix: some("tail.example"),
         peers: vec![peer()],
         version: some("1.2.3"),

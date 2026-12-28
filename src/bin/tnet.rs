@@ -16333,6 +16333,11 @@ fn format_status_json(
         if let Some(name) = &s.active_exit_node {
             ens.insert("Name".into(), json!(name));
         }
+        // Absent only from an older daemon.
+        if let Some(online) = s.active_exit_node_online {
+            ens.insert("Online".into(), json!(online));
+            ens.insert("TailscaleIPs".into(), json!(s.active_exit_node_ips));
+        }
         root.insert("ExitNodeStatus".into(), Value::Object(ens));
     }
     // Health (Go `Status.Health`, a `[]string` of health-check problems; empty means nothing known
@@ -29213,6 +29218,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![
                 PeerReport {
@@ -29302,6 +29309,11 @@ mod tests {
             self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
             active_exit_node: Some("peer-b".to_string()),
             active_exit_node_id: Some("nABC123".to_string()),
+            active_exit_node_online: Some(true),
+            active_exit_node_ips: vec![
+                "100.64.0.2/32".to_string(),
+                "fd7a:115c:a1e0::2/128".to_string(),
+            ],
             magic_dns_suffix: Some("tail0123.ts.net".to_string()),
             peers: vec![
                 PeerReport {
@@ -29349,7 +29361,16 @@ mod tests {
         // NOT the display name — so it matches the `Peer` key `nABC123` (asserted below). The resolved
         // name rides the non-Go `Name` field.
         assert_eq!(v["ExitNodeStatus"]["ID"], serde_json::json!("nABC123"));
-        assert_eq!(v["ExitNodeStatus"]["Name"], serde_json::json!("peer-b"));
+        // `Online` and `TailscaleIPs` are Go's other two fields (`ipn/ipnstate/ipnstate.go:195-204`).
+        assert_eq!(
+            v["ExitNodeStatus"],
+            serde_json::json!({
+                "ID": "nABC123",
+                "Name": "peer-b",
+                "Online": true,
+                "TailscaleIPs": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"],
+            })
+        );
         assert!(
             v["Peer"].get("nABC123").is_some(),
             "ExitNodeStatus.ID must be a key in the Peer map (Go-tooling compatibility)"

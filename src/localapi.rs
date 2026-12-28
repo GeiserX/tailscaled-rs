@@ -2533,6 +2533,14 @@ pub struct StatusReport {
     /// node is engaged. `#[serde(default)]` + skip keeps the wire backward-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_exit_node_id: Option<String>,
+    /// Whether control says that this exit node is online (Go `ExitNodeStatus.Online`). It is here and
+    /// not only in [`peers`](StatusReport::peers), because a status without peers has it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_exit_node_online: Option<bool>,
+    /// The addresses of this exit node as prefixes (Go `ExitNodeStatus.TailscaleIPs`, a
+    /// `[]netip.Prefix`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_exit_node_ips: Vec<String>,
     /// The tailnet's MagicDNS suffix (e.g. `tail0123.ts.net`), Go `Status.MagicDNSSuffix`. `None`
     /// before the first netmap.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6169,6 +6177,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![PeerReport {
                 name: "peer-b".to_string(),
@@ -6219,6 +6229,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![],
             version: None,
@@ -6259,6 +6271,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![],
             version: None,
@@ -6293,6 +6307,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![],
             version: None,
@@ -6324,6 +6340,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![],
             version: None,
@@ -6353,6 +6371,8 @@ mod tests {
             self_ipv6: None,
             active_exit_node: None,
             active_exit_node_id: None,
+            active_exit_node_online: None,
+            active_exit_node_ips: Vec::new(),
             magic_dns_suffix: None,
             peers: vec![],
             version: None,
