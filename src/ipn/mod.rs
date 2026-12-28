@@ -115,6 +115,13 @@ use state::{derive_state_from, state_from_device};
 /// teardown latency so a wedged engine can't hang the daemon (or an orphaned, superseded `up`).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// When a teardown, or a wait for the key writer, that starts now must be over.
+fn shutdown_deadline() -> tokio::time::Instant {
+    #[cfg(test)]
+    tests::DEADLINES_SET.with(|n| n.set(n.get() + 1));
+    tokio::time::Instant::now() + SHUTDOWN_TIMEOUT
+}
+
 /// The link-change monitor loop (Go `tailscaled`'s netmon → magicsock `Rebind`): every
 /// [`POLL_INTERVAL`](linkmon::POLL_INTERVAL), snapshot the host's interface addresses and, when the
 /// network path differs from the baseline, call [`Device::rebind`](tailscale::Device::rebind) so
@@ -8818,7 +8825,7 @@ impl Backend {
             };
             if self.has_writer_pending_key_write(&self.key_path) {
                 if let Some(rx) = &mut pending_rx {
-                    let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+                    let deadline = shutdown_deadline();
                     let settled = tokio::time::timeout_at(deadline, async {
                         while self.has_writer_pending_key_write(&self.key_path) {
                             if rx.changed().await.is_err() {
@@ -11210,7 +11217,7 @@ impl Backend {
         self.ping_legs.shutdown().await;
         // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
         // device; `stop` ends the engine under it, so its key feed closes and its state is free.
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = shutdown_deadline();
         self.client_version = self.last_client_version();
         if let Some(dev) = self.device.take() {
             dev.stop();
@@ -11272,7 +11279,7 @@ impl Backend {
     /// closed without unlinking on timeout or panic. It waits only until `path` leaves the writer's
     /// list, not for the live device's writer chained behind it, which ends only at teardown.
     async fn wait_key_writer_for_path(&mut self, path: &std::path::Path) -> Result<KeyWriterStop> {
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = shutdown_deadline();
         let (mut paths, feeds) = match &self.key_writer {
             KeyWriter::Idle => return Ok(KeyWriterStop::Clean),
             KeyWriter::Running { paths, feeds, .. } => (paths.clone(), feeds.clone()),
@@ -25161,14 +25168,38 @@ mod tests {
         panic!("the operation never finished");
     }
 
+    /// Poll `fut` until it has set its [`shutdown_deadline`], move paused time to exactly that
+    /// deadline, and poll it to completion.
+    ///
+    /// Time stands still until the deadline is set, however long the real work before it takes. So the
+    /// test does not depend on the speed of the machine, and `fut` has one [`SHUTDOWN_TIMEOUT`] and no
+    /// more: a second one, or none, ends in a panic.
+    async fn drive_past_deadline<F: std::future::Future + Unpin>(mut fut: F) -> F::Output {
+        let set = || DEADLINES_SET.with(std::cell::Cell::get);
+        let before = set();
+        let started = std::time::Instant::now();
+        loop {
+            assert!(poll_once(&mut fut).is_pending(), "it finished early");
+            if set() != before {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the operation set no deadline"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stays_pending(&mut fut).await;
+        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
+        drive(fut).await
+    }
+
     /// Poll `fut` to completion while stepping paused time forward until it finishes or a bounded
     /// budget expires.
     ///
-    /// Use this instead of a single `tokio::time::advance(SHUTDOWN_TIMEOUT)` + [`drive`] whenever
-    /// `fut` may run real blocking or cross-task work (such as `tokio::fs` in `persist_prefs` or
-    /// `load_profiles_file`, or an engine query in `stop_device_checked`) before registering its
-    /// `SHUTDOWN_TIMEOUT` deadline. Under heavy load that setup can outlast [`stays_pending`], so
-    /// a single upfront advance lands before the deadline is computed and leaves `drive` wedged.
+    /// For an operation that waits more than once, or not on a [`shutdown_deadline`]. Otherwise use
+    /// [`drive_past_deadline`], which also proves the length of the wait.
     /// The iteration cap is bounded, so an unbounded product wait still panics here.
     async fn drive_past_timeout<F: std::future::Future + Unpin>(mut fut: F) -> F::Output {
         let step = Duration::from_millis(250);
@@ -25285,11 +25316,8 @@ mod tests {
         let prefs_before = std::fs::read(&prefs_path).unwrap();
 
         let started = tokio::time::Instant::now();
-        let mut fut = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
-        stays_pending(&mut fut).await;
-        // Paused time does not move while the blocking job is held: cross the deadline by hand.
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(fut)
+        let fut = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
+        let err = drive_past_deadline(fut)
             .await
             .expect_err("a stuck save must fail logout closed");
         assert!(
@@ -25341,10 +25369,8 @@ mod tests {
             ..UpOptions::default()
         };
         let started = tokio::time::Instant::now();
-        let mut fut = Box::pin(be.begin_up(opts, None));
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        match drive(fut).await {
+        let fut = Box::pin(be.begin_up(opts, None));
+        match drive_past_deadline(fut).await {
             Ok(_) => panic!("a stuck save must fail force-reauth closed"),
             Err(e) => assert!(format!("{e:#}").contains("still running"), "{e:#}"),
         }
@@ -25847,10 +25873,8 @@ mod tests {
         let prefs_path = be.prefs_path.clone();
         let key_before = std::fs::read(&key_path).unwrap();
         let prefs_before = std::fs::read(&prefs_path).unwrap();
-        let mut fut = Box::pin(be.begin_up(UpOptions::default(), None));
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        match drive(fut).await {
+        let fut = Box::pin(be.begin_up(UpOptions::default(), None));
+        match drive_past_deadline(fut).await {
             Ok(_) => panic!("a stuck save must fail plain up closed"),
             Err(e) => assert!(format!("{e:#}").contains("still running"), "{e:#}"),
         }
@@ -26544,12 +26568,9 @@ mod tests {
             .expect("working device must stay installed when pending key save times out");
         assert_eq!(std::sync::Arc::as_ptr(after), original_ptr);
 
-        // The wait itself is bounded by SHUTDOWN_TIMEOUT. `preflight_config` registers its
-        // deadline before its first await, so a single advance crosses it without racing setup.
-        let mut preflight = Box::pin(be.preflight_config());
-        stays_pending(&mut preflight).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(preflight)
+        // The wait itself is bounded by SHUTDOWN_TIMEOUT.
+        let preflight = Box::pin(be.preflight_config());
+        let err = drive_past_deadline(preflight)
             .await
             .expect_err("preflight must give up at SHUTDOWN_TIMEOUT while the save is stuck");
         assert!(format!("{err:#}").contains("still running"), "{err:#}");
@@ -26613,16 +26634,17 @@ mod tests {
         // the device that is gone.
         let (mut be, mut held, dir, _) = backend_with_held_save("refused-up-tick").await;
         let lifecycle = be.watch_lifecycle();
-        let mut fut = Box::pin(be.begin_up(
+        let fut = Box::pin(be.begin_up(
             UpOptions {
                 force_reauth: true,
                 ..UpOptions::default()
             },
             None,
         ));
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert!(drive(fut).await.is_err(), "a running save must refuse");
+        assert!(
+            drive_past_deadline(fut).await.is_err(),
+            "a running save must refuse"
+        );
         assert!(
             lifecycle.has_changed().unwrap(),
             "a refused up after teardown must wake status watchers"
@@ -26652,10 +26674,8 @@ mod tests {
 
         // First attempt and retry of logout while the feed is open.
         for _ in 0..2 {
-            let mut fut = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
-            stays_pending(&mut fut).await;
-            tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-            let err = drive(fut)
+            let fut = Box::pin(be.logout(alwayson::Actor::Operator { reason: None }));
+            let err = drive_past_deadline(fut)
                 .await
                 .expect_err("an open key feed must block logout");
             let msg = format!("{err:#}");
@@ -26665,10 +26685,8 @@ mod tests {
         }
 
         // Plain `up` must also report the open feed without claiming a save is running.
-        let mut up = Box::pin(be.begin_up(UpOptions::default(), None));
-        stays_pending(&mut up).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let Err(err) = drive(up).await else {
+        let up = Box::pin(be.begin_up(UpOptions::default(), None));
+        let Err(err) = drive_past_deadline(up).await else {
             panic!("an open key feed must block plain up");
         };
         let msg = format!("{err:#}");
@@ -26760,10 +26778,8 @@ mod tests {
         // Close the feed while the save is still held: the next timeout must report the running save,
         // not the closed feed.
         drop(tx);
-        let mut fut = Box::pin(be.stop_device_checked());
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(fut)
+        let fut = Box::pin(be.stop_device_checked());
+        let err = drive_past_deadline(fut)
             .await
             .expect_err("held save after feed close must still time out");
         let msg = format!("{err:#}");
@@ -26793,10 +26809,8 @@ mod tests {
             panic!("no key changed on later writer")
         });
 
-        let mut fut = Box::pin(be.stop_device_checked());
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(fut)
+        let fut = Box::pin(be.stop_device_checked());
+        let err = drive_past_deadline(fut)
             .await
             .expect_err("successor blocked on predecessor's open feed must time out");
         let msg = format!("{err:#}");
@@ -26804,10 +26818,8 @@ mod tests {
         assert!(!msg.contains("save is still running"), "{msg}");
 
         // Path-specific wait on `earlier_path` must also report the open feed.
-        let mut fut = Box::pin(be.wait_key_writer_for_path(&earlier_path));
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(fut)
+        let fut = Box::pin(be.wait_key_writer_for_path(&earlier_path));
+        let err = drive_past_deadline(fut)
             .await
             .expect_err("path wait on open predecessor feed must time out");
         let msg = format!("{err:#}");
@@ -26838,10 +26850,8 @@ mod tests {
             panic!("no key changed on live successor")
         });
 
-        let mut fut = Box::pin(be.wait_key_writer_for_path(&earlier_path));
-        stays_pending(&mut fut).await;
-        tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        let err = drive(fut)
+        let fut = Box::pin(be.wait_key_writer_for_path(&earlier_path));
+        let err = drive_past_deadline(fut)
             .await
             .expect_err("path wait on held earlier save must time out");
         let msg = format!("{err:#}");
@@ -27811,6 +27821,8 @@ mod tests {
     }
 
     thread_local! {
+        /// How many [`shutdown_deadline`]s were set on this thread.
+        pub(super) static DEADLINES_SET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// Stands in for `TS_AUTHKEY` in [`config::build_config_with_key`]'s
         /// `default_from_env`, for the tests on this thread only (the runtime is current-thread,
         /// so the bring-up tasks a test spawns run here too).
