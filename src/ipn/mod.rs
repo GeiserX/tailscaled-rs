@@ -9280,6 +9280,8 @@ impl Backend {
             self_ipv6: Option<String>,
             active_exit_node: Option<String>,
             active_exit_node_id: Option<String>,
+            active_exit_node_online: Option<bool>,
+            active_exit_node_ips: Vec<String>,
             magic_dns_suffix: Option<String>,
             peers: Vec<PeerReport>,
         }
@@ -9292,6 +9294,8 @@ impl Backend {
             self_ipv6,
             active_exit_node,
             active_exit_node_id,
+            active_exit_node_online,
+            active_exit_node_ips,
             magic_dns_suffix,
             peers,
         } = match (state, self.device.as_ref()) {
@@ -9312,15 +9316,18 @@ impl Backend {
                         // `ExitNodeStatus.ID` (a StableNodeID that keys the `Peer` map), carried as-is.
                         let active_exit_node_id =
                             s.active_exit_node.as_ref().map(|id| id.0.clone());
+                        let exit_peer = s
+                            .active_exit_node
+                            .as_ref()
+                            .and_then(|id| s.peers.iter().find(|p| &p.stable_id == id));
                         // Resolve the same id → the peer's display name where we can (friendlier than a
                         // raw id, for the human `tnet status` line), falling back to the id.
-                        let active_exit_node = s.active_exit_node.as_ref().map(|id| {
-                            s.peers
-                                .iter()
-                                .find(|p| &p.stable_id == id)
-                                .map(|p| p.display_name.clone())
-                                .unwrap_or_else(|| id.0.clone())
-                        });
+                        let active_exit_node = exit_peer
+                            .map(|p| p.display_name.clone())
+                            .or_else(|| active_exit_node_id.clone());
+                        let (active_exit_node_online, active_exit_node_ips) =
+                            exit_peer.map(exit_node_liveness).unzip();
+                        let active_exit_node_ips = active_exit_node_ips.unwrap_or_default();
                         let magic_dns_suffix = s.magic_dns_suffix.clone();
                         let peers = if include_peers {
                             s.peers
@@ -9336,6 +9343,8 @@ impl Backend {
                             self_ipv6,
                             active_exit_node,
                             active_exit_node_id,
+                            active_exit_node_online,
+                            active_exit_node_ips,
                             magic_dns_suffix,
                             peers,
                         }
@@ -9374,6 +9383,8 @@ impl Backend {
             self_ipv6,
             active_exit_node,
             active_exit_node_id,
+            active_exit_node_online,
+            active_exit_node_ips,
             magic_dns_suffix,
             peers,
             // The daemon's own version (Go `Status.Version`) — the same crate version the `version`
@@ -11660,6 +11671,14 @@ pub(crate) fn tailnet_addr(ip: std::net::IpAddr) -> Option<String> {
     (!ip.is_unspecified()).then(|| ip.to_string())
 }
 
+/// `Online` and `TailscaleIPs` of Go's `ExitNodeStatus` (`ipn/ipnlocal/local.go:1599-1603`). A node whose
+/// state control did not send is not online. The addresses are prefixes, unlike a peer's `TailscaleIPs`.
+fn exit_node_liveness(n: &tailscale::StatusNode) -> (bool, Vec<String>) {
+    let prefixes = n.tailscale_ips.iter();
+    let prefixes = prefixes.map(|ip| ipnet::IpNet::from(*ip).to_string());
+    (n.online == Some(true), prefixes.collect())
+}
+
 /// An engine status node with every field empty, for tests to override with struct-update syntax.
 /// The engine type has no `Default`, and gains fields between releases.
 #[cfg(test)]
@@ -11925,6 +11944,28 @@ mod tests {
 
         let never = self_report_from_status_node(node, None);
         assert_eq!(never.key_expiry, None);
+    }
+
+    /// The two facts of the exit node, as Go gives them (`ipn/ipnlocal/local.go:1599-1603`).
+    #[test]
+    fn exit_node_liveness_matches_go() {
+        let node = |online, ips: &[&str]| tailscale::StatusNode {
+            online,
+            tailscale_ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            ..crate::ipn::test_status_node()
+        };
+        assert_eq!(
+            exit_node_liveness(&node(Some(true), &["100.64.0.2", "fd7a:115c:a1e0::2"])),
+            (
+                true,
+                vec!["100.64.0.2/32".into(), "fd7a:115c:a1e0::2/128".into()]
+            )
+        );
+        assert_eq!(
+            exit_node_liveness(&node(Some(false), &["fd7a:115c:a1e0::2"])),
+            (false, vec!["fd7a:115c:a1e0::2/128".into()])
+        );
+        assert!(!exit_node_liveness(&node(None, &[])).0, "unknown is false");
     }
 
     /// A peer that goes over a confirmed peer relay keeps that path, and the DERP region the

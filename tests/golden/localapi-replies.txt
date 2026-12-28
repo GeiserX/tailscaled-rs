@@ -4,6 +4,9 @@
 status
 status .active_exit_node = "peer"  optional
 status .active_exit_node_id = "n1"  optional
+status .active_exit_node_ips  optional
+status .active_exit_node_ips[0] = "100.64.0.2/32"
+status .active_exit_node_online = true  optional
 status .auth_url = "https://login.example"  optional
 status .error = "error"  optional
 status .have_node_key = true  optional, then false
@@ -112,6 +115,9 @@ notify .health.Warnings.code.WarnableCode = "code"  required
 notify .initial_status  optional
 notify .initial_status.active_exit_node = "peer"  optional
 notify .initial_status.active_exit_node_id = "n1"  optional
+notify .initial_status.active_exit_node_ips  optional
+notify .initial_status.active_exit_node_ips[0] = "100.64.0.2/32"
+notify .initial_status.active_exit_node_online = true  optional
 notify .initial_status.auth_url = "https://login.example"  optional
 notify .initial_status.error = "error"  optional
 notify .initial_status.have_node_key = true  optional, then false
