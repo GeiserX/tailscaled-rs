@@ -79,6 +79,25 @@ the routes and dropped the traffic.
   with `--snat-subnet-routes=false`.
 - An exit node still forwards no internet traffic for its peers.
 
+### Settings that cannot be saved are used until the restart
+
+If `tailnetd` cannot save its settings, for example because the disk is full, it now uses them all the same, as
+Go does. In 0.73.0 such a command failed halfway: `tnet get` showed the new exit node, but the traffic did not go
+through it, and `tnet up` left the node down. A node that was up also did not start with the daemon.
+
+- `tnet up`, `set` and `reload-config` still end with an error and a non-zero exit code. Go exits with 0 there.
+  The error matters, because a restart of `tailnetd` brings the old settings back, and that can remove the exit
+  node.
+- `tnet status` shows a health warning until a save works. To save again, run the command again. On a node whose
+  config file is locked, run `tnet reload-config`. That interrupts the connection of a running node for a moment,
+  also if the file has not changed.
+- After a `tnet down` that could not be saved, the node is stopped, but it can connect again when `tailnetd`
+  restarts. Run `tnet down` again until it reports no error.
+- After a `tnet logout` that could not be saved, the key is gone. The node can still log in again at a restart if
+  an auth key is in the environment or in the config file. Run `tnet logout` again until it reports no error.
+- Two changes are refused if they cannot be saved: a first login, and a move to another control server. Nothing is
+  sent then, and a running node keeps its connection.
+
 ## 0.73.0
 
 ### `tnet install` installs the daemon

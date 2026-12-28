@@ -4997,8 +4997,14 @@ fn down_ssh_refusal(over_ssh: bool, accepted: &str) -> bool {
 /// rather than issuing a redundant prefs edit. The comparison is against the same
 /// [`State::as_str`](tailscaled_rs::ipn::State::as_str) name the daemon puts in its status reply, so
 /// a rename of the state cannot silently un-wire the check. Pure.
-fn down_already_stopped(state: &str) -> bool {
+///
+/// Not while the daemon has settings that it could not save: that can be the `down` itself, and only
+/// another request saves it. Go answers "already stopped" there too, and a restart connects the node.
+fn down_already_stopped(state: &str, health: &[String]) -> bool {
     state == tailscaled_rs::ipn::State::Stopped.as_str()
+        && !health
+            .iter()
+            .any(|h| h.starts_with(tailscaled_rs::ipn::WARN_SETTINGS_NOT_SAVED))
 }
 
 /// Go's `riskLoseSSH` message for `down` (`runDown`, cmd/tailscale/cli/down.go), verbatim — the
@@ -5043,8 +5049,8 @@ async fn run_down(
     // Go's `localClient.Status(ctx)` pre-check. A transport failure is Go's `error fetching current
     // status` — surfaced here with the same "talking to daemon" context every other verb uses, so a
     // dead daemon reads the same whether or not this pre-check exists.
-    let state = match round_trip(socket, &Request::status()).await {
-        Ok(Response::Status(status)) => status.state,
+    let (state, health) = match round_trip(socket, &Request::status()).await {
+        Ok(Response::Status(status)) => (status.state, status.health),
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
             if let Some(hint) = current_sudo_hint(&message) {
@@ -5057,7 +5063,7 @@ async fn run_down(
             return Err(e).with_context(|| format!("talking to daemon at {}", socket.display()));
         }
     };
-    if down_already_stopped(&state) {
+    if down_already_stopped(&state, &health) {
         // Go's `warnf` — stderr, exit 0. Nothing changed, so this is not a failure.
         eprintln!("Tailscale was already stopped.");
         return Ok(());
@@ -22168,10 +22174,14 @@ mod tests {
     fn down_short_circuits_only_on_gos_stopped_state() {
         // Go: `if st.BackendState == "Stopped" { warnf("Tailscale was already stopped."); return
         // nil }` — every other state still gets the edit.
-        assert!(down_already_stopped("Stopped"));
+        assert!(down_already_stopped("Stopped", &[]));
         assert!(down_already_stopped(
-            tailscaled_rs::ipn::State::Stopped.as_str()
+            tailscaled_rs::ipn::State::Stopped.as_str(),
+            &["Tailscale is stopped.".into()]
         ));
+        // Another request must save what the last one could not.
+        let unsaved = format!("{}: disk full", tailscaled_rs::ipn::WARN_SETTINGS_NOT_SAVED);
+        assert!(!down_already_stopped("Stopped", &[unsaved]));
         for other in [
             "Running",
             "Starting",
@@ -22181,7 +22191,7 @@ mod tests {
             "NoState",
             "stopped", // the state name is exact, like Go's string compare
         ] {
-            assert!(!down_already_stopped(other), "{other} is not Stopped");
+            assert!(!down_already_stopped(other, &[]), "{other} is not Stopped");
         }
     }
 
