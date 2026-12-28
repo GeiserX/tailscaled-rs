@@ -2599,6 +2599,30 @@ fn peer_tailnet_ips(peer: &PeerReport) -> impl Iterator<Item = std::net::IpAddr>
         .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
 }
 
+/// Make `revert` name an exit node that is kept by ID in a way that `--exit-node` accepts. The flag
+/// takes no ID, so this is the peer's address (Go `exitNodeIP`, `cmd/tailscale/cli/up.go:1275-1297`).
+/// If the flag would refuse that too, the key becomes `exit_node_id`, and the CLI asks for an exit
+/// node. Go leaves the setting out there, and the `up` then drops the exit node without a message.
+fn name_exit_node_for_retry(
+    revert: &mut crate::localapi::RevertedPref,
+    choice: &ExitNodeChoice,
+    facts: &ExitNodeFacts,
+) {
+    let (ExitNodeChoice::StableId(id) | ExitNodeChoice::StableIdOrName(id)) = choice else {
+        return;
+    };
+    let peer = facts.peers.iter().find(|peer| peer.stable_id == *id);
+    let value = match (peer.and_then(|p| peer_tailnet_ips(p).next()), choice) {
+        (Some(ip), _) => Some(ip.to_string()),
+        (None, ExitNodeChoice::StableIdOrName(name)) => Some(name.clone()),
+        (None, _) => None,
+    };
+    match value.filter(|value| resolve_exit_node_arg(value, facts).is_ok()) {
+        Some(value) => revert.value = value,
+        None => revert.key = "exit_node_id".into(),
+    }
+}
+
 /// Whether one of `peer`'s tailnet addresses is `ip` (Go compares against every
 /// `PeerStatus.TailscaleIPs` entry).
 fn peer_has_ip(peer: &PeerReport, ip: std::net::IpAddr) -> bool {
@@ -7253,6 +7277,21 @@ impl Backend {
             revert_guard::check_accidental_reverts(&self.prefs, opts, self.is_enrolled()),
             &pinned,
         )
+    }
+
+    /// [`up_revert_guard`](Self::up_revert_guard) with an exit node that the retry command can name
+    /// (see [`name_exit_node_for_retry`]).
+    pub async fn up_revert_guard_for_retry(
+        &self,
+        opts: &UpOptions,
+    ) -> Vec<crate::localapi::RevertedPref> {
+        let mut reverts = self.up_revert_guard(opts);
+        if let Some(revert) = reverts.iter_mut().find(|r| r.key == "exit_node")
+            && let Some(choice) = self.prefs.exit_node_choice()
+        {
+            name_exit_node_for_retry(revert, &choice, &self.exit_node_facts().await);
+        }
+        reverts
     }
 
     /// Whether this `up` must be refused for changing the control server on a **Running** node
@@ -18260,6 +18299,49 @@ mod tests {
             ipv4: ipv4.to_string(),
             is_exit_node,
             ..PeerReport::default()
+        }
+    }
+
+    /// The retry command of the accidental-revert guard must work, and `--exit-node` takes no ID.
+    #[test]
+    fn the_retry_command_names_an_exit_node_that_up_accepts() {
+        let facts = running_facts(vec![
+            exit_peer("exit", "100.64.0.8", true),
+            PeerReport {
+                stable_id: "n9".into(),
+                ..exit_peer("other", "100.64.0.9", true)
+            },
+            PeerReport {
+                stable_id: "n7".into(),
+                ..exit_peer("no-exit", "100.64.0.7", false)
+            },
+        ]);
+        let id = |v: &str| ExitNodeChoice::StableId(v.into());
+        let id_or_name = |v: &str| ExitNodeChoice::StableIdOrName(v.into());
+        assert!(resolve_exit_node_arg("n9", &facts).is_err());
+        for (choice, key, value) in [
+            (id("n9"), "exit_node", "100.64.0.9"),
+            (id_or_name("n9"), "exit_node", "100.64.0.9"),
+            (id_or_name("exit"), "exit_node", "exit"),
+            // No peer has it, or the peer is not an exit node.
+            (id("exit"), "exit_node_id", "exit"),
+            (id("n1"), "exit_node_id", "n1"),
+            (id_or_name("n1"), "exit_node_id", "n1"),
+            (id("n7"), "exit_node_id", "n7"),
+            // `--exit-node` took these before.
+            (ExitNodeChoice::IpOrName("n1".into()), "exit_node", "n1"),
+            (ExitNodeChoice::Auto("any".into()), "exit_node", "auto:any"),
+        ] {
+            let mut revert = crate::localapi::RevertedPref {
+                key: "exit_node".into(),
+                value: choice.to_string(),
+            };
+            name_exit_node_for_retry(&mut revert, &choice, &facts);
+            assert_eq!(
+                (revert.key.as_str(), revert.value.as_str()),
+                (key, value),
+                "{choice:?}"
+            );
         }
     }
 
