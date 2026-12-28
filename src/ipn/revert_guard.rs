@@ -294,6 +294,7 @@ mod tests {
             // a registration-time property on a live node is meaningless).
             ephemeral: _,
             taildrop_dir: _, // configured out-of-band (engine Config), not an `up` flag.
+            login_server: _, // which server confirmed the login — no setting.
             has_logged_in: _, // registration signal — the guard's own fresh-node INPUT, never a guarded setting (tsd-i7c).
             // EXEMPT: Go registers these four on `tailscale set` but NOT on `tailscale up`
             // (`set.go` `newSetFlagSet` vs `up.go` `newUpFlagSet`). An `up` therefore has no flag

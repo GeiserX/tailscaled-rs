@@ -34,6 +34,7 @@
   "tun_name": "tun9",
   "tun_mtu": 1400,
   "has_logged_in": true,
+  "login_server": "https://login.example/",
   "no_key": true,
   "control_server_lost": true,
   "started_after_loss": true

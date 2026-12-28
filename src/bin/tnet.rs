@@ -1276,7 +1276,8 @@ enum Command {
     /// down, set `"Enabled": false` in the file. A node that was logged out stays logged out. This
     /// command does not wait for the start: `tnet status` shows whether it worked.
     ///
-    /// The `AuthKey` in the file is used only if the node has no login yet.
+    /// The `AuthKey` in the file is used only if the node has no login on its control server. A login
+    /// on another server does not count.
     ///
     /// Without `--config` this prints `config mode not in use` and exits 1, as Go's does. A file with an
     /// error is refused, and nothing changes.

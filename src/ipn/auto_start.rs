@@ -3,7 +3,7 @@
 //! [`Backend::begin_auto_start`], so the choice of the key and the checks are the same.
 
 use anyhow::Result;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::{
     Backend, PendingUp, UpOptions, UpOrigin, build_device, build_until_settled, config,
@@ -42,11 +42,7 @@ pub(super) async fn finish_auto_start(
     pending: PendingUp,
     authkey: Option<SecretString>,
 ) -> Result<()> {
-    let result = build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon).await;
-    if let Err(e) = &result {
-        backend.lock().await.record_failed_start(e);
-    }
-    result
+    build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon, true).await
 }
 
 impl Backend {
@@ -58,9 +54,10 @@ impl Backend {
         let Some((pending, authkey)) = self.begin_auto_start(config_authkey).await? else {
             return Ok(false);
         };
+        let sent = authkey.clone();
         let built = self.build_and_install(pending, authkey).await;
         if let Err(e) = &built {
-            self.record_failed_start(e);
+            self.record_failed_start(e, sent.as_ref());
         }
         built.map(|()| true)
     }
@@ -112,7 +109,7 @@ impl Backend {
         match begun {
             Ok(pending) => Ok(Some((pending, authkey))),
             Err(e) => {
-                self.record_failed_start(&e);
+                self.record_failed_start(&e, authkey.as_ref());
                 Err(e)
             }
         }
@@ -120,15 +117,23 @@ impl Backend {
 
     /// Keep why the daemon's own start failed, for `tnet status`: nobody waits for that start, so it
     /// has no command that could show the error. The next bring-up clears it. A failure that a newer
-    /// bring-up or a `down` has overtaken does not count.
-    fn record_failed_start(&mut self, error: &anyhow::Error) {
+    /// bring-up or a `down` has overtaken does not count. Call it in the locked step that found the
+    /// failure, so that the profile is still the one of that start.
+    ///
+    /// `authkey` is the key of that start: every user of the node can read the status, so the text must
+    /// not contain it.
+    pub(super) fn record_failed_start(
+        &mut self,
+        error: &anyhow::Error,
+        authkey: Option<&SecretString>,
+    ) {
         if self.device.is_some() || !self.wants_running() || self.bring_up_in_flight() {
             return;
         }
-        // The cause alone: every user of the node can read the status, and the whole error can name
-        // files.
-        let cause = error.root_cause().to_string();
-        let cause = crate::prefs::redact_url_credentials_in_text(&cause);
+        // The cause alone, because the whole error can name files.
+        let env_authkey = config::env_auth_key().map(SecretString::from);
+        let keys = [authkey, env_authkey.as_ref()];
+        let cause = without_secrets(&error.root_cause().to_string(), &keys);
         self.failed_start = Some(cause.trim_end_matches('.').to_string());
         let _ = self.lifecycle_tx.send(self.generation);
     }
@@ -143,6 +148,20 @@ impl Backend {
             "{WARN_NODE_NOT_STARTED}: {cause}. The log of tailnetd has the details."
         ))
     }
+}
+
+/// `text` without the given auth keys, without anything that looks like one, and without the credentials
+/// of a URL. Headscale also has keys without a prefix, so the prefix alone does not find every key.
+fn without_secrets(text: &str, keys: &[Option<&SecretString>]) -> String {
+    let mut text = text.to_string();
+    for key in keys.iter().flatten() {
+        let key = key.expose_secret().trim();
+        if !key.is_empty() {
+            text = text.replace(key, "<redacted>");
+        }
+    }
+    let text = crate::prefs::mask_auth_keys(&text);
+    crate::prefs::redact_url_credentials_in_text(&text)
 }
 
 /// The resume-vs-fresh-auth decision, pure so it is unit-testable without an engine.
@@ -197,6 +216,22 @@ fn log_resume_decision(resuming: bool, have_authkey: bool, ephemeral: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_never_shows_an_auth_key() {
+        let without_prefix = sk("0123456789abcdef");
+        let text = "bad key \"0123456789abcdef\", tskey-auth-kX-Y or hskey-auth-a_b-c, \
+                    at http://user:pass@host/";
+        let shown = without_secrets(text, &[Some(&without_prefix), Some(&sk("")), None]);
+        for secret in ["0123456789abcdef", "kX-Y", "a_b-c", "pass"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(
+            shown.starts_with("bad key \"<redacted>\", tskey-"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("@host/"), "{shown}");
+    }
 
     // `resume_decision` is the resume-vs-fresh-auth path selection shared by the boot and SIGHUP
     // auto-start paths. It is pure, so the four quadrants are table-testable without an engine — and
