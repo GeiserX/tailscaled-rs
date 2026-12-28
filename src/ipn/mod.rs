@@ -1837,7 +1837,18 @@ async fn reconnect_now(
         be.current_profile_name().await
     };
     let after = armed.after_go();
-    match drive_up_as(backend, None, None, UpOptions::default(), UpOrigin::Daemon).await {
+    // A failed save is in the log, and in the health warning.
+    let failed = &mut None;
+    match drive_up_as(
+        backend,
+        None,
+        None,
+        UpOptions::default(),
+        UpOrigin::Daemon,
+        failed,
+    )
+    .await
+    {
         Ok(()) => tracing::info!(
             "always-on: automatically reconnected as {} after {after}",
             syspolicy::quoted(&profile)
@@ -3411,11 +3422,11 @@ pub async fn drive_up(
     wif: Option<WifCreds>,
     opts: UpOptions,
 ) -> Result<()> {
-    let saves = backend.lock().await.saves;
     let interactive = authkey.is_none() && wif.is_none();
-    let result = drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await;
+    let mut failed = None;
+    let result = drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator, &mut failed).await;
     let is_up = result.is_ok();
-    report_unsaved(backend, saves, result).await.map_err(|e| {
+    report_unsaved(backend, failed, result).await.map_err(|e| {
         // `tnet up` waits for the login link only after a success. Whether the node must log in is not
         // known yet here.
         if is_up && interactive {
@@ -3461,6 +3472,7 @@ async fn drive_up_as(
     wif: Option<WifCreds>,
     opts: UpOptions,
     origin: UpOrigin,
+    failed: &mut Option<UnsavedPrefs>,
 ) -> Result<()> {
     // Phase 1: brief lock — prep + persist prefs, build Config (folding in any transient WIF creds),
     // bump generation. The administrator's `AuthKey` policy is resolved here too, under the same
@@ -3481,11 +3493,21 @@ async fn drive_up_as(
         if opts.force_reauth {
             opts.has_auth_key = authkey.is_some();
             if wif.is_none() && be.login_in_place(&opts).await? {
+                // Nothing changed, but the last save may have failed.
+                if be.unsaved_prefs.is_some() {
+                    let saves = be.saves;
+                    be.save_prefs().await;
+                    *failed = be.failed_save(saves);
+                }
                 return Ok(());
             }
         }
-        be.begin_up_from(opts, wif.as_ref(), origin, can_change_user)
-            .await
+        let saves = be.saves;
+        let pending = be
+            .begin_up_from(opts, wif.as_ref(), origin, can_change_user)
+            .await;
+        *failed = be.failed_save(saves);
+        pending
     }?;
 
     build_until_settled(backend, pending, authkey, wif, origin).await
@@ -3613,6 +3635,7 @@ async fn rebuild_running_device(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     cause: &'static str,
     decided_at: u64,
+    failed: &mut Option<UnsavedPrefs>,
 ) -> Result<()> {
     // Phases 1 and 2 under ONE brief lock: confirm nothing changed the lifecycle since the caller
     // decided to rebuild, PREFLIGHT the rebuilt config before anything is torn down (see the doc
@@ -3629,7 +3652,12 @@ async fn rebuild_running_device(
             return Ok(());
         }
         be.preflight_config().await?;
-        be.begin_rebuild(None, UpOrigin::Daemon).await
+        let saves = be.saves;
+        let pending = be.begin_rebuild(None, UpOrigin::Daemon).await;
+        if be.saves != saves {
+            *failed = be.failed_save(saves);
+        }
+        pending
     }?;
     // Phases 3 to 5: the off-lock handshake, the install and the orphan settle, shared with
     // `drive_up` so a `set` that supersedes this rebuild while it builds is built again here.
@@ -3688,15 +3716,16 @@ pub async fn drive_set(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     opts: SetOptions,
 ) -> Result<()> {
-    let saves = backend.lock().await.saves;
-    let result = drive_set_inner(backend, opts).await;
-    report_unsaved(backend, saves, result).await
+    let mut failed = None;
+    let result = drive_set_inner(backend, opts, &mut failed).await;
+    report_unsaved(backend, failed, result).await
 }
 
 /// [`drive_set`] without the error for a failed save.
 async fn drive_set_inner(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     opts: SetOptions,
+    failed: &mut Option<UnsavedPrefs>,
 ) -> Result<()> {
     // Phase 1: brief lock — apply + persist the pref overrides and decide the reconcile path. For
     // the live path we ALSO issue the live engine setters here, under the same brief lock: each is a
@@ -3705,7 +3734,9 @@ async fn drive_set_inner(
     let can_change_user = ask_change_user(backend, None, opts.ssh, false).await;
     let (outcome, decided_at) = {
         let mut be = backend.lock().await;
+        let saves = be.saves;
         let outcome = be.begin_set_asked(opts, can_change_user).await;
+        *failed = be.failed_save(saves);
         (outcome, be.generation)
     };
     let outcome = outcome?;
@@ -3722,7 +3753,7 @@ async fn drive_set_inner(
         // `drive_reload_config`'s `ReloadAction::Rebuild`, so it lives in ONE place:
         // `rebuild_running_device` carries the per-phase rationale, and a fix there cannot miss
         // either verb. The brief reconnect is documented on this function and `SetAction::Rebuild`.
-        SetAction::Rebuild => rebuild_running_device(backend, "set", decided_at).await?,
+        SetAction::Rebuild => rebuild_running_device(backend, "set", decided_at, failed).await?,
     }
 
     // The `--nickname` half failed after the prefs were already persisted (see [`SetOutcome`]). The
@@ -3791,19 +3822,22 @@ async fn drive_set_inner(
 pub async fn drive_reload_config(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
 ) -> Result<Option<ReloadAction>> {
-    let saves = backend.lock().await.saves;
-    let result = drive_reload_config_inner(backend).await;
-    report_unsaved(backend, saves, result).await
+    let mut failed = None;
+    let result = drive_reload_config_inner(backend, &mut failed).await;
+    report_unsaved(backend, failed, result).await
 }
 
 /// [`drive_reload_config`] without the error for a failed save.
 async fn drive_reload_config_inner(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    failed: &mut Option<UnsavedPrefs>,
 ) -> Result<Option<ReloadAction>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action.
     let (action, decided_at) = {
         let mut be = backend.lock().await;
+        let saves = be.saves;
         let action = be.reload_config().await;
+        *failed = be.failed_save(saves);
         (action, be.generation)
     };
     let action = action?;
@@ -3824,7 +3858,7 @@ async fn drive_reload_config_inner(
         // place — see `rebuild_running_device` for the per-phase rationale (and the brief-reconnect
         // caveat, also documented above).
         ReloadAction::Rebuild => {
-            rebuild_running_device(backend, "reload-config", decided_at).await?
+            rebuild_running_device(backend, "reload-config", decided_at, failed).await?
         }
     }
 
@@ -4205,6 +4239,11 @@ pub const WARN_SETTINGS_NOT_SAVED: &str = "The settings in use could not be save
 /// Why the last save of the prefs failed ([`Backend::persist_prefs`]).
 #[derive(Debug, Clone)]
 struct UnsavedPrefs {
+    /// The number of that save ([`Backend::saves`]).
+    save: u64,
+    /// The prefs are saved, and only the list of profiles is not. A restart loses nothing then, but
+    /// `tnet switch --list` does not show the profile.
+    only_list: bool,
     /// The whole error, with the path of the file.
     error: String,
     /// Its cause alone, for the health warning, which every user of the node can read.
@@ -4212,10 +4251,22 @@ struct UnsavedPrefs {
 }
 
 impl UnsavedPrefs {
-    fn new(e: &anyhow::Error) -> Self {
-        Self {
-            error: format!("{e:#}"),
-            cause: e.root_cause().to_string(),
+    /// What could not be saved, after "but" in the error of a command. `what` stands for the settings.
+    fn text(&self, what: &str, lost: &str) -> String {
+        let error = &self.error;
+        if self.only_list {
+            format!("the list of profiles could not be saved: {error}.")
+        } else {
+            format!("{what}could not be saved: {error}. {lost}")
+        }
+    }
+
+    fn health(&self) -> String {
+        let cause = &self.cause;
+        if self.only_list {
+            format!("The list of profiles could not be saved: {cause}.")
+        } else {
+            format!("{WARN_SETTINGS_NOT_SAVED}: {cause}. They are lost when tailnetd restarts.")
         }
     }
 }
@@ -4228,32 +4279,37 @@ struct UndoSave {
     control_url: Option<String>,
 }
 
-/// Finish a command that changed the prefs: a failed save does not stop it, but it ends with an error.
-/// `saves` is [`Backend::saves`] from before the command. If the save of this command failed and no
-/// later one worked, the error says so, after the command's own error if it has one.
+/// Finish a command that changed the prefs: a failed save does not stop it, but it ends with an error,
+/// after the command's own error if it has one. `failed` is the command's own failed save
+/// ([`Backend::failed_save`]). It does not matter any more if a later save worked, because a save
+/// always writes all prefs.
 async fn report_unsaved<T>(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
-    saves: u64,
+    failed: Option<UnsavedPrefs>,
     result: Result<T>,
 ) -> Result<T> {
     let be = backend.lock().await;
-    let Some(unsaved) = be.unsaved_prefs.as_ref().filter(|_| be.saves != saves) else {
+    let Some(failed) = failed.filter(|failed| be.last_good_save < failed.save) else {
         return result;
     };
-    let lost = "They are lost when tailnetd restarts.";
-    let retry = if be.config_locked {
-        " Run `tnet reload-config` to try again; that interrupts the connection for a moment."
+    let retry = if be.unsaved_prefs.is_none() {
+        // A profile switch, which has loaded other prefs.
+        "They are lost, because the profile was switched."
+    } else if be.config_locked {
+        "They are lost when tailnetd restarts. Run `tnet reload-config` to try again; that interrupts \
+         the connection for a moment."
     } else {
-        ""
+        "They are lost when tailnetd restarts."
     };
-    let error = &unsaved.error;
     Err(match result {
-        Ok(_) => {
-            anyhow!("The new settings are in use, but could not be saved: {error}. {lost}{retry}")
+        Ok(_) if be.unsaved_prefs.is_none() => {
+            anyhow!("The new settings {}", failed.text("", retry))
         }
-        Err(e) => {
-            anyhow!("{e:#}. The new settings could also not be saved: {error}. {lost}{retry}")
-        }
+        Ok(_) => anyhow!(
+            "The new settings are in use, but {}",
+            failed.text("", retry)
+        ),
+        Err(e) => anyhow!("{e:#}. Also, {}", failed.text("the new settings ", retry)),
     })
 }
 
@@ -4800,9 +4856,10 @@ pub struct Backend {
     /// Set while the prefs in use are not the saved ones, because the last save failed. The next save
     /// that works clears it.
     unsaved_prefs: Option<UnsavedPrefs>,
-    /// How many times the prefs were saved or could not be saved. A command compares it to know that
-    /// [`unsaved_prefs`](Backend::unsaved_prefs) is about its own save.
+    /// How many times the prefs were saved or could not be saved.
     saves: u64,
+    /// The number of the last save that worked.
+    last_good_save: u64,
     /// [`Prefs::control_url`] as the prefs file has it.
     saved_control_url: Option<String>,
     /// `ServerURL` of the config file that was applied last. The next start applies it again.
@@ -5386,6 +5443,7 @@ impl Backend {
             credentials_server: None,
             unsaved_prefs: None,
             saves: 0,
+            last_good_save: 0,
             saved_control_url,
             config_server: None,
             boot_attempted_up: false,
@@ -8753,9 +8811,12 @@ impl Backend {
         match &self.unsaved_prefs {
             None => Ok(()),
             Some(unsaved) => Err(anyhow!(
-                "The node is stopped, but this could not be saved: {}. The node can connect again when \
-                 tailnetd restarts. Run `tnet down` again to try again.",
-                unsaved.error
+                "The node is stopped, but {}",
+                unsaved.text(
+                    "this ",
+                    "The node can connect again when tailnetd restarts. Run `tnet down` again to try \
+                     again."
+                )
             )),
         }
     }
@@ -9025,10 +9086,12 @@ impl Backend {
         match &self.unsaved_prefs {
             None => Ok(()),
             Some(unsaved) => Err(anyhow!(
-                "The node is logged out and its key is removed, but this could not be saved: {}. When \
-                 tailnetd restarts, the node can log in again if an auth key is in the environment or in \
-                 the config file. Run `tnet logout` again to try again.",
-                unsaved.error
+                "The node is logged out and its key is removed, but {}",
+                unsaved.text(
+                    "this ",
+                    "When tailnetd restarts, the node can log in again if an auth key is in the \
+                     environment or in the config file. Run `tnet logout` again to try again."
+                )
             )),
         }
     }
@@ -9322,10 +9385,7 @@ impl Backend {
             health.push(WARN_TAILSCALE_STOPPED.to_string());
         }
         if let Some(unsaved) = &self.unsaved_prefs {
-            let cause = &unsaved.cause;
-            health.push(format!(
-                "{WARN_SETTINGS_NOT_SAVED}: {cause}. They are lost when tailnetd restarts."
-            ));
+            health.push(unsaved.health());
         }
         if self.captive_portal_detected {
             health.push(captive::WARNABLE_TEXT.to_string());
@@ -11097,9 +11157,29 @@ impl Backend {
     /// but end with an error, because a restart brings the old settings back, and that can remove an
     /// exit node. Only a caller that cannot go on without the save uses the result of this function.
     async fn persist_prefs(&mut self) -> Result<()> {
-        let saved = self.write_prefs().await;
         self.saves += 1;
-        self.unsaved_prefs = saved.as_ref().err().map(UnsavedPrefs::new);
+        let prefs = self.write_prefs().await;
+        let only_list = prefs.is_ok();
+        // Every persist of a finished login passes here, so this is where a new profile is listed.
+        let saved = match prefs {
+            Ok(()) => self.register_current_profile().await,
+            Err(e) => Err(e),
+        };
+        self.record_save(&saved, only_list);
+        saved
+    }
+
+    /// Record the result of a save, and tell the prefs watchers.
+    fn record_save(&mut self, saved: &Result<()>, only_list: bool) {
+        self.unsaved_prefs = saved.as_ref().err().map(|e| UnsavedPrefs {
+            save: self.saves,
+            only_list,
+            error: format!("{e:#}"),
+            cause: e.root_cause().to_string(),
+        });
+        if saved.is_ok() {
+            self.last_good_save = self.saves;
+        }
         // Wake any prefs watchers — this is the single chokepoint every prefs mutation funnels
         // through, so one tick here covers up/set/logout/switch/reload-config, also when the save
         // failed, because the prefs in use changed. `send_modify` also stores the tick when nobody is
@@ -11109,18 +11189,22 @@ impl Backend {
             tick.checks_turned_on += u64::from(checks && !tick.update_check);
             tick.update_check = checks;
         });
-        saved
     }
 
-    /// The two files behind [`persist_prefs`](Backend::persist_prefs).
+    /// The failed save of a command that began when [`saves`](Backend::saves) was `before`. Only for a
+    /// command that has held the lock since then: another command may have saved otherwise.
+    fn failed_save(&self, before: u64) -> Option<UnsavedPrefs> {
+        self.unsaved_prefs.clone().filter(|u| u.save > before)
+    }
+
+    /// The prefs file behind [`persist_prefs`](Backend::persist_prefs).
     async fn write_prefs(&mut self) -> Result<()> {
         self.prefs
             .save(&self.prefs_path)
             .await
             .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
         self.saved_control_url = self.prefs.control_url.clone();
-        // Every persist of a finished login passes here, so this is where a new profile is listed.
-        self.register_current_profile().await
+        Ok(())
     }
 
     /// [`persist_prefs`](Backend::persist_prefs) for a command: a failed save does not stop it. The
@@ -11216,8 +11300,11 @@ impl Backend {
             Err(e) => {
                 let e = anyhow::Error::new(e)
                     .context(format!("saving prefs to {}", self.prefs_path.display()));
-                self.unsaved_prefs = Some(UnsavedPrefs::new(&e));
-                anyhow!("{error:#}. The old settings could also not be saved again: {e:#}")
+                let text =
+                    format!("{error:#}. The old settings could also not be saved again: {e:#}");
+                self.saves += 1;
+                self.record_save(&Err(e), false);
+                anyhow!(text)
             }
         }
     }
@@ -12302,6 +12389,7 @@ mod tests {
             credentials_server: None,
             unsaved_prefs: None,
             saves: 0,
+            last_good_save: 0,
             saved_control_url: None,
             config_server: None,
             boot_attempted_up: false,
@@ -19721,15 +19809,22 @@ mod tests {
         assert!(backend.lock().await.device.is_some());
         // The rebuild after `set` or `reload-config`.
         let decided_at = backend.lock().await.generation;
-        rebuild_running_device(&backend, "set", decided_at)
+        rebuild_running_device(&backend, "set", decided_at, &mut None)
             .await
             .expect("the daemon's rebuild is not refused over a saved pair");
         assert!(backend.lock().await.device.is_some());
         // The always-on reconnect.
         backend.lock().await.stop_device().await;
-        drive_up_as(&backend, None, None, UpOptions::default(), UpOrigin::Daemon)
-            .await
-            .expect("the always-on reconnect is not refused over a saved pair");
+        drive_up_as(
+            &backend,
+            None,
+            None,
+            UpOptions::default(),
+            UpOrigin::Daemon,
+            &mut None,
+        )
+        .await
+        .expect("the always-on reconnect is not refused over a saved pair");
         let mut be = backend.lock().await;
         assert!(be.device.is_some());
         // An operator naming a pref (here an unrelated one) is still judged on the result.
@@ -27843,7 +27938,7 @@ mod tests {
         let both = format!("{:#}", drive_set(&be, shields(true)).await.unwrap_err());
         assert!(both.contains("node.key.json"), "{both}");
         assert!(
-            both.contains("The new settings could also not be saved: "),
+            both.contains("Also, the new settings could not be saved: "),
             "{both}"
         );
         assert!(!both.contains("are in use"), "{both}");
@@ -28140,6 +28235,16 @@ mod tests {
                 ..up_to("https://new.example.com")
             };
             let mut up = Box::pin(be.begin_up(opts, None));
+            // The first save is a real one, so it can take a while.
+            let prefs = dir.join("prefs.json");
+            let limit = std::time::Instant::now() + Duration::from_secs(10);
+            while !std::fs::read_to_string(&prefs).is_ok_and(|s| s.contains("new.example.com")) {
+                assert!(
+                    std::time::Instant::now() < limit,
+                    "{unconfirmed}: not saved"
+                );
+                stays_pending(&mut up).await;
+            }
             stays_pending(&mut up).await;
             // The old key is still there, and the daemon could stop now.
             let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
@@ -28161,6 +28266,90 @@ mod tests {
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// Another command can save, fail to save or switch the profile while an `up` builds its device.
+    #[tokio::test]
+    async fn a_command_reports_its_own_failed_save_and_no_other() {
+        let (be, dir, _) = node_that_is_up("own").await;
+        let set = async |value| {
+            let mut be = be.lock().await;
+            let before = be.saves;
+            be.begin_set(exit_node(value)).await.unwrap();
+            be.failed_save(before)
+        };
+        let report = async |failed| match report_unsaved(&be, failed, Ok(())).await {
+            Ok(()) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+
+        // This one worked. The next one fails, and only that one says so.
+        let first = set(Some("100.64.0.9")).await;
+        let blocked = BlockedPrefs::new(&dir);
+        let second = set(None).await;
+        assert_eq!(report(first).await, "");
+        assert!(report(second.clone()).await.contains("could not be saved"));
+        // The save of a third one has everything, so the second has nothing to report any more.
+        blocked.unblock();
+        assert!(set(Some("100.64.0.9")).await.is_none());
+        assert_eq!(report(second).await, "");
+
+        // A switch drops the settings, and saves nothing.
+        let blocked = BlockedPrefs::new(&dir);
+        let lost = set(None).await;
+        be.lock().await.create_profile("work").await.unwrap();
+        assert!(unsaved_warnings(&be).await.is_empty());
+        let lost = report(lost).await;
+        assert!(
+            lost.contains("could not be saved") && lost.contains("was switched"),
+            "{lost}"
+        );
+        assert!(!lost.contains("in use"), "{lost}");
+        blocked.unblock();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_profile_list_that_cannot_be_saved_loses_no_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::auth::current_euid() == 0 {
+            return; // Root can write to a read-only directory.
+        }
+        let (be, dir, _) = node_that_is_up("list").await;
+        be.lock().await.create_profile("work").await.unwrap();
+        be.lock().await.prefs.has_logged_in = true;
+        let _ = std::fs::remove_file(profile::profiles_file_path(&dir));
+        // The list is in this folder, and the prefs of the profile are in one below it.
+        let mode = |mode| std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o500);
+        let err = format!(
+            "{:#}",
+            drive_set(&be, exit_node(Some("100.64.0.9")))
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.starts_with(
+                "The new settings are in use, but the list of profiles could not be saved: "
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("lost"), "{err}");
+        let health = be.lock().await.status().await.health;
+        assert!(
+            health
+                .iter()
+                .any(|h| h.starts_with("The list of profiles could not be saved: ")),
+            "{health:?}"
+        );
+        let restarted = Backend::load(&dir).await.unwrap();
+        assert_eq!(restarted.prefs.exit_node.as_deref(), Some("100.64.0.9"));
+
+        mode(0o700);
+        drive_set(&be, exit_node(None)).await.unwrap();
+        assert!(be.lock().await.unsaved_prefs.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

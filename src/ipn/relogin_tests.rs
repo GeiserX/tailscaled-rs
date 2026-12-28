@@ -134,6 +134,19 @@ pub(super) async fn in_place(be: Backend) {
     let next = tokio::time::timeout(Duration::from_millis(200), saved.new_key_written());
     assert!(next.await.is_err(), "no new key yet");
     drop(first);
+    // The command that changes nothing still saves what an earlier one could not.
+    let prefs = be.lock().await.prefs_path.clone();
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir(&prefs).unwrap();
+    be.lock().await.save_prefs().await;
+    let unsaved = drive_up(&be, None, None, force()).await.unwrap_err();
+    assert!(
+        unsaved.to_string().contains("could not be saved"),
+        "{unsaved}"
+    );
+    std::fs::remove_dir(&prefs).unwrap();
+    drive_up(&be, None, None, force()).await.unwrap();
+    assert!(be.lock().await.unsaved_prefs.is_none() && prefs.is_file());
     be.lock().await.stop_device().await;
 }
 
@@ -165,7 +178,7 @@ pub(super) async fn after_a_rebuild(be: Backend) {
 
     // A `set` that rebuilds the device goes on with the login.
     let generation = be.lock().await.generation;
-    rebuild_running_device(&be, "set", generation)
+    rebuild_running_device(&be, "set", generation, &mut None)
         .await
         .unwrap();
     asked(&be, 1).await;
@@ -194,7 +207,7 @@ pub(super) async fn with_an_environment_key(be: Backend) {
     let be = running(be, &answer, None).await;
     let k1 = key(&be).await;
     let generation = be.lock().await.generation;
-    rebuild_running_device(&be, "set", generation)
+    rebuild_running_device(&be, "set", generation, &mut None)
         .await
         .unwrap();
     status(&be, "rebuilt", |s| s.self_ipv4.is_some()).await;
@@ -225,7 +238,7 @@ pub(super) async fn with_an_environment_key_for_another_server(be: Backend) {
         be.prefs.control_url = Some(control(answer.subscribe()).await);
         be.generation
     };
-    rebuild_running_device(&be, "set", generation)
+    rebuild_running_device(&be, "set", generation, &mut None)
         .await
         .unwrap();
     status(&be, "moved", |s| s.self_ipv4.is_some()).await;
