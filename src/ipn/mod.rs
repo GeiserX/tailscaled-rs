@@ -8134,6 +8134,12 @@ impl Backend {
             });
         }
 
+        // This bring-up makes a new key, and the login belongs to the old one. The key file decides, so a
+        // file that was lost counts too. Saved below, before the key is made.
+        if self.prefs.has_logged_in && is_missing(&self.key_path).await {
+            self.prefs.login_server = Some(crate::prefs::NO_LOGIN_YET.to_string());
+        }
+
         // After the wipe above, so that a wipe failure can't leave prefs half-reset.
         apply_up_options(&mut self.prefs, opts);
         self.prefs.want_running = true;
@@ -11756,10 +11762,11 @@ impl Backend {
         self.save_prefs().await;
         let prefs_changed = serde_json::to_value(&self.prefs).ok() != prefs_before;
         // A login counts only for the server that it belongs to: there, a reload never registers the
-        // node again. Without the node key there is no login to keep. If the settings were lost, nobody
-        // knows the server of the login, so the key is used, as at boot.
+        // node again. Without the node key there is no login to keep: ask the disk, because the file can
+        // be lost while the daemon runs. If the settings were lost, nobody knows the server of the
+        // login, so the key is used, as at boot.
         let has_login = self.is_enrolled()
-            && self.has_node_key
+            && self.has_persisted_node_key().await
             && config::control_server(self.prefs.control_url.as_deref())
                 .is_ok_and(|server| self.login_is_for(&server));
         if has_login && authkey.is_some() {
@@ -29385,6 +29392,10 @@ mod tests {
             let mut server = be.prefs.control_url.clone().unwrap();
             let config = use_config(&mut be, &dir, r#"{"version":"alpha0"}"#);
             be.prefs.has_logged_in = login;
+            if login {
+                throwaway_key(&dir, "node.key.json").await;
+                be.has_node_key = true;
+            }
             be.prefs.want_running = true;
             let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
             BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache_dir);
@@ -29624,6 +29635,140 @@ mod tests {
             let be = be.lock().await;
             assert!(be.device.is_none() && !be.bring_up_in_flight());
             drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A node with a confirmed login on the server of its settings, and a second server.
+    async fn node_with_a_login(
+        name: &str,
+    ) -> (
+        Backend,
+        std::path::PathBuf,
+        [std::net::TcpListener; 2],
+        [String; 2],
+    ) {
+        let (mut be, dir, control) = racing_backend(name).await;
+        let own = be.prefs.control_url.clone().unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = format!("http://{}", other.local_addr().unwrap());
+        throwaway_key(&dir, "node.key.json").await;
+        be.has_node_key = true;
+        be.prefs.has_logged_in = true;
+        be.prefs.login_server = Some(own.clone());
+        be.prefs.want_running = true;
+        be.persist_prefs().await.unwrap();
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache_dir);
+        (be, dir, [control, other], [own, second])
+    }
+
+    /// The login belongs to the node key. If the key was replaced or lost, a reload uses the `AuthKey` of
+    /// the file on every server, also on the one that confirmed the old key.
+    #[tokio::test]
+    async fn a_reload_uses_the_auth_key_for_a_key_without_a_login() {
+        for (name, to_other, down) in [
+            ("force-reauth", false, false),
+            ("force-reauth", false, true),
+            ("force-reauth", true, false),
+            ("force-reauth", true, true),
+            ("lost before a restart", false, false),
+            ("lost before a restart", false, true),
+            ("lost while up", false, false),
+            ("lost while down", false, true),
+            ("crash after the removal", false, false),
+            ("crash after the removal", true, true),
+        ] {
+            let name = format!("{name}, to another server: {to_other}, down: {down}");
+            let (mut be, dir, _servers, [own, second]) = node_with_a_login("key-no-login").await;
+            let key_file = dir.join("node.key.json");
+            let reauth = UpOptions {
+                control_url: to_other.then(|| second.clone()),
+                force_reauth: true,
+                has_auth_key: true,
+                ..UpOptions::default()
+            };
+            let wrong = || Some(secrecy::SecretString::from("tskey-auth-wrong"));
+            if name.starts_with("force-reauth") {
+                be.up(wrong(), reauth).await.unwrap();
+            } else if name.starts_with("lost while") {
+                assert!(be.auto_start(None).await.unwrap());
+                if down {
+                    be.stop_device().await;
+                }
+                std::fs::remove_file(&key_file).unwrap();
+            } else {
+                if name.starts_with("crash") {
+                    assert!(be.save_before_bring_up(&reauth).await.unwrap().is_some() || !to_other);
+                }
+                std::fs::remove_file(&key_file).unwrap();
+                be = Backend::load(&dir).await.unwrap();
+                be.prefs.want_running = true;
+                assert!(be.auto_start(wrong()).await.unwrap());
+            }
+            if down {
+                be.stop_device().await;
+            }
+            // Locked, as a config file is unless it says otherwise: `tnet up` is refused here.
+            let file = serde_json::json!({
+                "version": "alpha0", "ServerURL": own, "AuthKey": FAKE_AUTH_KEY,
+            });
+            use_config(&mut be, &dir, &file.to_string());
+            let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+            BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache_dir);
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let action = drive_reload_config(&be).await.unwrap();
+            assert_eq!(action, Some(ReloadAction::Start), "{name}");
+            wait_for_device(&be).await;
+            let sent = [(own.clone(), Some(secret_marker(FAKE_AUTH_KEY)))];
+            assert_eq!(builds_of(&cache_dir), sent, "{name}");
+
+            // Once a server confirms the new key, the login is back.
+            let mut be = be.lock().await;
+            let running = tailscale::DeviceState::Running;
+            be.test_device_states.lock().unwrap().push_back(running);
+            be.record_enrolment().await.unwrap();
+            assert!(be.login_is_for(&own.parse().unwrap()), "{name}");
+            let saved = Prefs::load(&be.prefs_path).await.unwrap();
+            assert!(
+                names_login_server(saved.login_server.as_deref(), &own.parse().unwrap()),
+                "{name}"
+            );
+            be.stop_device().await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A `--force-reauth` that fails before the old key is gone puts the old settings back, and the login
+    /// of that key with them.
+    #[tokio::test]
+    async fn a_failed_force_reauth_keeps_the_login_of_the_key_that_stays() {
+        for to_other in [false, true] {
+            let (mut be, dir, _servers, [own, second]) = node_with_a_login("reauth-fails").await;
+            let key = std::fs::read(&be.key_path).unwrap();
+            let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+            // A file where the netmap cache should be: the wipe stops there, before the key.
+            std::fs::write(&cache_dir, "").unwrap();
+            let opts = UpOptions {
+                control_url: to_other.then(|| second.clone()),
+                force_reauth: true,
+                has_auth_key: true,
+                ..UpOptions::default()
+            };
+            be.begin_up(opts, None).await.err().expect("the key stays");
+            assert_eq!(std::fs::read(&be.key_path).unwrap(), key);
+            std::fs::remove_file(&cache_dir).unwrap();
+            assert_eq!(be.prefs.login_server.as_ref(), Some(&own));
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert_eq!(be.prefs.login_server.as_ref(), Some(&own));
+
+            let file = serde_json::json!({ "version": "alpha0", "AuthKey": FAKE_AUTH_KEY });
+            use_config(&mut be, &dir, &file.to_string());
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            drive_reload_config(&be).await.unwrap();
+            wait_for_device(&be).await;
+            assert_eq!(builds_of(&cache_dir), [(own, None)], "{to_other}");
+            be.lock().await.stop_device().await;
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
     }
@@ -30388,9 +30533,19 @@ mod tests {
                 ..UpOptions::default()
             };
             prepare(&mut be, &mut opts);
+            let login = be.recorded_login_server();
+            assert_eq!(login.is_some(), be.prefs.has_logged_in, "{name}");
             assert_ok(be.begin_up(opts, None).await);
             let after = std::fs::read(&be.key_path).unwrap();
             assert_eq!(before == after, kept, "{name}");
+            // The login goes with its key, also in the file.
+            let login = match kept {
+                true => login,
+                false => login.map(|_| crate::prefs::NO_LOGIN_YET.to_string()),
+            };
+            assert_eq!(be.prefs.login_server, login, "{name}");
+            let saved = Prefs::load(&be.prefs_path).await.unwrap();
+            assert_eq!(saved.login_server, login, "{name}");
             assert_eq!(be.login_after_start, kept, "{name}");
             // The next plain `up` asks for no login.
             assert_ok(be.begin_up(UpOptions::default(), None).await);

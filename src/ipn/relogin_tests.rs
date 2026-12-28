@@ -8,9 +8,9 @@ use tokio::sync::{Mutex, watch};
 use super::{
     Backend, State, UpOptions, drive_up,
     late_start_tests::{Answer, control, login_url},
-    rebuild_running_device,
+    names_login_server, rebuild_running_device,
 };
-use crate::localapi::StatusReport;
+use crate::{localapi::StatusReport, prefs::Prefs};
 
 type Shared = Arc<Mutex<Backend>>;
 
@@ -57,6 +57,16 @@ async fn key(be: &Shared) -> Vec<u8> {
     std::fs::read(&be.lock().await.key_path).unwrap()
 }
 
+/// The login on record, in memory and in the file, is one on the server of the settings.
+async fn login_is_on_record(be: &Shared) {
+    let be = be.lock().await;
+    let server = be.prefs.control_url.as_deref().unwrap().parse().unwrap();
+    let saved = Prefs::load(&be.prefs_path).await.unwrap();
+    for login in [&be.prefs.login_server, &saved.login_server] {
+        assert!(names_login_server(login.as_deref(), &server), "{login:?}");
+    }
+}
+
 /// A node that control has accepted.
 async fn running(
     mut be: Backend,
@@ -77,6 +87,7 @@ async fn running(
 pub(super) async fn in_place(be: Backend) {
     let answer = watch::Sender::new(Answer::Accept);
     let be = running(be, &answer, None).await;
+    be.lock().await.record_enrolment().await.unwrap();
     let (first, k1) = (device(&be).await, key(&be).await);
 
     // A login that nobody finishes changes nothing, and asking again gives the same URL.
@@ -87,6 +98,7 @@ pub(super) async fn in_place(be: Backend) {
     }
     assert!(Arc::ptr_eq(&first, &device(&be).await));
     assert_eq!(key(&be).await, k1);
+    login_is_on_record(&be).await;
     {
         let be = be.lock().await;
         assert_eq!(be.engine_state().await, Some(State::Running));
@@ -115,6 +127,7 @@ pub(super) async fn in_place(be: Backend) {
         ("Running", None)
     );
     assert_eq!(key(&be).await, k1);
+    login_is_on_record(&be).await;
 
     // The next one is finished: the same device has a new key, and it is saved.
     answer.send_replace(Answer::LoginUrl(2));
@@ -129,6 +142,7 @@ pub(super) async fn in_place(be: Backend) {
     })
     .await;
     assert!(Arc::ptr_eq(&first, &device(&be).await));
+    login_is_on_record(&be).await;
     // The next login on this device waits for a key of its own: the one above does not count.
     let saved = be.lock().await.key_saved(&first).expect("a key writer");
     let next = tokio::time::timeout(Duration::from_millis(200), saved.new_key_written());
