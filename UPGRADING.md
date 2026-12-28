@@ -88,9 +88,10 @@ through it, and `tnet up` left the node down. A node that was up also did not st
 - `tnet up`, `set` and `reload-config` still end with an error and a non-zero exit code. Go exits with 0 there.
   The error matters, because a restart of `tailnetd` brings the old settings back, and that can remove the exit
   node.
-- `tnet status` shows a health warning until a save works. To save again, run the command again. On a node whose
-  config file is locked, run `tnet reload-config`. That interrupts the connection of a running node for a moment,
-  also if the file has not changed.
+- `tnet status` shows a health warning until a save works. After `down` or `logout`, only `tnet status --json`
+  shows it. To save again, run the command again. On a node whose config file is locked, run
+  `tnet reload-config`. That interrupts the connection of a running node for a moment, also if the file has not
+  changed.
 - After a `tnet down` that could not be saved, the node is stopped, but it can connect again when `tailnetd`
   restarts. Run `tnet down` again until it reports no error.
 - After a `tnet logout` that could not be saved, the key is gone. The node can still log in again at a restart if
