@@ -20,15 +20,15 @@ async fn watch(args: &[&str], frames: &str) -> (Value, Output) {
         .arg(&path)
         .args(["debug", "watch-ipn"])
         .args(args);
-    let mut client = tokio::task::spawn_blocking(move || cmd.output().unwrap());
-    let accepted = tokio::select! {
-        result = listener.accept() => result.unwrap().0,
-        result = &mut client => {
-            let out = result.unwrap();
-            std::fs::remove_file(&path).unwrap();
-            panic!("exited before connecting: {}", String::from_utf8_lossy(&out.stderr));
-        }
+    let client = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+    // Do not wait for the client here as well: with a negative count it can be gone before this looks
+    // at the connection, which then still waits to be accepted.
+    let Ok(accepted) = timeout(Duration::from_secs(10), listener.accept()).await else {
+        std::fs::remove_file(&path).unwrap();
+        let out = client.await.unwrap();
+        panic!("did not connect: {}", String::from_utf8_lossy(&out.stderr));
     };
+    let accepted = accepted.unwrap().0;
     std::fs::remove_file(&path).unwrap();
     let mut socket = BufReader::new(accepted);
     let mut line = String::new();
