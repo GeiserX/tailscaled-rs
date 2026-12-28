@@ -3411,7 +3411,9 @@ pub async fn drive_up(
     wif: Option<WifCreds>,
     opts: UpOptions,
 ) -> Result<()> {
-    drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await
+    let saves = backend.lock().await.saves;
+    let result = drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await;
+    report_unsaved(backend, saves, result).await
 }
 
 /// [`drive_up`] for the auto-start retry after a SIGHUP. No operator asked for it: it resumes the
@@ -3676,6 +3678,16 @@ pub async fn drive_set(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     opts: SetOptions,
 ) -> Result<()> {
+    let saves = backend.lock().await.saves;
+    let result = drive_set_inner(backend, opts).await;
+    report_unsaved(backend, saves, result).await
+}
+
+/// [`drive_set`] without the error for a failed save.
+async fn drive_set_inner(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    opts: SetOptions,
+) -> Result<()> {
     // Phase 1: brief lock — apply + persist the pref overrides and decide the reconcile path. For
     // the live path we ALSO issue the live engine setters here, under the same brief lock: each is a
     // quick actor message (not the off-lock-worthy registration handshake), so we keep them atomic
@@ -3767,6 +3779,15 @@ pub async fn drive_set(
 /// reload and nothing was reconciled. It is a refusal, not an error — see
 /// [`reload_config`](Backend::reload_config).
 pub async fn drive_reload_config(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+) -> Result<Option<ReloadAction>> {
+    let saves = backend.lock().await.saves;
+    let result = drive_reload_config_inner(backend).await;
+    report_unsaved(backend, saves, result).await
+}
+
+/// [`drive_reload_config`] without the error for a failed save.
+async fn drive_reload_config_inner(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
 ) -> Result<Option<ReloadAction>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action.
@@ -4161,6 +4182,70 @@ const TAILSCALE_SSH_ON_BUT: &str = "Tailscale SSH enabled, but ";
 const WARN_EXIT_NODE_NOT_IN_USE: &str = "The exit node in the preferences is not the one in use, \
      because the last change failed. Internet traffic can go out directly. Set the exit node again \
      with `tnet set --exit-node`.";
+
+/// The same on a node whose config file is locked, where `tnet set` is refused.
+const WARN_EXIT_NODE_NOT_IN_USE_LOCKED: &str = "The exit node in the preferences is not the one in \
+     use, because the last change failed. Internet traffic can go out directly. Run `tnet \
+     reload-config` to try again.";
+
+/// The start of the health warning about settings that are in use but not saved. `tnet down` looks for
+/// it: a node that is down but could not save that must not answer "already stopped".
+pub const WARN_SETTINGS_NOT_SAVED: &str = "The settings in use could not be saved";
+
+/// Why the last save of the prefs failed ([`Backend::persist_prefs`]).
+#[derive(Debug, Clone)]
+struct UnsavedPrefs {
+    /// The whole error, with the path of the file.
+    error: String,
+    /// Its cause alone, for the health warning, which every user of the node can read.
+    cause: String,
+}
+
+impl UnsavedPrefs {
+    fn new(e: &anyhow::Error) -> Self {
+        Self {
+            error: format!("{e:#}"),
+            cause: e.root_cause().to_string(),
+        }
+    }
+}
+
+/// The way back from [`Backend::save_before_bring_up`].
+struct UndoSave {
+    /// The prefs file before it, `None` if there was none.
+    old: Option<Vec<u8>>,
+    /// [`Backend::saved_control_url`] before it.
+    control_url: Option<String>,
+}
+
+/// Finish a command that changed the prefs: a failed save does not stop it, but it ends with an error.
+/// `saves` is [`Backend::saves`] from before the command. If the save of this command failed and no
+/// later one worked, the error says so, after the command's own error if it has one.
+async fn report_unsaved<T>(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    saves: u64,
+    result: Result<T>,
+) -> Result<T> {
+    let be = backend.lock().await;
+    let Some(unsaved) = be.unsaved_prefs.as_ref().filter(|_| be.saves != saves) else {
+        return result;
+    };
+    let lost = "They are lost when tailnetd restarts.";
+    let retry = if be.config_locked {
+        " Run `tnet reload-config` to try again; that interrupts the connection for a moment."
+    } else {
+        ""
+    };
+    let error = &unsaved.error;
+    Err(match result {
+        Ok(_) => {
+            anyhow!("The new settings are in use, but could not be saved: {error}. {lost}{retry}")
+        }
+        Err(e) => {
+            anyhow!("{e:#}. The new settings could also not be saved: {error}. {lost}{retry}")
+        }
+    })
+}
 
 /// Whether the engine uses another exit node than `prefs` ask for. Automatic mode picks the node
 /// itself and always by its stable id. A name or an address is an exit node from before that mode.
@@ -4702,6 +4787,16 @@ pub struct Backend {
     /// The control server the registration credentials of the current bring-up were given for:
     /// set by every fresh bring-up, kept by rebuilds. A build for another server gets none.
     credentials_server: Option<url::Url>,
+    /// Set while the prefs in use are not the saved ones, because the last save failed. The next save
+    /// that works clears it.
+    unsaved_prefs: Option<UnsavedPrefs>,
+    /// How many times the prefs were saved or could not be saved. A command compares it to know that
+    /// [`unsaved_prefs`](Backend::unsaved_prefs) is about its own save.
+    saves: u64,
+    /// [`Prefs::control_url`] as the prefs file has it.
+    saved_control_url: Option<String>,
+    /// `ServerURL` of the config file that was applied last. The next start applies it again.
+    config_server: Option<String>,
     /// Wakes status watchers on every lifecycle change (`up`/`down`), carrying the current
     /// [`generation`](Backend::generation). A streaming `status` watcher selects over this *and* the
     /// current device's state receiver, so when a `down`+`up` replaces the device it re-derives the
@@ -5248,6 +5343,7 @@ impl Backend {
             prefs.started_after_loss = false;
         }
         let ever_configured = prefs != Prefs::new_profile();
+        let saved_control_url = prefs.control_url.clone();
         let (lifecycle_tx, _) = tokio::sync::watch::channel(0u64);
         let (prefs_tx, _) = tokio::sync::watch::channel(PrefsTick::default());
         // No suggestion has been computed yet this process — the cell starts at Go's zero value, so
@@ -5278,6 +5374,10 @@ impl Backend {
             building_generation: None,
             redo_build: None,
             credentials_server: None,
+            unsaved_prefs: None,
+            saves: 0,
+            saved_control_url,
+            config_server: None,
             boot_attempted_up: false,
             lifecycle_tx,
             prefs_tx,
@@ -6057,6 +6157,8 @@ impl Backend {
             .await
             .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
         self.end_profile_foreground_serves(&self.current_profile.clone());
+        self.saved_control_url = next_prefs.control_url.clone();
+        self.unsaved_prefs = None;
         self.prefs = next_prefs;
         self.login_unsaved = false;
         self.ever_configured = false;
@@ -6310,6 +6412,8 @@ impl Backend {
         // (`ipn/ipnlocal/local.go:8810-8819`). A failed prefs load or pointer write above keeps the
         // node on the old profile, so its foreground serves and their watches stay intact.
         self.end_profile_foreground_serves(&self.current_profile.clone());
+        self.saved_control_url = prefs.control_url.clone();
+        self.unsaved_prefs = None;
         self.prefs = prefs;
         self.prefs_path = prefs_path;
         self.key_path = key_path;
@@ -6996,7 +7100,8 @@ impl Backend {
         // request itself just moved. If a re-readable policy source is ever registered, that
         // reasoning ends with it and the live-setter gating has to be widened to the union.
         self.reconcile_sys_policy("set");
-        self.persist_prefs().await?;
+        // A failed save does not stop the `set`: the engine gets the new prefs too.
+        self.save_prefs().await;
         // The other half of `--nickname` (Go's `profiles.go` rename, see the apply arm above): make
         // the display name of the CURRENT profile follow the nickname, so `switch --list` shows it
         // and `switch <nickname>` resolves to this profile immediately. Ordered AFTER the prefs
@@ -7560,6 +7665,89 @@ impl Backend {
         ))
     }
 
+    /// The part of a bring-up that ends the old device and, with `--force-reauth`, its key. The prefs
+    /// have not changed yet if it fails. `keep_login` as for
+    /// [`tear_down_device`](Backend::tear_down_device).
+    async fn stop_and_clear_key(
+        &mut self,
+        force_reauth: bool,
+        keep_login: bool,
+        login_after_start: &mut bool,
+    ) -> Result<()> {
+        // Tear down any existing device first so `up` is idempotent / reconfiguring.
+        // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
+        // writer for this path is still pending or panicked: plain `up` could otherwise build a
+        // config from the replaced key before the accepted key finishes landing on disk.
+        let writer_done = self.tear_down_device(keep_login).await;
+        // The device is gone now, and every refusal below returns before the generation bump that
+        // wakes status watchers. Wake them here, so a live `status --watch` re-reads the node as
+        // down instead of keeping the old device's snapshot. The lock is held until this `up`
+        // returns, so a successful one still shows a single change.
+        let _ = self.lifecycle_tx.send(self.generation);
+        if let Err(e) = writer_done {
+            if force_reauth {
+                return Err(e).context(
+                    "up --force-reauth: bring-up aborted before anything was persisted; retry",
+                );
+            }
+            // Only a writer still running for this path blocks plain `up`; a writer that panicked
+            // has already exited and returned the slot to `Idle`.
+            let pending_for_self = match &self.key_writer {
+                KeyWriter::Idle => false,
+                KeyWriter::Running { paths, .. } => {
+                    paths.borrow().iter().any(|p| p == &self.key_path)
+                }
+            };
+            if pending_for_self {
+                return Err(e).context("up: bring-up aborted before anything was persisted; retry");
+            }
+            tracing::warn!(error = %e, "node-key writer not finished at teardown");
+        }
+        // A writer that gave up left the accepted key unsaved, so the file still holds the key it
+        // replaced. Plain `up` saves it now and goes on only if it lands; `--force-reauth` that
+        // cannot save it discards the key below, which also clears the entry.
+        if !force_reauth {
+            self.save_unsaved_key().await?;
+        } else if *login_after_start {
+            *login_after_start =
+                self.save_unsaved_key().await.is_ok() && self.has_persisted_node_key().await;
+        }
+        self.login_after_start = *login_after_start;
+        // `--reset` (Go `tailscale up --reset`): the one path where `up` is a true wholesale REPLACE.
+        // Reset every up-managed pref to its default FIRST, then let the overrides below layer on top
+        // — so `up --reset --ssh` ends with only `ssh_enabled` set and every other up-managed pref
+        // back at default. Without `--reset`, the merge below is a PATCH (only mentioned prefs change),
+        // and the accidental-revert guard (run by the server BEFORE this) is what gives `up` its
+        // REPLACE *contract* by refusing to silently drop an unmentioned non-default pref. `--reset`
+        // is exactly the operator opting out of that guard. Lifecycle/registration prefs
+        // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
+        // `--force-reauth` (Go `tailscale up --force-reauth`) without a key worth keeping: discard the
+        // persisted node key BEFORE we persist prefs or build the engine, so the rebuilt device cannot
+        // resume the old registration and must register FRESH (an interactive up then reaches
+        // `NeedsLogin` and the CLI surfaces the new auth URL — `build_config`'s key load re-initializes
+        // a fresh key, so the on-disk *content* changes; the file is not left absent). Done after
+        // `stop_device` (the device that held the old key is gone) and before
+        // `persist_prefs`/`build_config` (so a wipe failure aborts the up before anything is persisted
+        // — the live device is already down).
+        // Unlike `logout`, this keeps the node's up-intent — `want_running`/`logged_out` are set to up
+        // below; force-reauth only re-keys, it does not log out. A wipe failure is FATAL here for the
+        // same fail-closed reason as in `logout`: proceeding would bring the node back up on the very
+        // key we meant to rotate.
+        //
+        // ORDER MATTERS: the fallible `discard_node_key` runs BEFORE the in-memory `--reset` mutation
+        // below, so a wipe failure aborts (`?`) with `self.prefs` STILL UNTOUCHED — never leaving the
+        // live backend's in-memory prefs reset-to-default while nothing was persisted (which a
+        // same-process retry / a later `set` would then wrongly read or persist). With this ordering,
+        // an aborted `up --reset --force-reauth` is fully no-op on prefs, matching the on-disk state.
+        if force_reauth && !*login_after_start {
+            self.discard_node_key()
+                .await
+                .context("up --force-reauth: bring-up aborted before anything was persisted")?;
+        }
+
+        Ok(())
+    }
+
     async fn begin_up_checked(
         &mut self,
         mut opts: UpOptions,
@@ -7727,76 +7915,17 @@ impl Backend {
                 && (self.login_after_start
                     || self.relogin.as_ref().is_some_and(Relogin::is_waiting))
         };
-        // Tear down any existing device first so `up` is idempotent / reconfiguring.
-        // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
-        // writer for this path is still pending or panicked: plain `up` could otherwise build a
-        // config from the replaced key before the accepted key finishes landing on disk.
-        let writer_done = self.stop_device_checked().await;
-        // The device is gone now, and every refusal below returns before the generation bump that
-        // wakes status watchers. Wake them here, so a live `status --watch` re-reads the node as
-        // down instead of keeping the old device's snapshot. The lock is held until this `up`
-        // returns, so a successful one still shows a single change.
-        let _ = self.lifecycle_tx.send(self.generation);
-        if let Err(e) = writer_done {
-            if opts.force_reauth {
-                return Err(e).context(
-                    "up --force-reauth: bring-up aborted before anything was persisted; retry",
-                );
-            }
-            // Only a writer still running for this path blocks plain `up`; a writer that panicked
-            // has already exited and returned the slot to `Idle`.
-            let pending_for_self = match &self.key_writer {
-                KeyWriter::Idle => false,
-                KeyWriter::Running { paths, .. } => {
-                    paths.borrow().iter().any(|p| p == &self.key_path)
-                }
-            };
-            if pending_for_self {
-                return Err(e).context("up: bring-up aborted before anything was persisted; retry");
-            }
-            tracing::warn!(error = %e, "node-key writer not finished at teardown");
-        }
-        // A writer that gave up left the accepted key unsaved, so the file still holds the key it
-        // replaced. Plain `up` saves it now and goes on only if it lands; `--force-reauth` that
-        // cannot save it discards the key below, which also clears the entry.
-        if !opts.force_reauth {
-            self.save_unsaved_key().await?;
-        } else if login_after_start {
-            login_after_start =
-                self.save_unsaved_key().await.is_ok() && self.has_persisted_node_key().await;
-        }
-        self.login_after_start = login_after_start;
-
-        // `--reset` (Go `tailscale up --reset`): the one path where `up` is a true wholesale REPLACE.
-        // Reset every up-managed pref to its default FIRST, then let the overrides below layer on top
-        // — so `up --reset --ssh` ends with only `ssh_enabled` set and every other up-managed pref
-        // back at default. Without `--reset`, the merge below is a PATCH (only mentioned prefs change),
-        // and the accidental-revert guard (run by the server BEFORE this) is what gives `up` its
-        // REPLACE *contract* by refusing to silently drop an unmentioned non-default pref. `--reset`
-        // is exactly the operator opting out of that guard. Lifecycle/registration prefs
-        // (`want_running`/`logged_out`/`ephemeral`) are deliberately preserved by the reset helper.
-        // `--force-reauth` (Go `tailscale up --force-reauth`) without a key worth keeping: discard the
-        // persisted node key BEFORE we persist prefs or build the engine, so the rebuilt device cannot
-        // resume the old registration and must register FRESH (an interactive up then reaches
-        // `NeedsLogin` and the CLI surfaces the new auth URL — `build_config`'s key load re-initializes
-        // a fresh key, so the on-disk *content* changes; the file is not left absent). Done after
-        // `stop_device` (the device that held the old key is gone) and before
-        // `persist_prefs`/`build_config` (so a wipe failure aborts the up before anything is persisted
-        // — the live device is already down).
-        // Unlike `logout`, this keeps the node's up-intent — `want_running`/`logged_out` are set to up
-        // below; force-reauth only re-keys, it does not log out. A wipe failure is FATAL here for the
-        // same fail-closed reason as in `logout`: proceeding would bring the node back up on the very
-        // key we meant to rotate.
-        //
-        // ORDER MATTERS: the fallible `discard_node_key` runs BEFORE the in-memory `--reset` mutation
-        // below, so a wipe failure aborts (`?`) with `self.prefs` STILL UNTOUCHED — never leaving the
-        // live backend's in-memory prefs reset-to-default while nothing was persisted (which a
-        // same-process retry / a later `set` would then wrongly read or persist). With this ordering,
-        // an aborted `up --reset --force-reauth` is fully no-op on prefs, matching the on-disk state.
-        if opts.force_reauth && !login_after_start {
-            self.discard_node_key()
-                .await
-                .context("up --force-reauth: bring-up aborted before anything was persisted")?;
+        let undo = self.save_before_bring_up(&opts).await?;
+        if let Err(e) = self
+            // Recording a login saves the prefs in use, which still name the old server.
+            .stop_and_clear_key(opts.force_reauth, undo.is_none(), &mut login_after_start)
+            .await
+        {
+            // The prefs in use have not changed, so the file gets its old content back.
+            return Err(match undo {
+                Some(undo) => self.undo_save(undo, e).await,
+                None => e,
+            });
         }
 
         // After the wipe above, so that a wipe failure can't leave prefs half-reset.
@@ -7827,7 +7956,7 @@ impl Backend {
         // spawned by `finish_up` starts in lockstep with `build_config` (which seeds
         // `UNRESOLVED_EXIT_NODE_ID` when `auto_exit_node` is active, and suppresses it on TUN).
         self.sync_auto_exit_node_tracker().await;
-        self.persist_prefs().await?;
+        self.save_prefs().await;
 
         let mut config = self.build_config().await?;
         // Workload-identity-federation creds (Go `--client-id/--client-secret/--id-token/--audience`)
@@ -8607,7 +8736,22 @@ impl Backend {
     /// [`check_disconnect_policy`](Backend::check_disconnect_policy). A refused disconnect returns
     /// the refusal **before** anything is torn down or persisted, so the node is left exactly as it
     /// was.
+    ///
+    /// If this cannot be saved, the node is stopped all the same, as in Go, but the result is an error.
     pub async fn down(&mut self, actor: alwayson::Actor<'_>) -> Result<()> {
+        self.stop_node(actor).await?;
+        match &self.unsaved_prefs {
+            None => Ok(()),
+            Some(unsaved) => Err(anyhow!(
+                "The node is stopped, but this could not be saved: {}. The node can connect again when \
+                 tailnetd restarts. Run `tnet down` again to try again.",
+                unsaved.error
+            )),
+        }
+    }
+
+    /// [`down`](Backend::down) without the error for a failed save.
+    async fn stop_node(&mut self, actor: alwayson::Actor<'_>) -> Result<()> {
         self.check_disconnect_policy(actor).await?;
         if matches!(actor, alwayson::Actor::Operator { .. }) {
             self.check_config_unlocked()?;
@@ -8633,7 +8777,7 @@ impl Backend {
         // transition guard on purpose — there is no timer to re-arm, so clearing it on a `down` that
         // changes nothing else is simply the honest state.
         self.reset_exit_node_policy_override("down");
-        self.persist_prefs().await?;
+        self.save_prefs().await;
         Ok(())
     }
 
@@ -8867,8 +9011,16 @@ impl Backend {
         }
         // A logout is a disconnect, so it ends an exit-node override too — same edge as `down`.
         self.reset_exit_node_policy_override("logout");
-        self.persist_prefs().await?;
-        Ok(())
+        self.save_prefs().await;
+        match &self.unsaved_prefs {
+            None => Ok(()),
+            Some(unsaved) => Err(anyhow!(
+                "The node is logged out and its key is removed, but this could not be saved: {}. When \
+                 tailnetd restarts, the node can log in again if an auth key is in the environment or in \
+                 the config file. Run `tnet logout` again to try again.",
+                unsaved.error
+            )),
+        }
     }
 
     /// A receiver that wakes on every engine connection-state transition, for streaming `status`
@@ -9002,7 +9154,12 @@ impl Backend {
         if let Some(dev) = &self.device
             && exit_node_differs(&self.prefs, dev.exit_node().as_ref())
         {
-            health.push(WARN_EXIT_NODE_NOT_IN_USE.to_string());
+            let warning = if self.config_locked {
+                WARN_EXIT_NODE_NOT_IN_USE_LOCKED
+            } else {
+                WARN_EXIT_NODE_NOT_IN_USE
+            };
+            health.push(warning.to_string());
         }
         // Before the device state: the engine drops the URL first and ends the login then, so a report of
         // a login that has ended carries no URL.
@@ -9153,6 +9310,12 @@ impl Backend {
         // Go health/health.go:1155-1162: raised whenever WantRunning is false.
         if !want_running {
             health.push(WARN_TAILSCALE_STOPPED.to_string());
+        }
+        if let Some(unsaved) = &self.unsaved_prefs {
+            let cause = &unsaved.cause;
+            health.push(format!(
+                "{WARN_SETTINGS_NOT_SAVED}: {cause}. They are lost when tailnetd restarts."
+            ));
         }
         if self.captive_portal_detected {
             health.push(captive::WARNABLE_TEXT.to_string());
@@ -10916,22 +11079,137 @@ impl Backend {
         }
     }
 
-    async fn persist_prefs(&self) -> Result<()> {
-        self.prefs
-            .save(&self.prefs_path)
-            .await
-            .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
-        // Every persist of a finished login passes here, so this is where a new profile is listed.
-        self.register_current_profile().await?;
+    /// Save the prefs, and record whether that worked ([`unsaved_prefs`](Backend::unsaved_prefs)).
+    /// Every change of the prefs of the current profile ends here.
+    ///
+    /// Go only logs a failed save and goes on with the new prefs (`setPrefsLocked`,
+    /// `ipn/ipnlocal/local.go`). Commands do the same here through [`save_prefs`](Backend::save_prefs),
+    /// but end with an error, because a restart brings the old settings back, and that can remove an
+    /// exit node. Only a caller that cannot go on without the save uses the result of this function.
+    async fn persist_prefs(&mut self) -> Result<()> {
+        let saved = self.write_prefs().await;
+        self.saves += 1;
+        self.unsaved_prefs = saved.as_ref().err().map(UnsavedPrefs::new);
         // Wake any prefs watchers — this is the single chokepoint every prefs mutation funnels
-        // through, so one tick here covers up/set/logout/switch/reload-config. `send_modify` also
-        // stores the tick when nobody is watching, so the next change is compared with this one.
+        // through, so one tick here covers up/set/logout/switch/reload-config, also when the save
+        // failed, because the prefs in use changed. `send_modify` also stores the tick when nobody is
+        // watching, so the next change is compared with this one.
         let checks = self.prefs.auto_update_check;
         self.prefs_tx.send_modify(|tick| {
             tick.checks_turned_on += u64::from(checks && !tick.update_check);
             tick.update_check = checks;
         });
-        Ok(())
+        saved
+    }
+
+    /// The two files behind [`persist_prefs`](Backend::persist_prefs).
+    async fn write_prefs(&mut self) -> Result<()> {
+        self.prefs
+            .save(&self.prefs_path)
+            .await
+            .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+        self.saved_control_url = self.prefs.control_url.clone();
+        // Every persist of a finished login passes here, so this is where a new profile is listed.
+        self.register_current_profile().await
+    }
+
+    /// [`persist_prefs`](Backend::persist_prefs) for a command: a failed save does not stop it. The
+    /// command ends with an error ([`report_unsaved`]), and the health warning stays until a save works.
+    async fn save_prefs(&mut self) {
+        if let Err(e) = self.persist_prefs().await {
+            tracing::warn!(
+                "{e:#}; the new settings are used, but a restart brings the old ones back"
+            );
+        }
+    }
+
+    /// The control server that this node talks to after a restart: the saved one, unless the config
+    /// file or the policy names another. `TS_CONTROL_URL` counts as it does for a build.
+    fn control_server_after_restart(&self) -> Result<url::Url> {
+        let mut prefs = Prefs {
+            control_url: self
+                .config_server
+                .clone()
+                .or_else(|| self.saved_control_url.clone()),
+            ..Prefs::default()
+        };
+        self.apply_sys_policy_to(&mut prefs, syspolicy::PolicyOverrides::default());
+        config::control_server(prefs.control_url.as_deref())
+    }
+
+    /// Save the prefs that `opts` ask for before a bring-up changes anything, if the node could not go
+    /// on without them after a restart. Returns the way back if it saved. On an error nothing has
+    /// changed.
+    ///
+    /// The key and the prefs are two files, unlike in Go. A key that is saved without its prefs would
+    /// go to the wrong control server after a restart. So this is for a bring-up that changes the
+    /// server, and for one that makes the first key.
+    ///
+    /// The saved prefs say that the node stays down: with `--force-reauth` the old key is still in its
+    /// file here, and a start after a crash must not send it to the new server. The save after the
+    /// teardown puts that right.
+    async fn save_before_bring_up(&mut self, opts: &UpOptions) -> Result<Option<UndoSave>> {
+        let mut next = self.prefs_after_up(opts);
+        let mut built = next.clone();
+        self.apply_sys_policy_to(&mut built, syspolicy::PolicyOverrides::default());
+        let same_server = match (
+            config::control_server(built.control_url.as_deref()),
+            self.control_server_after_restart(),
+        ) {
+            (Ok(now), Ok(then)) => control_url::same_server(&now, &then),
+            _ => false,
+        };
+        if same_server && self.has_node_key {
+            return Ok(None);
+        }
+        // The old device's login, if it is confirmed and not saved yet. It must be in the file that
+        // [`undo_save`](Backend::undo_save) brings back.
+        if self.is_enrolled()
+            && let Err(e) = self.record_enrolment().await
+        {
+            tracing::warn!("{e:#}");
+        }
+        next.has_logged_in = self.prefs.has_logged_in;
+        next.want_running = false;
+        next.logged_out = false;
+        next.no_key = false;
+        let saved = async {
+            let old = match tokio::fs::read(&self.prefs_path).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                old => Some(old?),
+            };
+            next.save(&self.prefs_path).await.map(|()| old)
+        };
+        let old = saved.await.with_context(|| {
+            format!(
+                "up: nothing was changed, because the settings must be saved before the node logs in \
+                 to a control server for the first time: saving prefs to {}",
+                self.prefs_path.display()
+            )
+        })?;
+        let control_url = std::mem::replace(&mut self.saved_control_url, next.control_url);
+        Ok(Some(UndoSave { old, control_url }))
+    }
+
+    /// Take back [`save_before_bring_up`](Backend::save_before_bring_up) after the bring-up failed with
+    /// `error`. Returns the error for the user.
+    async fn undo_save(&mut self, undo: UndoSave, error: anyhow::Error) -> anyhow::Error {
+        let restored = match &undo.old {
+            Some(old) => crate::atomicfile::write(&self.prefs_path, old).await,
+            None => tokio::fs::remove_file(&self.prefs_path).await,
+        };
+        match restored {
+            Ok(()) => {
+                self.saved_control_url = undo.control_url;
+                error
+            }
+            Err(e) => {
+                let e = anyhow::Error::new(e)
+                    .context(format!("saving prefs to {}", self.prefs_path.display()));
+                self.unsaved_prefs = Some(UnsavedPrefs::new(&e));
+                anyhow!("{error:#}. The old settings could also not be saved again: {e:#}")
+            }
+        }
     }
 
     /// The prefs of another profile are in place, and `tick` wakes the prefs watchers. That is not a
@@ -11030,6 +11308,17 @@ impl Backend {
         config: &crate::conffile::Config,
         tun_override: Option<bool>,
     ) -> Result<Option<secrecy::SecretString>> {
+        let authkey = self.adopt_config(config, tun_override)?;
+        self.persist_prefs().await?;
+        Ok(authkey)
+    }
+
+    /// Merge the config into the prefs in memory, for a caller that then saves them.
+    fn adopt_config(
+        &mut self,
+        config: &crate::conffile::Config,
+        tun_override: Option<bool>,
+    ) -> Result<Option<secrecy::SecretString>> {
         // Merge into a candidate and judge it before it replaces the live prefs, so a config that
         // would use and advertise an exit node at once is refused with nothing changed. Only a
         // config that MOVES one of those prefs is judged: a pair an older build saved must not
@@ -11078,11 +11367,11 @@ impl Backend {
         }
         self.prefs = merged;
         self.config_locked = config.parsed.is_locked();
+        self.config_server = config.parsed.server_url.clone();
         self.ever_configured = true;
         // System policy is applied AFTER the config merge, so a declarative config cannot outrank an
         // administrator's policy either, locked or not.
         self.reconcile_sys_policy("config apply");
-        self.persist_prefs().await?;
         Ok(authkey)
     }
 
@@ -11150,7 +11439,9 @@ impl Backend {
         // Merge + persist (and capture, only to drop) the config's auth key — a reload is not a
         // re-auth (see the doc comment). `apply_config` already persists the merged prefs.
         let prefs_before = serde_json::to_value(&self.prefs).ok();
-        let authkey = self.apply_config(&config).await?;
+        let authkey = self.adopt_config(&config, None)?;
+        // Also without a change: the last save may have failed.
+        self.save_prefs().await;
         let prefs_changed = serde_json::to_value(&self.prefs).ok() != prefs_before;
         if authkey.is_some() {
             tracing::info!(
@@ -11185,7 +11476,7 @@ impl Backend {
             // `Actor::Daemon`: the daemon reconciling intent this reload just persisted, not an
             // operator asking to disconnect — so the always-on gate does not apply (see
             // `alwayson::Actor::Daemon` for why refusing here would be the wrong shape).
-            self.down(alwayson::Actor::Daemon).await?;
+            self.stop_node(alwayson::Actor::Daemon).await?;
             return Ok(Some(ReloadAction::BringDown));
         }
         Ok(Some(
@@ -11999,6 +12290,10 @@ mod tests {
             building_generation: None,
             redo_build: None,
             credentials_server: None,
+            unsaved_prefs: None,
+            saves: 0,
+            saved_control_url: None,
+            config_server: None,
             boot_attempted_up: false,
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
             prefs_tx: tokio::sync::watch::channel(PrefsTick::default()).0,
@@ -27416,6 +27711,470 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         be.set_config_source(crate::conffile::ConfigSource::File(path.clone()));
         path
+    }
+
+    /// Makes every save of the prefs fail: no file can replace a directory.
+    struct BlockedPrefs {
+        path: std::path::PathBuf,
+        content: Vec<u8>,
+    }
+
+    impl BlockedPrefs {
+        fn new(dir: &std::path::Path) -> Self {
+            let path = dir.join("prefs.json");
+            let content = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            Self { path, content }
+        }
+
+        fn unblock(self) {
+            std::fs::remove_dir(&self.path).unwrap();
+            std::fs::write(&self.path, self.content).unwrap();
+        }
+    }
+
+    type SharedBackend = std::sync::Arc<tokio::sync::Mutex<Backend>>;
+
+    /// A node that is up on a control server that never answers, with saved prefs and a key.
+    async fn node_that_is_up(name: &str) -> (SharedBackend, std::path::PathBuf, String) {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-unsaved-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", control.local_addr().unwrap());
+        // Kept open for the whole test process, so that no other test gets the port.
+        std::mem::forget(control);
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.prefs.want_running = true;
+        be.prefs.has_logged_in = true;
+        be.install_device_for_test(server.clone()).await;
+        be.has_node_key = true;
+        be.ever_configured = true;
+        be.persist_prefs().await.unwrap();
+        (
+            std::sync::Arc::new(tokio::sync::Mutex::new(be)),
+            dir,
+            server,
+        )
+    }
+
+    async fn unsaved_warnings(be: &SharedBackend) -> Vec<String> {
+        let mut health = be.lock().await.status().await.health;
+        health.retain(|h| h.starts_with(WARN_SETTINGS_NOT_SAVED));
+        health
+    }
+
+    async fn exit_node_in_use(be: &SharedBackend) -> Option<tailscale::ExitNodeSelector> {
+        be.lock()
+            .await
+            .device
+            .as_ref()
+            .expect("a device")
+            .exit_node()
+    }
+
+    fn exit_node(value: Option<&str>) -> SetOptions {
+        SetOptions {
+            exit_node: Some(value.map(str::to_owned)),
+            ..SetOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_that_cannot_be_saved_is_still_used() {
+        let (be, dir, _) = node_that_is_up("set").await;
+        let blocked = BlockedPrefs::new(&dir);
+        for value in [Some("100.64.0.9"), None, Some("100.64.0.9")] {
+            let err = drive_set(&be, exit_node(value)).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.starts_with(
+                    "The new settings are in use, but could not be saved: saving prefs to "
+                ) && err.ends_with(". They are lost when tailnetd restarts."),
+                "{err}"
+            );
+            assert_eq!(
+                exit_node_in_use(&be).await,
+                value.map(|v| v.parse().unwrap())
+            );
+            assert_eq!(be.lock().await.prefs.exit_node.as_deref(), value);
+            let health = unsaved_warnings(&be).await;
+            assert_eq!(health.len(), 1, "{health:?}");
+            assert!(!health[0].contains("prefs.json"), "{health:?}");
+        }
+
+        // The next save that works ends the warning, whatever it changes.
+        blocked.unblock();
+        let nickname = SetOptions {
+            nickname: Some(Some("n".into())),
+            ..SetOptions::default()
+        };
+        drive_set(&be, nickname).await.unwrap();
+        assert!(unsaved_warnings(&be).await.is_empty());
+        let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
+        assert_eq!(saved.exit_node.as_deref(), Some("100.64.0.9"));
+        be.lock().await.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_and_a_failed_change_are_both_reported() {
+        let (be, dir, _) = node_that_is_up("both").await;
+        let blocked = BlockedPrefs::new(&dir);
+        // The rebuild refuses the key file, before it stops the device.
+        let key = std::fs::read(dir.join("node.key.json")).unwrap();
+        std::fs::write(dir.join("node.key.json"), "damaged").unwrap();
+        let shields = |up| SetOptions {
+            shields_up: Some(up),
+            ..SetOptions::default()
+        };
+        let both = format!("{:#}", drive_set(&be, shields(true)).await.unwrap_err());
+        assert!(both.contains("node.key.json"), "{both}");
+        assert!(
+            both.contains("The new settings could also not be saved: "),
+            "{both}"
+        );
+        assert!(!both.contains("are in use"), "{both}");
+        assert!(be.lock().await.device.is_some());
+
+        // An error before the save says nothing about an older failed save.
+        let refused = drive_set(&be, exit_node(Some("no such node"))).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(!refused.contains("could"), "{refused}");
+
+        std::fs::write(dir.join("node.key.json"), key).unwrap();
+        blocked.unblock();
+        drive_set(&be, shields(false)).await.unwrap();
+        assert!(unsaved_warnings(&be).await.is_empty());
+        be.lock().await.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_reload_saves_what_the_first_could_not() {
+        for locked in [true, false] {
+            let (be, dir, server) = node_that_is_up(&format!("reload-{locked}")).await;
+            let config = format!(
+                r#"{{"version":"alpha0","ServerURL":"{server}","Hostname":"secret-name",
+                    "AuthKey":"{FAKE_AUTH_KEY}","exitNode":"100.64.0.9","Locked":{locked}}}"#
+            );
+            use_config(&mut *be.lock().await, &dir, &config);
+            let blocked = BlockedPrefs::new(&dir);
+            for _ in 0..2 {
+                let err = drive_reload_config(&be).await.unwrap_err();
+                let mut shown = vec![format!("{err:#}")];
+                assert_eq!(
+                    shown[0].contains("Run `tnet reload-config` to try again"),
+                    locked
+                );
+                assert_eq!(
+                    exit_node_in_use(&be).await,
+                    Some("100.64.0.9".parse().unwrap())
+                );
+                shown.extend(unsaved_warnings(&be).await);
+                assert_eq!(shown.len(), 2, "{shown:?}");
+                for text in shown {
+                    assert!(
+                        !text.contains(FAKE_AUTH_KEY) && !text.contains("secret-name"),
+                        "{text}"
+                    );
+                }
+            }
+            assert_eq!(be.lock().await.config_locked, locked);
+
+            // The file has not changed since.
+            blocked.unblock();
+            drive_reload_config(&be).await.unwrap();
+            assert!(unsaved_warnings(&be).await.is_empty());
+            let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
+            assert_eq!(saved.exit_node.as_deref(), Some("100.64.0.9"));
+            be.lock().await.stop_device().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_stops_the_node_stops_it_without_a_save() {
+        let (be, dir, _) = node_that_is_up("reload-stop").await;
+        use_config(
+            &mut *be.lock().await,
+            &dir,
+            r#"{"version":"alpha0","Enabled":false}"#,
+        );
+        let blocked = BlockedPrefs::new(&dir);
+        let err = format!("{:#}", drive_reload_config(&be).await.unwrap_err());
+        assert!(err.starts_with("The new settings are in use, but"), "{err}");
+        assert!(be.lock().await.device.is_none());
+        blocked.unblock();
+        drive_reload_config(&be).await.unwrap();
+        assert!(!Backend::load(&dir).await.unwrap().wants_running());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_up_that_cannot_be_saved_brings_the_node_up() {
+        let (be, dir, _) = node_that_is_up("up").await;
+        let blocked = BlockedPrefs::new(&dir);
+        let named = |name: &str| UpOptions {
+            hostname: Some(name.into()),
+            ..UpOptions::default()
+        };
+        // On a node that is up, and on one that is down.
+        for name in ["one", "two"] {
+            let err = drive_up(&be, None, None, named(name)).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.starts_with("The new settings are in use, but"), "{err}");
+            let mut be = be.lock().await;
+            assert!(be.device.is_some());
+            assert_eq!(be.prefs.hostname.as_deref(), Some(name));
+            be.stop_device().await;
+        }
+
+        // The start of the daemon: the node comes up, and the warning says what is wrong.
+        let mut daemon = be.lock().await;
+        daemon.up(None, UpOptions::default()).await.unwrap();
+        assert!(daemon.device.is_some());
+        drop(daemon);
+        assert_eq!(unsaved_warnings(&be).await.len(), 1);
+        blocked.unblock();
+        be.lock().await.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn listener() -> (std::net::TcpListener, String) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        (server, url)
+    }
+
+    /// The key and the settings are two files. A new control server that is not saved would get the
+    /// key now, and the old one would get it after a restart.
+    #[tokio::test]
+    async fn an_up_to_a_new_server_changes_nothing_if_that_cannot_be_saved() {
+        let (be, dir, old_server) = node_that_is_up("server").await;
+        let (new, new_url) = listener();
+        let key = std::fs::read(dir.join("node.key.json")).unwrap();
+        let device = be.lock().await.device.clone().unwrap();
+        for force_reauth in [false, true] {
+            let blocked = BlockedPrefs::new(&dir);
+            let opts = UpOptions {
+                force_reauth,
+                hostname: Some("other".into()),
+                ..up_to(&new_url)
+            };
+            let before = be.lock().await.prefs.clone();
+            let authkey = secrecy::SecretString::from(FAKE_AUTH_KEY.to_string());
+            let err = drive_up(&be, Some(authkey), None, opts).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.starts_with("up: nothing was changed"), "{err}");
+            assert!(
+                !err.contains(FAKE_AUTH_KEY) && !err.contains(&new_url),
+                "{err}"
+            );
+            let now = be.lock().await;
+            assert!(std::sync::Arc::ptr_eq(
+                now.device.as_ref().unwrap(),
+                &device
+            ));
+            assert_eq!(now.prefs, before);
+            drop(now);
+            assert!(unsaved_warnings(&be).await.is_empty());
+            assert_eq!(std::fs::read(dir.join("node.key.json")).unwrap(), key);
+            blocked.unblock();
+            let mut restarted = Backend::load(&dir).await.unwrap();
+            let up = restarted
+                .begin_up(UpOptions::default(), None)
+                .await
+                .unwrap();
+            assert!(control_url::same_server(
+                &up.config.control_server_url,
+                &old_server.parse().unwrap()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            new.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(device);
+        be.lock().await.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A server that the next start finds again needs no save.
+    #[tokio::test]
+    async fn a_new_server_that_a_restart_finds_again_needs_no_save() {
+        for source in ["config", "policy", "environment"] {
+            let (be, dir, _) = node_that_is_up(&format!("found-{source}")).await;
+            let (_new, new_url) = listener();
+            if source == "environment" {
+                let mut be = be.lock().await;
+                be.prefs.control_url = None;
+                be.persist_prefs().await.unwrap();
+            }
+            let blocked = BlockedPrefs::new(&dir);
+            let result = match source {
+                "config" => {
+                    let config = format!(r#"{{"version":"alpha0","ServerURL":"{new_url}"}}"#);
+                    use_config(&mut *be.lock().await, &dir, &config);
+                    drive_reload_config(&be).await.map(drop)
+                }
+                "policy" => {
+                    let policy = serde_json::json!({ "LoginURL": new_url }).to_string();
+                    be.lock().await.test_sys_policy =
+                        Some(syspolicy::resolve_json_for_test(&policy).unwrap());
+                    drive_up(&be, None, None, UpOptions::default()).await
+                }
+                _ => {
+                    ENV_CONTROL_URL.with(|u| *u.borrow_mut() = Some(new_url.parse().unwrap()));
+                    drive_up(&be, None, None, UpOptions::default()).await
+                }
+            };
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.starts_with("The new settings are in use, but"),
+                "{source}: {err}"
+            );
+            assert!(be.lock().await.device.is_some(), "{source}");
+            ENV_CONTROL_URL.with(|u| *u.borrow_mut() = None);
+            blocked.unblock();
+            be.lock().await.stop_device().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The new server is saved before the old key is removed. If the key then stays, the old settings
+    /// come back, and in between a restart does not start the node.
+    #[tokio::test]
+    async fn a_key_that_stays_does_not_go_to_the_new_server() {
+        let (be, dir, _) = node_that_is_up("key-stays").await;
+        let mut be = be.lock().await;
+        let old = std::fs::read(dir.join("prefs.json")).unwrap();
+        let opts = UpOptions {
+            force_reauth: true,
+            ..up_to("https://new.example.com")
+        };
+        assert!(be.save_before_bring_up(&opts).await.unwrap().is_some());
+        assert!(!Backend::load(&dir).await.unwrap().wants_running());
+        be.persist_prefs().await.unwrap();
+
+        // A file where the netmap cache should be: the wipe stops there, before the key.
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::write(&cache, "").unwrap();
+        be.begin_up(opts, None).await.err().expect("the key stays");
+        assert!(dir.join("node.key.json").exists());
+        assert_eq!(std::fs::read(dir.join("prefs.json")).unwrap(), old);
+        drop(be);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The old device can confirm its login at any moment. Saving that must not put the old server back
+    /// into the file, and the login must not be lost if the old settings come back.
+    #[tokio::test(start_paused = true)]
+    async fn a_login_confirmed_late_does_not_bring_the_old_server_back() {
+        use tailscale::DeviceState;
+        for unconfirmed in 0..6 {
+            let (mut be, mut held, dir, _) = backend_with_held_save("late-login").await;
+            be.has_node_key = true;
+            {
+                let mut states = be.test_device_states.lock().unwrap();
+                states.extend(std::iter::repeat_n(DeviceState::Connecting, unconfirmed));
+                states.push_back(DeviceState::Running);
+            }
+            let opts = UpOptions {
+                force_reauth: true,
+                ..up_to("https://new.example.com")
+            };
+            let mut up = Box::pin(be.begin_up(opts, None));
+            stays_pending(&mut up).await;
+            // The old key is still there, and the daemon could stop now.
+            let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
+            assert_eq!(
+                saved.control_url.as_deref(),
+                Some("https://new.example.com"),
+                "{unconfirmed}"
+            );
+            // The key cannot be removed, so the old settings come back.
+            let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+            let _ = std::fs::remove_dir_all(&cache);
+            std::fs::write(&cache, "").unwrap();
+            held.release();
+            drive_past_timeout(up).await.err().expect("the key stays");
+            let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
+            assert_eq!(saved.control_url, None, "{unconfirmed}");
+            if unconfirmed == 0 {
+                assert!(saved.has_logged_in);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_down_that_cannot_be_saved_stops_the_node_and_can_be_repeated() {
+        let (be, dir, _) = node_that_is_up("down").await;
+        let blocked = BlockedPrefs::new(&dir);
+        let operator = alwayson::Actor::Operator { reason: None };
+        let err = be.lock().await.down(operator).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with("The node is stopped, but this could not be saved: "),
+            "{err}"
+        );
+        assert!(be.lock().await.device.is_none());
+        assert_eq!(unsaved_warnings(&be).await.len(), 1);
+        blocked.unblock();
+        assert!(Backend::load(&dir).await.unwrap().wants_running());
+
+        let operator = alwayson::Actor::Operator { reason: None };
+        be.lock().await.down(operator).await.unwrap();
+        assert!(unsaved_warnings(&be).await.is_empty());
+        assert!(!Backend::load(&dir).await.unwrap().wants_running());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_logout_that_cannot_be_finished_says_what_is_left() {
+        let (be, dir, _) = node_that_is_up("logout").await;
+        let mut be = be.lock().await;
+        let key = dir.join("node.key.json");
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        let _ = std::fs::remove_dir_all(&cache);
+
+        // The key cannot be removed.
+        std::fs::write(&cache, "").unwrap();
+        let err = be.logout(alwayson::Actor::Daemon).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("a later `up` could resume the old registration"),
+            "{err}"
+        );
+        assert!(key.exists() && be.device.is_none());
+        std::fs::remove_file(&cache).unwrap();
+
+        // The key can be removed, but the prefs cannot be saved.
+        let blocked = BlockedPrefs::new(&dir);
+        let err = be.logout(alwayson::Actor::Daemon).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("its key is removed, but this could not be saved: "),
+            "{err}"
+        );
+        assert!(
+            err.contains("can log in again if an auth key is in the environment"),
+            "{err}"
+        );
+        assert!(!key.exists());
+        blocked.unblock();
+        assert!(Backend::load(&dir).await.unwrap().wants_running());
+
+        be.logout(alwayson::Actor::Daemon).await.unwrap();
+        let restarted = Backend::load(&dir).await.unwrap();
+        assert!(restarted.prefs.logged_out && !restarted.wants_running());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A first-login `up` (auth key and workload-identity credentials) is building against one
