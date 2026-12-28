@@ -10850,9 +10850,14 @@ mod tests {
         off.insert("OneCGNAT".into(), None);
         assert_eq!(knobs().await, off);
         answer.send_replace(Answer::Accept);
+        // The parts of a new map come from different places: this node first, then the peers, the users
+        // and the domain together, and the DERP map on its own.
         let netmap = tokio::time::timeout(std::time::Duration::from_secs(40), async {
             loop {
-                if let Response::Netmap { netmap } = netmap().await {
+                if let Response::Netmap { netmap } = netmap().await
+                    && !netmap["Domain"].is_null()
+                    && !netmap["DERPMap"].is_null()
+                {
                     return netmap;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
