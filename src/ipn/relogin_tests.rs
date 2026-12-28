@@ -383,3 +383,49 @@ pub(super) async fn reload_while_running(be: Backend, moved: bool) {
     assert_eq!(builds[before..], [(server, key)], "moved: {moved}");
     be.lock().await.stop_device().await;
 }
+
+/// A reload starts a node that has its login, and the control server refuses it. The engine is up then,
+/// but not connected. A SIGHUP tries again without a key, as the reload did. Once the node runs, the choice
+/// of that start is over.
+pub(super) async fn a_sighup_after_a_refusal(be: Backend) {
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let cache_dir = {
+        let mut be = be.lock().await;
+        be.record_enrolment().await.unwrap();
+        be.down(super::alwayson::Actor::Daemon).await.unwrap();
+        let file = serde_json::json!({ "version": "alpha0", "AuthKey": "tskey-auth-reload" });
+        let dir = be.state_dir.clone();
+        super::tests::use_config(&mut be, &dir, &file.to_string());
+        super::profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile)
+    };
+    let before = super::tests::builds_of(&cache_dir).len();
+    super::tests::ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
+
+    answer.send_replace(Answer::Refusal);
+    let action = super::drive_reload_config(&be).await.unwrap();
+    assert_eq!(action, Some(super::ReloadAction::Start));
+    status(&be, "refused", |s| {
+        s.state == "NeedsLogin" && s.error.is_some()
+    })
+    .await;
+    super::drive_auto_start(&be).await.unwrap();
+    // Not before: the engine that is up tries again by itself.
+    answer.send_replace(Answer::Accept);
+    status(&be, "up", |s| s.state == "Running").await;
+    let builds = super::tests::builds_of(&cache_dir);
+    let keys: Vec<_> = builds[before..].iter().map(|(_, key)| *key).collect();
+    assert_eq!(keys, [None, None]);
+
+    assert!(be.lock().await.retry_key.is_some());
+    let watching = tokio::spawn(super::enrolment_loop(be.clone()));
+    let forgotten = async {
+        while be.lock().await.retry_key.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let forgotten = tokio::time::timeout(Duration::from_secs(40), forgotten);
+    forgotten.await.expect("a node that runs forgets it");
+    watching.abort();
+    be.lock().await.stop_device().await;
+}

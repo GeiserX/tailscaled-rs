@@ -26,7 +26,8 @@ repaired without a restart.
 - The command still prints `config reloaded` and does not wait for the start. `tnet status` shows whether the
   start worked, and why it failed.
 - A SIGHUP to `tailnetd` still tries a failed start again with the settings that the daemon has, and does not
-  read the config file. While the node is starting, it now does nothing.
+  read the config file. It now uses the auth key of the start that failed, or none if that start used none. While
+  the node is starting, it does nothing.
 
 ### `tnet switch` connects the profile that you switch to
 
@@ -34,7 +35,8 @@ After `tnet switch <profile>`, the node now connects with that profile, as in Go
 `tnet up`, and on a locked node until `tailnetd` restarted.
 
 - A profile that was stopped with `tnet down` or is logged out stays down. To keep a profile down, run
-  `tnet down` in it before you switch away.
+  `tnet down` in it before you switch away. The always-on policy (`AlwaysOn.Enabled`) starts a stopped profile
+  all the same, but not one that is logged out.
 - The switch looks at the saved settings of the profile, not at the config file. So the node also connects if the
   file says `"Enabled": false`, as in Go. `tnet reload-config` then stops it.
 - The start uses no auth key: not `TS_AUTH_KEY`, and not the `AuthKey` of the config file or the system policy.
