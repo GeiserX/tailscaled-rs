@@ -1104,6 +1104,8 @@ async fn sighup_reload_loop(
 
 /// Reconcile the live backend against the persisted prefs on disk after a SIGHUP.
 ///
+/// This does not read the `--config` file. `tnet reload-config` does.
+///
 /// ## What this does (the honest, non-destructive slice)
 ///
 /// 1. Re-reads `prefs.json` from disk (the operator may have hand-edited it — the classic SIGHUP
@@ -1232,28 +1234,13 @@ async fn reconcile_on_reload(backend: &Arc<Mutex<Backend>>, prefs_path: &std::pa
 /// That is the fleet-enrolment case the key exists for, and it is why the "cannot resume or
 /// authenticate" warning below is not the end of the story on an MDM-managed host.
 async fn auto_start(backend: &mut Backend, config_authkey: Option<secrecy::SecretString>) {
-    if !backend.wants_running() {
-        return;
-    }
-    // Record that THIS process attempted a bring-up. The SIGHUP path consults this so it only
-    // *retries* a boot we already attempted (a transient failure), never *originates* a connection
-    // from an out-of-band intent flip.
-    backend.mark_boot_attempted_up();
-
-    // Registration credential precedence: a `--config` auth key (the explicit declarative source for
-    // a config-driven boot) wins over `TS_AUTH_KEY`; either is a fresh-auth key that beats resume.
-    let explicit_authkey = config_authkey.or_else(env_authkey);
-    let has_key = backend.has_persisted_node_key().await;
-    let (authkey, resuming) = resume_decision(has_key, explicit_authkey);
-    log_resume_decision(resuming, authkey.is_some(), backend.prefs_ephemeral());
-
-    // Auto-start uses persisted prefs as-is (no overrides) — TUN/hostname/control-url all come from
-    // the stored prefs the user set via `tnet up`, not from the boot path. No external lock is held
-    // at boot (this runs before `serve`), so the inline `up` is fine here.
-    match backend.up(authkey, ipn::UpOptions::default()).await {
+    // Auto-start uses the saved prefs as they are: TUN, hostname and control server all come from
+    // there. No external lock is held at boot (this runs before `serve`).
+    match backend.auto_start(config_authkey).await {
+        Ok(false) => {}
         // Boot success was previously silent — log it so an operator tailing the log sees the node
         // came up at boot (the node then converges to Running once the netmap arrives).
-        Ok(()) => tracing::info!("auto-start: node is up"),
+        Ok(true) => tracing::info!("auto-start: node is up"),
         Err(e) => {
             // Non-fatal: come up in a needs-login/stopped state and let the CLI drive `up`. Append the
             // resulting state so the warn says *what* state we're awaiting `up` from (e.g. NeedsLogin).
@@ -1274,75 +1261,9 @@ async fn auto_start(backend: &mut Backend, config_authkey: Option<secrecy::Secre
 /// boot (`boot_attempted_up`); this fn re-reads the key material under a brief lock, then handshakes
 /// unlocked.
 async fn auto_start_arc(backend: &Arc<Mutex<Backend>>) {
-    let env_authkey = env_authkey();
-    // Brief lock to read the resume inputs; released before the handshake.
-    let (has_key, ephemeral) = {
-        let be = backend.lock().await;
-        (be.has_persisted_node_key().await, be.prefs_ephemeral())
-    };
-    let (authkey, resuming) = resume_decision(has_key, env_authkey);
-    log_resume_decision(resuming, authkey.is_some(), ephemeral);
-
-    // The SIGHUP reload resume carries no workload-identity creds (it resumes from the persisted key
-    // or the env auth key) → `None`.
-    if let Err(e) = ipn::drive_auto_start(backend, authkey).await {
+    // The file is not read here, so there is no key from it.
+    if let Err(e) = ipn::drive_auto_start(backend, None).await {
         tracing::warn!(error = %format!("{e:#}"), "SIGHUP auto-start retry failed; awaiting `tnet up`");
-    }
-}
-
-/// Read `TS_AUTH_KEY` as a `SecretString` (never logged), treating a set-but-empty value as absent
-/// (matching the CLI's guard) so an empty `TS_AUTH_KEY` doesn't masquerade as a real key.
-fn env_authkey() -> Option<secrecy::SecretString> {
-    tailscale::config::auth_key_from_env()
-        .filter(|k| !k.is_empty())
-        .map(secrecy::SecretString::from)
-}
-
-/// The resume-vs-fresh-auth decision, pure so it is unit-testable without an engine.
-///
-/// Returns `(authkey_to_use, resuming)`. We resume (no key) only when a persisted node key exists
-/// AND no env key was provided; otherwise the env key (possibly `None`) governs. An explicit
-/// `TS_AUTH_KEY` always wins, so an operator can force re-auth / rotate. With neither a persisted key
-/// nor an env key, we still attempt `up(None)` so the engine yields the authoritative needs-login
-/// state rather than the daemon guessing.
-fn resume_decision(
-    has_persisted_key: bool,
-    env_authkey: Option<secrecy::SecretString>,
-) -> (Option<secrecy::SecretString>, bool) {
-    if has_persisted_key && env_authkey.is_none() {
-        (None, true)
-    } else {
-        (env_authkey, false)
-    }
-}
-
-/// Emit the operator-facing log line explaining which auth path the bring-up took. Split out so both
-/// [`auto_start`] and [`auto_start_arc`] log identically.
-fn log_resume_decision(resuming: bool, have_authkey: bool, ephemeral: bool) {
-    if resuming {
-        tracing::info!(
-            "persisted intent is up and a persisted node key exists; \
-             resuming registration without an auth key"
-        );
-        // Honest caveat: an ephemeral node (the default — see `ipn::Backend::build_config`) is
-        // garbage-collected by control shortly after it disconnects, so its persisted key may
-        // already be invalid after a reboot and this resume can still fail at registration. A
-        // node meant to survive reboots and resume from its key alone needs `ephemeral = false`.
-        if ephemeral {
-            tracing::warn!(
-                "node is configured ephemeral; control may have garbage-collected it after \
-                 its last disconnect, so resume-without-authkey may fail — a node that must \
-                 survive reboots needs ephemeral=false (or pass TS_AUTH_KEY to re-register)"
-            );
-        }
-    } else if have_authkey {
-        tracing::info!("persisted intent is up; auto-starting with TS_AUTH_KEY (fresh auth)");
-    } else {
-        // No key to resume from and none provided — surface why so the operator can act.
-        tracing::warn!(
-            "persisted intent is up but there is no persisted node key and no TS_AUTH_KEY; \
-             cannot resume or authenticate — set TS_AUTH_KEY (or run `tnet up`) to register"
-        );
     }
 }
 
@@ -2071,45 +1992,6 @@ mod tests {
         let ended = ended.recv_timeout(std::time::Duration::from_secs(30));
         assert!(ended.is_ok(), "the send waits for the full queue");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // `resume_decision` is the resume-vs-fresh-auth path selection shared by the boot and SIGHUP
-    // auto-start paths. It is pure, so the four quadrants are table-testable without an engine — and
-    // a regression here (e.g. inverting the priority so the env key loses to a persisted key) would
-    // otherwise be invisible. `secrecy::SecretString` has no value-equality, so we assert on
-    // `is_some()` + the `resuming` flag, which fully characterizes the decision.
-    fn sk(s: &str) -> secrecy::SecretString {
-        secrecy::SecretString::from(s.to_owned())
-    }
-
-    #[test]
-    fn resume_decision_persisted_key_no_env_resumes() {
-        // Persisted key, no env key → resume with NO auth key.
-        let (key, resuming) = resume_decision(true, None);
-        assert!(resuming);
-        assert!(key.is_none());
-    }
-
-    #[test]
-    fn resume_decision_env_key_always_wins() {
-        // Env key present → fresh auth, even when a persisted key also exists (operator forcing a
-        // re-pair / rotation must win over resume).
-        let (key, resuming) = resume_decision(true, Some(sk("tskey-auth-x")));
-        assert!(!resuming);
-        assert!(key.is_some());
-
-        let (key, resuming) = resume_decision(false, Some(sk("tskey-auth-x")));
-        assert!(!resuming);
-        assert!(key.is_some());
-    }
-
-    #[test]
-    fn resume_decision_no_key_no_env_attempts_unauthed() {
-        // Neither a persisted key nor an env key → not "resuming", and no key to send; the daemon
-        // still attempts `up(None)` so the engine yields the authoritative needs-login state.
-        let (key, resuming) = resume_decision(false, None);
-        assert!(!resuming);
-        assert!(key.is_none());
     }
 
     #[test]

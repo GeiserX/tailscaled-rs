@@ -1,0 +1,239 @@
+//! The start that the daemon makes by itself, without an operator's `up`: at boot, again after a
+//! SIGHUP, and after a `reload-config` on a node that is down. All three go through
+//! [`Backend::begin_auto_start`], so the choice of the key and the checks are the same.
+
+use anyhow::Result;
+use secrecy::SecretString;
+
+use super::{
+    Backend, PendingUp, UpOptions, UpOrigin, build_device, build_until_settled, config,
+    shutdown_orphan,
+};
+
+/// The start of the health warning about a start of the daemon's own that failed. `tnet status` looks
+/// for it.
+pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
+
+type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
+
+/// The auto-start against a shared [`Backend`], for the retry after a SIGHUP. No operator asked for
+/// it: it resumes the saved prefs, so a combination that only an operator's `up` is refused for does
+/// not keep the node down. Nothing starts if a `down` or a `logout` got in first: the intent is read
+/// in the locked step that begins the bring-up.
+pub async fn drive_auto_start(
+    backend: &Shared,
+    config_authkey: Option<SecretString>,
+) -> Result<()> {
+    let begun = backend
+        .lock()
+        .await
+        .begin_auto_start(config_authkey)
+        .await?;
+    let Some((pending, authkey)) = begun else {
+        tracing::info!("auto-start retry: the node is meant to be down by now");
+        return Ok(());
+    };
+    finish_auto_start(backend, pending, authkey).await
+}
+
+/// Build and install what [`Backend::begin_auto_start`] began, without the lock during the build.
+pub(super) async fn finish_auto_start(
+    backend: &Shared,
+    pending: PendingUp,
+    authkey: Option<SecretString>,
+) -> Result<()> {
+    let result = build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon).await;
+    if let Err(e) = &result {
+        backend.lock().await.record_failed_start(e);
+    }
+    result
+}
+
+impl Backend {
+    /// Start the node at boot if it is meant to be up. Returns whether it is up now.
+    ///
+    /// `config_authkey` is the key from the `--config` file. For a caller that is the only owner of
+    /// the backend; [`drive_auto_start`] is the same for a shared one.
+    pub async fn auto_start(&mut self, config_authkey: Option<SecretString>) -> Result<bool> {
+        let Some((pending, authkey)) = self.begin_auto_start(config_authkey).await? else {
+            return Ok(false);
+        };
+        let built = self.build_and_install(pending, authkey).await;
+        if let Err(e) = &built {
+            self.record_failed_start(e);
+        }
+        built.map(|()| true)
+    }
+
+    /// Build the device of `pending` and install it, all while the caller owns the backend.
+    pub(super) async fn build_and_install(
+        &mut self,
+        mut pending: PendingUp,
+        authkey: Option<SecretString>,
+    ) -> Result<()> {
+        pending.has_credentials |= authkey.is_some();
+        let built = build_device(&pending, authkey).await;
+        // In practice nothing supersedes this build, so there is no orphan.
+        let orphan = self.finish_up(pending, built).await?;
+        shutdown_orphan(orphan).await;
+        Ok(())
+    }
+
+    /// Begin the daemon's own start, or `None` if the node is meant to be down.
+    ///
+    /// The key for the registration, first match wins: the key from the config file,
+    /// `TS_AUTH_KEY`, the node key that is saved, the `AuthKey` of the system policy.
+    pub(super) async fn begin_auto_start(
+        &mut self,
+        config_authkey: Option<SecretString>,
+    ) -> Result<Option<(PendingUp, Option<SecretString>)>> {
+        if !self.wants_running() {
+            return Ok(None);
+        }
+        // A SIGHUP only tries a start again that this process has tried before.
+        self.mark_boot_attempted_up();
+        let env_authkey = || {
+            config::env_auth_key()
+                .filter(|k| !k.is_empty())
+                .map(SecretString::from)
+        };
+        let explicit = config_authkey.or_else(env_authkey);
+        let has_key = self.has_persisted_node_key().await;
+        let (authkey, resuming) = resume_decision(has_key, explicit);
+        log_resume_decision(resuming, authkey.is_some(), self.prefs_ephemeral());
+        // Policy only when nothing else supplied a key.
+        let authkey = match authkey {
+            Some(key) => Some(key),
+            None => self.policy_auth_key(UpOrigin::Daemon).await,
+        };
+        let begun = self
+            .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
+            .await;
+        match begun {
+            Ok(pending) => Ok(Some((pending, authkey))),
+            Err(e) => {
+                self.record_failed_start(&e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Keep why the daemon's own start failed, for `tnet status`: nobody waits for that start, so it
+    /// has no command that could show the error. The next bring-up clears it. A failure that a newer
+    /// bring-up or a `down` has overtaken does not count.
+    fn record_failed_start(&mut self, error: &anyhow::Error) {
+        if self.device.is_some() || !self.wants_running() || self.bring_up_in_flight() {
+            return;
+        }
+        // The cause alone: every user of the node can read the status, and the whole error can name
+        // files.
+        let cause = error.root_cause().to_string();
+        let cause = crate::prefs::redact_url_credentials_in_text(&cause);
+        self.failed_start = Some(cause.trim_end_matches('.').to_string());
+        let _ = self.lifecycle_tx.send(self.generation);
+    }
+
+    /// The health warning about a start that failed, while the node is down because of it.
+    pub(super) fn failed_start_health(&self) -> Option<String> {
+        if self.device.is_some() || !self.wants_running() {
+            return None;
+        }
+        let cause = self.failed_start.as_ref()?;
+        Some(format!(
+            "{WARN_NODE_NOT_STARTED}: {cause}. The log of tailnetd has the details."
+        ))
+    }
+}
+
+/// The resume-vs-fresh-auth decision, pure so it is unit-testable without an engine.
+///
+/// Returns `(authkey_to_use, resuming)`. We resume (no key) only when a persisted node key exists
+/// AND no env key was provided; otherwise the env key (possibly `None`) governs. An explicit
+/// `TS_AUTH_KEY` always wins, so an operator can force re-auth / rotate. With neither a persisted key
+/// nor an env key, we still attempt `up(None)` so the engine yields the authoritative needs-login
+/// state rather than the daemon guessing.
+fn resume_decision(
+    has_persisted_key: bool,
+    env_authkey: Option<secrecy::SecretString>,
+) -> (Option<secrecy::SecretString>, bool) {
+    if has_persisted_key && env_authkey.is_none() {
+        (None, true)
+    } else {
+        (env_authkey, false)
+    }
+}
+
+/// Emit the operator-facing log line explaining which auth path the bring-up took.
+fn log_resume_decision(resuming: bool, have_authkey: bool, ephemeral: bool) {
+    if resuming {
+        tracing::info!(
+            "persisted intent is up and a persisted node key exists; \
+             resuming registration without an auth key"
+        );
+        // Honest caveat: an ephemeral node (the default — see `ipn::Backend::build_config`) is
+        // garbage-collected by control shortly after it disconnects, so its persisted key may
+        // already be invalid after a reboot and this resume can still fail at registration. A
+        // node meant to survive reboots and resume from its key alone needs `ephemeral = false`.
+        if ephemeral {
+            tracing::warn!(
+                "node is configured ephemeral; control may have garbage-collected it after \
+                 its last disconnect, so resume-without-authkey may fail — a node that must \
+                 survive reboots needs ephemeral=false (or pass TS_AUTH_KEY to re-register)"
+            );
+        }
+    } else if have_authkey {
+        tracing::info!(
+            "persisted intent is up; auto-starting with the auth key from the config file or TS_AUTH_KEY"
+        );
+    } else {
+        // No key to resume from and none provided — surface why so the operator can act.
+        tracing::warn!(
+            "persisted intent is up but there is no persisted node key and no TS_AUTH_KEY; \
+             cannot resume or authenticate — set TS_AUTH_KEY (or run `tnet up`) to register"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `resume_decision` is the resume-vs-fresh-auth path selection shared by the boot and SIGHUP
+    // auto-start paths. It is pure, so the four quadrants are table-testable without an engine — and
+    // a regression here (e.g. inverting the priority so the env key loses to a persisted key) would
+    // otherwise be invisible. `secrecy::SecretString` has no value-equality, so we assert on
+    // `is_some()` + the `resuming` flag, which fully characterizes the decision.
+    fn sk(s: &str) -> secrecy::SecretString {
+        secrecy::SecretString::from(s.to_owned())
+    }
+
+    #[test]
+    fn resume_decision_persisted_key_no_env_resumes() {
+        // Persisted key, no env key → resume with NO auth key.
+        let (key, resuming) = resume_decision(true, None);
+        assert!(resuming);
+        assert!(key.is_none());
+    }
+
+    #[test]
+    fn resume_decision_env_key_always_wins() {
+        // Env key present → fresh auth, even when a persisted key also exists (operator forcing a
+        // re-pair / rotation must win over resume).
+        let (key, resuming) = resume_decision(true, Some(sk("tskey-auth-x")));
+        assert!(!resuming);
+        assert!(key.is_some());
+
+        let (key, resuming) = resume_decision(false, Some(sk("tskey-auth-x")));
+        assert!(!resuming);
+        assert!(key.is_some());
+    }
+
+    #[test]
+    fn resume_decision_no_key_no_env_attempts_unauthed() {
+        // Neither a persisted key nor an env key → not "resuming", and no key to send; the daemon
+        // still attempts `up(None)` so the engine yields the authoritative needs-login state.
+        let (key, resuming) = resume_decision(false, None);
+        assert!(!resuming);
+        assert!(key.is_none());
+    }
+}
