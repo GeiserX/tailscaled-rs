@@ -99,8 +99,6 @@ through it, and `tnet up` left the node down. A node that was up also did not st
 - Two changes are refused if they cannot be saved: a first login, and a move to another control server. Nothing is
   sent then, and a running node keeps its connection.
 - With `--config`, `tailnetd` still does not start if it cannot save the settings, as in Go.
-- With a `--tun` that differs from the saved setting, `tailnetd` also does not start if it cannot save. Go does
-  not save this flag.
 
 ## 0.73.0
 

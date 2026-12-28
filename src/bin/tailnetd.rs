@@ -671,10 +671,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // `--tun=userspace-networking` in a unit file writes nothing at all; `persisted` in the log line
     // below says which happened, so the flag is never silent about having rewritten an intent.
     if let Some(transport) = &tun_transport {
-        let persisted = backend
-            .apply_tun_flag(transport)
-            .await
-            .context("applying --tun")?;
+        let persisted = backend.apply_tun_flag(transport).await;
         match transport {
             tailscaled_rs::tunflag::TunTransport::Netstack => tracing::info!(
                 persisted,
