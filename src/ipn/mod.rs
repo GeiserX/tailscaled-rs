@@ -29049,7 +29049,7 @@ mod tests {
 
     /// A reload comes during a start and brings an `AuthKey`, and its own start fails. The build before it
     /// must not install the settings that the reload replaced, and a `tnet up` that waits for that build
-    /// must hear of it. A SIGHUP changes no settings, so there the build goes on.
+    /// must hear of it.
     #[tokio::test]
     async fn a_reload_that_cannot_start_ends_the_start_before_it() {
         let ends = async |be: &std::sync::Arc<tokio::sync::Mutex<Backend>>| {
@@ -29061,8 +29061,8 @@ mod tests {
             .await
             .expect("the starts must end");
         };
-        for (by_operator, sighup) in [(false, false), (true, false), (false, true)] {
-            let name = format!("operator: {by_operator}, SIGHUP: {sighup}");
+        for by_operator in [false, true] {
+            let name = format!("operator: {by_operator}");
             let (mut be, dir, control) = racing_backend("reload-cannot-start").await;
             let file = |hostname: &str, key: bool| {
                 let mut file = serde_json::json!({
@@ -29092,23 +29092,12 @@ mod tests {
 
             let key = std::fs::read(dir.join("node.key.json")).unwrap();
             std::fs::write(dir.join("node.key.json"), "not a key").unwrap();
-            if sighup {
-                drive_auto_start(&be, None).await.unwrap_err();
-            } else {
-                std::fs::write(&config, file("second", true)).unwrap();
-                assert_eq!(drive_reload_config(&be).await.unwrap(), start, "{name}");
-            }
+            std::fs::write(&config, file("second", true)).unwrap();
+            assert_eq!(drive_reload_config(&be).await.unwrap(), start, "{name}");
             drop(hold);
             let up = tokio::time::timeout(Duration::from_secs(60), up).await;
             let up = up.expect("the command must end").unwrap();
             ends(&be).await;
-            if sighup {
-                let mut be = be.lock().await;
-                assert!(be.device.is_some(), "the build goes on");
-                assert_eq!(be.failed_start_health(), None);
-                be.stop_device().await;
-                continue;
-            }
             let why = {
                 let be = be.lock().await;
                 assert_eq!(be.prefs.hostname.as_deref(), Some("second"));
@@ -29132,6 +29121,51 @@ mod tests {
             let mut be = be.lock().await;
             assert_eq!(be.failed_start_health(), None, "{name}");
             be.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// The start in flight can have an auth key that a SIGHUP does not have. A second start would replace
+    /// it, and the node would stop at a login link.
+    #[tokio::test]
+    async fn a_sighup_during_a_start_does_not_start_the_node_again() {
+        for by_operator in [false, true] {
+            let name = format!("operator: {by_operator}");
+            let (mut be, dir, control) = racing_backend(&format!("sighup-{by_operator}")).await;
+            let server = be.prefs.control_url.clone().unwrap();
+            if !by_operator {
+                be.prefs.control_url = Some("http://127.0.0.1:9".into());
+            }
+            let file = serde_json::json!({
+                "version": "alpha0", "ServerURL": server, "AuthKey": FAKE_AUTH_KEY, "Locked": false,
+            });
+            use_config(&mut be, &dir, &file.to_string());
+            let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+            let hold = hold_builds(&mut be).await;
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let start = tokio::spawn({
+                let be = be.clone();
+                async move {
+                    if by_operator {
+                        let key = Some(FAKE_AUTH_KEY.into());
+                        drive_up(&be, key, None, UpOptions::default()).await
+                    } else {
+                        drive_reload_config(&be).await.map(|_| ())
+                    }
+                }
+            });
+            wait_for_bring_up_in_flight(&be).await;
+            drive_auto_start(&be, None).await.unwrap();
+            drop(hold);
+            start.await.unwrap().expect("the start goes on");
+            wait_for_device(&be).await;
+            // The device is there now and still registers.
+            drive_auto_start(&be, None).await.unwrap();
+
+            let once = [(server, Some(secret_marker(FAKE_AUTH_KEY)))];
+            assert_eq!(builds_of(&cache_dir), once, "{name}");
+            be.lock().await.stop_device().await;
             drop(control);
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }

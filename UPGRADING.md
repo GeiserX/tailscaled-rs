@@ -23,8 +23,8 @@ repaired without a restart.
   `AuthKey`.
 - The command still prints `config reloaded` and does not wait for the start. `tnet status` shows whether the
   start worked, and why it failed.
-- A SIGHUP to `tailnetd` works as before: it tries a failed start again with the settings that the daemon has,
-  and does not read the config file.
+- A SIGHUP to `tailnetd` still tries a failed start again with the settings that the daemon has, and does not
+  read the config file. While the node is starting, it now does nothing.
 
 ## 0.74.0
 
