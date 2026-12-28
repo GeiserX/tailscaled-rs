@@ -27,6 +27,36 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.74.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.73.0...v0.74.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **policy:** the library type `Prefs` has a new field, `exit_node_id`. Code that builds `Prefs` with all its fields must add it. `Prefs::exit_node_choice` and `Prefs::set_exit_node_choice` read and change the exit node.
+
+### Features
+
+* **config:** read the config from the user data of an EC2 instance ([9ca26c9](https://github.com/GeiserX/tailscaled-rs/commit/9ca26c9326690092f0b85437dc232b656860c8f7))
+* **config:** refuse changes by users while a config file is in use, as Go does by default ([a637730](https://github.com/GeiserX/tailscaled-rs/commit/a6377305cb855c85d06f5b729fd193b8669a020e))
+* **policy:** use the exit node that the system policy or the config names by ID ([cc596c1](https://github.com/GeiserX/tailscaled-rs/commit/cc596c189fc5ba9db3fd1c5ef0b1b8945eb5207c))
+* **policy:** warn about each policy key that has no effect on this daemon ([9feb3c0](https://github.com/GeiserX/tailscaled-rs/commit/9feb3c07283115fb53a45c45d6e61b7a0ab85e1e))
+* **tun:** serve the PeerAPI in TUN mode, so that peers can use it as in netstack mode ([447fcde](https://github.com/GeiserX/tailscaled-rs/commit/447fcdee0ab800607574a31b6a653529c4c77652))
+
+
+### Bug Fixes
+
+* **config:** refuse a login before it changes the node while the config file is locked ([933078b](https://github.com/GeiserX/tailscaled-rs/commit/933078b5136fe8dee458c7a61f8d4553a71230e9))
+* **config:** say how a locked node gets its control server back ([5ff2d9b](https://github.com/GeiserX/tailscaled-rs/commit/5ff2d9bf0b563e0ccbd9c7dbd4e85042b277f84b))
+* do not let a save of another profile hide a failed save ([0677bd5](https://github.com/GeiserX/tailscaled-rs/commit/0677bd507adc951b9795dbb137114f3189cc01bd))
+* **logout:** change nothing on a locked node that has no key ([9d74fba](https://github.com/GeiserX/tailscaled-rs/commit/9d74fbab12b8cf1e3aa3af224edec905437aa087))
+* **prefs:** treat an empty exit node as unset, so that an exit node ID stays exact ([74483d4](https://github.com/GeiserX/tailscaled-rs/commit/74483d479c53d26a33371b620f6f979186c4df59))
+* **prefs:** use new settings also when they cannot be saved ([111388f](https://github.com/GeiserX/tailscaled-rs/commit/111388f4a2bdfefde45da235c0d37f31fc3950fa))
+* report a failed save only for the command it belongs to ([9a68e07](https://github.com/GeiserX/tailscaled-rs/commit/9a68e07c0c71e39eaa9817ac964c8c89a8851012))
+* **routes:** forward the traffic for the subnet routes that the node advertises ([d9ed7f9](https://github.com/GeiserX/tailscaled-rs/commit/d9ed7f972670fd60c92dc991ac79a5fbd67be9b1))
+* start with --tun if the settings cannot be saved ([cf91d76](https://github.com/GeiserX/tailscaled-rs/commit/cf91d768156876c98d9c34a451b89c2fd1996ede))
+* **up:** do not print a retry command that fails for an exit node kept by ID ([bc82c34](https://github.com/GeiserX/tailscaled-rs/commit/bc82c34805372eec40ac483c24ad17357ba424cf))
+* **up:** say where the login link is when the settings cannot be saved ([5b1b346](https://github.com/GeiserX/tailscaled-rs/commit/5b1b3465172268c2aa77a02c339073a9633ee7cd))
+
 ## [0.73.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.72.0...v0.73.0) (2026-12-27)
 
 
