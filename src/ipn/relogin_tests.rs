@@ -384,31 +384,44 @@ pub(super) async fn reload_while_running(be: Backend, moved: bool) {
     be.lock().await.stop_device().await;
 }
 
-/// A reload starts a node that has its login, and the control server refuses it. The engine is up then,
-/// but not connected. A SIGHUP tries again without a key, as the reload did. Once the node runs, the choice
-/// of that start is over.
-pub(super) async fn a_sighup_after_a_refusal(be: Backend) {
+/// A reload starts a node that has its login, or builds the engine again if the node is `up`, and the
+/// control server refuses it. The engine is up then, but not connected. A SIGHUP tries again without a key,
+/// as the reload did. Once the node runs, the choice of that reload is over.
+pub(super) async fn a_sighup_after_a_refusal(be: Backend, up: bool) {
+    // The key of the case before, on the same thread.
+    super::tests::ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
     let answer = watch::Sender::new(Answer::Accept);
     let be = running(be, &answer, None).await;
     let cache_dir = {
         let mut be = be.lock().await;
         be.record_enrolment().await.unwrap();
-        be.down(super::alwayson::Actor::Daemon).await.unwrap();
+        // As after a start at boot, for the retry.
+        be.mark_boot_attempted_up();
+        if !up {
+            be.down(super::alwayson::Actor::Daemon).await.unwrap();
+        }
         let file = serde_json::json!({ "version": "alpha0", "AuthKey": "tskey-auth-reload" });
         let dir = be.state_dir.clone();
         super::tests::use_config(&mut be, &dir, &file.to_string());
         super::profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile)
     };
     let before = super::tests::builds_of(&cache_dir).len();
-    super::tests::ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
 
+    let watching = tokio::spawn(super::enrolment_loop(be.clone()));
     answer.send_replace(Answer::Refusal);
     let action = super::drive_reload_config(&be).await.unwrap();
-    assert_eq!(action, Some(super::ReloadAction::Start));
+    let wanted = match up {
+        true => super::ReloadAction::Rebuild,
+        false => super::ReloadAction::Start,
+    };
+    assert_eq!(action, Some(wanted));
     status(&be, "refused", |s| {
         s.state == "NeedsLogin" && s.error.is_some()
     })
     .await;
+    assert!(be.lock().await.retry_key.is_some());
+    // Only now: a rebuild of a node that is up still takes it.
+    set_environment_key();
     super::drive_auto_start(&be).await.unwrap();
     // Not before: the engine that is up tries again by itself.
     answer.send_replace(Answer::Accept);
@@ -417,8 +430,6 @@ pub(super) async fn a_sighup_after_a_refusal(be: Backend) {
     let keys: Vec<_> = builds[before..].iter().map(|(_, key)| *key).collect();
     assert_eq!(keys, [None, None]);
 
-    assert!(be.lock().await.retry_key.is_some());
-    let watching = tokio::spawn(super::enrolment_loop(be.clone()));
     let forgotten = async {
         while be.lock().await.retry_key.is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -426,6 +437,43 @@ pub(super) async fn a_sighup_after_a_refusal(be: Backend) {
     };
     let forgotten = tokio::time::timeout(Duration::from_secs(40), forgotten);
     forgotten.await.expect("a node that runs forgets it");
+    watching.abort();
+    be.lock().await.stop_device().await;
+}
+
+/// Two reloads with an `AuthKey` on a node that is `Running`: one that changes nothing, and one that cannot
+/// start the node again and leaves it as it is. In both cases the daemon does not keep the key.
+pub(super) async fn a_reload_forgets_the_auth_key(be: Backend) {
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    {
+        let mut be = be.lock().await;
+        be.record_enrolment().await.unwrap();
+        let file = serde_json::json!({ "version": "alpha0", "AuthKey": "tskey-auth-reload" });
+        let dir = be.state_dir.clone();
+        super::tests::use_config(&mut be, &dir, &file.to_string());
+        assert!(be.retry_key.is_none());
+    }
+    let watching = tokio::spawn(super::enrolment_loop(be.clone()));
+    for rebuilds in [true, false] {
+        let old = device(&be).await;
+        if !rebuilds {
+            // The engine has its key, but a new one could not read it.
+            std::fs::write(&be.lock().await.key_path, "not a key").unwrap();
+        }
+        let done = super::drive_reload_config(&be).await;
+        assert_eq!(done.is_ok(), rebuilds, "{done:?}");
+        status(&be, "up", |s| s.state == "Running").await;
+        assert_eq!(!Arc::ptr_eq(&old, &device(&be).await), rebuilds);
+        let forgotten = async {
+            while be.lock().await.retry_key.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let forgotten = tokio::time::timeout(Duration::from_secs(20), forgotten);
+        let kept = forgotten.await.is_err();
+        assert!(!kept, "rebuilds: {rebuilds}");
+    }
     watching.abort();
     be.lock().await.stop_device().await;
 }

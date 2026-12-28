@@ -1722,7 +1722,10 @@ async fn run_enrolment_loop(
                 if running {
                     be.retry_key = None;
                 }
-                if let Err(e) = be.record_enrolment().await {
+                // Not for a node that only started again: its login is on record already.
+                if (!recorded || unsaved)
+                    && let Err(e) = be.record_enrolment().await
+                {
                     tracing::warn!("{e:#}; trying again");
                 }
             }
@@ -3874,6 +3877,15 @@ pub async fn drive_reload_config(
 ) -> Result<Option<ReloadAction>> {
     let mut failed = None;
     let result = drive_reload_config_inner(backend, &mut failed).await;
+    {
+        // A reload that could not start or rebuild leaves the device as it was. If that one is `Running`,
+        // `enrolment_loop` must look again, to forget the auth key of the file. Not before the end: until
+        // then the old device would make it forget the choice of the new one.
+        let be = backend.lock().await;
+        if be.retry_key.is_some() {
+            let _ = be.lifecycle_tx.send(be.generation);
+        }
+    }
     report_unsaved(backend, failed, result).await
 }
 
@@ -29762,11 +29774,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sighup_after_a_refusal_uses_no_auth_key() {
-        let dir = writer_dir("sighup-refused").await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        super::relogin_tests::a_sighup_after_a_refusal(backend_for(&dir)).await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        for up in [false, true] {
+            let dir = writer_dir(&format!("sighup-refused-{up}")).await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            super::relogin_tests::a_sighup_after_a_refusal(backend_for(&dir), up).await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
     }
 
     /// The daemon forgets the choice of a start when something newer decides, and the key with it.
@@ -29800,8 +29814,14 @@ mod tests {
             let mut then = "nothing";
             match edge {
                 "running" => {
-                    // A login that is recorded already has nothing else to wait for.
+                    // A login that is recorded already has nothing else to wait for, and is not saved
+                    // again, also not under the other name of the same server.
                     be.prefs.has_logged_in = true;
+                    be.prefs.login_server = Some("https://login.tailscale.com/".into());
+                    be.device_server = Some("https://controlplane.tailscale.com/".parse().unwrap());
+                    let running = tailscale::DeviceState::Running;
+                    be.test_device_states.lock().unwrap().push_back(running);
+                    let saves = be.saves;
                     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
                     let states = [
                         tailscale::DeviceState::Connecting,
@@ -29821,6 +29841,8 @@ mod tests {
                     watching.abort();
                     let _ = watching.await;
                     be = std::sync::Arc::into_inner(shared).unwrap().into_inner();
+                    assert_eq!(be.saves, saves, "the login is on record");
+                    be.test_device_states.lock().unwrap().clear();
                 }
                 "up" => drop(be.begin_up(UpOptions::default(), None).await.unwrap()),
                 "down" => be.down(alwayson::Actor::Daemon).await.unwrap(),
@@ -29849,6 +29871,51 @@ mod tests {
             drop(control);
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
+    }
+
+    /// A node that waits for control gets a new config file. The choice of that reload stays while the
+    /// node is not `Running`, with the loop at work that forgets it.
+    #[tokio::test]
+    async fn a_reload_of_a_starting_node_keeps_its_own_choice() {
+        let (mut be, dir, control) = racing_backend("reload-starting").await;
+        be.prefs.want_running = true;
+        assert!(be.auto_start(Some("tskey-auth-old".into())).await.unwrap());
+        let config = use_config(&mut be, &dir, "");
+        let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        let watching = tokio::spawn(enrolment_loop(be.clone()));
+        for (key, wanted) in [
+            (Some("tskey-auth-new"), ReloadAction::Start),
+            (None, ReloadAction::Rebuild),
+        ] {
+            let mut file = serde_json::json!({ "version": "alpha0" });
+            if let Some(key) = key {
+                file["AuthKey"] = key.into();
+            }
+            std::fs::write(&config, file.to_string()).unwrap();
+            let action = drive_reload_config(&be).await.unwrap();
+            assert_eq!(action, Some(wanted));
+            wait_for_device(&be).await;
+            settle().await;
+            let be = be.lock().await;
+            let Some(StartKey::AsAtBoot(kept)) = &be.retry_key else {
+                panic!("{wanted:?}: forgotten");
+            };
+            let kept = kept.as_ref().map(secrecy::ExposeSecret::expose_secret);
+            assert_eq!(kept, key, "{wanted:?}");
+        }
+        watching.abort();
+        be.lock().await.stop_device().await;
+        drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_of_a_running_node_does_not_keep_the_auth_key() {
+        let dir = writer_dir("reload-forgets").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        super::relogin_tests::a_reload_forgets_the_auth_key(backend_for(&dir)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     /// The daemon sees a failed start of one profile, and then something else gets the lock before its
