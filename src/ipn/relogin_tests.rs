@@ -322,3 +322,50 @@ pub(super) async fn control_url_guard(be: Backend) {
     }
     be.stop_device().await;
 }
+
+/// A `reload-config` with an `AuthKey` on a node that is `Running`, with the same server or another one.
+pub(super) async fn reload_while_running(be: Backend, moved: bool) {
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let first = be.lock().await.prefs.control_url.clone().unwrap();
+    let second = control(answer.subscribe()).await;
+    let server = if moved { &second } else { &first };
+    let cache_dir = {
+        let mut be = be.lock().await;
+        be.record_enrolment().await.unwrap();
+        assert_eq!(be.engine_state().await, Some(State::Running));
+        let file = serde_json::json!({
+            "version": "alpha0", "ServerURL": server, "AuthKey": "tskey-auth-reload",
+        });
+        let dir = be.state_dir.clone();
+        super::tests::use_config(&mut be, &dir, &file.to_string());
+        super::profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile)
+    };
+    let before = super::tests::builds_of(&cache_dir).len();
+    let old = device(&be).await;
+    let action = super::drive_reload_config(&be).await.unwrap();
+    let (wanted, key) = match moved {
+        true => (super::ReloadAction::Start, Some("tskey-auth-reload")),
+        false => (super::ReloadAction::Rebuild, None),
+    };
+    assert_eq!(action, Some(wanted), "moved: {moved}");
+    let rebuilt = async {
+        while be
+            .lock()
+            .await
+            .device
+            .as_ref()
+            .is_none_or(|now| Arc::ptr_eq(now, &old))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let rebuilt = tokio::time::timeout(Duration::from_secs(40), rebuilt);
+    rebuilt.await.expect("a new device");
+    status(&be, "up again", |s| s.state == "Running").await;
+    let builds = super::tests::builds_of(&cache_dir);
+    let key = key.map(super::tests::secret_marker);
+    let server = server.trim_end_matches('/').to_string();
+    assert_eq!(builds[before..], [(server, key)], "moved: {moved}");
+    be.lock().await.stop_device().await;
+}

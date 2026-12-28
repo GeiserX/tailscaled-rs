@@ -1267,15 +1267,22 @@ enum Command {
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },
-    /// Re-read the daemon's `--config` file and adopt the changed settings into the running node. The
-    /// operator-facing form of Go `tailscaled`'s internal `reload-config` (which Go also triggers on
-    /// SIGHUP): edit the declarative config the daemon was started with, then run this to apply the
-    /// changes WITHOUT restarting. The settings merge over the current prefs (an unset config field is
-    /// left as-is); if the node is up, the engine is rebuilt from the updated settings (a brief
-    /// reconnect). Requires the daemon to have been started with `--config`: without one this prints
-    /// `config mode not in use` and exits 1, as Go's does. A now-malformed config is rejected with the
-    /// running node left untouched. A reloaded config's auth key is ignored (a reload is not a
-    /// re-login).
+    /// Re-read the daemon's `--config` file and adopt the changed settings (Go `tailscale debug
+    /// reload-config`). Edit the config file that the daemon was started with, then run this: the daemon
+    /// does not have to restart. A setting that the file does not name stays as it is.
+    ///
+    /// If the node is up, its engine is built again with the new settings, which interrupts the
+    /// connection for a moment. If the node is down, it starts, also after `tnet down`. To keep it
+    /// down, set `"Enabled": false` in the file. A node that was logged out stays logged out. This
+    /// command does not wait for the start: `tnet status` shows whether it worked.
+    ///
+    /// The `AuthKey` in the file is used only if the node has no login on its control server. A login
+    /// on another server does not count.
+    ///
+    /// Without `--config` this prints `config mode not in use` and exits 1, as Go's does. A file with an
+    /// error is refused, and nothing changes.
+    ///
+    /// A SIGHUP to `tailnetd` does not read the config file. It only tries a failed start again.
     ReloadConfig,
     /// Stop the daemon (Go `LocalClient.ShutdownTailscaled`, `POST /localapi/v0/shutdown`).
     ///
@@ -5847,11 +5854,14 @@ async fn run_status(
 /// What Go's `status` prints instead of the node and peer table when the node is neither Running nor
 /// Starting (`cmd/tailscale/cli/status.go:140-157`), or `None` when it is. The health block comes
 /// first, but only in `NoState`, where it may explain the state. Go also names `Starting` in that
-/// condition, which its own check above has already let through.
+/// condition, which its own check above has already let through. The block also comes when the node
+/// tried to start by itself and could not: nothing else shows that, and "Logged out." is not why.
 fn not_running_status(s: &tailscaled_rs::localapi::StatusReport) -> Option<String> {
     let description = is_running_or_starting(&s.state, s.auth_url.as_deref())?;
     let mut out = String::new();
-    if !s.health.is_empty() && s.state == tailscaled_rs::ipn::State::NoState.as_str() {
+    let not_started = |h: &String| h.starts_with(tailscaled_rs::ipn::WARN_NODE_NOT_STARTED);
+    let explains = s.state == tailscaled_rs::ipn::State::NoState.as_str();
+    if !s.health.is_empty() && (explains || s.health.iter().any(not_started)) {
         out.push_str(&health_block(&s.health));
         out.push('\n');
     }
@@ -29447,6 +29457,26 @@ mod tests {
             ),
             "the health block must match Go's printHealth shape: {out}"
         );
+    }
+
+    #[test]
+    fn status_says_why_the_node_did_not_start() {
+        use tailscaled_rs::localapi::StatusReport;
+        let status = |health: &str| {
+            not_running_status(&StatusReport {
+                state: "NeedsLogin".to_string(),
+                health: vec![health.to_string()],
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let why = format!("{}: no server.", tailscaled_rs::ipn::WARN_NODE_NOT_STARTED);
+        assert_eq!(
+            status(&why),
+            format!("# Health check:\n#     - {why}\n\nLogged out.\n")
+        );
+        // Go shows no health in this state.
+        assert_eq!(status("another problem"), "Logged out.\n");
     }
 
     #[test]

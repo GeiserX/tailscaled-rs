@@ -600,7 +600,7 @@ The consumed engine capabilities and shipped daemon features:
   `--authkey-file`; the 2026-10-14 CLI gaps list the other 20),
   `logout` (incl. `--reason`, logged locally), `set` (live pref mutation, incl. by-name refusals for
   `--relay-server-port`/`--relay-server-static-endpoints`/`--remote-config`/`--sync`),
-  `reload-config` (3-way persisted/rebuild/bring-down, in Go's own wording), `get`, `wait`, `whoami`,
+  `reload-config` (4-way persisted/start/rebuild/bring-down, in Go's own wording), `get`, `wait`, `whoami`,
   `version` (rich `--version` w/ commit+rustc, `--daemon`/`--json`/`--upstream`/`--track`).
   `up`, `set` and `check-prefs` share ONE validation chain (Go's `checkPrefsLocked` and its children):
   a named `--exit-node` is resolved against the netmap with Go's own refusals (`#435`), an

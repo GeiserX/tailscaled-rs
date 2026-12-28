@@ -4778,8 +4778,8 @@ async fn dispatch_with_operator_match(
         // an off-lock device rebuild (when the node is up), so it goes through the `ipn::drive_reload_config`
         // free function — which mirrors `drive_set`'s three-phase lock discipline — rather than holding
         // the backend lock across the multi-second `Device::new` handshake. The daemon re-reads + merges
-        // + persists under a brief lock, then rebuilds off-lock if a device is up; a node-down reload
-        // just persists (applies on the next `up`). `reload_config` fails only when the
+        // + persists under a brief lock, then rebuilds off-lock if a device is up; a node that is down
+        // and is meant to be up starts in the background. `reload_config` fails only when the
         // file is now malformed (running node untouched); NOT being in config mode is a refusal, not
         // a failure.
         //
