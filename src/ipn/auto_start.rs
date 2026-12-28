@@ -15,6 +15,7 @@ use super::{
 pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
 
 /// Which auth key a start of the daemon's own may use.
+#[derive(Clone)]
 pub(super) enum StartKey {
     /// The key from the config file, or else the choice of [`Backend::begin_auto_start`].
     AsAtBoot(Option<SecretString>),
@@ -26,13 +27,14 @@ type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
 
 /// The auto-start against a shared [`Backend`], for the retry after a SIGHUP. No operator asked for
 /// it: it resumes the saved prefs, so a combination that only an operator's `up` is refused for does
-/// not keep the node down. Nothing starts if a `down` or a `logout` got in first: the intent is read
-/// in the locked step that begins the bring-up. Nothing starts either while the node starts already or
-/// is up: that start can have an auth key that this one does not have.
-pub async fn drive_auto_start(
-    backend: &Shared,
-    config_authkey: Option<SecretString>,
-) -> Result<()> {
+/// not keep the node down. It uses the auth key of the start that failed, or none if that one used none
+/// ([`Backend::retry_key`]).
+///
+/// The locked step that begins the bring-up decides, because a `down`, a `logout` or a `switch` can get
+/// in before it. Nothing starts if the node is meant to be down, or if the daemon has not tried to start
+/// this profile. Nothing starts either while the node starts already or is up: that start can have an
+/// auth key that this one does not have.
+pub async fn drive_auto_start(backend: &Shared) -> Result<()> {
     let begun = {
         let mut be = backend.lock().await;
         let state = be.status_with_peers(false).await.state;
@@ -40,8 +42,20 @@ pub async fn drive_auto_start(
             tracing::info!("auto-start retry: the node is starting already or is up");
             return Ok(());
         }
-        be.begin_auto_start(StartKey::AsAtBoot(config_authkey))
-            .await?
+        if !be.boot_attempted_up() {
+            tracing::info!("auto-start retry: the daemon has not tried to start this profile");
+            return Ok(());
+        }
+        let key = be.retry_key.clone().unwrap_or(StartKey::AsAtBoot(None));
+        // Without its node key the start would make a new one and stop at a login link.
+        if matches!(key, StartKey::KeepLogin) && !be.has_persisted_node_key().await {
+            tracing::warn!(
+                "auto-start retry: the node key is gone, so the node has no login to start with; \
+                 run `tnet reload-config` or `tnet up`"
+            );
+            return Ok(());
+        }
+        be.begin_auto_start(key).await?
     };
     let Some((pending, authkey)) = begun else {
         tracing::info!("auto-start retry: the node is meant to be down by now");
@@ -152,6 +166,7 @@ impl Backend {
                 .map(SecretString::from)
         };
         let keep_login = matches!(key, StartKey::KeepLogin);
+        let retry_key = key.clone();
         let explicit = match key {
             StartKey::AsAtBoot(config_authkey) => config_authkey.or_else(env_authkey),
             StartKey::KeepLogin => None,
@@ -168,6 +183,8 @@ impl Backend {
         let begun = self
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
             .await;
+        // Also if it failed, and after the bring-up, which forgets the choice of the start before.
+        self.retry_key = Some(retry_key);
         match begun {
             Ok(mut pending) => {
                 if keep_login {

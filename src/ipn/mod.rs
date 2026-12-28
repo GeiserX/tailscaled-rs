@@ -1653,7 +1653,8 @@ async fn derp_regions_to_probe(dev: &tailscale::Device) -> (Vec<captive::DerpReg
     )
 }
 
-/// Records in the prefs that the node has logged in, once the control server confirms it. A
+/// Records in the prefs that the node has logged in, once the control server confirms it. Also forgets
+/// the auth key of the last start ([`Backend::retry_key`]) once the node is `Running`. A
 /// daemon-lifetime task, spawned by `tailnetd` beside [`captive_portal_loop`]. Never returns.
 ///
 /// An installed device proves nothing: it is up while the node still registers, and also when the
@@ -1677,26 +1678,33 @@ async fn run_enrolment_loop(
 ) {
     let mut lifecycle = backend.lock().await.watch_lifecycle();
     loop {
-        let (generation, unsaved, state) = {
+        let (generation, unsaved, recorded, starting, state) = {
             let be = backend.lock().await;
             lifecycle.borrow_and_update();
             let recorded = be.prefs.has_logged_in
                 && be.device_server.as_ref().is_none_or(|server| {
                     names_login_server(be.prefs.login_server.as_deref(), server)
                 });
-            let state = (!recorded).then(|| states(&be)).flatten();
-            (be.generation, be.login_unsaved, state)
+            let starting = be.retry_key.is_some();
+            let state = (!recorded || starting).then(|| states(&be)).flatten();
+            (be.generation, be.login_unsaved, recorded, starting, state)
         };
         let confirmed = async {
             if unsaved {
-                return tokio::time::sleep(ENROLMENT_SAVE_RETRY).await;
+                tokio::time::sleep(ENROLMENT_SAVE_RETRY).await;
+                return false;
             }
+            let is_running = |state: &_| matches!(state, tailscale::DeviceState::Running);
             if let Some(mut state) = state
-                && state.wait_for(confirms_enrolment).await.is_ok()
+                && let Ok(state) = state
+                    .wait_for(|state| {
+                        (!recorded && confirms_enrolment(state)) || (starting && is_running(state))
+                    })
+                    .await
             {
-                return;
+                return is_running(&state);
             }
-            // Already recorded, no device, or a device that has gone: only a new one can confirm.
+            // Nothing to wait for, no device, or a device that has gone: only a new one can confirm.
             std::future::pending().await
         };
         tokio::select! {
@@ -1706,11 +1714,15 @@ async fn run_enrolment_loop(
                     return;
                 }
             }
-            () = confirmed => {
+            running = confirmed => {
                 let mut be = backend.lock().await;
-                if be.generation == generation
-                    && let Err(e) = be.record_enrolment().await
-                {
+                if be.generation != generation {
+                    continue;
+                }
+                if running {
+                    be.retry_key = None;
+                }
+                if let Err(e) = be.record_enrolment().await {
                     tracing::warn!("{e:#}; trying again");
                 }
             }
@@ -5079,6 +5091,11 @@ pub struct Backend {
     /// `prefs.json` intent flip" — the latter must not silently resurrect a node, so reload only
     /// retries when this is `true`.
     boot_attempted_up: bool,
+    /// The auth key, or the choice of none, of the daemon's own last start or of the last reload, for
+    /// the retry after a SIGHUP ([`drive_auto_start`]). In memory only: it must not reach a file or the
+    /// log. `None` once the node is `Running`, and after a newer bring-up, a `down`, a `logout` or a
+    /// change of the profile. The retry then chooses as at boot, without the config file.
+    retry_key: Option<StartKey>,
     /// Why the daemon's own start failed ([`record_failed_start`](Backend::record_failed_start)),
     /// for `tnet status`. `None` once a bring-up begins.
     failed_start: Option<String>,
@@ -5355,8 +5372,8 @@ impl SwitchOutcome {
                      is refused)"
                 ),
                 _ if locked => format!(
-                    "switched to profile {id:?} (not connected — run `tnet reload-config` to connect \
-                     with the settings of the config file)"
+                    "switched to profile {id:?} (not connected — `tnet reload-config` connects it with \
+                     the settings of the config file, unless the file says `\"Enabled\": false`)"
                 ),
                 // No usable login on the target: Go's `NeedsLogin` arm tells the user how to fix it.
                 State::NeedsLogin | State::NoState => {
@@ -5581,6 +5598,7 @@ impl Backend {
             saved_control_url,
             config_server: None,
             boot_attempted_up: false,
+            retry_key: None,
             failed_start: None,
             lifecycle_tx,
             prefs_tx,
@@ -6368,6 +6386,7 @@ impl Backend {
         self.login_unsaved = false;
         self.ever_configured = false;
         self.boot_attempted_up = false;
+        self.retry_key = None;
         self.failed_start = None;
         // The same profile-change edge as a switch (see `activate_profile`).
         self.reset_always_on_override("new profile");
@@ -6627,6 +6646,7 @@ impl Backend {
         self.current_profile = target.to_string();
         // This process has not attempted a boot-up for the newly-active profile.
         self.boot_attempted_up = false;
+        self.retry_key = None;
         self.failed_start = None;
         // Adopt the target profile's node-key fact (computed above against the new `key_path`).
         self.has_node_key = has_node_key;
@@ -8156,6 +8176,7 @@ impl Backend {
         // the reset would immediately throw it away. A rebuild is not a connect: it continues the
         // bring-up or the session that earned the override, so the override stands.
         if !resume {
+            self.retry_key = None;
             self.reset_exit_node_policy_override("up");
         }
         self.record_exit_node_edit(exit_node_edit, "up");
@@ -8994,6 +9015,7 @@ impl Backend {
         // notifies status watchers that the device was torn down.
         self.bump_generation();
         self.prefs.want_running = false;
+        self.retry_key = None;
         self.ever_configured = true;
         // The disconnect stands: stop the always-on re-assert from undoing it, and give it the
         // deadline the administrator configured (if any) — Go's `onEditPrefsLocked`.
@@ -9229,6 +9251,7 @@ impl Backend {
         self.prefs.logged_out = true;
         self.prefs.has_logged_in = false;
         self.prefs.login_server = None;
+        self.retry_key = None;
         self.login_unsaved = false;
         self.ever_configured = true;
         // Same disconnect bookkeeping as `down` (Go makes no distinction — both are a
@@ -11780,6 +11803,8 @@ impl Backend {
         } else {
             StartKey::AsAtBoot(authkey)
         };
+        // The file as it is now decides, also if this reload does not start the node.
+        self.retry_key = self.wants_running().then(|| key.clone());
         // Decide the reconcile path from the now-updated prefs + the live device. Go's
         // `ConfigVAlpha.ToPrefs` ALWAYS re-applies `WantRunning` on a reload (`WantRunningSet` is
         // effectively always true: `mp.WantRunning = !Enabled.EqualBool(false)`,
@@ -12671,6 +12696,7 @@ mod tests {
             saved_control_url: None,
             config_server: None,
             boot_attempted_up: false,
+            retry_key: None,
             failed_start: None,
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
             prefs_tx: tokio::sync::watch::channel(PrefsTick::default()).0,
@@ -13118,8 +13144,9 @@ mod tests {
         let mut be = backend_for(&dir);
         be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
         be.prefs.want_running = false;
+        be.mark_boot_attempted_up();
         let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
-        drive_auto_start(&backend, None).await.expect("no error");
+        drive_auto_start(&backend).await.expect("no error");
         let mut be = backend.lock().await;
         assert!(!be.prefs.want_running && be.device.is_none());
         be.stop_device().await;
@@ -21970,8 +21997,9 @@ mod tests {
                     backend
                 } else {
                     be.prefs.want_running = true;
+                    be.mark_boot_attempted_up();
                     let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
-                    let _ = drive_auto_start(&backend, None).await;
+                    let _ = drive_auto_start(&backend).await;
                     backend
                 };
                 // With a saved server both do connect, so the empty list is the refusal.
@@ -24427,6 +24455,7 @@ mod tests {
             if what == "saved" {
                 let mut be = backend.lock().await;
                 (be.prefs.ssh_enabled, be.prefs.want_running) = (true, true);
+                be.mark_boot_attempted_up();
             }
             let request = tokio::spawn(async move {
                 let (set, up) = (SetOptions::default(), UpOptions::default());
@@ -24434,7 +24463,7 @@ mod tests {
                 match what {
                     "set" => drive_set(&shared, SetOptions { ssh, ..set }).await,
                     "up" => drive_up(&shared, None, None, UpOptions { ssh, ..up }).await,
-                    _ => drive_auto_start(&shared, None).await,
+                    _ => drive_auto_start(&shared).await,
                 }
             });
             while ASKED.load(SeqCst) < nth {
@@ -29216,12 +29245,12 @@ mod tests {
                 }
             });
             wait_for_bring_up_in_flight(&be).await;
-            drive_auto_start(&be, None).await.unwrap();
+            drive_auto_start(&be).await.unwrap();
             drop(hold);
             start.await.unwrap().expect("the start goes on");
             wait_for_device(&be).await;
             // The device is there now and still registers.
-            drive_auto_start(&be, None).await.unwrap();
+            drive_auto_start(&be).await.unwrap();
 
             let once = [(server, Some(secret_marker(FAKE_AUTH_KEY)))];
             assert_eq!(builds_of(&cache_dir), once, "{name}");
@@ -29468,8 +29497,8 @@ mod tests {
                 "stopped",
                 true,
                 false,
-                "(not connected — run `tnet reload-config` to connect with the settings of the config \
-                 file)",
+                "(not connected — `tnet reload-config` connects it with the settings of the config \
+                 file, unless the file says `\"Enabled\": false`)",
             ),
             ("stopped, always on", false, true, connecting),
             (
@@ -29634,6 +29663,243 @@ mod tests {
             .expect("the start must end");
             let be = be.lock().await;
             assert!(be.device.is_none() && !be.bring_up_in_flight());
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// Makes each build of the current profile fail until the returned path is removed: the build cannot
+    /// clear a cache that is a file.
+    async fn block_builds(be: &mut Backend) -> std::path::PathBuf {
+        let profile = be.current_profile.clone();
+        let cache = profile::profile_netmap_cache_dir(&be.state_dir, &profile);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, "a file").unwrap();
+        let coordinator = be.profile_cache_coordinator(&profile);
+        coordinator.inner.lock().await.dirty = true;
+        BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache);
+        cache
+    }
+
+    async fn wait_for_failed_start(be: &std::sync::Arc<tokio::sync::Mutex<Backend>>) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while be.lock().await.failed_start_health().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the start must fail");
+    }
+
+    /// A start chose its auth key, or none, and failed. The retry after a SIGHUP makes the same choice.
+    /// `TS_AUTH_KEY` and the key of the policy are there each time, for a retry that chooses again.
+    #[tokio::test]
+    async fn a_sighup_keeps_the_auth_key_of_the_start_that_failed() {
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
+        let of_the_file = Some(secret_marker(FAKE_AUTH_KEY));
+        for (start, login, sent) in [
+            ("boot", false, of_the_file),
+            ("reload", false, of_the_file),
+            ("reload", true, None),
+            ("switch", true, None),
+        ] {
+            let name = format!("{start}, login: {login}");
+            let (mut be, dir, control) = backend_with_work("sighup-key", |_| {}).await;
+            let policy = r#"{"AuthKey":"tskey-auth-POLICY"}"#;
+            be.test_sys_policy = Some(syspolicy::resolve_json_for_test(policy).unwrap());
+            let server = be.prefs.control_url.clone().unwrap();
+            let file = serde_json::json!({
+                "version": "alpha0", "ServerURL": server, "AuthKey": FAKE_AUTH_KEY, "Locked": false,
+            });
+            let config = use_config(&mut be, &dir, &file.to_string());
+            if start == "reload" && login {
+                throwaway_key(&dir, "node.key.json").await;
+                be.has_node_key = true;
+                be.prefs.has_logged_in = true;
+            }
+            let cache = if start == "switch" {
+                be.current_profile = "work".into();
+                let cache = block_builds(&mut be).await;
+                be.current_profile = profile::DEFAULT_PROFILE_ID.into();
+                cache
+            } else {
+                block_builds(&mut be).await
+            };
+            be.prefs.want_running = true;
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            match start {
+                "boot" => {
+                    let key = Some(FAKE_AUTH_KEY.into());
+                    be.lock().await.auto_start(key).await.unwrap_err();
+                }
+                "reload" => {
+                    let action = drive_reload_config(&be).await.unwrap();
+                    assert_eq!(action, Some(ReloadAction::Start), "{name}");
+                }
+                _ => {
+                    let outcome = drive_switch_profile(&be, "work").await.unwrap();
+                    assert!(matches!(outcome, SwitchOutcome::Started { .. }), "{name}");
+                }
+            }
+            wait_for_failed_start(&be).await;
+
+            // A SIGHUP does not read the file.
+            std::fs::remove_file(config).unwrap();
+            // The first retry fails too, and the second one works.
+            drive_auto_start(&be).await.unwrap_err();
+            std::fs::remove_file(&cache).unwrap();
+            drive_auto_start(&be).await.unwrap();
+            assert!(be.lock().await.device.is_some(), "{name}");
+            let builds = builds_of(&cache);
+            assert_eq!(builds, vec![(server, sent); builds.len()], "{name}");
+            assert!(!builds.is_empty(), "{name}");
+            let mut be = be.lock().await;
+            be.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sighup_after_a_refusal_uses_no_auth_key() {
+        let dir = writer_dir("sighup-refused").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        super::relogin_tests::a_sighup_after_a_refusal(backend_for(&dir)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The daemon forgets the choice of a start when something newer decides, and the key with it.
+    #[tokio::test]
+    async fn the_auth_key_of_a_failed_start_is_forgotten() {
+        for edge in [
+            "running",
+            "up",
+            "down",
+            "logout",
+            "switch",
+            "new profile",
+            "reload",
+            "disabled",
+        ] {
+            let (mut be, dir, control) = backend_with_work("forget-key", |prefs| {
+                prefs.want_running = false;
+            })
+            .await;
+            let cache = block_builds(&mut be).await;
+            be.prefs.want_running = true;
+            let key = Some(FAKE_AUTH_KEY.into());
+            be.auto_start(key).await.unwrap_err();
+            let kept = |be: &Backend| match &be.retry_key {
+                Some(StartKey::AsAtBoot(Some(_))) => "the key",
+                Some(StartKey::AsAtBoot(None)) => "as at boot",
+                Some(StartKey::KeepLogin) => "the login",
+                None => "nothing",
+            };
+            assert_eq!(kept(&be), "the key", "{edge}: before");
+            let mut then = "nothing";
+            match edge {
+                "running" => {
+                    // A login that is recorded already has nothing else to wait for.
+                    be.prefs.has_logged_in = true;
+                    let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+                    let states = [
+                        tailscale::DeviceState::Connecting,
+                        tailscale::DeviceState::Expired,
+                        tailscale::DeviceState::Running,
+                    ];
+                    let feed = tokio::sync::watch::channel(states[0].clone()).0;
+                    let seen = feed.subscribe();
+                    let watching = tokio::spawn(run_enrolment_loop(shared.clone(), move |_| {
+                        Some(seen.clone())
+                    }));
+                    for state in states {
+                        assert_eq!(kept(&*shared.lock().await), "the key", "before {state:?}");
+                        feed.send_replace(state);
+                        settle().await;
+                    }
+                    watching.abort();
+                    let _ = watching.await;
+                    be = std::sync::Arc::into_inner(shared).unwrap().into_inner();
+                }
+                "up" => drop(be.begin_up(UpOptions::default(), None).await.unwrap()),
+                "down" => be.down(alwayson::Actor::Daemon).await.unwrap(),
+                "logout" => {
+                    std::fs::remove_file(&cache).unwrap();
+                    be.logout(alwayson::Actor::Daemon).await.unwrap();
+                }
+                "switch" => drop(be.switch_profile("work").await.unwrap()),
+                "new profile" => {
+                    std::fs::remove_file(&cache).unwrap();
+                    drop(be.switch_to_empty_profile().await.unwrap());
+                }
+                _ => {
+                    // The key is no longer in the file.
+                    let enabled = edge == "reload";
+                    let file = serde_json::json!({ "version": "alpha0", "Enabled": enabled });
+                    use_config(&mut be, &dir, &file.to_string());
+                    be.reload_config().await.unwrap();
+                    if enabled {
+                        then = "as at boot";
+                    }
+                }
+            }
+            assert_eq!(kept(&be), then, "{edge}");
+            be.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// The daemon sees a failed start of one profile, and then something else gets the lock before its
+    /// retry. The retry looks again, and starts only what the daemon has tried to start.
+    #[tokio::test]
+    async fn a_sighup_retry_starts_only_the_start_that_failed() {
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
+        for between in ["nothing", "switch", "down", "logout", "key lost"] {
+            let (mut be, dir, control) = backend_with_work("sighup-between", |_| {}).await;
+            // The profile to switch to wants to be up, but has no node key, so `switch` leaves it down.
+            let (_, work_key) = profile::profile_paths(&dir, "work");
+            std::fs::remove_file(work_key).unwrap();
+            throwaway_key(&dir, "node.key.json").await;
+            be.has_node_key = true;
+            be.prefs.has_logged_in = true;
+            be.prefs.want_running = true;
+            let config = serde_json::json!({ "version": "alpha0", "Locked": false });
+            use_config(&mut be, &dir, &config.to_string());
+            let cache = block_builds(&mut be).await;
+            let work_cache = profile::profile_netmap_cache_dir(&dir, "work");
+            BUILDS.lock().unwrap().retain(|(dir, _)| dir != &work_cache);
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            drive_reload_config(&be).await.unwrap();
+            wait_for_failed_start(&be).await;
+            assert!(be.lock().await.boot_attempted_up(), "the daemon sees this");
+            std::fs::remove_file(&cache).unwrap();
+            let before = builds_of(&cache).len();
+
+            match between {
+                "nothing" => {}
+                "switch" => {
+                    let outcome = drive_switch_profile(&be, "work").await.unwrap();
+                    assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
+                    assert!(be.lock().await.wants_running());
+                }
+                "down" => be.lock().await.down(alwayson::Actor::Daemon).await.unwrap(),
+                "logout" => be
+                    .lock()
+                    .await
+                    .logout(alwayson::Actor::Daemon)
+                    .await
+                    .unwrap(),
+                _ => std::fs::remove_file(dir.join("node.key.json")).unwrap(),
+            }
+            drive_auto_start(&be).await.unwrap();
+            let started = between == "nothing";
+            let mut be = be.lock().await;
+            assert_eq!(be.device.is_some(), started, "{between}");
+            assert_eq!(builds_of(&cache).len() - before, usize::from(started));
+            assert!(builds_of(&work_cache).is_empty(), "{between}");
+            be.stop_device().await;
             drop(control);
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }

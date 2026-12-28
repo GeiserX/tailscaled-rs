@@ -1317,7 +1317,7 @@ enum Command {
     /// Switch between profiles (separate accounts/tailnets), or list/remove them. Mirrors Go
     /// `tailscale switch`. Each profile keeps its own prefs + node key; switching tears down the
     /// current connection, activates the target, and connects it unless it was stopped with `tnet down` or
-    /// is logged out.
+    /// is logged out. The always-on policy connects a stopped one too.
     Switch {
         /// List known profiles (with a `*` marking the current one) instead of switching.
         #[arg(long)]

@@ -1111,8 +1111,9 @@ async fn sighup_reload_loop(
 /// 1. Re-reads `prefs.json` from disk (the operator may have hand-edited it — the classic SIGHUP
 ///    use case) and reports any drift from the backend's in-memory intent.
 /// 2. Re-evaluates **auto-start for a currently-down node**: if the intent is `want_running` and no
-///    device is up, it re-runs [`auto_start`] (the same resume/auth-key path used at boot). A
-///    transient registration failure that left the node down can thus be retried with `kill -HUP`.
+///    device is up, it starts the node again with the auth key of the start that failed, or with none
+///    if that one used none. A transient registration failure that left the node down can thus be
+///    retried with `kill -HUP`.
 /// 3. If a device is already up and the intent is still `want_running`, it is a **no-op** — a reload
 ///    must never churn a working tunnel.
 ///
@@ -1258,11 +1259,10 @@ async fn auto_start(backend: &mut Backend, config_authkey: Option<secrecy::Secre
 /// drives the bring-up **off-lock** via [`ipn::drive_auto_start`], so a reload-triggered re-auth never
 /// head-of-line blocks concurrent `status`/`down`. The caller ([`reconcile_on_reload`]) has already
 /// established that the intent is up, no device is running, and this process attempted bring-up at
-/// boot (`boot_attempted_up`); this fn re-reads the key material under a brief lock, then handshakes
-/// unlocked.
+/// boot (`boot_attempted_up`). [`ipn::drive_auto_start`] checks that again under the lock in which it
+/// begins, because a `switch` or a `down` can come in between.
 async fn auto_start_arc(backend: &Arc<Mutex<Backend>>) {
-    // The file is not read here, so there is no key from it.
-    if let Err(e) = ipn::drive_auto_start(backend, None).await {
+    if let Err(e) = ipn::drive_auto_start(backend).await {
         tracing::warn!(error = %format!("{e:#}"), "SIGHUP auto-start retry failed; awaiting `tnet up`");
     }
 }
@@ -1738,6 +1738,7 @@ mod tests {
         .await
         .unwrap();
         let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        backend.lock().await.mark_boot_attempted_up();
 
         auto_start_arc(&backend).await;
 
