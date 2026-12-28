@@ -148,7 +148,7 @@ fn login_pins_up_to_the_switched_empty_profile() {
             id: "p1".to_string(),
             state: tailscaled_rs::ipn::State::NoState,
         }
-        .report(),
+        .report(false),
     };
     let daemon = StubDaemon::start(reply);
     let out = daemon.tnet(&[

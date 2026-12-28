@@ -230,7 +230,9 @@ or nickname is refused, exactly as Go's `tailscale switch` refuses it (`No profi
 typo can no longer disconnect the node into an empty profile. Creating one is its own request —
 `tnet switch --new <id>`, a flag with no upstream counterpart. The new profile starts empty and
 logged out; run `tnet up` to register it. `tnet login` is the Go-shaped way to do both at once: like
-Go's `tailscale login`, it switches to a new empty profile and then logs in.
+Go's `tailscale login`, it switches to a new empty profile and then logs in. After a switch, the node connects
+with the profile that you switched to, unless that profile was stopped with `tnet down` or is logged
+out.
 
 Four of Go's `set` flags are **parsed but not modelled**, so a command line ported from Go reaches a
 refusal that names the gap instead of dying at the parser. For each, the value asking for the state

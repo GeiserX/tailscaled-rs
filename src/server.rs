@@ -5020,14 +5020,16 @@ async fn dispatch_with_operator_match(
         }
         // `switch <id>` (Go `tailscale switch`). Tears down the current device + swaps the active
         // profile under the lock (the teardown is a bounded graceful shutdown, not the multi-second
-        // `Device::new` handshake, so holding the lock is correct and keeps the swap atomic). Does NOT
-        // auto-up the target — the operator runs `up` if the new profile should connect.
+        // `Device::new` handshake, so holding the lock is correct and keeps the swap atomic). The target
+        // then starts, if its saved prefs want it up. The build runs on its own: this request holds the
+        // profile gate, and an operator's `down` must not wait for it.
         //
         // An unknown target is refused with the device untouched (Go: `No profile named %q`); making
         // one is the separate `create_profile` request below.
         Request::SwitchProfile { target } => {
-            let mut be = backend.lock().await;
-            switch_outcome_response(be.switch_profile(&target).await)
+            let outcome = ipn::drive_switch_profile(backend, &target).await;
+            let locked = backend.lock().await.is_config_locked();
+            switch_outcome_response(outcome, locked)
         }
         // `switch --new <id>` (this fork's stand-in for the interactive `tailscale login` that
         // creates a profile upstream). Its own command rather than a flag on `switch_profile` so a
@@ -5035,7 +5037,8 @@ async fn dispatch_with_operator_match(
         // `Request::CreateProfile`.
         Request::CreateProfile { id } => {
             let mut be = backend.lock().await;
-            switch_outcome_response(be.create_profile(&id).await)
+            let outcome = be.create_profile(&id).await;
+            switch_outcome_response(outcome, be.is_config_locked())
         }
         // `login`'s first step (Go `LocalClient.SwitchToEmptyProfile`): move to a new, empty profile
         // so the login and its `--nickname` do not land on the profile the node was already on.
@@ -5046,7 +5049,8 @@ async fn dispatch_with_operator_match(
             let keep_tun =
                 crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "login")
                     .is_err();
-            switch_outcome_response(be.switch_to_empty_profile_as(keep_tun).await)
+            let outcome = be.switch_to_empty_profile_as(keep_tun).await;
+            switch_outcome_response(outcome, be.is_config_locked())
         }
         // `switch remove <id>` (Go `tailscale switch remove`). Refuses an unknown profile, and the
         // reserved `default` one; the CURRENT profile is left alone and reported as a success, which
@@ -5576,7 +5580,10 @@ async fn dispatch_with_operator_match(
 /// The reply distinguishes "already on it" from a real switch, and names the target's settled state
 /// — see [`SwitchOutcome`](crate::ipn::SwitchOutcome). The daemon log carries the RESOLVED id, which
 /// the caller's argument need not be (a `switch` target may have been a display name).
-fn switch_outcome_response(result: anyhow::Result<crate::ipn::SwitchOutcome>) -> Response {
+fn switch_outcome_response(
+    result: anyhow::Result<crate::ipn::SwitchOutcome>,
+    locked: bool,
+) -> Response {
     match result {
         Ok(outcome) => {
             match &outcome {
@@ -5584,11 +5591,14 @@ fn switch_outcome_response(result: anyhow::Result<crate::ipn::SwitchOutcome>) ->
                     tracing::info!(profile = %id, "switch: already on this profile; nothing changed");
                 }
                 crate::ipn::SwitchOutcome::Switched { id, state } => {
-                    tracing::info!(profile = %id, state = state.as_str(), "switched profile (device torn down; run `up` to connect)");
+                    tracing::info!(profile = %id, state = state.as_str(), "switched profile (not started)");
+                }
+                crate::ipn::SwitchOutcome::Started { id, failed } => {
+                    tracing::info!(profile = %id, ?failed, "switched profile and started it");
                 }
             }
             Response::Ok {
-                message: outcome.report(),
+                message: outcome.report(locked),
             }
         }
         Err(e) => Response::Error {

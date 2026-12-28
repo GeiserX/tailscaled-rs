@@ -1316,7 +1316,8 @@ enum Command {
     Login(Box<LoginArgs>),
     /// Switch between profiles (separate accounts/tailnets), or list/remove them. Mirrors Go
     /// `tailscale switch`. Each profile keeps its own prefs + node key; switching tears down the
-    /// current connection and activates the target (run `tnet up` to connect it).
+    /// current connection, activates the target, and connects it unless it was stopped with `tnet down` or
+    /// is logged out.
     Switch {
         /// List known profiles (with a `*` marking the current one) instead of switching.
         #[arg(long)]

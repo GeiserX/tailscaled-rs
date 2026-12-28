@@ -83,7 +83,7 @@ mod diag;
 mod lock;
 mod netmap_view;
 use auto_start::StartKey;
-pub use auto_start::{WARN_NODE_NOT_STARTED, drive_auto_start};
+pub use auto_start::{WARN_NODE_NOT_STARTED, drive_auto_start, drive_switch_profile};
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
@@ -5292,10 +5292,9 @@ impl ReconnectTimer {
 /// never happened*, which is the one report a caller cannot afford to have wrong.
 ///
 /// Go reaches its terminal report by polling `StatusWithoutPeers` until the backend leaves
-/// `NoState`/`Starting`. This daemon does not need the poll: `switch_profile` tears the device down
-/// and deliberately does not auto-`up` the target (see its docs), so the target's post-switch state
-/// is already final and is computed once, here, from the same [`Backend::derive_state`] the wire
-/// `status` uses — no second source of truth, no waiting.
+/// `NoState`/`Starting`. This daemon does not poll. If the target does not start, its state is final and
+/// comes from the same [`Backend::derive_state`] as the wire `status`. If it starts, the report says so,
+/// and `tnet status` shows how the start ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchOutcome {
     /// `target` resolved to the profile that was **already** active: no teardown and no change, but
@@ -5304,8 +5303,8 @@ pub enum SwitchOutcome {
         /// The canonical id `target` resolved to.
         id: String,
     },
-    /// The active profile changed to `id`, whose settled state is `state`. The device is always down
-    /// immediately after a switch (this daemon never auto-`up`s the target), so `state` is one of
+    /// The active profile changed to `id`, which does not start: it is logged out, has no node key, or
+    /// is meant to be down. Its settled state `state` is one of
     /// `NeedsLogin` (logged out / wants running with no engine), `NoState` (never registered — no
     /// node key yet) or `Stopped` (registered, explicitly down).
     Switched {
@@ -5314,30 +5313,56 @@ pub enum SwitchOutcome {
         /// The target profile's state after the switch, from [`Backend::derive_state`].
         state: State,
     },
+    /// The active profile changed to `id`, and [`drive_switch_profile`] started it, because its saved
+    /// settings want it up. The switch counts also if the start failed.
+    Started {
+        /// The canonical id `target` resolved to, now the active profile.
+        id: String,
+        /// Why the start failed at once, or `None` if it goes on.
+        failed: Option<String>,
+    },
 }
 
 impl SwitchOutcome {
     /// The one-line human report for this outcome, as the LocalAPI `Ok` message.
     ///
     /// Mirrors the three things Go's `switch` tells the user, adapted to this daemon's nouns
-    /// (`profile`, not `account`) and to the fact that a switch here never connects:
+    /// (`profile`, not `account`):
     /// - already-current → it says so, and does not claim a switch;
     /// - switched to a profile with no usable login (`NeedsLogin`/`NoState`) → Go's "Logged out. To
     ///   log in, run: `tailscale up`" collapsed onto one line;
-    /// - switched to a registered-but-down profile (`Stopped`) → run `up` to connect.
+    /// - switched to a registered-but-down profile (`Stopped`) → run `up` to connect;
+    /// - switched to a profile that starts → where to see how that ends, or why it failed.
+    ///
+    /// `locked`: the config file is locked, so `tnet up` is refused and must not be the advice.
     ///
     /// Names the resolved **id** rather than echoing the caller's argument (Go prints `args[0]`):
     /// the argument may have been a display name, and the id is what every follow-up command —
     /// `switch`, `switch remove`, the `--list` output — is keyed by.
-    pub fn report(&self) -> String {
+    pub fn report(&self, locked: bool) -> String {
         match self {
+            SwitchOutcome::Started { id, failed: None } => {
+                format!("switched to profile {id:?} (connecting — `tnet status` shows the state)")
+            }
+            SwitchOutcome::Started {
+                id,
+                failed: Some(why),
+            } => format!("switched to profile {id:?}, but it is not connected. {why}"),
             SwitchOutcome::AlreadyCurrent { id } => format!("already on profile {id:?}"),
             SwitchOutcome::Switched { id, state } => match state {
+                State::NeedsLogin | State::NoState if locked => format!(
+                    "switched to profile {id:?} (logged out — the config file is locked, so `tnet up` \
+                     is refused)"
+                ),
+                _ if locked => format!(
+                    "switched to profile {id:?} (not connected — run `tnet reload-config` to connect \
+                     with the settings of the config file)"
+                ),
                 // No usable login on the target: Go's `NeedsLogin` arm tells the user how to fix it.
                 State::NeedsLogin | State::NoState => {
                     format!("switched to profile {id:?} (logged out — run `tnet up` to log in)")
                 }
-                // Registered, just not connected — a switch always leaves the device down.
+                // Registered, but its saved settings want it down.
                 _ => format!("switched to profile {id:?} (run `tnet up` to connect)"),
             },
         }
@@ -6462,9 +6487,8 @@ impl Backend {
     /// Make profile `target` the active one: tear the current device down, repoint
     /// `prefs`/`prefs_path`/`key_path` at the target, reload its persisted prefs, persist the
     /// `current-profile` pointer, register it in `profiles.json` if new, and bump the generation (so
-    /// any in-flight `up` is superseded). It does **not** auto-`up` the target — the caller decides
-    /// whether to bring it up (matching Go, where switch changes the profile and the engine
-    /// reconciles to the new prefs' `WantRunning`).
+    /// any in-flight `up` is superseded). It does **not** start the target. Go does, if the new prefs
+    /// want it up, and here [`drive_switch_profile`] does it. `switch --new` and `login` do not.
     ///
     /// `target` MUST already be a valid profile id ([`profile::is_valid_profile_id`]) — it is joined
     /// as a single path component. Both callers guarantee that: [`switch_profile`](Backend::switch_profile)
@@ -6624,8 +6648,8 @@ impl Backend {
         // (the swap above already persisted everything a switch owes to disk).
         self.reconcile_sys_policy("profile switch");
         self.adopt_profile_prefs(carried_operator);
-        // The device is down (we tore it down above and never auto-`up` the target), so the target's
-        // state is already final — derive it from the same source `status` uses. `have_self_node` is
+        // The device is down (we tore it down above, and a start of the target is up to the caller), so
+        // derive the target's state from the same source `status` uses. `have_self_node` is
         // false for the same reason: no device, hence no netmap.
         Ok(SwitchOutcome::Switched {
             id: self.current_profile.clone(),
@@ -7690,6 +7714,11 @@ impl Backend {
     ) -> Result<PendingUp> {
         self.begin_up_checked(opts, wif, ssh_gate, UpOrigin::Operator, false)
             .await
+    }
+
+    /// Whether users cannot change the node, because the config file is locked.
+    pub(crate) fn is_config_locked(&self) -> bool {
+        self.config_locked
     }
 
     /// Refuse a change by a user while the config file is locked (Go `checkPrefsLocked`,
@@ -17044,7 +17073,7 @@ mod tests {
     #[tokio::test]
     async fn switch_reports_already_current_separately_from_a_real_switch() {
         // The no-op switch must not claim a switch: Go answers `Already on account %q` and exits 0.
-        // Also pins the settled state each outcome carries — the daemon never auto-`up`s the target,
+        // Also pins the settled state each outcome carries — `switch_profile` alone never starts the target,
         // so a fresh (never-registered) profile lands in `NoState` and a registered-but-down one in
         // `Stopped`, which is what the report's "log in" vs "connect" wording keys off.
         let dir =
@@ -17064,7 +17093,7 @@ mod tests {
                 id: profile::DEFAULT_PROFILE_ID.to_string()
             }
         );
-        assert_eq!(outcome.report(), "already on profile \"default\"");
+        assert_eq!(outcome.report(false), "already on profile \"default\"");
         assert_eq!(be.current_profile, profile::DEFAULT_PROFILE_ID);
 
         // A real switch to a brand-new profile: never registered → NoState → "log in" wording.
@@ -17077,9 +17106,9 @@ mod tests {
             }
         );
         assert!(
-            outcome.report().contains("log in"),
+            outcome.report(false).contains("log in"),
             "a profile with no node key must be reported as needing a login: {}",
-            outcome.report()
+            outcome.report(false)
         );
 
         // A profile that HAS a persisted node key and is explicitly down settles in `Stopped`, and
@@ -17105,9 +17134,9 @@ mod tests {
             }
         );
         assert!(
-            outcome.report().contains("connect") && !outcome.report().contains("log in"),
+            outcome.report(false).contains("connect") && !outcome.report(false).contains("log in"),
             "a registered, downed profile must be reported as connectable: {}",
-            outcome.report()
+            outcome.report(false)
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -29385,6 +29414,215 @@ mod tests {
             let sent = sent.then(|| secret_marker(FAKE_AUTH_KEY));
             assert_eq!(builds[1], (server, sent), "{name}");
             be.lock().await.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A backend on the default profile, and a profile `work` that has its login on `control`.
+    async fn backend_with_work(
+        name: &str,
+        change: impl FnOnce(&mut Prefs),
+    ) -> (Backend, std::path::PathBuf, std::net::TcpListener) {
+        let (mut be, dir, control) = racing_backend(name).await;
+        let server = be.prefs.control_url.clone();
+        be.create_profile("work").await.unwrap();
+        throwaway_key(be.key_path.parent().unwrap(), "node.key.json").await;
+        be.prefs.control_url = server.clone();
+        be.prefs.has_logged_in = true;
+        be.prefs.want_running = true;
+        change(&mut be.prefs);
+        be.prefs.save(&be.prefs_path).await.unwrap();
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        be.prefs.control_url = server;
+        let cache_dir = profile::profile_netmap_cache_dir(&dir, "work");
+        BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache_dir);
+        (be, dir, control)
+    }
+
+    /// Go starts the target of a `switch` with its saved prefs (`resetForProfileChangeLocked`). One that
+    /// was stopped or logged out stays down, and so does one without its node key. The always-on policy
+    /// starts a stopped one too, as at boot.
+    #[tokio::test]
+    async fn a_switch_starts_a_profile_that_its_settings_want_up() {
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
+        let connecting = "(connecting — `tnet status` shows the state)";
+        let cases = [
+            ("up", false, true, connecting),
+            ("up", true, true, connecting),
+            ("stopped", false, false, "(run `tnet up` to connect)"),
+            (
+                "stopped",
+                true,
+                false,
+                "(not connected — run `tnet reload-config` to connect with the settings of the config \
+                 file)",
+            ),
+            ("stopped, always on", false, true, connecting),
+            (
+                "logged out",
+                false,
+                false,
+                "(logged out — run `tnet up` to log in)",
+            ),
+            (
+                "logged out",
+                true,
+                false,
+                "(logged out — the config file is locked, so `tnet up` is refused)",
+            ),
+            (
+                "no key",
+                false,
+                false,
+                "(logged out — run `tnet up` to log in)",
+            ),
+        ];
+        for (state, locked, starts, says) in cases {
+            let name = format!("{state}, locked: {locked}");
+            let (mut be, dir, control) = backend_with_work("switch-starts", |prefs| {
+                prefs.want_running = !state.starts_with("stopped");
+                prefs.logged_out = state == "logged out";
+            })
+            .await;
+            let server = be.prefs.control_url.clone().unwrap();
+            if state == "no key" {
+                let (_, key) = profile::profile_paths(&dir, "work");
+                std::fs::remove_file(key).unwrap();
+            }
+            be.config_locked = locked;
+            let policy = match state {
+                "stopped, always on" => {
+                    r#"{"AuthKey":"tskey-auth-POLICY","AlwaysOn.Enabled":true}"#
+                }
+                _ => r#"{"AuthKey":"tskey-auth-POLICY"}"#,
+            };
+            be.test_sys_policy = Some(syspolicy::resolve_json_for_test(policy).unwrap());
+            let cache_dir = profile::profile_netmap_cache_dir(&dir, "work");
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+
+            let outcome = drive_switch_profile(&be, "work").await.unwrap();
+            assert_eq!(
+                outcome.report(locked),
+                format!("switched to profile \"work\" {says}"),
+                "{name}"
+            );
+            let mut builds = vec![];
+            if starts {
+                wait_for_device(&be).await;
+                // No auth key: not from the environment, and not from the policy.
+                builds.push((server, None));
+            }
+            assert_eq!(builds_of(&cache_dir), builds, "{name}");
+            let again = drive_switch_profile(&be, "work").await.unwrap();
+            assert_eq!(again.report(locked), "already on profile \"work\"");
+            assert_eq!(builds_of(&cache_dir), builds, "{name}");
+            let mut be = be.lock().await;
+            assert_eq!(be.boot_attempted_up(), starts, "{name}");
+            assert_eq!(be.device.is_some(), starts, "{name}");
+            be.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A `switch` during a start ends that start, also if the target then cannot start. The switch
+    /// still counts, the reply and the status say why, and a SIGHUP tries the target again.
+    #[tokio::test]
+    async fn a_switch_during_a_start_leaves_one_start() {
+        for broken in [false, true] {
+            let (mut be, dir, control) = backend_with_work("switch-during-start", |_| {}).await;
+            let hold = hold_builds(&mut be).await;
+            let cache_dir = profile::profile_netmap_cache_dir(&dir, "work");
+            let (_, work_key) = profile::profile_paths(&dir, "work");
+            let good = std::fs::read(&work_key).unwrap();
+            be.prefs.hostname = Some("first".into());
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let up = tokio::spawn({
+                let be = be.clone();
+                async move {
+                    let key = Some(FAKE_AUTH_KEY.into());
+                    drive_up(&be, key, None, UpOptions::default()).await
+                }
+            });
+            wait_for_bring_up_in_flight(&be).await;
+            if broken {
+                let (prefs, _) = profile::profile_paths(&dir, "work");
+                let mut saved: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+                saved["control_url"] = "not a url".into();
+                std::fs::write(&prefs, saved.to_string()).unwrap();
+            }
+            let outcome = drive_switch_profile(&be, "work").await.unwrap();
+            drop(hold);
+            let up = tokio::time::timeout(Duration::from_secs(60), up).await;
+            let up = up.expect("the command must end").unwrap();
+            assert_eq!(
+                std::fs::read(&work_key).unwrap(),
+                good,
+                "the key of the target"
+            );
+            if broken {
+                let mut be = be.lock().await;
+                assert_eq!(be.current_profile, "work");
+                assert!(be.device.is_none() && !be.bring_up_in_flight());
+                let why = be.failed_start_health().expect("the status says why");
+                let report = outcome.report(false);
+                let says = format!("switched to profile \"work\", but it is not connected. {why}");
+                assert_eq!(report, says);
+                assert!(up.unwrap_err().to_string().contains(&why));
+                assert!(be.boot_attempted_up(), "a SIGHUP may try again");
+                be.stop_device().await;
+            } else {
+                wait_for_device(&be).await;
+                assert_eq!(builds_of(&cache_dir).len(), 1);
+                let mut be = be.lock().await;
+                assert_eq!(be.current_profile, "work");
+                assert_ne!(be.prefs.hostname.as_deref(), Some("first"));
+                be.stop_device().await;
+            }
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// The build of the target runs after the reply, and a `down` or another `switch` still ends it.
+    #[tokio::test]
+    async fn a_down_after_a_switch_wins() {
+        for by_switch in [false, true] {
+            let (be, dir, control) = backend_with_work("switch-then-down", |_| {}).await;
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let hold = {
+                let mut be = be.lock().await;
+                be.current_profile = "work".into();
+                let hold = hold_builds(&mut be).await;
+                be.current_profile = profile::DEFAULT_PROFILE_ID.into();
+                hold
+            };
+            let outcome = drive_switch_profile(&be, "work").await.unwrap();
+            assert!(matches!(
+                outcome,
+                SwitchOutcome::Started { failed: None, .. }
+            ));
+            assert!(be.lock().await.bring_up_in_flight());
+            if by_switch {
+                let back = drive_switch_profile(&be, profile::DEFAULT_PROFILE_ID).await;
+                assert!(matches!(back.unwrap(), SwitchOutcome::Switched { .. }));
+            } else {
+                be.lock().await.down(alwayson::Actor::Daemon).await.unwrap();
+            }
+            drop(hold);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while std::sync::Arc::strong_count(&be) > 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the start must end");
+            let be = be.lock().await;
+            assert!(be.device.is_none() && !be.bring_up_in_flight());
             drop(control);
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
