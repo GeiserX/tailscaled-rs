@@ -3228,9 +3228,13 @@ mod tests {
         assert!(second.unwrap_err().contains("still writes to"));
         assert!(!started, "the first capture goes on");
         drop(first);
-        super::start_capture_file(name, async || Ok::<_, ()>(()))
-            .await
-            .expect("the file is free again");
+        // A program that another test starts at this moment holds a copy of the lock until it runs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Err(e) = super::start_capture_file(name, async || Ok::<_, ()>(())).await {
+            let busy = e.contains("still writes to") && std::time::Instant::now() < deadline;
+            assert!(busy, "the file is free again: {e}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _ = std::fs::remove_file(&path);
     }
 
