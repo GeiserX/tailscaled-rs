@@ -14,6 +14,14 @@ use super::{
 /// for it.
 pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
 
+/// Which auth key a start of the daemon's own may use.
+pub(super) enum StartKey {
+    /// The key from the config file, or else the choice of [`Backend::begin_auto_start`].
+    AsAtBoot(Option<SecretString>),
+    /// None at all: the node has a login on its control server.
+    KeepLogin,
+}
+
 type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
 
 /// The auto-start against a shared [`Backend`], for the retry after a SIGHUP. No operator asked for
@@ -27,7 +35,7 @@ pub async fn drive_auto_start(
     let begun = backend
         .lock()
         .await
-        .begin_auto_start(config_authkey)
+        .begin_auto_start(StartKey::AsAtBoot(config_authkey))
         .await?;
     let Some((pending, authkey)) = begun else {
         tracing::info!("auto-start retry: the node is meant to be down by now");
@@ -51,7 +59,10 @@ impl Backend {
     /// `config_authkey` is the key from the `--config` file. For a caller that is the only owner of
     /// the backend; [`drive_auto_start`] is the same for a shared one.
     pub async fn auto_start(&mut self, config_authkey: Option<SecretString>) -> Result<bool> {
-        let Some((pending, authkey)) = self.begin_auto_start(config_authkey).await? else {
+        let Some((pending, authkey)) = self
+            .begin_auto_start(StartKey::AsAtBoot(config_authkey))
+            .await?
+        else {
             return Ok(false);
         };
         let sent = authkey.clone();
@@ -79,10 +90,11 @@ impl Backend {
     /// Begin the daemon's own start, or `None` if the node is meant to be down.
     ///
     /// The key for the registration, first match wins: the key from the config file,
-    /// `TS_AUTH_KEY`, the node key that is saved, the `AuthKey` of the system policy.
+    /// `TS_AUTH_KEY`, the node key that is saved, the `AuthKey` of the system policy. With
+    /// [`StartKey::KeepLogin`] it is always the node key.
     pub(super) async fn begin_auto_start(
         &mut self,
-        config_authkey: Option<SecretString>,
+        key: StartKey,
     ) -> Result<Option<(PendingUp, Option<SecretString>)>> {
         if !self.wants_running() {
             return Ok(None);
@@ -94,20 +106,30 @@ impl Backend {
                 .filter(|k| !k.is_empty())
                 .map(SecretString::from)
         };
-        let explicit = config_authkey.or_else(env_authkey);
+        let keep_login = matches!(key, StartKey::KeepLogin);
+        let explicit = match key {
+            StartKey::AsAtBoot(config_authkey) => config_authkey.or_else(env_authkey),
+            StartKey::KeepLogin => None,
+        };
         let has_key = self.has_persisted_node_key().await;
         let (authkey, resuming) = resume_decision(has_key, explicit);
         log_resume_decision(resuming, authkey.is_some(), self.prefs_ephemeral());
         // Policy only when nothing else supplied a key.
         let authkey = match authkey {
             Some(key) => Some(key),
+            None if keep_login => None,
             None => self.policy_auth_key(UpOrigin::Daemon).await,
         };
         let begun = self
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
             .await;
         match begun {
-            Ok(pending) => Ok(Some((pending, authkey))),
+            Ok(mut pending) => {
+                if keep_login {
+                    pending.start_with_the_login();
+                }
+                Ok(Some((pending, authkey)))
+            }
             Err(e) => {
                 self.record_failed_start(&e, authkey.as_ref());
                 Err(e)

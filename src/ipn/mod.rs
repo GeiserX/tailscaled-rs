@@ -82,6 +82,7 @@ mod control_url;
 mod diag;
 mod lock;
 mod netmap_view;
+use auto_start::StartKey;
 pub use auto_start::{WARN_NODE_NOT_STARTED, drive_auto_start};
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub(crate) use diag::{check_host_setting_caller, check_path_caller};
@@ -2977,6 +2978,17 @@ pub struct PendingUp {
     has_credentials: bool,
     /// The answer of [`ask_change_user`] for this build, if somebody asked.
     can_change_user: Option<Result<()>>,
+    /// The node starts with the login that it has: no auth key, also not the one from the environment.
+    keep_login: bool,
+}
+
+impl PendingUp {
+    /// Set [`keep_login`](PendingUp::keep_login).
+    fn start_with_the_login(&mut self) {
+        self.keep_login = true;
+        self.has_credentials = false;
+        self.config.auth_key = None;
+    }
 }
 
 /// Ask [`change_user::check`] for prefs that run the SSH server, while the backend is not locked: it
@@ -3545,12 +3557,17 @@ async fn build_until_settled(
         let built = build_device(&pending, authkey.as_ref().map(copy_secret)).await;
         pending.can_change_user = ask_change_user(backend, None, None, false).await;
         let built_generation = pending.generation;
+        let keep_login = pending.keep_login;
+        let mut replaced = None;
         let (orphan, redo) = {
             let mut be = backend.lock().await;
             let finished = be.finish_up(pending, built).await;
             let orphan = finished.inspect_err(|e| record(&mut be, e))?;
             let redo = if be.take_redo_build(built_generation) {
-                let next = be.begin_rebuild(wif.as_ref(), origin).await;
+                let mut next = be.begin_rebuild(wif.as_ref(), origin).await;
+                if let (Ok(next), true) = (&mut next, keep_login) {
+                    next.start_with_the_login();
+                }
                 if let Err(e) = &next {
                     // Nobody builds the reserved generation now. Left in place, it would make every
                     // later `set` hand its change to a build that does not exist.
@@ -3561,6 +3578,14 @@ async fn build_until_settled(
             } else {
                 None
             };
+            // A reload replaced this build, and its own start failed. The start of the daemon has
+            // recorded that; a command must not end as if the node came up.
+            if redo.is_none()
+                && !own_start
+                && let Some(why) = be.failed_start_health()
+            {
+                replaced = Some(anyhow!("a newer start replaced this one. {why}"));
+            }
             (orphan, redo)
         };
         let next = match redo {
@@ -3577,7 +3602,7 @@ async fn build_until_settled(
             // SHUTDOWN_TIMEOUT) orphan teardown.
             drop((authkey, wif));
             shutdown_orphan(orphan).await;
-            return Ok(());
+            return replaced.map_or(Ok(()), Err);
         };
         // Lock released — settle the (rare) superseded device off-lock so a supersede never
         // blocks the lock for up to SHUTDOWN_TIMEOUT.
@@ -3845,17 +3870,22 @@ async fn drive_reload_config_inner(
         let saves = be.saves;
         let reloaded = be.reload().await;
         let (action, started) = match reloaded {
-            Ok(Some((ReloadAction::Start, authkey))) => {
+            Ok(Some((ReloadAction::Start, key))) => {
                 // As for a rebuild: a bad value must not end the device that is there.
                 let ready = match be.device.is_some() {
                     true => be.preflight_config().await,
                     false => Ok(()),
                 };
                 match ready {
-                    Ok(()) => (
-                        Ok(Some(ReloadAction::Start)),
-                        Some(be.begin_auto_start(authkey).await),
-                    ),
+                    Ok(()) => {
+                        // Before the new start: if that fails, a build that is under way must not
+                        // install the settings of before the reload.
+                        be.cancel_build_in_flight();
+                        (
+                            Ok(Some(ReloadAction::Start)),
+                            Some(be.begin_auto_start(key).await),
+                        )
+                    }
                     Err(e) => (Err(e), None),
                 }
             }
@@ -8174,6 +8204,7 @@ impl Backend {
             withhold_credentials,
             has_credentials,
             can_change_user: None,
+            keep_login: false,
         })
     }
 
@@ -8198,6 +8229,15 @@ impl Backend {
         self.bump_generation();
         self.building_generation = Some(self.generation);
         self.redo_build = Some((superseded, self.generation));
+    }
+
+    /// End the build in flight: it can no longer install, and nothing builds in its place.
+    fn cancel_build_in_flight(&mut self) {
+        if self.bring_up_in_flight() {
+            self.bump_generation();
+            self.building_generation = None;
+            self.redo_build = None;
+        }
     }
 
     /// Whether the `up` that built generation `built` must build again from the current prefs: a
@@ -8279,6 +8319,7 @@ impl Backend {
             withhold_credentials,
             has_credentials,
             can_change_user,
+            keep_login: _,
         } = pending;
         if self.building_generation == Some(pending_generation) {
             self.building_generation = None;
@@ -9243,8 +9284,7 @@ impl Backend {
         // recorded before says nothing about a device that still registers.
         let server = self.confirmed_server().map(login_server_name);
         let moved = server.is_some() && server != self.prefs.login_server;
-        let known = self.prefs.has_logged_in && !self.login_unsaved;
-        if known && !moved {
+        if self.prefs.has_logged_in && !self.login_unsaved && !moved {
             return Ok(());
         }
         if moved {
@@ -9252,8 +9292,7 @@ impl Backend {
         }
         self.prefs.has_logged_in = true;
         self.prefs.started_after_loss = false;
-        // Without the name of the server the login still counts, so that save is not tried again.
-        self.login_unsaved = !known;
+        self.login_unsaved = true;
         self.persist_prefs()
             .await
             .context("saving that the profile has logged in")?;
@@ -11642,14 +11681,15 @@ impl Backend {
     ///
     /// It is used only for a node that has no login on the control server that it now talks to, by the
     /// [`ReloadAction::Start`] that the caller then makes. On that server a node keeps its login: a
-    /// reload never registers it again. If the file names another server, that one gets the key.
+    /// reload never registers it again with that key, and a start uses none at all. If the file
+    /// names another server, that one gets the key, also if the node is running.
     /// [`drive_reload_config`] is the caller that has the key.
     pub async fn reload_config(&mut self) -> Result<Option<ReloadAction>> {
         Ok(self.reload().await?.map(|(action, _)| action))
     }
 
     /// [`reload_config`](Backend::reload_config), with the auth key for a [`ReloadAction::Start`].
-    async fn reload(&mut self) -> Result<Option<(ReloadAction, Option<secrecy::SecretString>)>> {
+    async fn reload(&mut self) -> Result<Option<(ReloadAction, StartKey)>> {
         let source = match &self.config_source {
             Some(s) => s.clone(),
             // Not in config mode — the daemon was started without `--config` (or with an `optional:`
@@ -11686,13 +11726,16 @@ impl Backend {
             && self.has_node_key
             && config::control_server(self.prefs.control_url.as_deref())
                 .is_ok_and(|server| self.login_is_for(&server));
-        let authkey = if has_login && authkey.is_some() {
+        if has_login && authkey.is_some() {
             tracing::info!(
                 "reload-config: the node has a login on this control server, so the AuthKey is not used"
             );
-            None
+        }
+        let new_key = authkey.is_some() && !has_login;
+        let key = if has_login {
+            StartKey::KeepLogin
         } else {
-            authkey
+            StartKey::AsAtBoot(authkey)
         };
         // Decide the reconcile path from the now-updated prefs + the live device. Go's
         // `ConfigVAlpha.ToPrefs` ALWAYS re-applies `WantRunning` on a reload (`WantRunningSet` is
@@ -11706,8 +11749,9 @@ impl Backend {
         //   * device down + want_running now true → START, as at boot. Go does this when `Enabled`
         //     goes from false to true. After a start that failed, Go stays down until a restart; a
         //     locked node has no other way up, so this daemon starts it then too.
-        //   * device up that is still without a login on this server, and an `AuthKey` in the file
-        //     → START too: the start at boot would use that key, and a rebuild does not.
+        //   * device up without a login on the server that the file names, and an `AuthKey` in the
+        //     file → START too, also if the node is `Running` on another server: the start at boot
+        //     would use that key, and a rebuild does not.
         //   * an `up` still building its device from the old prefs: a reloaded `Enabled:false` brings
         //     it down (the build must not install), and any other change supersedes the build so
         //     its `up` builds again from the new prefs, as a `set` does.
@@ -11723,19 +11767,17 @@ impl Backend {
             // operator asking to disconnect — so the always-on gate does not apply (see
             // `alwayson::Actor::Daemon` for why refusing here would be the wrong shape).
             self.stop_node(alwayson::Actor::Daemon).await?;
-            return Ok(Some((ReloadAction::BringDown, None)));
+            return Ok(Some((ReloadAction::BringDown, key)));
         }
         let action = if self.device.is_some() {
-            // `authkey` is `None` for a node with a login on this server. A node that is `Running`
-            // is only rebuilt, also for another server.
-            if authkey.is_some() && self.engine_state().await != Some(State::Running) {
+            if new_key {
                 ReloadAction::Start
             } else {
                 ReloadAction::Rebuild
             }
         } else if !self.wants_running() {
             ReloadAction::PersistedOnly
-        } else if !build_in_flight || authkey.is_some() {
+        } else if !build_in_flight || new_key {
             // A start overtakes a build in flight, so only one of them installs its device.
             ReloadAction::Start
         } else {
@@ -11744,7 +11786,7 @@ impl Backend {
             }
             ReloadAction::PersistedOnly
         };
-        Ok(Some((action, authkey)))
+        Ok(Some((action, key)))
     }
 }
 
@@ -27780,7 +27822,7 @@ mod tests {
     }
 
     /// A marker that tells two secrets apart without keeping either.
-    fn secret_marker(secret: &str) -> u64 {
+    pub(super) fn secret_marker(secret: &str) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         secret.hash(&mut h);
@@ -28022,7 +28064,11 @@ mod tests {
     }
 
     /// A config file for the reload tests, in config mode.
-    fn use_config(be: &mut Backend, dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    pub(super) fn use_config(
+        be: &mut Backend,
+        dir: &std::path::Path,
+        body: &str,
+    ) -> std::path::PathBuf {
         let path = dir.join("config.json");
         std::fs::write(&path, body).unwrap();
         be.set_config_source(crate::conffile::ConfigSource::File(path.clone()));
@@ -28926,7 +28972,7 @@ mod tests {
     }
 
     /// The control server and the auth key of each build, in order.
-    fn builds_of(cache_dir: &std::path::Path) -> Vec<(String, Option<u64>)> {
+    pub(super) fn builds_of(cache_dir: &std::path::Path) -> Vec<(String, Option<u64>)> {
         recorded_builds(cache_dir)
             .into_iter()
             .map(|b| (b.control.trim_end_matches('/').to_string(), b.authkey))
@@ -28970,6 +29016,12 @@ mod tests {
         assert_eq!(be.prefs.login_server.as_ref(), Some(&first));
         // The loop records it, although this node has logged in before and is already up here.
         says(&be, Some(DeviceState::Running));
+        let blocked = BlockedPrefs::new(&dir);
+        be.record_enrolment().await.unwrap_err();
+        blocked.unblock();
+        assert!(be.login_unsaved, "the loop tries again");
+        be.prefs.login_server = Some(first.clone());
+        be.login_unsaved = false;
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
         let (_states, seen) = tokio::sync::watch::channel(DeviceState::Running);
         let records = run_enrolment_loop(shared.clone(), move |_| Some(seen.clone()));
@@ -28993,6 +29045,110 @@ mod tests {
         assert_eq!(be.prefs.login_server, None, "logged out");
         drop(control);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A reload comes during a start and brings an `AuthKey`, and its own start fails. The build before it
+    /// must not install the settings that the reload replaced, and a `tnet up` that waits for that build
+    /// must hear of it. A SIGHUP changes no settings, so there the build goes on.
+    #[tokio::test]
+    async fn a_reload_that_cannot_start_ends_the_start_before_it() {
+        let ends = async |be: &std::sync::Arc<tokio::sync::Mutex<Backend>>| {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while std::sync::Arc::strong_count(be) > 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the starts must end");
+        };
+        for (by_operator, sighup) in [(false, false), (true, false), (false, true)] {
+            let name = format!("operator: {by_operator}, SIGHUP: {sighup}");
+            let (mut be, dir, control) = racing_backend("reload-cannot-start").await;
+            let file = |hostname: &str, key: bool| {
+                let mut file = serde_json::json!({
+                    "version": "alpha0", "Hostname": hostname, "Locked": false,
+                });
+                if key {
+                    file["AuthKey"] = FAKE_AUTH_KEY.into();
+                }
+                file.to_string()
+            };
+            let config = use_config(&mut be, &dir, &file("first", false));
+            be.prefs.hostname = Some("first".into());
+            let hold = hold_builds(&mut be).await;
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let start = Some(ReloadAction::Start);
+            let up = tokio::spawn({
+                let be = be.clone();
+                async move {
+                    if by_operator {
+                        return drive_up(&be, None, None, UpOptions::default()).await;
+                    }
+                    assert_eq!(drive_reload_config(&be).await.unwrap(), start);
+                    Ok(())
+                }
+            });
+            wait_for_bring_up_in_flight(&be).await;
+
+            let key = std::fs::read(dir.join("node.key.json")).unwrap();
+            std::fs::write(dir.join("node.key.json"), "not a key").unwrap();
+            if sighup {
+                drive_auto_start(&be, None).await.unwrap_err();
+            } else {
+                std::fs::write(&config, file("second", true)).unwrap();
+                assert_eq!(drive_reload_config(&be).await.unwrap(), start, "{name}");
+            }
+            drop(hold);
+            let up = tokio::time::timeout(Duration::from_secs(60), up).await;
+            let up = up.expect("the command must end").unwrap();
+            ends(&be).await;
+            if sighup {
+                let mut be = be.lock().await;
+                assert!(be.device.is_some(), "the build goes on");
+                assert_eq!(be.failed_start_health(), None);
+                be.stop_device().await;
+                continue;
+            }
+            let why = {
+                let be = be.lock().await;
+                assert_eq!(be.prefs.hostname.as_deref(), Some("second"));
+                assert!(
+                    be.device.is_none(),
+                    "{name}: the settings before the reload"
+                );
+                assert!(!be.bring_up_in_flight(), "{name}");
+                be.failed_start_health().expect("the status says why")
+            };
+            if by_operator {
+                let err = up.expect_err("the node is down").to_string();
+                assert_eq!(err, format!("a newer start replaced this one. {why}"));
+            }
+
+            // The next reload with everything in order starts the node.
+            std::fs::write(dir.join("node.key.json"), key).unwrap();
+            assert_eq!(drive_reload_config(&be).await.unwrap(), start, "{name}");
+            wait_for_device(&be).await;
+            ends(&be).await;
+            let mut be = be.lock().await;
+            assert_eq!(be.failed_start_health(), None, "{name}");
+            be.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A real login on the first server. The second one gets the key at once, and the first one never
+    /// sees it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_of_a_running_node_uses_the_auth_key_only_on_another_server() {
+        for moved in [true, false] {
+            let dir = writer_dir(&format!("reload-running-{moved}")).await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let be = backend_for(&dir);
+            super::relogin_tests::reload_while_running(be, moved).await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
     }
 
     /// A `profile switch` can get the lock at any time during a start of the daemon's own. If that
@@ -29020,7 +29176,11 @@ mod tests {
 
             let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
             let mut held = be.clone().lock_owned().await;
-            let (pending, key) = held.begin_auto_start(None).await.unwrap().unwrap();
+            let (pending, key) = held
+                .begin_auto_start(StartKey::AsAtBoot(None))
+                .await
+                .unwrap()
+                .unwrap();
             let start = tokio::spawn({
                 let be = be.clone();
                 async move { auto_start::finish_auto_start(&be, pending, key).await }
@@ -29057,6 +29217,9 @@ mod tests {
     #[tokio::test]
     async fn a_reload_starts_a_node_that_is_down() {
         let key = Some(secret_marker(FAKE_AUTH_KEY));
+        // Neither this key nor the one of the policy is used: the file has a key, or the node has its
+        // login. `builds_of` shows the key that the engine gets, the one in its config included.
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
         for (name, login, moved, sent) in [
             ("new node", false, false, key),
             ("new node, other server", false, true, key),
@@ -29074,6 +29237,8 @@ mod tests {
                 file["ServerURL"] = server.clone().into();
             }
             let config = use_config(&mut be, &dir, &file.to_string());
+            let policy = r#"{"AuthKey":"tskey-auth-POLICY"}"#;
+            be.test_sys_policy = Some(syspolicy::resolve_json_for_test(policy).unwrap());
             if login {
                 throwaway_key(&dir, "node.key.json").await;
                 be.has_node_key = true;

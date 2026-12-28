@@ -15,10 +15,12 @@ repaired without a restart.
   `"Enabled": false` in the config file.
 - A node that was logged out stays logged out.
 - The `AuthKey` in the file is now used after a reload, if the node has no login on its control server. A node
-  that already has a login there keeps it, and the key is not used.
-- If the file names another `ServerURL`, the login does not count there. A node that is down, or that still
-  waits for a login, then uses the `AuthKey` on the new server. If the settings of the node were lost, it also
-  uses the key.
+  that is down and has one there starts with that login and uses no auth key, also not `TS_AUTH_KEY`. So a
+  reload does not use up a one-time key of a node that has its login. A restart does, as in Go.
+- A login counts only for the server that confirmed it. If the file names another `ServerURL`, the new server
+  gets the `AuthKey`, also if the node is running.
+- If the settings of the node were lost, it starts only after the file names a `ServerURL`. It then uses the
+  `AuthKey`.
 - The command still prints `config reloaded` and does not wait for the start. `tnet status` shows whether the
   start worked, and why it failed.
 - A SIGHUP to `tailnetd` works as before: it tries a failed start again with the settings that the daemon has,
