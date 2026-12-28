@@ -3412,8 +3412,18 @@ pub async fn drive_up(
     opts: UpOptions,
 ) -> Result<()> {
     let saves = backend.lock().await.saves;
+    let interactive = authkey.is_none() && wif.is_none();
     let result = drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator).await;
-    report_unsaved(backend, saves, result).await
+    let is_up = result.is_ok();
+    report_unsaved(backend, saves, result).await.map_err(|e| {
+        // `tnet up` waits for the login link only after a success. Whether the node must log in is not
+        // known yet here.
+        if is_up && interactive {
+            anyhow!("{e:#} If the node must log in, run `tnet status` for the login link.")
+        } else {
+            e
+        }
+    })
 }
 
 /// [`drive_up`] for the auto-start retry after a SIGHUP. No operator asked for it: it resumes the
@@ -27926,6 +27936,7 @@ mod tests {
             let err = drive_up(&be, None, None, named(name)).await.unwrap_err();
             let err = format!("{err:#}");
             assert!(err.starts_with("The new settings are in use, but"), "{err}");
+            assert!(err.ends_with("`tnet status` for the login link."), "{err}");
             let mut be = be.lock().await;
             assert!(be.device.is_some());
             assert_eq!(be.prefs.hostname.as_deref(), Some(name));
@@ -28044,6 +28055,45 @@ mod tests {
             be.lock().await.stop_device().await;
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// The config file moves the node from server A to B and cannot be saved. Then it names no server
+    /// any more, so the next start would go back to A: the node must not be built for B again.
+    #[tokio::test]
+    async fn a_reload_that_drops_the_unsaved_server_leaves_the_node_alone() {
+        let (be, dir, server_a) = node_that_is_up("dropped").await;
+        let (_b, server_b) = listener();
+        let key = std::fs::read(dir.join("node.key.json")).unwrap();
+        let blocked = BlockedPrefs::new(&dir);
+        let names_b = format!(r#"{{"version":"alpha0","ServerURL":"{server_b}"}}"#);
+        use_config(&mut *be.lock().await, &dir, &names_b);
+        let err = format!("{:#}", drive_reload_config(&be).await.unwrap_err());
+        assert!(err.starts_with("The new settings are in use, but"), "{err}");
+        let on_b = be.lock().await.device.clone().unwrap();
+
+        use_config(&mut *be.lock().await, &dir, r#"{"version":"alpha0"}"#);
+        let err = format!("{:#}", drive_reload_config(&be).await.unwrap_err());
+        assert!(err.starts_with("up: nothing was changed"), "{err}");
+        assert!(std::sync::Arc::ptr_eq(
+            be.lock().await.device.as_ref().unwrap(),
+            &on_b
+        ));
+        drop(on_b);
+
+        // The next start goes to A, with the key that A knows.
+        assert_eq!(std::fs::read(dir.join("node.key.json")).unwrap(), key);
+        blocked.unblock();
+        let mut restarted = Backend::load(&dir).await.unwrap();
+        let up = restarted
+            .begin_up(UpOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(control_url::same_server(
+            &up.config.control_server_url,
+            &server_a.parse().unwrap()
+        ));
+        be.lock().await.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The new server is saved before the old key is removed. If the key then stays, the old settings
