@@ -28235,17 +28235,7 @@ mod tests {
                 ..up_to("https://new.example.com")
             };
             let mut up = Box::pin(be.begin_up(opts, None));
-            // The first save is a real one, so it can take a while.
-            let prefs = dir.join("prefs.json");
-            let limit = std::time::Instant::now() + Duration::from_secs(10);
-            while !std::fs::read_to_string(&prefs).is_ok_and(|s| s.contains("new.example.com")) {
-                assert!(
-                    std::time::Instant::now() < limit,
-                    "{unconfirmed}: not saved"
-                );
-                stays_pending(&mut up).await;
-            }
-            stays_pending(&mut up).await;
+            wait_for_saved_server(&mut up, &dir).await;
             // The old key is still there, and the daemon could stop now.
             let saved = Prefs::load(&dir.join("prefs.json")).await.unwrap();
             assert_eq!(
@@ -28266,6 +28256,74 @@ mod tests {
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// Poll `up` until its first save, to `new.example.com`, is on disk. It is a real one, so it can
+    /// take a while.
+    async fn wait_for_saved_server<F: std::future::Future + Unpin>(
+        up: &mut F,
+        dir: &std::path::Path,
+    ) {
+        let prefs = dir.join("prefs.json");
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&prefs).is_ok_and(|s| s.contains("new.example.com")) {
+            assert!(std::time::Instant::now() < limit, "not saved");
+            stays_pending(up).await;
+        }
+        stays_pending(up).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_settings_that_cannot_be_put_back_show_the_warning() {
+        let (mut be, mut held, dir, _) = backend_with_held_save("failed-undo").await;
+        be.has_node_key = true;
+        let opts = UpOptions {
+            force_reauth: true,
+            ..up_to("https://new.example.com")
+        };
+        let mut up = Box::pin(be.begin_up(opts, None));
+        wait_for_saved_server(&mut up, &dir).await;
+        // Neither the key can be removed, nor the old settings saved.
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::write(&cache, "").unwrap();
+        let _blocked = BlockedPrefs::new(&dir);
+        held.release();
+        let err = drive_past_timeout(up).await.err().expect("the key stays");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("The old settings could also not be saved again"),
+            "{err}"
+        );
+        let health = be.status().await.health;
+        assert!(
+            health
+                .iter()
+                .any(|h| h.starts_with(WARN_SETTINGS_NOT_SAVED)),
+            "{health:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// At the start, a `--config` that cannot be saved is an error, as in Go. So is a `--tun` that
+    /// changes the saved settings. One that changes nothing needs no save.
+    #[tokio::test]
+    async fn settings_from_the_command_line_must_be_saved_at_the_start() {
+        use crate::tunflag::TunTransport;
+        let (be, dir, _) = node_that_is_up("start").await;
+        let mut be = be.lock().await;
+        let _blocked = BlockedPrefs::new(&dir);
+        let file = dir.join("c.json");
+        std::fs::write(&file, r#"{"version":"alpha0"}"#).unwrap();
+        let config = crate::conffile::load(&crate::conffile::ConfigSource::File(file)).unwrap();
+        let err = be.apply_config_with_tun(&config, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("saving prefs to"), "{err:#}");
+        assert!(!be.apply_tun_flag(&TunTransport::Netstack).await.unwrap());
+        let tun = TunTransport::Tun { name: None };
+        let err = be.apply_tun_flag(&tun).await.unwrap_err();
+        assert!(format!("{err:#}").contains("saving prefs to"), "{err:#}");
+        be.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Another command can save, fail to save or switch the profile while an `up` builds its device.
