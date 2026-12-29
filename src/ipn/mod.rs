@@ -4935,8 +4935,6 @@ pub struct Backend {
     config_source: Option<crate::conffile::ConfigSource>,
     /// The `AuthKey` of the config that was applied last. A reload compares it with the one in the file.
     config_auth_key: Option<secrecy::SecretString>,
-    /// Held while [`NextStart::login_note`] reads the config file.
-    config_read: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Whether the config file in use locks the preferences and the serve config (Go
     /// `isConfigLocked_Locked`, `ipn/ipnlocal/local.go:5403-5410`). From the config that was applied
     /// last, so a reload can lock and unlock.
@@ -5622,7 +5620,6 @@ impl Backend {
             prefs_path,
             key_path,
             config_auth_key: None,
-            config_read: Default::default(),
             // No `--config` by default; `tailnetd`'s `main()` calls `set_config_source` right after
             // this when a `--config` source actually loaded, so `reload_config` can later re-read it.
             config_source: None,
@@ -9217,13 +9214,13 @@ impl Backend {
         }
     }
 
-    /// What the next start of the daemon reads: the config source, if there is one, and the saved prefs.
-    pub(crate) fn next_start(&self) -> Option<NextStart> {
-        Some(NextStart {
-            source: self.config_source.clone()?,
-            prefs: self.prefs.clone(),
-            reading: self.config_read.clone(),
-        })
+    /// What to tell a user after a logout: a start with an `AuthKey` in the config file logs the node in
+    /// again ([`Backend::apply_config_with_tun`]). It does not read the file, which can change before then.
+    pub(crate) fn logout_note(&self) -> Option<&'static str> {
+        self.config_source.is_some().then_some(
+            "An AuthKey in the config file can log the node in again when tailnetd starts. To keep the \
+             node logged out, remove the AuthKey from the file.",
+        )
     }
 
     /// Log the node out — the Rust analogue of Go's `tailscale logout`. Distinct from
@@ -11981,46 +11978,6 @@ impl Backend {
     }
 }
 
-/// See [`Backend::next_start`].
-pub(crate) struct NextStart {
-    source: crate::conffile::ConfigSource,
-    prefs: Prefs,
-    reading: std::sync::Arc<tokio::sync::Mutex<()>>,
-}
-
-impl NextStart {
-    /// What to tell a user after a logout, if the config file logs the node in again at the next start
-    /// ([`Backend::apply_config_with_tun`]). Call it without the lock of the backend, because the read can
-    /// be slow. A read that takes longer than `limit` gets a text for both cases.
-    pub(crate) async fn login_note(self, limit: Duration) -> Option<&'static str> {
-        let Self {
-            source,
-            prefs,
-            reading,
-        } = self;
-        let logs_in = async {
-            // One read at a time: a read that hangs keeps its thread, also after the limit.
-            let reading = reading.lock_owned().await;
-            tokio::task::spawn_blocking(move || {
-                let _reading = reading;
-                crate::conffile::load(&source).is_ok_and(|config| config.logs_in_at_start(prefs))
-            })
-            .await
-        };
-        match tokio::time::timeout(limit, logs_in).await {
-            Ok(logs_in) => logs_in.unwrap_or(false).then_some(
-                "The config file has an AuthKey, so the node logs in again when tailnetd starts. To \
-                 keep it logged out, remove the AuthKey from the file or set \"Enabled\" to false there.",
-            ),
-            Err(_) => Some(
-                "The config file could not be read in time. If it has an AuthKey, the node logs in \
-                 again when tailnetd starts. To keep it logged out, remove the AuthKey from the file or \
-                 set \"Enabled\" to false there.",
-            ),
-        }
-    }
-}
-
 /// What [`Backend::reload_config`] decided a `reload-config` must do to reconcile the live engine with
 /// the freshly-merged-and-persisted config prefs. The prefs are ALREADY applied + persisted by the
 /// time this is returned (including `want_running`, which Go's config reload always re-applies); this
@@ -12838,7 +12795,6 @@ mod tests {
             prefs_path: dir.join("prefs.json"),
             key_path: dir.join("node.key.json"),
             config_auth_key: None,
-            config_read: Default::default(),
             // No `--config` by default; the reload-config tests set this explicitly when exercising
             // the re-read path (`set_config_source`).
             config_source: None,
@@ -30348,8 +30304,7 @@ mod tests {
         }
     }
 
-    /// A start with an `AuthKey` in the config file logs in a node that was logged out, as in Go, and the
-    /// logout says so.
+    /// A start with an `AuthKey` in the config file logs in a node that was logged out, as in Go.
     #[tokio::test]
     async fn a_logout_lasts_until_a_start_with_a_key_in_the_config_file() {
         for (file, logs_in) in [
@@ -30363,11 +30318,8 @@ mod tests {
         ] {
             let dir = writer_dir("logout-config-key").await;
             let mut be = backend_for(&dir);
-            assert!(be.next_start().is_none(), "no config file");
             let path = use_config(&mut be, &dir, file);
             be.logout(alwayson::Actor::Daemon).await.unwrap();
-            let says = be.next_start().unwrap().login_note(Duration::MAX).await;
-            assert_eq!(says.is_some(), logs_in, "{file}");
 
             let mut be = Backend::load(&dir).await.unwrap();
             assert!(!be.wants_running(), "{file}");
@@ -30376,51 +30328,6 @@ mod tests {
             assert_eq!(be.wants_running(), logs_in, "{file}");
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
-    }
-
-    /// The next start merges the config file into the saved prefs, so the logout judges it with them.
-    #[tokio::test]
-    async fn a_logout_reads_the_config_file_with_the_saved_prefs() {
-        let dir = writer_dir("logout-saved-prefs").await;
-        let mut be = backend_for(&dir);
-        be.prefs.advertise_exit_node = true;
-        let file =
-            r#"{"version":"alpha0","AuthKey":"tskey-auth-FAKE","AdvertiseRoutes":["0.0.0.0/0"]}"#;
-        use_config(&mut be, &dir, file);
-        be.logout(alwayson::Actor::Daemon).await.unwrap();
-        let says = be.next_start().unwrap().login_note(Duration::MAX).await;
-        assert!(says.is_some_and(|s| s.starts_with("The config file has an AuthKey")));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn a_config_file_that_does_not_answer_does_not_hold_a_logout() {
-        let dir = writer_dir("logout-fifo").await;
-        let mut be = backend_for(&dir);
-        let path = use_config(&mut be, &dir, "");
-        std::fs::remove_file(&path).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.unwrap().success());
-        let limit = Duration::from_millis(50);
-        let first = be.next_start().unwrap().login_note(limit).await;
-        // The first read still hangs, so there is no second one.
-        let alone = be.config_read.try_lock().is_err();
-        let second = match alone {
-            true => be.next_start().unwrap().login_note(limit).await,
-            false => None,
-        };
-        // Ends the read, which the runtime waits for.
-        let _ = tokio::fs::OpenOptions::new().write(true).open(&path).await;
-        assert!(alone);
-        for note in [first, second] {
-            assert!(note.is_some_and(|s| s.contains("could not be read in time")));
-        }
-
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, r#"{"version":"alpha0","AuthKey":"tskey-auth-FAKE"}"#).unwrap();
-        let note = be.next_start().unwrap().login_note(Duration::MAX).await;
-        assert!(note.is_some_and(|s| s.starts_with("The config file has an AuthKey")));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     /// Go v1.106.8 stays logged out here too, with and without an `AuthKey` in the file.

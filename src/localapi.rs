@@ -1889,14 +1889,15 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         etag: String,
     },
-    /// The result of a [`Request::ReloadConfig`] — the faithful analogue of what Go's
-    /// `LocalBackend.ReloadConfig` hands back to its CLI: a bare `ok` bool.
+    /// The result of a [`Request::ReloadConfig`] — what Go's
+    /// `LocalBackend.ReloadConfig` hands back to its CLI, a bare `ok` bool, and an optional note.
     ///
     /// Go splits this verb across two layers, and so do we. The backend answers only "did I reload a
     /// config?"; `cmd/tailscale/cli/debug.go`'s `reloadConfig` owns BOTH operator-facing lines
-    /// (`config reloaded` on ok, `config mode not in use` + exit 1 otherwise). Keeping the daemon
-    /// wordless here is what keeps `tnet reload-config`'s output byte-identical to `tailscale debug
-    /// reload-config`'s — a daemon-authored sentence on this path is a divergence by construction.
+    /// (`config reloaded` on ok, `config mode not in use` + exit 1 otherwise). So the stdout
+    /// and the exit code of `tnet reload-config` are those of `tailscale debug reload-config`. The note
+    /// is ours: the login has ended and the file has no new `AuthKey`. The CLI prints it to
+    /// stderr.
     ///
     /// Note what is NOT here: which reconcile ran (rebuild / bring-down / persisted-only). Go has no
     /// such field, so it stays daemon-side, in the log line the server emits.
