@@ -22,6 +22,9 @@ pub const WARN_ENGINE_ENDED: &str = "The node is down, because its engine stoppe
 pub(super) enum StartKey {
     /// The key from the config file, or else the choice of [`Backend::begin_auto_start`].
     AsAtBoot(Option<SecretString>),
+    /// A new key from the config file, because the server had ended the login. The login on record does
+    /// not count until this one has worked.
+    NewLogin(SecretString),
     /// None at all: the node starts with the login that it has.
     KeepLogin,
 }
@@ -174,6 +177,7 @@ impl Backend {
         let retry_key = key.clone();
         let explicit = match key {
             StartKey::AsAtBoot(config_authkey) => config_authkey.or_else(env_authkey),
+            StartKey::NewLogin(config_authkey) => Some(config_authkey),
             StartKey::KeepLogin => None,
         };
         let has_key = self.has_persisted_node_key().await;

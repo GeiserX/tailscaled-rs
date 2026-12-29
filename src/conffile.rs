@@ -554,9 +554,8 @@ impl Config {
         )
     }
 
-    /// Whether a start of the daemon with this config logs the node in.
-    pub(crate) fn logs_in_at_start(&self) -> bool {
-        let mut prefs = Prefs::default();
+    /// Whether a start of the daemon with this config and these saved prefs logs the node in.
+    pub(crate) fn logs_in_at_start(&self, mut prefs: Prefs) -> bool {
         self.apply_to_prefs(&mut prefs)
             .is_ok_and(|key| key.is_some() && prefs.want_running)
     }

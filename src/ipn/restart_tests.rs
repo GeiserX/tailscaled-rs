@@ -210,6 +210,7 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
                 .await;
             }
             let before = node.builds().await;
+            let mut note = None;
             match way {
                 "set" => {
                     let shields = SetOptions {
@@ -219,7 +220,8 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
                     drive_set(&node.be, shields).await.unwrap();
                 }
                 "reload" | "reload with the same key" | "reload without a key" => {
-                    drive_reload_config(&node.be).await.unwrap();
+                    let done = super::drive_reload_config_with_note(&node.be).await;
+                    note = done.unwrap().unwrap().1;
                 }
                 "down, up" => {
                     node.be.lock().await.down(Actor::Daemon).await.unwrap();
@@ -247,7 +249,6 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
             if sent.is_none() {
                 assert_eq!(builds[0].client_secret, None, "{name}");
             }
-            let note = node.be.lock().await.reload_note;
             let kept = expired && way.starts_with("reload ");
             assert_eq!(note.is_some(), kept, "{name}: {note:?}");
             if kept {
@@ -264,6 +265,109 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
         }
     }
     ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
+}
+
+/// The next build after a reload of the config file with this server and key: which key it got.
+async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
+    let file = serde_json::json!({ "version": "alpha0", "ServerURL": server, "AuthKey": key });
+    use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+    let before = node.builds().await;
+    drive_reload_config(&node.be).await.unwrap();
+    let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+    node.until("a new device", async |be| {
+        builds_of(&cache).len() > before && be.device.is_some()
+    })
+    .await;
+    builds_of(&cache).last().unwrap().1
+}
+
+/// A node on a server that ends each login at once.
+async fn node_with_an_expired_login(
+    name: &str,
+    answer: &watch::Sender<Answer>,
+) -> (Daemon, String) {
+    let map = serde_json::json!({"Node": {"KeyExpiry": "2020-01-01T00:00:00Z"}});
+    let server = control_with_map(answer.subscribe(), map).await;
+    let node = Daemon::on_server(name, server.clone(), LONG).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    node.up(Some("tskey-auth-USER")).await;
+    node.until("the login has expired and is on record", async |be| {
+        be.prefs.has_logged_in && be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    enrolment.abort();
+    (node, server)
+}
+
+/// While the server has not answered the new login, another reload does not go back to the login that has
+/// ended, and a retry does not either.
+#[tokio::test]
+async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("renewing", &answer).await;
+    answer.send_replace(Answer::Down);
+    for key in ["tskey-auth-B", "tskey-auth-B", "tskey-auth-C"] {
+        let sent = reload_with(&node, &server, key).await;
+        assert_eq!(sent, Some(secret_marker(key)), "{key}");
+        let be = node.be.lock().await;
+        let Some(super::StartKey::NewLogin(kept)) = &be.retry_key else {
+            panic!("{key}: forgotten");
+        };
+        assert_eq!(secrecy::ExposeSecret::expose_secret(kept), key);
+    }
+
+    // The server takes the login and ends it at once. The same key does not start another one.
+    answer.send_replace(Answer::Accept);
+    node.until("the new login has ended too", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-C").await, None);
+    node.end().await;
+}
+
+/// A refusal of another server says nothing about the login on the server of before.
+#[tokio::test]
+async fn a_refusal_of_another_server_does_not_end_the_login() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let first = control(answer.subscribe()).await;
+    let node = Daemon::on_server("moved-back", first.clone(), LONG).await;
+    node.up(Some("tskey-auth-USER")).await;
+    node.until_running(false).await;
+    node.be.lock().await.record_enrolment().await.unwrap();
+
+    let refusal = watch::Sender::new(Answer::Refusal);
+    let second = control(refusal.subscribe()).await;
+    let sent = reload_with(&node, &second, "tskey-auth-B").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+    node.until("refused", async |be| {
+        be.engine_state().await == Some(super::State::NeedsLogin)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &first, "tskey-auth-C").await, None);
+    node.end().await;
+}
+
+/// A reload that could not start the node has not used its new key, so the next one does.
+#[tokio::test]
+async fn a_reload_that_fails_leaves_its_key_for_the_next_one() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("not-used", &answer).await;
+    let file = serde_json::json!({
+        "version": "alpha0", "ServerURL": server, "AuthKey": "tskey-auth-B",
+    });
+    let key_path = {
+        let mut be = node.be.lock().await;
+        use_config(&mut be, &node.dir, &file.to_string());
+        be.key_path.clone()
+    };
+    let node_key = std::fs::read(&key_path).unwrap();
+    std::fs::write(&key_path, "not a key").unwrap();
+    drive_reload_config(&node.be).await.unwrap_err();
+    std::fs::write(&key_path, node_key).unwrap();
+    let sent = reload_with(&node, &server, "tskey-auth-B").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+    node.end().await;
 }
 
 /// `up --force-reauth` ends the login. If the server refuses the new one or does not answer, the next device

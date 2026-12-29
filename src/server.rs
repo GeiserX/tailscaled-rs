@@ -122,6 +122,9 @@ const NC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 /// aborted. Bounds shutdown latency so a wedged handler can't keep the daemon from exiting.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the reply to a `logout` waits for the config file, which it only reads for a hint.
+const CONFIG_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Upper clamp on `Request::FileList { wait_sec }` so an arbitrary `u64` cannot overflow
 /// `tokio::time::Instant` arithmetic. Go's CLI waits in 1-hour chunks (`file.go:833`).
 const MAX_FILE_WAIT_SECS: u64 = 365 * 24 * 60 * 60;
@@ -4789,13 +4792,12 @@ async fn dispatch_with_operator_match(
         // layer would diverge from `tailscale debug reload-config`'s output. The reconciled
         // `ReloadAction` is logged rather than returned, which is where it is actually useful (an
         // operator reading the daemon log after a reload that stopped their node).
-        Request::ReloadConfig => match ipn::drive_reload_config(backend).await {
-            Ok(Some(action)) => {
+        Request::ReloadConfig => match ipn::drive_reload_config_with_note(backend).await {
+            Ok(Some((action, note))) => {
                 tracing::info!(?action, "reload-config reconciled");
-                let note = backend.lock().await.reload_note.map(Into::into);
                 Response::ReloadConfig {
                     reloaded: true,
-                    note,
+                    note: note.map(Into::into),
                 }
             }
             // Go's `(false, nil)`: no config in use, so nothing was reloaded and nothing failed.
@@ -5117,7 +5119,12 @@ async fn dispatch_with_operator_match(
                 Ok(()) => {
                     tracing::info!("logout: node deregistered + key wiped");
                     let mut message = "node logged out".to_string();
-                    if let Some(note) = be.login_at_the_next_start().await {
+                    let next_start = be.next_start();
+                    // The node is logged out. Nobody has to wait for the read of the config file.
+                    drop(be);
+                    if let Some(next_start) = next_start
+                        && let Some(note) = next_start.login_note(CONFIG_READ_LIMIT).await
+                    {
                         message.push_str(". ");
                         message.push_str(note);
                     }
@@ -5622,6 +5629,50 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
+
+    /// The read of the config file for the hint after a logout does not hold the backend.
+    #[tokio::test]
+    async fn a_logout_reads_the_config_file_without_the_backend_lock() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-logout-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The read of a FIFO waits for a writer.
+        let file = dir.join("config.json");
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.set_config_source(crate::conffile::ConfigSource::File(file.clone()));
+        let backend = Arc::new(Mutex::new(be));
+        let logout = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                let logout = Request::Logout { reason: None };
+                Box::pin(dispatch(logout, Access::ReadWrite, None, &backend)).await
+            }
+        });
+        // Returns when the logout has opened the file.
+        let mut writer = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .await
+            .unwrap();
+        let free = tokio::time::timeout(std::time::Duration::from_secs(2), backend.lock()).await;
+        let free = free.is_ok();
+        let config = br#"{"version":"alpha0","AuthKey":"tskey-auth-FAKE"}"#;
+        let _ = writer.write_all(config).await;
+        let _ = writer.flush().await;
+        drop(writer);
+        let reply = logout.await.unwrap();
+        assert!(free, "the logout holds the backend while it reads");
+        let Response::Ok { message } = reply else {
+            panic!("{reply:?}");
+        };
+        assert!(
+            message.contains("the node logs in again when tailnetd starts"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Go builds `Notify.SelfChange` on the netmap-update path, re-sending the self node every time.
     /// `project_notify` must therefore put the fetched self on a netmap frame, still stream the peers
