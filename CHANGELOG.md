@@ -27,6 +27,30 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.75.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.74.0...v0.75.0) (2026-12-29)
+
+
+### Features
+
+* **engine:** move to the engine's 0.71.0 ([5c614eb](https://github.com/GeiserX/tailscaled-rs/commit/5c614eb695ef05100fee2a7a0acef242e0c1c3aa))
+
+
+### Bug Fixes
+
+* **daemon:** forget the auth key after a reload that cannot start ([ae07007](https://github.com/GeiserX/tailscaled-rs/commit/ae0700700e004f1e916871852dddf559790a6d22))
+* **daemon:** keep the auth key of a failed start for its retry ([509ab4b](https://github.com/GeiserX/tailscaled-rs/commit/509ab4bab0cdee15fc76ea02ec5b00fe4eeaf644))
+* **daemon:** leave a node alone that is starting when a SIGHUP comes ([03b44cb](https://github.com/GeiserX/tailscaled-rs/commit/03b44cb649e8dc3318a29c93aa70426b3d00f698))
+* **daemon:** remember the auth key of a reload with its new device ([d4c9837](https://github.com/GeiserX/tailscaled-rs/commit/d4c9837f7730afeb6aec42d8b33116ecc7d03fd3))
+* **daemon:** start a node again whose engine ended by itself ([e54fc61](https://github.com/GeiserX/tailscaled-rs/commit/e54fc6179633c06ea7bad7a2dae110b04cbe37d7))
+* **daemon:** start a node whose key file cannot be read yet ([2092e27](https://github.com/GeiserX/tailscaled-rs/commit/2092e27e8fe59058467579eb39bfc40caa64943b))
+* **reload-config:** count a login only for its own server ([f41cbb1](https://github.com/GeiserX/tailscaled-rs/commit/f41cbb12ba002025645471f791b01b3d52d109d9))
+* **reload-config:** send the key to a new server at once ([4a0b056](https://github.com/GeiserX/tailscaled-rs/commit/4a0b056ce481d53f4aea5dc3e9ca44ac8cec301f))
+* **reload-config:** start a node that is down ([4511bc6](https://github.com/GeiserX/tailscaled-rs/commit/4511bc6daac7c843935ab5408a9848e59a868a94))
+* **reload:** keep the login of a key file that cannot be read ([92ca70a](https://github.com/GeiserX/tailscaled-rs/commit/92ca70a96891456116d4cd7598267b9d23f4f290))
+* **reload:** use the auth key for a key that no server confirmed ([363d258](https://github.com/GeiserX/tailscaled-rs/commit/363d2583489a3ca979b5d7bf72ff08baca779696))
+* **status:** show the state and the addresses of the exit node in the JSON status ([cd5ee8b](https://github.com/GeiserX/tailscaled-rs/commit/cd5ee8b769e8a4f66a59ea96ea3aab44c8976c47))
+* **switch:** connect the profile that the node switches to ([#869](https://github.com/GeiserX/tailscaled-rs/issues/869)) ([54f2bce](https://github.com/GeiserX/tailscaled-rs/commit/54f2bce7d62ce2e4914bcc866c4b878a35f26241))
+
 ## [0.74.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.73.0...v0.74.0) (2026-12-28)
 
 
