@@ -201,7 +201,7 @@ jobs:
           esac
           echo "::add-mask::$KEY"
           echo "TAILNETD_HS_AUTHKEY=$KEY" >> "$GITHUB_ENV"
-          # The self-only change test renames its node through Headscale's REST API.
+          # Two tests use Headscale's REST API, to rename a node and to end its login.
           API=$(hs apikeys create --expiration 2h)
           case "$API" in
             hskey-api-*) ;;
