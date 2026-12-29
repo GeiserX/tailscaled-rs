@@ -470,11 +470,9 @@ pub(super) async fn cert_domains(dev: &tailscale::Device) -> Response {
 ///
 /// `min_validity` carries the caller's `tnet cert --min-validity` (Go's `--min-validity`, which
 /// reaches Go's daemon as the `min_validity` query parameter): the least remaining lifetime the
-/// operator will accept. `None` is Go's default (zero duration — no minimum). HONEST SCOPE: the
-/// engine keeps no cert cache, so every call issues a fresh, full-lifetime cert that satisfies any
-/// minimum; the engine accepts the value for signature compatibility and it changes nothing today.
-/// It is passed through rather than dropped so a future engine-side cache honors what the operator
-/// already asked for.
+/// operator will accept. `None` is Go's default (zero duration — no minimum). The engine keeps the
+/// certificate and returns it again while enough of its lifetime is left. Otherwise it orders a new one
+/// before it returns, which can take more than 30 seconds.
 ///
 /// The key PEM is sensitive: it is carried in [`Response::Cert`] and written `0600` by the CLI; it is
 /// never logged here.

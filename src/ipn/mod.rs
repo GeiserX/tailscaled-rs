@@ -9228,7 +9228,7 @@ impl Backend {
             // half-logged-in on a transient control error). Go behaves the same.
             tracing::warn!(
                 error = %e,
-                "logout: control-plane deregistration failed; proceeding with local logout \
+                "logout: the engine reported an error; proceeding with local logout \
                  (key wipe + intent flip) anyway"
             );
         }
@@ -11985,6 +11985,8 @@ pub(crate) fn test_status_node() -> tailscale::StatusNode {
         peerapi_urls: Vec::new(),
         sharee_node: false,
         exit_node: false,
+        protocol: None,
+        last_protocol: None,
     }
 }
 

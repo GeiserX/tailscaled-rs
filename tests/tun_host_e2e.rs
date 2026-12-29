@@ -550,20 +550,24 @@ async fn tun_host_firewall_follows_the_settings() {
     const SNAT: (&str, &str) = ("-A ts-postrouting ", " -j MASQUERADE");
     const STATEFUL: (&str, &str) = ("-A ts-forward ", " ! --ctstate RELATED,ESTABLISHED -j DROP");
     with_tun_node(url, key, async |backend, _self_ipv4, _fqdn| {
-        // What the firewall has: the chains, the jump to them, the SNAT rule, the stateful rule.
-        let expect = async |step: &str, want: [bool; 4]| {
+        // What the firewall has: the chains, the jump to them, the SNAT rule, the stateful rule, and the
+        // open port of WireGuard.
+        let expect = async |step: &str, want: [bool; 5]| {
             let has = |rules: &str| {
-                [CHAIN, JUMP, SNAT, STATEFUL].map(|(start, end)| {
-                    rules
-                        .lines()
-                        .any(|l| l.starts_with(start) && l.trim_end().ends_with(end))
-                })
+                let rule = |start: &str, middle: &str, end: &str| {
+                    let mut lines = rules.lines().map(str::trim_end);
+                    lines.any(|l| l.starts_with(start) && l.contains(middle) && l.ends_with(end))
+                };
+                let [chain, jump, snat, stateful] =
+                    [CHAIN, JUMP, SNAT, STATEFUL].map(|(start, end)| rule(start, "", end));
+                let port = rule("-A ts-input -p udp ", " --dport ", " -j ACCEPT");
+                [chain, jump, snat, stateful, port]
             };
             firewall_until(|rules| has(rules) == want)
                 .await
                 .map_err(|e| format!("{step}: want {want:?}: {e}"))
         };
-        expect("by default", [true, true, true, false]).await?;
+        expect("by default", [true, true, true, false, true]).await?;
         let none = LinuxNetfilterEdit::default();
         for (step, linux_netfilter, want) in [
             (
@@ -572,7 +576,7 @@ async fn tun_host_firewall_follows_the_settings() {
                     stateful_filtering: Some(true),
                     ..none
                 },
-                [true, true, true, true],
+                [true, true, true, true, true],
             ),
             (
                 "SNAT off",
@@ -580,7 +584,7 @@ async fn tun_host_firewall_follows_the_settings() {
                     snat_subnet_routes: Some(false),
                     ..none
                 },
-                [true, true, false, true],
+                [true, true, false, true, true],
             ),
             (
                 "nodivert",
@@ -588,7 +592,7 @@ async fn tun_host_firewall_follows_the_settings() {
                     netfilter_mode: Some(tailscale::NetfilterMode::NoDivert),
                     ..none
                 },
-                [true, false, false, true],
+                [true, false, false, true, true],
             ),
             (
                 "off",
@@ -596,7 +600,7 @@ async fn tun_host_firewall_follows_the_settings() {
                     netfilter_mode: Some(tailscale::NetfilterMode::Off),
                     ..none
                 },
-                [false; 4],
+                [false; 5],
             ),
             (
                 "everything back on",
@@ -605,7 +609,7 @@ async fn tun_host_firewall_follows_the_settings() {
                     stateful_filtering: Some(false),
                     netfilter_mode: Some(tailscale::NetfilterMode::On),
                 },
-                [true, true, true, false],
+                [true, true, true, false, true],
             ),
         ] {
             drive_set(
