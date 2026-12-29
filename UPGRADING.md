@@ -45,6 +45,16 @@ node went to `NeedsLogin`.
 - These commands no longer use `TS_CLIENT_ID`, `TS_CLIENT_SECRET`, `TS_ID_TOKEN` and `TS_AUDIENCE` for such a
   node either.
 
+### The `AuthKey` of the config file logs a node in again in two more cases
+
+- **After `tnet logout`, a restart of `tailnetd` logs the node in again** if the config file has an `AuthKey`, as in
+  Go. Before, the node stayed logged out. `tnet logout` now says so. To keep a node logged out, remove the `AuthKey`
+  from the file or set `"Enabled": false` there.
+- **A new `AuthKey` in the file logs in a node whose login has ended on its control server**, after
+  `tnet reload-config`. Before, that needed a restart. Go does not do this. With the same `AuthKey` as before, the
+  node stays logged out, as in Go, and the command now says so and what to do. A node that still has its login keeps
+  it.
+
 ## 0.75.0
 
 ### `tnet reload-config` starts a node that is down

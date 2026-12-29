@@ -4783,7 +4783,7 @@ async fn dispatch_with_operator_match(
         // file is now malformed (running node untouched); NOT being in config mode is a refusal, not
         // a failure.
         //
-        // The reply is Go's bare `ok` bool and nothing else. `LocalBackend.ReloadConfig` returns
+        // The reply is Go's bare `ok` bool, and a note if the node still needs a login. `LocalBackend.ReloadConfig` returns
         // `(ok bool, err error)` and the CLI — not the backend — owns the two operator-facing lines,
         // so the daemon deliberately sends no sentence of its own here: any wording invented at this
         // layer would diverge from `tailscale debug reload-config`'s output. The reconciled
@@ -4792,12 +4792,19 @@ async fn dispatch_with_operator_match(
         Request::ReloadConfig => match ipn::drive_reload_config(backend).await {
             Ok(Some(action)) => {
                 tracing::info!(?action, "reload-config reconciled");
-                Response::ReloadConfig { reloaded: true }
+                let note = backend.lock().await.reload_note.map(Into::into);
+                Response::ReloadConfig {
+                    reloaded: true,
+                    note,
+                }
             }
             // Go's `(false, nil)`: no config in use, so nothing was reloaded and nothing failed.
             Ok(None) => {
                 tracing::info!("reload-config: config mode not in use");
-                Response::ReloadConfig { reloaded: false }
+                Response::ReloadConfig {
+                    reloaded: false,
+                    note: None,
+                }
             }
             Err(e) => Response::Error {
                 message: format!("{e:#}"),
@@ -5109,9 +5116,12 @@ async fn dispatch_with_operator_match(
             {
                 Ok(()) => {
                     tracing::info!("logout: node deregistered + key wiped");
-                    Response::Ok {
-                        message: "node logged out".to_string(),
+                    let mut message = "node logged out".to_string();
+                    if let Some(note) = be.login_at_the_next_start().await {
+                        message.push_str(". ");
+                        message.push_str(note);
                     }
+                    Response::Ok { message }
                 }
                 Err(e) => Response::Error {
                     message: format!("{e:#}"),

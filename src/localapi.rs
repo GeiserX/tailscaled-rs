@@ -1906,6 +1906,9 @@ pub enum Response {
         /// found) and there was therefore nothing to reload. `false` is a REFUSAL, not a failure —
         /// nothing was mutated, and no error occurred.
         reloaded: bool,
+        /// Why the node still needs a login. Not in Go.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// One line of a `debug portmap` run's log (a streamed reply to [`Request::DebugPortmap`]).
     /// The daemon emits these as the run narrates itself and then closes the connection; the CLI
@@ -3964,17 +3967,28 @@ mod tests {
         // agree only on this JSON), and pin the ABSENCE of a daemon-authored message: adding one back
         // is how the CLI's output drifts away from `tailscale debug reload-config`'s.
         assert_eq!(
-            serde_json::to_string(&Response::ReloadConfig { reloaded: true }).unwrap(),
+            serde_json::to_string(&Response::ReloadConfig {
+                reloaded: true,
+                note: None
+            })
+            .unwrap(),
             r#"{"kind":"reload_config","reloaded":true}"#
         );
         assert_eq!(
-            serde_json::to_string(&Response::ReloadConfig { reloaded: false }).unwrap(),
+            serde_json::to_string(&Response::ReloadConfig {
+                reloaded: false,
+                note: None
+            })
+            .unwrap(),
             r#"{"kind":"reload_config","reloaded":false}"#
         );
         assert!(matches!(
             serde_json::from_str::<Response>(r#"{"kind":"reload_config","reloaded":false}"#)
                 .unwrap(),
-            Response::ReloadConfig { reloaded: false }
+            Response::ReloadConfig {
+                reloaded: false,
+                note: None
+            }
         ));
     }
 

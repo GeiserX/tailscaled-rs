@@ -1277,7 +1277,8 @@ enum Command {
     /// command does not wait for the start: `tnet status` shows whether it worked.
     ///
     /// The `AuthKey` in the file is used only if the node has no login on its control server. A login
-    /// on another server does not count.
+    /// on another server does not count. If the server has ended the login, only a new `AuthKey` is
+    /// used, and this command says so.
     ///
     /// Without `--config` this prints `config mode not in use` and exits 1, as Go's does. A file with an
     /// error is refused, and nothing changes.
@@ -6483,9 +6484,13 @@ fn render_portmap_frame(frame: Response) -> PortmapFrame {
 /// the usual `error: …` + exit 1 path, matching Go returning the error to `ffcli`.
 async fn run_reload_config(socket: &std::path::Path) -> Result<()> {
     match round_trip(socket, &Request::ReloadConfig).await {
-        Ok(Response::ReloadConfig { reloaded }) => {
+        Ok(Response::ReloadConfig { reloaded, note }) => {
             let (line, code) = render_reload_config(reloaded);
             println!("{line}");
+            // Not on stdout, which is Go's line alone.
+            if let Some(note) = note {
+                eprintln!("{note}");
+            }
             if code != 0 {
                 std::process::exit(code);
             }

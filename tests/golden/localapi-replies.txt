@@ -599,6 +599,7 @@ serve_config .Web."a.example:443".Handlers."/".Redirect = "https://b.example"  o
 serve_config .Web."a.example:443".Handlers."/".Text = "text"  optional
 serve_config .etag = "etag"  optional
 reload_config
+reload_config .note = "text"  optional
 reload_config .reloaded = true  required
 portmap_log
 portmap_log .line = "line"  required

@@ -554,6 +554,13 @@ impl Config {
         )
     }
 
+    /// Whether a start of the daemon with this config logs the node in.
+    pub(crate) fn logs_in_at_start(&self) -> bool {
+        let mut prefs = Prefs::default();
+        self.apply_to_prefs(&mut prefs)
+            .is_ok_and(|key| key.is_some() && prefs.want_running)
+    }
+
     /// [`apply_to_prefs`](Self::apply_to_prefs) with this installation's update provenance passed IN
     /// rather than read from the running process — `Some(reason)` = this installation can never
     /// replace its own binary, `None` = it can (Go `feature.CanAutoUpdate()`, decided here by

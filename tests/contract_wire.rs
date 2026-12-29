@@ -773,7 +773,10 @@ fn replies() -> Vec<Response> {
             config: serve_config(),
             etag: s("etag"),
         },
-        Response::ReloadConfig { reloaded: true },
+        Response::ReloadConfig {
+            reloaded: true,
+            note: some("text"),
+        },
         Response::PortmapLog { line: s("line") },
         Response::FileCpTarget { stable_id: s("n1") },
         Response::FileCpStarted {
