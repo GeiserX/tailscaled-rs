@@ -3,6 +3,30 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### A node whose login expires stays logged out
+
+If the login of a node ends on the control server, the node now goes to `NeedsLogin` and stays there until
+somebody logs it in, as in Go. This is so if an admin expires the node, and if the login reaches its expiry date.
+Before, a node that had joined with an auth key logged in again by itself.
+
+**A server that joined with an auth key and has key expiry on is off the tailnet from its expiry date.** Before
+you upgrade, check the date of each such server:
+
+- To see the date, run `tnet whois <tailnet address of the node>` and look at `key-expiry`. Without that line,
+  the login has no end.
+- To turn the expiry off, use "Disable key expiry" for the node in the Tailscale admin console. On Headscale, set
+  a later date with `headscale nodes expire --identifier <id> --expiry <date>`.
+- To log a node in again, run `tnet up --auth-key <new key>`. On Headscale, it stays the same node and keeps its
+  address.
+- To log in with a link, run `tnet logout` and then `tnet up`. On Headscale, the server then has a new node with a
+  new address, and the old one stays in its list. `tnet up` without an auth key gives no link for an expired node
+  and says `node key expired`.
+- A restart of `tailnetd` still sends the auth key if `TS_AUTH_KEY` is set or the config file has an `AuthKey`.
+  If the server takes that key, the node is logged in again. For the config file it is the same in Go. If an
+  expired node must stay out after a restart too, remove the key there.
+
 ## 0.75.0
 
 ### `tnet reload-config` starts a node that is down

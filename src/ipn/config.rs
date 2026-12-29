@@ -911,6 +911,10 @@ pub(super) fn build_config_with_key(
 ) -> Result<tailscale::Config> {
     let mut config = tailscale::Config::default_from_env();
     config.auth_key = env_auth_key();
+    // An admin who expires a node wants a new login. The engine would register it again by itself with
+    // the auth key it keeps. Go keeps the key too, but waits for a login (v1.106.8
+    // `ipn/ipnlocal/local.go:7305-7310`).
+    config.reauth_on_expiry = false;
     config.key_state = key_state;
     config.requested_hostname = prefs.hostname.clone();
     // Ephemeral defaults to `false` (persistent), matching Go `tailscaled` — a persistent node keeps
@@ -1170,6 +1174,12 @@ mod tests {
             .expect("build_config should succeed");
         let _ = std::fs::remove_file(&key_path);
         cfg
+    }
+
+    #[tokio::test]
+    async fn an_expired_node_does_not_log_in_by_itself() {
+        let config = config_for_prefs(&Prefs::default()).await;
+        assert!(!config.reauth_on_expiry);
     }
 
     #[tokio::test]

@@ -127,7 +127,7 @@ TS_CONTROL_URL=http://localhost:8080 \
 # 3b. …or run the gated integration test, which does the same join → poll-to-Running → down:
 export TAILNETD_HS_URL=http://localhost:8080
 export TAILNETD_HS_AUTHKEY=<hs-preauth-key>
-# The self-only change test also renames its node through Headscale's REST API:
+# Two tests also use Headscale's REST API, to rename a node and to end its login:
 export TAILNETD_HS_APIKEY=$(docker compose -f test-support/headscale/docker-compose.yml exec -T \
     headscale headscale apikeys create --expiration 2h)
 cargo test --test headscale_e2e -- --ignored --nocapture
