@@ -45,6 +45,15 @@ node went to `NeedsLogin`.
 - These commands no longer use `TS_CLIENT_ID`, `TS_CLIENT_SECRET`, `TS_ID_TOKEN` and `TS_AUDIENCE` for such a
   node either.
 
+### Linux: a TUN interface of your own after a crash
+
+This is only for a node in TUN mode on an interface that you made yourself and that stays when `tailnetd` ends. After
+a crash, `tailnetd` refused to start until somebody removed its old routes from route table 52. Now the next start
+takes them over.
+
+- After a crash of an older version, remove those routes once by hand. The error names the route and gives the
+  command.
+
 ## 0.75.0
 
 ### `tnet reload-config` starts a node that is down
