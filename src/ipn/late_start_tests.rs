@@ -59,11 +59,20 @@ pub(super) struct Tailnet {
     nodes: Vec<Value>,
     /// The tailnet lock key of each node key that control has accepted.
     accepted: HashMap<String, String>,
+    /// The node keys of [`Tailnet::expire`].
+    expired: HashSet<String>,
     pub(super) lock: super::lock_tests::Lock,
     /// Fields that replace those of every network map.
     map: Value,
     /// What nodes answered to control's own requests (c2n), by the path of the ping.
     c2n: HashMap<String, String>,
+}
+
+impl Tailnet {
+    /// End the login of every node.
+    pub(super) fn expire(&mut self) {
+        self.expired = self.accepted.keys().cloned().collect();
+    }
 }
 
 /// A response body that ends when its sender is gone.
@@ -237,6 +246,11 @@ fn network_map(tailnet: &Tailnet, key: &Value, locked: bool) -> Value {
                 "Addresses": [format!("100.64.0.{id}/32")],
                 "AllowedIPs": [format!("100.64.0.{id}/32")],
                 "Cap": node["Version"], "MachineAuthorized": true, "Online": true,
+                "KeyExpiry": if tailnet.expired.contains(node["NodeKey"].as_str().unwrap()) {
+                    "2020-01-01T00:00:00Z"
+                } else {
+                    "0001-01-01T00:00:00Z"
+                },
                 "HomeDERP": 1, "KeySignature": tailnet.lock.signature(&node["NodeKey"]),
             })
         })
@@ -290,9 +304,11 @@ async fn respond(
     if path == "/machine/register" {
         let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
         let key = body["NodeKey"].as_str().unwrap_or_default().to_owned();
-        let known = tailnet.borrow().accepted.contains_key(&key);
+        let expired = tailnet.borrow().expired.contains(&key);
+        let known = !expired && tailnet.borrow().accepted.contains_key(&key);
         let ready = |answer: &Answer| match answer {
             Answer::Down => false,
+            _ if expired => true,
             Answer::LoginUrl(_) if known => true,
             Answer::LoginUrl(n) => offered != login_url(*n),
             Answer::Refusal | Answer::Accept | Answer::AcceptLocked => true,
@@ -302,9 +318,18 @@ async fn respond(
             Some(Answer::LoginUrl(_)) if known => Some(Answer::Accept),
             answer => answer,
         };
+        let answer = answer.filter(|_| !expired);
         if answer.is_some_and(Answer::accepts) {
             let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();
+            let old = body["OldNodeKey"].as_str().unwrap_or_default().to_owned();
             tailnet.send_if_modified(|tailnet| {
+                // An expired node stays the same node with its new key.
+                if tailnet.expired.contains(&old) {
+                    let mut nodes = tailnet.nodes.iter_mut();
+                    if let Some(node) = nodes.find(|node| node["NodeKey"] == *old) {
+                        node["NodeKey"] = key.clone().into();
+                    }
+                }
                 tailnet.accepted.insert(key, lock_key);
                 false
             });
@@ -312,7 +337,7 @@ async fn respond(
         let mut response = json!({
             "User": {"ID": 1},
             "Login": {"ID": 2, "Provider": "", "LoginName": ""},
-            "NodeKeyExpired": false,
+            "NodeKeyExpired": expired,
             "MachineAuthorized": answer.is_some_and(Answer::accepts),
             "AuthURL": "",
             "Error": "",
@@ -345,7 +370,14 @@ async fn respond(
                 let mut tailnet = tailnet.subscribe();
                 let mut first = true;
                 loop {
-                    let mut map = network_map(&tailnet.borrow_and_update(), &key, locked);
+                    let mut map = {
+                        let tailnet = tailnet.borrow_and_update();
+                        // The node has a new key and asks for its map with that one.
+                        if !tailnet.nodes.iter().any(|node| node["NodeKey"] == key) {
+                            return;
+                        }
+                        network_map(&tailnet, &key, locked)
+                    };
                     // A map without these fields changes nothing about them (Go `tailcfg.MapResponse`).
                     // The node measures its relays again for every relay map it gets.
                     if !std::mem::take(&mut first) {

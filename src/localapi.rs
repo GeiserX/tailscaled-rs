@@ -2966,6 +2966,13 @@ pub struct LockReport {
     pub state_id: u64,
 }
 
+/// What to tell the operator when the login of an expired node needs a new node key, and Tailnet Lock is on
+/// for this node or its stored state cannot be read. The engine sends no key without a signature.
+pub const KEY_NEEDS_SIGNATURE: &str = "this login needs a new node key with a signature, \
+     because Tailnet Lock is on for this node or its stored state cannot be read. Run `tnet up --auth-key` \
+     with an auth key that is signed for Tailnet Lock, or `tnet lock local-disable` if the lock is no \
+     longer on";
+
 /// The end of the error when this node may not sign (Go `tsconst.TailnetLockNotTrustedMsg`,
 /// `tsconst/tsconst.go:18`). `tnet lock sign` looks for it.
 pub const LOCK_NOT_TRUSTED: &str = "this node is not trusted by Tailnet Lock";
