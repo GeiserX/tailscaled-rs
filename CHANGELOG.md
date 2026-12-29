@@ -27,6 +27,38 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.75.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.74.0...v0.75.0) (2026-12-29)
+
+
+### Before you upgrade
+
+These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md) says what to do for each one, and lists some smaller ones.
+
+- **[A reload connects a stopped node](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#tnet-reload-config-starts-a-node-that-is-down).** After `tnet down`, a `tnet reload-config` now connects the node again. To keep it down, set `"Enabled": false` in the config file.
+- **[A switch connects the profile](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#tnet-switch-connects-the-profile-that-you-switch-to).** To keep a profile down, run `tnet down` in it before you switch away.
+- **[SSH as root needs a rule that names root](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#ssh-a-rule-for-all-users-but-root-no-longer-allows-root).** A rule with `autogroup:nonroot` let a client log in as root. It no longer does. If people log in as root on purpose, add `root` to a rule for them.
+- **[The node opens its UDP port](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#the-linux-firewall-lets-wireguard-in).** In TUN mode on Linux, its rule comes before your own `INPUT` rules. If yours must decide, use `--netfilter-mode=nodivert`.
+- **[Eight root certificates are gone](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#eight-root-certificates-are-no-longer-trusted).** Check this if a control server, a DERP relay or the HTTPS backend of a Service has a certificate from one of these authorities.
+- **[Your own `https://` nameserver needs TLS 1.3](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#dns-tls-13-for-your-own-nameserver-and-search-domains).** With only TLS 1.2, names that only this server knows no longer resolve.
+- **[Checks of your own servers are stricter](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#servers-of-your-own-login-links-derp-certificates-and-access-rules).** A login link with `http://` is refused if the server is reached over `https://`. A pinned DERP certificate must be valid and name its host. If the node cannot apply an access rule, it lets nothing in.
+- **[A node that went down starts again](https://github.com/GeiserX/tailscaled-rs/blob/v0.75.0/UPGRADING.md#tailnetd-starts-a-node-again-that-went-down-by-itself).** During the wait, the routes and firewall rules of the node are gone, and the traffic for an exit node goes out directly.
+
+### Features
+
+* **engine:** move to the engine's 0.71.0 ([5c614eb](https://github.com/GeiserX/tailscaled-rs/commit/5c614eb695ef05100fee2a7a0acef242e0c1c3aa))
+
+
+### Bug Fixes
+
+* **daemon:** keep the auth key of a failed start for its retry ([509ab4b](https://github.com/GeiserX/tailscaled-rs/commit/509ab4bab0cdee15fc76ea02ec5b00fe4eeaf644))
+* **daemon:** leave a node alone that is starting when a SIGHUP comes ([03b44cb](https://github.com/GeiserX/tailscaled-rs/commit/03b44cb649e8dc3318a29c93aa70426b3d00f698))
+* **daemon:** start a node again whose engine ended by itself ([e54fc61](https://github.com/GeiserX/tailscaled-rs/commit/e54fc6179633c06ea7bad7a2dae110b04cbe37d7))
+* **reload-config:** count a login only for its own server ([f41cbb1](https://github.com/GeiserX/tailscaled-rs/commit/f41cbb12ba002025645471f791b01b3d52d109d9))
+* **reload-config:** send the key to a new server at once ([4a0b056](https://github.com/GeiserX/tailscaled-rs/commit/4a0b056ce481d53f4aea5dc3e9ca44ac8cec301f))
+* **reload-config:** start a node that is down ([4511bc6](https://github.com/GeiserX/tailscaled-rs/commit/4511bc6daac7c843935ab5408a9848e59a868a94))
+* **status:** show the state and the addresses of the exit node in the JSON status ([cd5ee8b](https://github.com/GeiserX/tailscaled-rs/commit/cd5ee8b769e8a4f66a59ea96ea3aab44c8976c47))
+* **switch:** connect the profile that the node switches to ([#869](https://github.com/GeiserX/tailscaled-rs/issues/869)) ([54f2bce](https://github.com/GeiserX/tailscaled-rs/commit/54f2bce7d62ce2e4914bcc866c4b878a35f26241))
+
 ## [0.74.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.73.0...v0.74.0) (2026-12-28)
 
 
