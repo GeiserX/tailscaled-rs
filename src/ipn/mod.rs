@@ -29531,6 +29531,7 @@ mod tests {
                 false,
                 "(logged out — run `tnet up` to log in)",
             ),
+            ("key unreadable", false, true, connecting),
         ];
         for (state, locked, starts, says) in cases {
             let name = format!("{state}, locked: {locked}");
@@ -29543,6 +29544,9 @@ mod tests {
             if state == "no key" {
                 let (_, key) = profile::profile_paths(&dir, "work");
                 std::fs::remove_file(key).unwrap();
+            }
+            if state == "key unreadable" {
+                make_unreadable(&profile::profile_paths(&dir, "work").1);
             }
             be.config_locked = locked;
             let policy = match state {
@@ -29918,12 +29922,25 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// A mode that the start repairs. Before that, the owner of the file cannot read it.
+    fn make_unreadable(key_path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o040)).unwrap();
+    }
+
     /// The daemon sees a failed start of one profile, and then something else gets the lock before its
     /// retry. The retry looks again, and starts only what the daemon has tried to start.
     #[tokio::test]
     async fn a_sighup_retry_starts_only_the_start_that_failed() {
         ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
-        for between in ["nothing", "switch", "down", "logout", "key lost"] {
+        for between in [
+            "nothing",
+            "switch",
+            "down",
+            "logout",
+            "key lost",
+            "key unreadable",
+        ] {
             let (mut be, dir, control) = backend_with_work("sighup-between", |_| {}).await;
             // The profile to switch to wants to be up, but has no node key, so `switch` leaves it down.
             let (_, work_key) = profile::profile_paths(&dir, "work");
@@ -29958,13 +29975,16 @@ mod tests {
                     .logout(alwayson::Actor::Daemon)
                     .await
                     .unwrap(),
-                _ => std::fs::remove_file(dir.join("node.key.json")).unwrap(),
+                "key lost" => std::fs::remove_file(dir.join("node.key.json")).unwrap(),
+                _ => make_unreadable(&dir.join("node.key.json")),
             }
             drive_auto_start(&be).await.unwrap();
-            let started = between == "nothing";
+            let started = matches!(between, "nothing" | "key unreadable");
             let mut be = be.lock().await;
             assert_eq!(be.device.is_some(), started, "{between}");
-            assert_eq!(builds_of(&cache).len() - before, usize::from(started));
+            let builds = builds_of(&cache)[before..].to_vec();
+            assert_eq!(builds.len(), usize::from(started), "{between}");
+            assert!(builds.iter().all(|(_, key)| key.is_none()), "{between}");
             assert!(builds_of(&work_cache).is_empty(), "{between}");
             be.stop_device().await;
             drop(control);
@@ -30074,13 +30094,8 @@ mod tests {
 
     /// A key file that cannot be read is not lost: the start repairs its mode. So the login stays, and a
     /// reload does not send the `AuthKey` of the file.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_reload_keeps_the_login_of_a_key_file_that_cannot_be_read() {
-        use std::os::unix::fs::PermissionsExt as _;
-        if crate::sys::euid() == 0 {
-            return;
-        }
         for up in [false, true] {
             let (mut be, dir, _servers, [own, _]) = node_with_a_login("key-unreadable").await;
             let key = std::fs::read(&be.key_path).unwrap();
@@ -30091,9 +30106,7 @@ mod tests {
             use_config(&mut be, &dir, &file.to_string());
             let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
             BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache_dir);
-            let mode = std::fs::Permissions::from_mode(0o040);
-            std::fs::set_permissions(&be.key_path, mode).unwrap();
-            assert!(std::fs::read(&be.key_path).is_err());
+            make_unreadable(&be.key_path);
             let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
             drive_reload_config(&be).await.unwrap();
             wait_for_device(&be).await;
