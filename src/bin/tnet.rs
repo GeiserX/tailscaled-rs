@@ -5860,13 +5860,21 @@ async fn run_status(
 fn not_running_status(s: &tailscaled_rs::localapi::StatusReport) -> Option<String> {
     let description = is_running_or_starting(&s.state, s.auth_url.as_deref())?;
     let mut out = String::new();
-    let not_started = |h: &String| h.starts_with(tailscaled_rs::ipn::WARN_NODE_NOT_STARTED);
+    use tailscaled_rs::ipn::{WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN};
+    let not_started =
+        |h: &String| h.starts_with(WARN_NODE_NOT_STARTED) || h.starts_with(WARN_ENGINE_ENDED);
+    let starts_again = |h: &String| not_started(h) && h.contains(WARN_STARTS_AGAIN);
     let explains = s.state == tailscaled_rs::ipn::State::NoState.as_str();
     if !s.health.is_empty() && (explains || s.health.iter().any(not_started)) {
         out.push_str(&health_block(&s.health));
         out.push('\n');
     }
-    out.push_str(&description);
+    // The login is not what is missing then.
+    if s.health.iter().any(starts_again) {
+        out.push_str("The node is down, and tailnetd starts it again by itself.");
+    } else {
+        out.push_str(&description);
+    }
     out.push('\n');
     Some(out)
 }
@@ -29478,6 +29486,20 @@ mod tests {
         );
         // Go shows no health in this state.
         assert_eq!(status("another problem"), "Logged out.\n");
+        // A node that the daemon starts again has its login.
+        let ended = tailscaled_rs::ipn::WARN_ENGINE_ENDED;
+        let again = tailscaled_rs::ipn::WARN_STARTS_AGAIN;
+        assert!(status(&format!("{ended}.")).ends_with("\n\nLogged out.\n"));
+        for why in [ended, tailscaled_rs::ipn::WARN_NODE_NOT_STARTED] {
+            let why = format!("{why}: no route. {again} 2027-01-01 00:00:00 UTC.");
+            assert_eq!(
+                status(&why),
+                format!(
+                    "# Health check:\n#     - {why}\n\n\
+                     The node is down, and tailnetd starts it again by itself.\n"
+                )
+            );
+        }
     }
 
     #[test]

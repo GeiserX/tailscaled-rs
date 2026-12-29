@@ -21,7 +21,9 @@
 //!
 //! `tun_host_routes_and_dns_are_programmed_and_removed` covers 1-3 and 6.
 //! `tun_host_magicdns_answers_through_the_tun` covers 4, and also asks quad-100 directly over UDP
-//! and TCP. `tun_host_firewall_follows_the_settings` covers 5. CI runs all three.
+//! and TCP. `tun_host_firewall_follows_the_settings` covers 5.
+//! `tun_host_node_starts_again_after_refused_routes` runs the daemon itself, with an `ip` that refuses
+//! routes at first, and checks that the node says so and comes back. CI runs all four.
 //!
 //! Host commands block until they finish, and a DNS query only gets its answer if the engine's
 //! tasks keep running meanwhile. So every command runs on tokio's blocking pool, on a
@@ -620,6 +622,167 @@ async fn tun_host_firewall_follows_the_settings() {
         Ok(())
     })
     .await;
+}
+
+/// Everything that the engine puts on the host is gone.
+async fn host_is_clean() -> Result<(), String> {
+    // A kernel without IPv6 or without a table that was never used says so. Another error is no answer.
+    let looked = |ok: bool, out: &str| {
+        ok || out.contains("not supported") || out.contains("FIB table does not exist")
+    };
+    host_until("ip", &["link", "show", "dev", IF_NAME], |ok, out| {
+        !ok && out.contains("does not exist")
+    })
+    .await?;
+    for family in ["-4", "-6"] {
+        host_until(
+            "ip",
+            &[family, "route", "show", "table", TABLE],
+            |ok, out| looked(ok, out) && !out.split_whitespace().any(|w| w == IF_NAME),
+        )
+        .await?;
+        host_until("ip", &[family, "rule"], |ok, out| {
+            looked(ok, out) && !any_policy_rule(out)
+        })
+        .await?;
+    }
+    host_until("resolvectl", &["dns"], |ok, out| {
+        ok && !out.contains(IF_NAME)
+    })
+    .await?;
+    firewall_until(|rules| !has_daemon_chain(rules)).await
+}
+
+/// A `tailnetd` of its own, whose `ip` refuses routes while the file `broken` exists.
+struct Daemon {
+    child: std::process::Child,
+    dir: PathBuf,
+}
+
+impl Daemon {
+    fn start() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("tailnetd-tun-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let (_, real) = host("sh", &["-c", "command -v ip"]);
+        let broken = dir.join("broken");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" route add \"*|*\" route replace \"*)\n\
+             [ -e '{}' ] && {{ echo 'the test refuses this route' >&2; exit 2; }};; esac\n\
+             exec {} \"$@\"\n",
+            broken.display(),
+            real.trim()
+        );
+        let ip = dir.join("bin/ip");
+        std::fs::write(&ip, script).unwrap();
+        std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&broken, "").unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_tailnetd"))
+            .arg("--statedir")
+            .arg(&dir)
+            .arg("--socket")
+            .arg(dir.join("s"))
+            .env("PATH", format!("{}:{path}", dir.join("bin").display()))
+            .env("TS_DEBUG_ENV_FILE", "/dev/null")
+            .env_remove("TS_AUTH_KEY")
+            .env_remove("TS_AUTHKEY")
+            .spawn()
+            .unwrap();
+        Self { child, dir }
+    }
+
+    fn tnet(&self, args: &[&str]) -> Command {
+        let mut tnet = Command::new(env!("CARGO_BIN_EXE_tnet"));
+        tnet.arg("--socket").arg(self.dir.join("s")).args(args);
+        tnet
+    }
+
+    /// Polls `tnet status` until `ok` accepts its exit code and its text.
+    async fn status_until(&self, ok: impl Fn(bool, &str) -> bool) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let mut tnet = tokio::process::Command::from(self.tnet(&["status"]));
+            tnet.kill_on_drop(true);
+            let out = tokio::time::timeout_at(deadline, tnet.output()).await;
+            let out = out.map_err(|_| "`tnet status` hangs".to_owned())?.unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if ok(out.status.success(), &text) {
+                return Ok(text);
+            }
+            if tokio::time::Instant::now() + POLL >= deadline {
+                return Err(format!("`tnet status` never matched; last output:\n{text}"));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Not SIGKILL first: the daemon has to take its routes out.
+        let _ = host("kill", &["-TERM", &self.child.id().to_string()]);
+        for _ in 0..100 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The engine sets its first routes when the first network map comes, long after its start has
+/// succeeded, and it ends itself when that fails. The daemon then says so, leaves nothing on the host and
+/// starts the node again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and iptables, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
+async fn tun_host_node_starts_again_after_refused_routes() {
+    use tailscaled_rs::ipn::{WARN_ENGINE_ENDED, WARN_STARTS_AGAIN};
+    let Some((url, key)) = live_env("tun_host_node_starts_again_after_refused_routes") else {
+        return;
+    };
+    let daemon = Daemon::start();
+    let outcome = async {
+        daemon.status_until(|_, out| !out.is_empty()).await?;
+        let up = daemon
+            .tnet(&["up", "--tun", "--timeout=20s", "--login-server", &url])
+            .args(["--auth-key", &key])
+            .output()
+            .unwrap();
+        eprintln!("up: {}", String::from_utf8_lossy(&up.stderr));
+        let down = daemon
+            .status_until(|ok, out| {
+                !ok && out.contains(WARN_ENGINE_ENDED) && out.contains(WARN_STARTS_AGAIN)
+            })
+            .await?;
+        eprintln!("status with refused routes:\n{down}");
+        if !down.contains("route program command failed") {
+            return Err(format!("the status does not name the cause:\n{down}"));
+        }
+        // Each new start fails too. After that one the host is as it was.
+        host_is_clean().await?;
+        std::fs::remove_file(daemon.dir.join("broken")).unwrap();
+        daemon
+            .status_until(|ok, out| ok && out.contains("Running") && out.contains("100.64."))
+            .await?;
+        host_until("ip", &["-4", "route", "show", "table", TABLE], |ok, out| {
+            ok && routes_into(out, QUAD_100, IF_NAME)
+        })
+        .await
+        .map(drop)
+    }
+    .await;
+    drop(daemon);
+    if let Err(why) = outcome {
+        panic!("{why}");
+    }
+    host_is_clean()
+        .await
+        .unwrap_or_else(|e| panic!("something outlived the daemon: {e}"));
 }
 
 /// Offline tests of the output parsers, so the live checks cannot pass on a misread.

@@ -129,7 +129,10 @@ pub(super) async fn build_config(
     // `load_key_file` but over the plain (non-env) default, which would silently ignore the env.
     let key_state = tailscale::config::load_key_file(key_path, Default::default())
         .await
-        .map_err(|e| anyhow!("load key file {}: {e:?}", key_path.display()))?;
+        .map_err(|e| {
+            let message = format!("load key file {}: {e:?}", key_path.display());
+            super::restart::engine_error(&e, message)
+        })?;
     build_config_with_key(prefs, key_state, listen_port, serve)
 }
 

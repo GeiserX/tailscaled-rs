@@ -328,6 +328,10 @@ fn main() -> Result<()> {
 /// through here and keep waiting for their saves.
 const EXIT_BLOCKING_GRACE: Duration = Duration::from_secs(5);
 
+/// How long the daemon waits at its end for the teardown of an engine that ended by itself. It normally
+/// takes 5 seconds at most.
+const ENGINE_END_GRACE: Duration = Duration::from_secs(15);
+
 /// Run `fut` to completion on `runtime`, then shut the runtime down waiting at most `grace` for
 /// blocking jobs that are still running (see [`EXIT_BLOCKING_GRACE`]).
 fn block_on_with_bounded_exit<F: std::future::Future>(
@@ -739,6 +743,10 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // Detached for the same reasons.
     let enrolment_task = tokio::spawn(ipn::enrolment_loop(Arc::clone(&backend)));
 
+    // Starts the node again if its engine ends by itself, or if a start of the daemon's own fails for a
+    // reason that can go away. Detached for the same reasons.
+    let restart_task = tokio::spawn(ipn::restart_loop(Arc::clone(&backend)));
+
     // The always-on reconnect timer (Go `ipn/ipnlocal/local.go`, `startReconnectTimerLocked`): a
     // daemon-lifetime task that closes the window a permitted always-on disconnect opened, after the
     // `ReconnectAfter` the administrator configured, and that revokes an outstanding exemption when
@@ -814,7 +822,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // `serve` now ends with `server::StoppedByLocalApi` on the LocalAPI `shutdown` verb, and that is
     // the *normal* stop: skipping teardown on it would leave the engine, the state file and any live
     // device to the process death, which is exactly what the verb exists to avoid.
-    shut_down(&backend, enrolment_task).await;
+    shut_down(&backend, enrolment_task, restart_task).await;
 
     // Then the exit status. `serve` returns `StoppedByLocalApi` when the LocalAPI `shutdown` verb
     // stopped the daemon, and `?` turns that into a non-zero exit — upstream's behaviour (its
@@ -830,9 +838,21 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
 /// holds the backend lock, so taking the lock first lets a save finish, and the task cannot start
 /// another one before it is stopped. It holds the lock for the save only. A save that takes longer
 /// than [`EXIT_BLOCKING_GRACE`] is given up, so a disk that hangs does not keep the engine up.
-async fn shut_down(backend: &Mutex<Backend>, enrolment_task: tokio::task::JoinHandle<()>) {
+///
+/// `restart_task` can hold the lock while it takes down an engine that ended by itself. That is this same
+/// teardown and has its own limit, so it is not cut short before that. Nothing starts after this.
+async fn shut_down(
+    backend: &Mutex<Backend>,
+    enrolment_task: tokio::task::JoinHandle<()>,
+    restart_task: tokio::task::JoinHandle<()>,
+) {
     let locked = tokio::time::timeout(EXIT_BLOCKING_GRACE, backend.lock()).await;
     enrolment_task.abort();
+    let locked = match locked {
+        Ok(backend) => Ok(backend),
+        Err(_) => tokio::time::timeout(ENGINE_END_GRACE, backend.lock()).await,
+    };
+    restart_task.abort();
     let mut backend = match locked {
         Ok(backend) => backend,
         Err(_) => backend.lock().await,
@@ -1249,7 +1269,7 @@ async fn auto_start(backend: &mut Backend, config_authkey: Option<secrecy::Secre
             tracing::warn!(
                 error = %format!("{e:#}"),
                 state = %state,
-                "auto-start failed; awaiting `tnet up`"
+                "auto-start failed; `tnet status` says whether the daemon tries again, or run `tnet up`"
             );
         }
     }
@@ -1263,7 +1283,7 @@ async fn auto_start(backend: &mut Backend, config_authkey: Option<secrecy::Secre
 /// begins, because a `switch` or a `down` can come in between.
 async fn auto_start_arc(backend: &Arc<Mutex<Backend>>) {
     if let Err(e) = ipn::drive_auto_start(backend).await {
-        tracing::warn!(error = %format!("{e:#}"), "SIGHUP auto-start retry failed; awaiting `tnet up`");
+        tracing::warn!(error = %format!("{e:#}"), "SIGHUP auto-start retry failed; `tnet status` says whether the daemon tries again, or run `tnet up`");
     }
 }
 
@@ -1752,6 +1772,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn idle() -> tokio::task::JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+
+    /// The daemon stops while its restart task takes down an engine that ended by itself. That teardown
+    /// goes on to its end, and the task starts nothing after it.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_lets_the_end_of_an_engine_finish() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let dir = std::env::temp_dir().join(format!("tailnetd-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
+        let (ending, started) = tokio::sync::oneshot::channel();
+        let steps = Arc::new(AtomicU32::new(0));
+        let (in_task, task_backend) = (Arc::clone(&steps), Arc::clone(&backend));
+        let task = tokio::spawn(async move {
+            let be = task_backend.lock().await;
+            ending.send(()).unwrap();
+            // Longer than the wait for a save.
+            tokio::time::sleep(EXIT_BLOCKING_GRACE * 2).await;
+            in_task.fetch_add(1, SeqCst);
+            drop(be);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            in_task.fetch_add(1, SeqCst);
+        });
+        started.await.unwrap();
+        shut_down(&backend, idle(), task).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(steps.load(SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The login record that is being saved when the daemon stops is still written, and a task that
     /// waits for something else does not hold the daemon up.
     #[tokio::test]
@@ -1772,7 +1824,8 @@ mod tests {
             std::future::pending().await
         });
         started.await.unwrap();
-        let stopped = tokio::time::timeout(Duration::from_secs(20), shut_down(&backend, task));
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(20), shut_down(&backend, task, idle()));
         stopped.await.expect("the task does not hold the daemon up");
         assert!(saved.load(std::sync::atomic::Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(dir);
@@ -1792,7 +1845,8 @@ mod tests {
             std::future::pending().await
         });
         started.await.unwrap();
-        let stopped = tokio::time::timeout(Duration::from_secs(60), shut_down(&backend, task));
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(60), shut_down(&backend, task, idle()));
         stopped.await.expect("the save does not hold the daemon up");
         let _ = std::fs::remove_dir_all(dir);
     }
