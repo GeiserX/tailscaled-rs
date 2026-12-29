@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.75.0
 
 ### `tnet reload-config` starts a node that is down
 
@@ -43,6 +43,7 @@ own, at boot, after a reload or after a switch, if it failed for a reason that c
   exit node, the traffic of the host then goes out directly.** It is the same in Go while `tailscaled` restarts. If
   that must not happen, block it with a firewall rule of your own.
 - `kill -HUP` starts the node at once. `tnet down`, `tnet logout`, `tnet switch` and `tnet up` end the wait.
+  A `tnet up` that is refused before it changes a setting leaves the next start as planned.
 - A wrong setting, a damaged key file or a `tnet up` that fails is not tried again. A refused auth key is not a
   failed start: the node stays up and says why in `tnet status`.
 
