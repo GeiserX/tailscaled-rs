@@ -172,7 +172,7 @@ pub(super) fn derive_state_from(
 ///   a terminal registration failure.
 /// - `Failed(e)` splits on [`RegistrationError::is_permanent`](tailscale::RegistrationError::is_permanent),
 ///   because the engine reuses this one variant for two very different cases:
-///   - **permanent** (`AuthRejected` / `KeyExpired`) → [`State::NeedsLogin`] with **no url** but
+///   - **permanent** (`AuthRejected` / `KeyExpired` / `TailnetLocked`) → [`State::NeedsLogin`] with **no url** but
 ///     **`error = Some(e.to_string())`**: a failure that a person has to fix. The engine keeps
 ///     trying with a growing delay, but the key it holds stays refused. The state stays
 ///     `NeedsLogin` (no eighth `ipn.State`; see above), but `error` carries the reason so the
@@ -216,7 +216,13 @@ pub(super) fn state_from_device(
         // may succeed" — see ts_runtime control_runner). Treating every `Failed` as terminal would
         // tell the operator "permanent failure, use a fresh key" on a mere network blip — exactly
         // the misleading guidance this whole change exists to remove. So we gate on
-        // `RegistrationError::is_permanent()` (true only for `AuthRejected` / `KeyExpired`):
+        // `RegistrationError::is_permanent()` (true only for `AuthRejected` / `KeyExpired` / `TailnetLocked`):
+        // The engine's own text names no command of ours.
+        DeviceState::Failed(tailscale::RegistrationError::TailnetLocked) => (
+            State::NeedsLogin,
+            None,
+            Some(crate::localapi::KEY_NEEDS_SIGNATURE.to_owned()),
+        ),
         DeviceState::Failed(e) if e.is_permanent() => {
             // PERMANENT (bad/expired/unknown key): the engine's retries use the same refused key, so
             // only a new key helps. Keep the state mapped to NeedsLogin (no eighth ipn.State — Go surfaces this via a separate ErrMessage

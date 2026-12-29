@@ -18,11 +18,11 @@ you upgrade, check the date of each such server:
   the login has no end.
 - To turn the expiry off, use "Disable key expiry" for the node in the Tailscale admin console. On Headscale, set
   a later date with `headscale nodes expire --identifier <id> --expiry <date>`.
-- To log a node in again, run `tnet up --auth-key <new key>`. On Headscale, it stays the same node and keeps its
-  address.
-- To log in with a link, run `tnet logout` and then `tnet up`. On Headscale, the server then has a new node with a
-  new address. The old, expired node stays in its list until you delete it. `tnet up` without an auth key gives no
-  link for an expired node and says `node key expired`.
+- To log a node in again, run `tnet up` and open the link that it prints, or run `tnet up --auth-key <new key>`. It
+  stays the same node and keeps its address. Before, `tnet up` gave no link for an expired node and said
+  `node key expired`.
+- If Tailnet Lock is on, the new login needs an auth key that is signed for it (`tnet lock sign`). If the tailnet no
+  longer uses the lock but the node still does, run `tnet lock local-disable`. The login then goes on by itself.
 - A restart of `tailnetd` still sends the auth key if `TS_AUTH_KEY` is set or the config file has an `AuthKey`.
   If the server takes that key, the node is logged in again. For the config file it is the same in Go.
 

@@ -213,7 +213,8 @@ async fn follow(
     };
     if result == Progress::Finished {
         // The state tells of the old key until the first network map for the new one.
-        let old = |s: &DeviceState| matches!(s, DeviceState::Expired | DeviceState::NodeRemoved);
+        use DeviceState::{Expired, NodeRemoved, Reauthenticating};
+        let old = |s: &DeviceState| matches!(s, Expired | NodeRemoved | Reauthenticating);
         if state.wait_for(|state| !old(state)).await.is_err() {
             return;
         }
@@ -279,8 +280,11 @@ mod tests {
         let later = [LoginError::Starting, LoginError::Busy];
         assert_eq!(run(&[D::Running], &later).await, (done.clone(), 3));
         // The state still tells of the old key: finished only with the new network map.
-        assert_eq!(run(&[D::Expired, D::Running], &[]).await, (done, 1));
-        assert_eq!(run(&[D::Expired], &[]).await, (waiting, 1));
+        let renewed = [D::Expired, D::Reauthenticating, D::Running];
+        assert_eq!(run(&renewed, &[]).await, (done, 1));
+        for states in [&renewed[..1], &renewed[..2]] {
+            assert_eq!(run(states, &[]).await, (waiting.clone(), 1));
+        }
         let locked = run(&[D::Running], &[LoginError::TailnetLocked]).await;
         assert_eq!(locked, (Progress::Failed(TAILNET_LOCKED.into()), 1));
     }

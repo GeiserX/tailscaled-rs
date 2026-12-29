@@ -10,7 +10,7 @@ use super::{
     alwayson::Actor,
     auto_start::Shared,
     drive_auto_start, drive_reload_config, drive_set, drive_switch_profile, drive_up,
-    late_start_tests::{Answer, control, control_with_map},
+    late_start_tests::{Answer, Tailnet, control, control_for, control_with_map, login_url},
     profile, restart_loop,
     tests::{
         ENV_AUTH_KEY, ENV_CLIENT_SECRET, backend_for, backend_with_work, block_builds, builds_of,
@@ -218,6 +218,44 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
         }
     }
     ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
+}
+
+/// The login of a node ended on the server. A plain `up` asks for a login with a link, also if the
+/// environment has an auth key, and the node keeps its address.
+#[tokio::test]
+async fn an_expired_node_gets_a_link_and_not_the_key_of_the_environment() {
+    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::new(Tailnet::default());
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("link", server, SOON).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    node.up(Some("tskey-auth-USER")).await;
+    node.until_running(true).await;
+    let address = node.be.lock().await.status().await.self_ipv4;
+    tailnet.send_modify(Tailnet::expire);
+    answer.send_replace(Answer::LoginUrl(1));
+    node.until("the login has expired", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+
+    node.up(None).await;
+    let url = login_url(1);
+    node.until("a login link", async |be| {
+        be.status().await.auth_url.as_ref() == Some(&url)
+    })
+    .await;
+    let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+    assert_eq!(builds_of(&cache).last().unwrap().1, None);
+    answer.send_replace(Answer::Accept);
+    node.until("running", async |be| {
+        let status = be.status().await;
+        status.state == "Running" && status.self_ipv4 == address
+    })
+    .await;
+    enrolment.abort();
+    node.end().await;
 }
 
 /// `up --force-reauth` ends the login. If the server refuses the new one or does not answer, the next device
