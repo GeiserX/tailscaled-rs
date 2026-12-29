@@ -213,8 +213,8 @@ fn set_environment_key() {
     super::tests::ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-from-env".into()));
 }
 
-/// Every build carries the auth key of the environment, also one that nobody gave a key for. The
-/// engine would use it for the login, so the login needs a new registration.
+/// A node with a login is built without the auth key of the environment. `up --force-reauth` uses that
+/// key, so it needs a new registration.
 pub(super) async fn with_an_environment_key(be: Backend) {
     set_environment_key();
     let answer = watch::Sender::new(Answer::Accept);
@@ -225,19 +225,28 @@ pub(super) async fn with_an_environment_key(be: Backend) {
         .await
         .unwrap();
     status(&be, "rebuilt", |s| s.self_ipv4.is_some()).await;
-    assert!(be.lock().await.built_with_credentials, "after a set");
+    assert!(!be.lock().await.built_with_credentials, "after a set");
     let before = device(&be).await;
 
     drive_up(&be, None, None, force()).await.unwrap();
     status(&be, "registered again", |s| s.self_ipv4.is_some()).await;
     assert!(!Arc::ptr_eq(&before, &device(&be).await));
     assert_ne!(key(&be).await, k1);
+    assert!(be.lock().await.built_with_credentials, "a new login");
     drop(before);
 
     // The start at boot is another path.
     let mut be = be.lock().await;
-    be.up(None, UpOptions::default()).await.unwrap();
+    be.stop_device().await;
+    let secret = "tskey-client-from-env";
+    super::tests::ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = Some(secret.into()));
+    assert!(be.auto_start(None).await.unwrap());
+    super::tests::ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
     assert!(be.built_with_credentials, "after a start at boot");
+    let cache_dir = super::profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+    let builds = super::tests::recorded_builds(&cache_dir);
+    let sent = builds.last().unwrap().client_secret;
+    assert_eq!(sent, Some(super::tests::secret_marker(secret)));
     be.stop_device().await;
 }
 

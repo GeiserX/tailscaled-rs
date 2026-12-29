@@ -9,10 +9,13 @@ use super::{
     Backend, SetOptions, UpOptions, WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN,
     alwayson::Actor,
     auto_start::Shared,
-    drive_auto_start, drive_set, drive_switch_profile, drive_up,
-    late_start_tests::{Answer, control},
+    drive_auto_start, drive_reload_config, drive_set, drive_switch_profile, drive_up,
+    late_start_tests::{Answer, control, control_with_map},
     profile, restart_loop,
-    tests::{ENV_AUTH_KEY, backend_for, backend_with_work, block_builds, builds_of, secret_marker},
+    tests::{
+        ENV_AUTH_KEY, ENV_CLIENT_SECRET, backend_for, backend_with_work, block_builds, builds_of,
+        recorded_builds, secret_marker, use_config,
+    },
 };
 
 /// A daemon with its restart task.
@@ -31,12 +34,16 @@ impl Daemon {
 
     /// On a control server that answers with `answer`.
     async fn on(name: &str, answer: &watch::Sender<Answer>, first_wait: Duration) -> Self {
+        Self::on_server(name, control(answer.subscribe()).await, first_wait).await
+    }
+
+    async fn on_server(name: &str, server: String, first_wait: Duration) -> Self {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-again-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut be = backend_for(&dir);
-        be.prefs.control_url = Some(control(answer.subscribe()).await);
+        be.prefs.control_url = Some(server);
         be.restarts.first_wait = first_wait;
         Self::new(be, dir)
     }
@@ -142,6 +149,75 @@ async fn a_node_starts_again_when_its_engine_ends() {
         enrolment.inspect(|task| task.abort());
         node.end().await;
     }
+}
+
+/// The auth key of the environment is for the first login. A node that has logged in never gets it for a
+/// new device, also if the login has expired on the server: then an admin wants a new login. Before the
+/// first login, each start needs the key.
+#[tokio::test]
+async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
+    let (key, secret) = ("tskey-auth-ENV", "tskey-client-ENV");
+    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(key.into()));
+    for (login, expired) in [(false, false), (true, false), (true, true)] {
+        for way in ["set", "reload", "down, up", "engine ends"] {
+            let name = format!("{way}, login: {login}, expired: {expired}");
+            // The engine asks an OAuth server for a key before the first registration.
+            ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = login.then(|| secret.into()));
+            let answer = watch::Sender::new(if login { Answer::Accept } else { Answer::Down });
+            let map = if expired {
+                serde_json::json!({"Node": {"KeyExpiry": "2020-01-01T00:00:00Z"}})
+            } else {
+                serde_json::json!({})
+            };
+            let server = control_with_map(answer.subscribe(), map).await;
+            let node = Daemon::on_server("env-key", server.clone(), SOON).await;
+            let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+            let file = serde_json::json!({
+                "version": "alpha0", "ServerURL": server, "Locked": false, "ShieldsUp": true,
+            });
+            use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+            node.up(Some("tskey-auth-USER")).await;
+            if login {
+                node.until("the login is on record", async |be| be.prefs.has_logged_in)
+                    .await;
+            }
+            if expired {
+                node.until("the login has expired", async |be| {
+                    be.current_device_state() == Some(tailscale::DeviceState::Expired)
+                })
+                .await;
+            }
+            let before = node.builds().await;
+            match way {
+                "set" => {
+                    let shields = SetOptions {
+                        shields_up: Some(true),
+                        ..SetOptions::default()
+                    };
+                    drive_set(&node.be, shields).await.unwrap();
+                }
+                "reload" => drop(drive_reload_config(&node.be).await.unwrap()),
+                "down, up" => {
+                    node.be.lock().await.down(Actor::Daemon).await.unwrap();
+                    node.up(None).await;
+                }
+                _ => {
+                    node.end_engine().await;
+                    node.until("a new device", async |be| be.device.is_some())
+                        .await;
+                }
+            }
+            let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+            let builds = &recorded_builds(&cache)[before..];
+            assert_eq!(builds.len(), 1, "{name}");
+            let sent = (!login).then(|| secret_marker(key));
+            assert_eq!(builds[0].authkey, sent, "{name}");
+            assert_eq!(builds[0].client_secret, None, "{name}");
+            enrolment.abort();
+            node.end().await;
+        }
+    }
+    ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
 }
 
 /// `tnet status` said `Running` about a node without an engine, and a SIGHUP did nothing.

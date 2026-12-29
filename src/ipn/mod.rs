@@ -3016,6 +3016,7 @@ impl PendingUp {
         self.keep_login = true;
         self.has_credentials = false;
         self.config.auth_key = None;
+        WifCreds::clear_from_config(&mut self.config);
     }
 }
 
@@ -7826,6 +7827,8 @@ impl Backend {
         };
         if opts.has_auth_key
             || self.built_with_credentials
+            // The new login uses it, if it is for this server.
+            || config::env_auth_key().is_some() && self.credentials_server == self.device_server
             // `up` judges an exit node against the policy, and ends an override of it.
             || opts.exit_node.is_some()
             || self.override_exit_node_policy
@@ -8228,8 +8231,8 @@ impl Backend {
         let mut config = self.build_config().await?;
         // Workload-identity-federation creds (Go `--client-id/--client-secret/--id-token/--audience`)
         // are NOT prefs — they are not persisted and never flow through `build_config` (which reads
-        // only prefs + the key file). Apply the transient creds onto the freshly-built `Config` here,
-        // so the engine's registration handshake (`resolve_auth_key`, under the `identity-federation`
+        // only prefs + the key file + the environment). Apply the transient creds onto the
+        // freshly-built `Config` here, so the engine's registration handshake (`resolve_auth_key`, under the `identity-federation`
         // feature) can exchange the OAuth secret / OIDC token for a real auth key. `None` (the common
         // authkey/interactive up) leaves the config untouched. The two secrets are exposed once here,
         // inside `apply_to_config`, then dropped with `wif` — they never enter prefs or the key file.
@@ -8258,6 +8261,15 @@ impl Backend {
             );
             config.auth_key = None;
             WifCreds::clear_from_config(&mut config);
+        }
+        // A node with a login on this server needs no auth key, so it gets none from the environment. That
+        // could use up a one-time key, register the node for another user, or log in a node that an admin
+        // has expired. What a caller gives still counts: its auth key does not come from here.
+        if self.prefs.has_logged_in && self.login_is_for(&config.control_server_url) {
+            config.auth_key = None;
+            if wif.is_none() {
+                WifCreds::clear_from_config(&mut config);
+            }
         }
         // `build_config`'s key load (`load_key_file`) create-on-missing-WROTE the key file, so a node
         // key is now persisted — update the cache. This holds for a plain up AND a force-reauth up:
@@ -8288,7 +8300,7 @@ impl Backend {
             .collect();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         entry.push((cache_wipe_epoch, done_rx));
-        // Also the key that `default_from_env` found.
+        // Also a key from the environment.
         let has_credentials = wif.is_some() || config.auth_key.is_some();
         Ok(PendingUp {
             config,
@@ -18435,7 +18447,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tailnetd-wif-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let be = backend_for(&dir);
+        let mut be = backend_for(&dir);
         let mut cfg = be.build_config().await.expect("build_config");
         // Prefs-only build leaves WIF fields empty (they are not prefs).
         assert!(cfg.client_id.is_none() && cfg.client_secret.is_none());
@@ -18457,6 +18469,15 @@ mod tests {
         assert_eq!(cfg.auth_exchange_attempts, 3);
         WifCreds::clear_from_config(&mut cfg);
         assert_eq!(cfg.auth_exchange_attempts, 1);
+
+        // An `up` with credentials sends them for a node with a login too, but not a key that nobody gave.
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(FAKE_AUTH_KEY.into()));
+        throwaway_key(&dir, "node.key.json").await;
+        be.prefs.has_logged_in = true;
+        let up = be.begin_up(UpOptions::default(), Some(&wif)).await.unwrap();
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+        assert_eq!(up.config.client_id.as_deref(), Some("oauth-client"));
+        assert_eq!(up.config.auth_key, None);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -27944,13 +27965,13 @@ mod tests {
     /// `authkey` is a marker ([`secret_marker`]) of the key the engine would register with (the
     /// explicit one, else the config's own, which the environment fills), never the key itself.
     #[derive(Debug, Clone)]
-    struct RecordedBuild {
+    pub(super) struct RecordedBuild {
         hostname: Option<String>,
         advertise_exit_node: bool,
         control: String,
-        authkey: Option<u64>,
+        pub(super) authkey: Option<u64>,
         client_id: Option<String>,
-        client_secret: Option<u64>,
+        pub(super) client_secret: Option<u64>,
         /// The engine call returned, so the build is on its way to install its device.
         finished: bool,
     }
@@ -27962,6 +27983,9 @@ mod tests {
         /// `default_from_env`, for the tests on this thread only (the runtime is current-thread,
         /// so the bring-up tasks a test spawns run here too).
         pub(super) static ENV_AUTH_KEY: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+        /// Stands in for `TS_CLIENT_SECRET`, in the same way.
+        pub(super) static ENV_CLIENT_SECRET: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
         /// Stands in for `TS_CONTROL_URL` in [`config::control_server`], in the same way.
         pub(super) static ENV_CONTROL_URL: std::cell::RefCell<Option<url::Url>> =
@@ -28028,7 +28052,7 @@ mod tests {
         .expect("the build must finish");
     }
 
-    fn recorded_builds(cache_dir: &std::path::Path) -> Vec<RecordedBuild> {
+    pub(super) fn recorded_builds(cache_dir: &std::path::Path) -> Vec<RecordedBuild> {
         BUILDS
             .lock()
             .unwrap()
@@ -29546,6 +29570,7 @@ mod tests {
     #[tokio::test]
     async fn a_switch_starts_a_profile_that_its_settings_want_up() {
         ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
+        ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = Some("tskey-client-ENV".into()));
         let connecting = "(connecting — `tnet status` shows the state)";
         let cases = [
             ("up", false, true, connecting),
@@ -29616,6 +29641,7 @@ mod tests {
                 wait_for_device(&be).await;
                 // No auth key: not from the environment, and not from the policy.
                 builds.push((server, None));
+                assert_eq!(recorded_builds(&cache_dir)[0].client_secret, None, "{name}");
             }
             assert_eq!(builds_of(&cache_dir), builds, "{name}");
             let again = drive_switch_profile(&be, "work").await.unwrap();
