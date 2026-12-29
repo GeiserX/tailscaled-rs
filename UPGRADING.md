@@ -31,6 +31,15 @@ node is not enough if its host still has the key and `tailnetd` restarts. On Hea
 alone is not enough either, also with Go: a deleted node joins again with a reusable key, and an expired node that is
 still in the list is let in again with its revoked key. Tailscale's own server can differ: we did not measure it.
 
+### `tnet up --force-reauth` with an auth key keeps the node
+
+With an auth key, from the command or from `TS_AUTH_KEY`, `tnet up --force-reauth` now keeps the node and its
+address, as in Go. Only the node key is new. Before, the control server got a second node with a new address, and
+the old one stayed in its list.
+
+- If the server refuses the auth key, run `tnet up`. The node still has its old login.
+- To get a new node on purpose, run `tnet logout` and then `tnet up`.
+
 ### `TS_AUTH_KEY` is no longer used for a node that has its login
 
 If `TS_AUTH_KEY` is set and the node has a login on its control server, `tnet set`, `tnet reload-config` and

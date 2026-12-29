@@ -231,7 +231,14 @@ pub(super) async fn with_an_environment_key(be: Backend) {
     drive_up(&be, None, None, force()).await.unwrap();
     status(&be, "registered again", |s| s.self_ipv4.is_some()).await;
     assert!(!Arc::ptr_eq(&before, &device(&be).await));
-    assert_ne!(key(&be).await, k1);
+    // The file gets the new key once the server has accepted it.
+    let accepted = async {
+        while key(&be).await == k1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let accepted = tokio::time::timeout(Duration::from_secs(20), accepted).await;
+    accepted.expect("the node has a new key");
     assert!(be.lock().await.built_with_credentials, "a new login");
     drop(before);
 
