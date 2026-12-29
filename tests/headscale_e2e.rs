@@ -882,7 +882,8 @@ async fn expired_node_stays_logged_out(
 }
 
 /// An expired node logs in again with `tnet up`, and stays the same node with the same address: with a
-/// login link, with a link after `--force-reauth`, and with an auth key.
+/// login link, with a link after `--force-reauth`, and with an auth key. `--force-reauth` with a one-time
+/// auth key does the same, also for a node whose login is good.
 #[tokio::test]
 #[ignore = "requires a running headscale (test-support/headscale) + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY/TAILNETD_HS_APIKEY; see docs/development.md"]
 async fn headscale_expired_node_logs_in_again() {
@@ -906,15 +907,28 @@ async fn headscale_expired_node_logs_in_again() {
         url: format!("{}/api/v1", hs_url.trim_end_matches('/')),
         auth: format!("Bearer {api_key}"),
     };
-    let (link, forced, key) = tokio::join!(
-        expired_node_logs_in_again("link", &hs_url, &auth_key, &api, false, None),
-        expired_node_logs_in_again("force", &hs_url, &auth_key, &api, true, None),
-        expired_node_logs_in_again("key", &hs_url, &auth_key, &api, false, Some(&auth_key)),
+    let (once, once2) = (api.one_time_key().await, api.one_time_key().await);
+    let (link, forced, key, forced_key, valid) = tokio::join!(
+        node_logs_in_again("link", &hs_url, &auth_key, &api, true, false, None),
+        node_logs_in_again("force", &hs_url, &auth_key, &api, true, true, None),
+        node_logs_in_again(
+            "key",
+            &hs_url,
+            &auth_key,
+            &api,
+            true,
+            false,
+            Some(&auth_key)
+        ),
+        node_logs_in_again("both", &hs_url, &auth_key, &api, true, true, Some(&once)),
+        node_logs_in_again("valid", &hs_url, &auth_key, &api, false, true, Some(&once2)),
     );
     let failed: Vec<_> = [
         ("up", link),
         ("up --force-reauth", forced),
         ("up --auth-key", key),
+        ("up --force-reauth --auth-key", forced_key),
+        ("up --force-reauth --auth-key with a good login", valid),
     ]
     .into_iter()
     .filter_map(|(way, outcome)| outcome.err().map(|why| format!("{way}: {why}")))
@@ -922,26 +936,29 @@ async fn headscale_expired_node_logs_in_again() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-async fn expired_node_logs_in_again(
+async fn node_logs_in_again(
     case: &str,
     hs_url: &str,
     auth_key: &str,
     api: &HeadscaleApi,
+    expire: bool,
     force_reauth: bool,
     new_key: Option<&str>,
 ) -> Result<(), String> {
     let hostname = format!("tsd-again-{case}-{}", std::process::id());
     let (node, address, state_dir) = join_peer(hs_url, auth_key, &hostname).await;
-    let id = api.node_id(&address).await;
+    let (id, old_key) = api.node(&address).await;
     let node = Arc::new(Mutex::new(node));
     let status = || {
         let node = node.clone();
         async move { node.lock().await.status().await }
     };
     let outcome = async {
-        api.expire(&address, Duration::ZERO).await;
-        let expired = |r: &StatusReport| r.state == "NeedsLogin";
-        settled_or_reason(wait_until(RUNNING_WAIT, status, expired).await)?;
+        if expire {
+            api.expire(&address, Duration::ZERO).await;
+            let expired = |r: &StatusReport| r.state == "NeedsLogin";
+            settled_or_reason(wait_until(RUNNING_WAIT, status, expired).await)?;
+        }
         let up = tailscaled_rs::ipn::UpOptions {
             force_reauth,
             ..Default::default()
@@ -958,11 +975,16 @@ async fn expired_node_logs_in_again(
         let runs = |r: &StatusReport| r.state == "Running" && r.self_ipv4.is_some();
         let again = settled_or_reason(wait_until(RUNNING_WAIT, status, runs).await)?;
         let now = again.self_ipv4.unwrap();
-        let now = (api.node_id(&now).await, now);
-        match now == (id.clone(), address.clone()) {
-            true => Ok(()),
-            false => Err(format!("was node {id} at {address}, and is {now:?}")),
+        let (now_id, new_key) = api.node(&now).await;
+        if (&now_id, &now) != (&id, &address) {
+            return Err(format!(
+                "was node {id} at {address}, and is {now_id} at {now}"
+            ));
         }
+        if force_reauth && new_key == old_key {
+            return Err("the node still has its old key".to_string());
+        }
+        Ok(())
     }
     .await;
     node.lock().await.shutdown().await;
@@ -1007,15 +1029,16 @@ impl HeadscaleApi {
         key["preAuthKey"]["key"].as_str().unwrap().to_string()
     }
 
-    /// The id of the node with this tailnet address.
-    async fn node_id(&self, address: &str) -> String {
+    /// The id and the node key of the node with this tailnet address.
+    async fn node(&self, address: &str) -> (String, String) {
         let list = self.call("node", None).await;
         let has_address = |n: &&serde_json::Value| {
             let addresses = n["ipAddresses"].as_array();
             addresses.is_some_and(|a| a.iter().any(|ip| ip == address))
         };
         let node = list["nodes"].as_array().unwrap().iter().find(has_address);
-        node.unwrap()["id"].as_str().unwrap().to_string()
+        let field = |name: &str| node.unwrap()[name].as_str().unwrap().to_string();
+        (field("id"), field("nodeKey"))
     }
 
     /// Approve the login at this link.
@@ -1029,7 +1052,7 @@ impl HeadscaleApi {
 
     /// End the login of the node with this tailnet address `after` that time.
     async fn expire(&self, address: &str, after: Duration) {
-        let id = self.node_id(address).await;
+        let (id, _) = self.node(address).await;
         let at = chrono::Utc::now() + after;
         let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let path = format!("node/{id}/expire?expiry={at}");

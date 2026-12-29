@@ -630,6 +630,22 @@ async fn a_local_disable_lets_an_expired_node_log_in() {
     let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
     saved.expect("the lock is on disk");
 
+    // `up --force-reauth` with an auth key that is not signed sends nothing, and the login is not lost.
+    let force = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    let before = net.tailnet.borrow().accepted();
+    drive_up(&be, Some("tskey-auth-K".into()), None, force)
+        .await
+        .unwrap();
+    let refused = status(&be, "refused", |s| s.error.is_some()).await;
+    assert_eq!(refused.error.as_deref(), Some(KEY_NEEDS_SIGNATURE));
+    assert_eq!(net.tailnet.borrow().accepted(), before);
+    up().await;
+    assert_eq!(status(&be, "up", runs).await.self_ipv4, address);
+    assert_eq!(net.tailnet.borrow().accepted(), before);
+
     be.lock().await.stop_device().await;
     net.tailnet.send_modify(|tailnet| {
         tailnet.expire();

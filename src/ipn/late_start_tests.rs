@@ -69,6 +69,11 @@ pub(super) struct Tailnet {
 }
 
 impl Tailnet {
+    /// How many node keys control has accepted.
+    pub(super) fn accepted(&self) -> usize {
+        self.accepted.len()
+    }
+
     /// End the login of every node.
     pub(super) fn expire(&mut self) {
         self.expired = self.accepted.keys().cloned().collect();
@@ -323,12 +328,10 @@ async fn respond(
             let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();
             let old = body["OldNodeKey"].as_str().unwrap_or_default().to_owned();
             tailnet.send_if_modified(|tailnet| {
-                // An expired node stays the same node with its new key.
-                if tailnet.expired.contains(&old) {
-                    let mut nodes = tailnet.nodes.iter_mut();
-                    if let Some(node) = nodes.find(|node| node["NodeKey"] == *old) {
-                        node["NodeKey"] = key.clone().into();
-                    }
+                // A node that sends its old key stays the same node.
+                let mut nodes = tailnet.nodes.iter_mut();
+                if let Some(node) = nodes.find(|node| node["NodeKey"] == *old) {
+                    node["NodeKey"] = key.clone().into();
                 }
                 tailnet.accepted.insert(key, lock_key);
                 false

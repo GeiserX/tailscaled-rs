@@ -14,7 +14,7 @@ use super::{
     profile, restart_loop,
     tests::{
         ENV_AUTH_KEY, ENV_CLIENT_SECRET, backend_for, backend_with_work, block_builds, builds_of,
-        recorded_builds, secret_marker, use_config,
+        hold_builds, recorded_builds, secret_marker, use_config, wait_for_bring_up_in_flight,
     },
 };
 
@@ -258,49 +258,161 @@ async fn an_expired_node_gets_a_link_and_not_the_key_of_the_environment() {
     node.end().await;
 }
 
-/// `up --force-reauth` ends the login. If the server refuses the new one or does not answer, the next device
-/// still gets the key of the environment.
+/// `up --force-reauth` with an auth key gives the node a new key and keeps the node. If the server refuses
+/// the auth key or does not answer, the node still has its old login. Each later start is a normal one: it
+/// makes no other key and sends no auth key.
 #[tokio::test]
-async fn a_failed_new_login_keeps_the_key_of_the_environment() {
-    let key = "tskey-auth-ENV";
-    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(key.into()));
-    for answers in [Answer::Down, Answer::Refusal] {
-        for way in ["set", "down, up"] {
+async fn a_forced_login_with_an_auth_key_is_for_one_start() {
+    let env = "tskey-auth-ENV";
+    let force = || UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    for answers in [Answer::Accept, Answer::Down, Answer::Refusal] {
+        for (way, key) in [
+            ("set", None),
+            ("down, up", Some("K")),
+            ("engine ends", None),
+        ] {
             let name = format!("{way}, {answers:?}");
+            ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(env.into()));
             let answer = watch::Sender::new(Answer::Accept);
-            let node = Daemon::on("reauth-fails", &answer, SOON).await;
+            let node = Daemon::on("reauth", &answer, SOON).await;
             let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
             node.up(Some("tskey-auth-USER")).await;
             node.until("the login is on record", async |be| be.prefs.has_logged_in)
                 .await;
-            answer.send_replace(answers);
-            let force = UpOptions {
-                force_reauth: true,
-                ..UpOptions::default()
-            };
-            drive_up(&node.be, None, None, force).await.unwrap();
-            if answers == Answer::Refusal {
-                node.until("refused", async |be| be.status().await.error.is_some())
-                    .await;
-            }
+            node.until_running(true).await;
+            let address = node.be.lock().await.status().await.self_ipv4;
+            let key_file = node.be.lock().await.key_path.clone();
+            let old = std::fs::read(&key_file).unwrap();
             let before = node.builds().await;
-            if way == "set" {
+
+            answer.send_replace(answers);
+            let secret = key.map(secrecy::SecretString::from);
+            drive_up(&node.be, secret, None, force()).await.unwrap();
+            let runs = async |be: &Backend| {
+                let status = be.status().await;
+                status.state == "Running" && status.self_ipv4 == address
+            };
+            match answers {
+                Answer::Accept => {
+                    node.until("logged in", runs).await;
+                    let saved = async |_: &Backend| std::fs::read(&key_file).unwrap() != old;
+                    node.until("the new key is on disk", saved).await;
+                }
+                Answer::Refusal => {
+                    node.until("refused", async |be| be.status().await.error.is_some())
+                        .await;
+                }
+                _ => {}
+            }
+            let login = std::fs::read(&key_file).unwrap();
+            assert_eq!(login != old, answers == Answer::Accept, "{name}");
+
+            match way {
+                "set" => {
+                    let shields = SetOptions {
+                        shields_up: Some(true),
+                        ..SetOptions::default()
+                    };
+                    drive_set(&node.be, shields).await.unwrap();
+                }
+                "down, up" => {
+                    node.be.lock().await.down(Actor::Daemon).await.unwrap();
+                    node.up(None).await;
+                }
+                _ => {
+                    node.end_engine().await;
+                    node.until("a new device", async |be| be.device.is_some())
+                        .await;
+                }
+            }
+            answer.send_replace(Answer::Accept);
+            node.until("running again", runs).await;
+            assert_eq!(std::fs::read(&key_file).unwrap(), login, "{name}");
+            let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+            let builds = recorded_builds(&cache);
+            let builds: Vec<_> = builds[before..]
+                .iter()
+                .map(|build| (build.new_node_key, build.authkey))
+                .collect();
+            let sent = secret_marker(key.unwrap_or(env));
+            assert_eq!(builds, [(true, Some(sent)), (false, None)], "{name}");
+            enrolment.abort();
+            node.end().await;
+        }
+    }
+}
+
+/// A change during the start of a forced login builds the device again. The new one logs in with the same
+/// auth key, which the first one has not used. At another server it gets no key, so it does not ask for a
+/// new login there either.
+#[tokio::test]
+async fn a_change_during_a_forced_login_keeps_its_auth_key() {
+    let env = "tskey-auth-ENV";
+    for (moves, key) in [
+        (false, Some("K")),
+        (false, None),
+        (true, Some("K")),
+        (true, None),
+    ] {
+        let name = format!("another server: {moves}, key: {key:?}");
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(env.into()));
+        let answer = watch::Sender::new(Answer::Accept);
+        let node = Daemon::on("reauth-change", &answer, LONG).await;
+        let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+        node.up(Some("tskey-auth-USER")).await;
+        node.until("the login is on record", async |be| be.prefs.has_logged_in)
+            .await;
+        node.until_running(true).await;
+        let address = node.be.lock().await.status().await.self_ipv4;
+        let key_file = node.be.lock().await.key_path.clone();
+        let old = std::fs::read(&key_file).unwrap();
+        let before = node.builds().await;
+
+        let hold = hold_builds(&mut *node.be.lock().await).await;
+        let force = UpOptions {
+            force_reauth: true,
+            ..UpOptions::default()
+        };
+        let secret = key.map(secrecy::SecretString::from);
+        let change = async {
+            wait_for_bring_up_in_flight(&node.be).await;
+            if moves {
+                let other = control(answer.subscribe()).await;
+                let file = serde_json::json!({ "version": "alpha0", "ServerURL": other });
+                use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+                drive_reload_config(&node.be).await.unwrap();
+            } else {
                 let shields = SetOptions {
                     shields_up: Some(true),
                     ..SetOptions::default()
                 };
                 drive_set(&node.be, shields).await.unwrap();
-            } else {
-                node.be.lock().await.down(Actor::Daemon).await.unwrap();
-                node.up(None).await;
             }
-            let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
-            let builds = &builds_of(&cache)[before - 1..];
-            let keys: Vec<_> = builds.iter().map(|(_, key)| *key).collect();
-            assert_eq!(keys, [Some(secret_marker(key)); 2], "{name}");
-            enrolment.abort();
-            node.end().await;
+            drop(hold);
+        };
+        let (up, ()) = tokio::join!(drive_up(&node.be, secret, None, force), change);
+        up.unwrap();
+
+        let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+        let builds: Vec<_> = recorded_builds(&cache)[before..]
+            .iter()
+            .map(|build| (build.new_node_key, build.authkey))
+            .collect();
+        let forced = (true, Some(secret_marker(key.unwrap_or(env))));
+        let sent = if moves { (false, None) } else { forced };
+        assert_eq!(builds, [sent], "{name}");
+        node.until("running", async |be| be.status().await.state == "Running")
+            .await;
+        if !moves {
+            assert_eq!(node.be.lock().await.status().await.self_ipv4, address);
+            let saved = async |_: &Backend| std::fs::read(&key_file).unwrap() != old;
+            node.until("the new key is on disk", saved).await;
         }
+        enrolment.abort();
+        node.end().await;
     }
 }
 
