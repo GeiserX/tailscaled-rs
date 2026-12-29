@@ -1692,17 +1692,17 @@ async fn run_enrolment_loop(
         let confirmed = async {
             if unsaved {
                 tokio::time::sleep(ENROLMENT_SAVE_RETRY).await;
-                return false;
+                return;
             }
             let is_running = |state: &_| matches!(state, tailscale::DeviceState::Running);
             if let Some(mut state) = state
-                && let Ok(state) = state
+                && let Ok(_) = state
                     .wait_for(|state| {
                         (!recorded && confirms_enrolment(state)) || (starting && is_running(state))
                     })
                     .await
             {
-                return is_running(&state);
+                return;
             }
             // Nothing to wait for, no device, or a device that has gone: only a new one can confirm.
             std::future::pending().await
@@ -1714,12 +1714,13 @@ async fn run_enrolment_loop(
                     return;
                 }
             }
-            running = confirmed => {
+            () = confirmed => {
                 let mut be = backend.lock().await;
                 if be.generation != generation {
                     continue;
                 }
-                if running {
+                // Ask again: what this loop saw can be older than the choice. Also while a save fails.
+                if matches!(be.current_device_state(), Some(tailscale::DeviceState::Running)) {
                     be.retry_key = None;
                 }
                 // Not for a node that only started again: its login is on record already.
@@ -3691,6 +3692,7 @@ async fn rebuild_running_device(
     cause: &'static str,
     decided_at: u64,
     failed: &mut Option<UnsavedPrefs>,
+    key: Option<StartKey>,
 ) -> Result<()> {
     // Phases 1 and 2 under ONE brief lock: confirm nothing changed the lifecycle since the caller
     // decided to rebuild, PREFLIGHT the rebuilt config before anything is torn down (see the doc
@@ -3705,6 +3707,11 @@ async fn rebuild_running_device(
                 "rebuild skipped: a down, up or profile switch landed after the decision, and it stands"
             );
             return Ok(());
+        }
+        // Not before: until this step the device of before is up, and `enrolment_loop` would take the
+        // choice for the one of that device.
+        if let Some(key) = key {
+            be.remember_start(key);
         }
         be.preflight_config().await?;
         let saves = be.saves;
@@ -3808,7 +3815,9 @@ async fn drive_set_inner(
         // `drive_reload_config`'s `ReloadAction::Rebuild`, so it lives in ONE place:
         // `rebuild_running_device` carries the per-phase rationale, and a fix there cannot miss
         // either verb. The brief reconnect is documented on this function and `SetAction::Rebuild`.
-        SetAction::Rebuild => rebuild_running_device(backend, "set", decided_at, failed).await?,
+        SetAction::Rebuild => {
+            rebuild_running_device(backend, "set", decided_at, failed, None).await?
+        }
     }
 
     // The `--nickname` half failed after the prefs were already persisted (see [`SetOutcome`]). The
@@ -3877,15 +3886,6 @@ pub async fn drive_reload_config(
 ) -> Result<Option<ReloadAction>> {
     let mut failed = None;
     let result = drive_reload_config_inner(backend, &mut failed).await;
-    {
-        // A reload that could not start or rebuild leaves the device as it was. If that one is `Running`,
-        // `enrolment_loop` must look again, to forget the auth key of the file. Not before the end: until
-        // then the old device would make it forget the choice of the new one.
-        let be = backend.lock().await;
-        if be.retry_key.is_some() {
-            let _ = be.lifecycle_tx.send(be.generation);
-        }
-    }
     report_unsaved(backend, failed, result).await
 }
 
@@ -3896,10 +3896,11 @@ async fn drive_reload_config_inner(
 ) -> Result<Option<ReloadAction>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action. A
     // start also begins here, so nothing can land between the decision and the start.
-    let (action, started, decided_at) = {
+    let (action, started, rebuild_key, decided_at) = {
         let mut be = backend.lock().await;
         let saves = be.saves;
         let reloaded = be.reload().await;
+        let mut rebuild_key = None;
         let (action, started) = match reloaded {
             Ok(Some((ReloadAction::Start, key))) => {
                 // As for a rebuild: a bad value must not end the device that is there.
@@ -3920,11 +3921,15 @@ async fn drive_reload_config_inner(
                     Err(e) => (Err(e), None),
                 }
             }
+            Ok(Some((ReloadAction::Rebuild, key))) => {
+                rebuild_key = Some(key);
+                (Ok(Some(ReloadAction::Rebuild)), None)
+            }
             Ok(reloaded) => (Ok(reloaded.map(|(action, _)| action)), None),
             Err(e) => (Err(e), None),
         };
         *failed = be.failed_save(saves);
-        (action, started, be.generation)
+        (action, started, rebuild_key, be.generation)
     };
     let action = action?;
     // Not in config mode → no reconcile to run, and nothing was mutated.
@@ -3961,7 +3966,8 @@ async fn drive_reload_config_inner(
         // place — see `rebuild_running_device` for the per-phase rationale (and the brief-reconnect
         // caveat, also documented above).
         ReloadAction::Rebuild => {
-            rebuild_running_device(backend, "reload-config", decided_at, failed).await?
+            rebuild_running_device(backend, "reload-config", decided_at, failed, rebuild_key)
+                .await?
         }
     }
 
@@ -11815,8 +11821,6 @@ impl Backend {
         } else {
             StartKey::AsAtBoot(authkey)
         };
-        // The file as it is now decides, also if this reload does not start the node.
-        self.retry_key = self.wants_running().then(|| key.clone());
         // Decide the reconcile path from the now-updated prefs + the live device. Go's
         // `ConfigVAlpha.ToPrefs` ALWAYS re-applies `WantRunning` on a reload (`WantRunningSet` is
         // effectively always true: `mp.WantRunning = !Enabled.EqualBool(false)`,
@@ -11866,6 +11870,13 @@ impl Backend {
             }
             ReloadAction::PersistedOnly
         };
+        // The file as it is now decides, also if this reload does not start the node. A rebuild
+        // remembers it itself, in the step that replaces the device.
+        if !self.wants_running() {
+            self.retry_key = None;
+        } else if action != ReloadAction::Rebuild {
+            self.remember_start(key.clone());
+        }
         Ok(Some((action, key)))
     }
 }
@@ -20140,7 +20151,7 @@ mod tests {
         assert!(backend.lock().await.device.is_some());
         // The rebuild after `set` or `reload-config`.
         let decided_at = backend.lock().await.generation;
-        rebuild_running_device(&backend, "set", decided_at, &mut None)
+        rebuild_running_device(&backend, "set", decided_at, &mut None, None)
             .await
             .expect("the daemon's rebuild is not refused over a saved pair");
         assert!(backend.lock().await.device.is_some());
@@ -22258,9 +22269,12 @@ mod tests {
         // No file can replace a directory.
         std::fs::remove_file(&prefs).unwrap();
         std::fs::create_dir(&prefs).unwrap();
-        let feed = tokio::sync::watch::channel(tailscale::DeviceState::Running).0;
+        // The server takes the login, but an admin has to approve the node before it runs.
+        backend.lock().await.retry_key = Some(StartKey::AsAtBoot(Some(FAKE_AUTH_KEY.into())));
+        let feed = tokio::sync::watch::channel(tailscale::DeviceState::NeedsMachineAuth).0;
+        let states = feed.clone();
         let recording = tokio::spawn(run_enrolment_loop(backend.clone(), move |_| {
-            Some(feed.subscribe())
+            Some(states.subscribe())
         }));
         let until = async |done: &dyn Fn(&Backend) -> bool| {
             for _ in 0..600 {
@@ -22277,6 +22291,19 @@ mod tests {
         let err = format!("{:#}", err.unwrap_err());
         assert!(err.contains("that the profile has logged in"), "{err}");
         assert_eq!(backend.lock().await.current_profile_id(), "default");
+
+        // Once it runs, the auth key is forgotten, also while the login cannot be saved.
+        assert!(backend.lock().await.retry_key.is_some());
+        let running = tailscale::DeviceState::Running;
+        let be = backend.lock().await;
+        be.test_device_states
+            .lock()
+            .unwrap()
+            .push_back(running.clone());
+        drop(be);
+        feed.send_replace(running);
+        until(&|be| be.retry_key.is_none()).await;
+        assert!(backend.lock().await.login_unsaved);
 
         std::fs::remove_dir(&prefs).unwrap();
         std::fs::write(&prefs, before_login).unwrap();
@@ -29910,6 +29937,15 @@ mod tests {
         watching.abort();
         be.lock().await.stop_device().await;
         drop(control);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_choice_outlives_the_device_that_it_replaces() {
+        let dir = writer_dir("reload-outlives").await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        super::relogin_tests::a_reload_choice_outlives_the_old_device(backend_for(&dir)).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
