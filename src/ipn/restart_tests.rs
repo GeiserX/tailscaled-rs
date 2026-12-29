@@ -220,6 +220,52 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
     ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
 }
 
+/// `up --force-reauth` ends the login. If the server refuses the new one or does not answer, the next device
+/// still gets the key of the environment.
+#[tokio::test]
+async fn a_failed_new_login_keeps_the_key_of_the_environment() {
+    let key = "tskey-auth-ENV";
+    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(key.into()));
+    for answers in [Answer::Down, Answer::Refusal] {
+        for way in ["set", "down, up"] {
+            let name = format!("{way}, {answers:?}");
+            let answer = watch::Sender::new(Answer::Accept);
+            let node = Daemon::on("reauth-fails", &answer, SOON).await;
+            let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+            node.up(Some("tskey-auth-USER")).await;
+            node.until("the login is on record", async |be| be.prefs.has_logged_in)
+                .await;
+            answer.send_replace(answers);
+            let force = UpOptions {
+                force_reauth: true,
+                ..UpOptions::default()
+            };
+            drive_up(&node.be, None, None, force).await.unwrap();
+            if answers == Answer::Refusal {
+                node.until("refused", async |be| be.status().await.error.is_some())
+                    .await;
+            }
+            let before = node.builds().await;
+            if way == "set" {
+                let shields = SetOptions {
+                    shields_up: Some(true),
+                    ..SetOptions::default()
+                };
+                drive_set(&node.be, shields).await.unwrap();
+            } else {
+                node.be.lock().await.down(Actor::Daemon).await.unwrap();
+                node.up(None).await;
+            }
+            let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+            let builds = &builds_of(&cache)[before - 1..];
+            let keys: Vec<_> = builds.iter().map(|(_, key)| *key).collect();
+            assert_eq!(keys, [Some(secret_marker(key)); 2], "{name}");
+            enrolment.abort();
+            node.end().await;
+        }
+    }
+}
+
 /// `tnet status` said `Running` about a node without an engine, and a SIGHUP did nothing.
 #[tokio::test]
 async fn the_status_names_the_next_start_and_a_sighup_does_not_wait_for_it() {
