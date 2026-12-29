@@ -47,8 +47,9 @@ pub async fn drive_auto_start(backend: &Shared) -> Result<()> {
             return Ok(());
         }
         let key = be.retry_key.clone().unwrap_or(StartKey::AsAtBoot(None));
-        // Without its node key the start would make a new one and stop at a login link.
-        if matches!(key, StartKey::KeepLogin) && !be.has_persisted_node_key().await {
+        // Without its node key the start would make a new one and stop at a login link. A key file that
+        // cannot be read is not lost: the start repairs its mode, or fails and says why.
+        if matches!(key, StartKey::KeepLogin) && super::is_missing(&be.key_path).await {
             tracing::warn!(
                 "auto-start retry: the node key is gone, so the node has no login to start with; \
                  run `tnet reload-config` or `tnet up`"
@@ -77,7 +78,7 @@ pub async fn drive_switch_profile(backend: &Shared, target: &str) -> Result<Swit
     let SwitchOutcome::Switched { id, .. } = &outcome else {
         return Ok(outcome);
     };
-    if !be.wants_running() || !be.has_persisted_node_key().await {
+    if !be.wants_running() || super::is_missing(&be.key_path).await {
         return Ok(outcome);
     }
     let id = id.clone();
