@@ -135,7 +135,8 @@ pub fn format_auto_exit_node_string(expr: &str) -> String {
 }
 
 /// The [`login_server`](Prefs::login_server) of a node key that no server has confirmed yet. It is no
-/// URL, so it names no server. `None` would mean that an older release wrote the file.
+/// URL, so it names no server. `None` would not do: in the file of an older release it stands for a login
+/// on the server of the prefs.
 pub(crate) const NO_LOGIN_YET: &str = "";
 
 /// The node's persisted preferences.
@@ -400,9 +401,9 @@ pub struct Prefs {
     #[serde(default)]
     pub has_logged_in: bool,
     /// The control server that confirmed the login, without credentials. `control_url` can name another
-    /// one by now, and a login counts only for its own server (`Backend::reload_config`). `None` in the
-    /// file of an older release, and after a loss of the settings. [`NO_LOGIN_YET`] if the node key was
-    /// replaced and no server has confirmed the new one.
+    /// one by now, and a login counts only for its own server (`Backend::reload_config`). `None` before
+    /// the first login, after a logout, in the file of an older release, and after a loss of the settings.
+    /// [`NO_LOGIN_YET`] if the node key was replaced and no server has confirmed the new one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_server: Option<String>,
     /// No node key belongs to these prefs yet. A bring-up saves the prefs without it, together with the

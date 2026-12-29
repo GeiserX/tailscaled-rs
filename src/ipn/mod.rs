@@ -11798,10 +11798,10 @@ impl Backend {
         let prefs_changed = serde_json::to_value(&self.prefs).ok() != prefs_before;
         // A login counts only for the server that it belongs to: there, a reload never registers the
         // node again. Without the node key there is no login to keep: ask the disk, because the file can
-        // be lost while the daemon runs. If the settings were lost, nobody knows the server of the
-        // login, so the key is used, as at boot.
+        // be lost while the daemon runs. A file that cannot be read is not lost. If the settings were
+        // lost, nobody knows the server of the login, so the key is used, as at boot.
         let has_login = self.is_enrolled()
-            && self.has_persisted_node_key().await
+            && !is_missing(&self.key_path).await
             && config::control_server(self.prefs.control_url.as_deref())
                 .is_ok_and(|server| self.login_is_for(&server));
         if has_login && authkey.is_some() {
@@ -30067,6 +30067,39 @@ mod tests {
                 names_login_server(saved.login_server.as_deref(), &own.parse().unwrap()),
                 "{name}"
             );
+            be.stop_device().await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A key file that cannot be read is not lost: the start repairs its mode. So the login stays, and a
+    /// reload does not send the `AuthKey` of the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reload_keeps_the_login_of_a_key_file_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if crate::sys::euid() == 0 {
+            return;
+        }
+        for up in [false, true] {
+            let (mut be, dir, _servers, [own, _]) = node_with_a_login("key-unreadable").await;
+            let key = std::fs::read(&be.key_path).unwrap();
+            if up {
+                assert!(be.auto_start(None).await.unwrap());
+            }
+            let file = serde_json::json!({ "version": "alpha0", "AuthKey": FAKE_AUTH_KEY });
+            use_config(&mut be, &dir, &file.to_string());
+            let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+            BUILDS.lock().unwrap().retain(|(dir, _)| dir != &cache_dir);
+            let mode = std::fs::Permissions::from_mode(0o040);
+            std::fs::set_permissions(&be.key_path, mode).unwrap();
+            assert!(std::fs::read(&be.key_path).is_err());
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            drive_reload_config(&be).await.unwrap();
+            wait_for_device(&be).await;
+            assert_eq!(builds_of(&cache_dir), [(own, None)], "up: {up}");
+            let mut be = be.lock().await;
+            assert_eq!(std::fs::read(&be.key_path).unwrap(), key, "up: {up}");
             be.stop_device().await;
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
