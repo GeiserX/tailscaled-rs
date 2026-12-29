@@ -83,7 +83,9 @@ mod diag;
 mod lock;
 mod netmap_view;
 use auto_start::StartKey;
-pub use auto_start::{WARN_NODE_NOT_STARTED, drive_auto_start, drive_switch_profile};
+pub use auto_start::{
+    WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, drive_auto_start, drive_switch_profile,
+};
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub(crate) use diag::{check_host_setting_caller, check_path_caller};
 pub mod doctor;
@@ -93,6 +95,7 @@ pub(crate) mod linkmon;
 pub mod outgoing;
 mod profile;
 mod relogin;
+mod restart;
 mod revert_guard;
 pub mod selfupdate;
 pub mod serve;
@@ -109,6 +112,8 @@ pub use state::State;
 use connections::{Connections, Port, Route, Source};
 pub(crate) use relogin::works_while_logging_in;
 use relogin::{Relogin, device_report};
+use restart::{Restarts, engine_error, temporary};
+pub use restart::{WARN_STARTS_AGAIN, restart_loop};
 use state::{derive_state_from, state_from_device};
 
 /// How long to wait for a graceful engine shutdown before it is dropped (more violently). Bounds
@@ -3372,10 +3377,10 @@ async fn build_device_with_wait_timeout(
                     // after an earlier timed-out build had already cleared `dirty`).
                     Err(e) => {
                         state.dirty = true;
-                        return Err(anyhow!(
+                        return Err(temporary(format!(
                             "failed to clear netmap-cache directory {} from before the logout: {e}",
                             pending.cache_dir.display()
-                        ));
+                        )));
                     }
                 }
             }
@@ -3390,7 +3395,7 @@ async fn build_device_with_wait_timeout(
     let built = tailscale::Device::new_with_secret(&pending.config, authkey).await;
     #[cfg(test)]
     tests::record_build_finished(&pending.cache_dir);
-    built.map_err(|e| anyhow!("engine start failed: {e:?}"))
+    built.map_err(|e| engine_error(&e, format!("engine start failed: {e:?}")))
 }
 
 /// Gracefully shut down an orphaned device returned by [`Backend::finish_up`] (a device built for a
@@ -5114,9 +5119,11 @@ pub struct Backend {
     /// log. `None` once the node is `Running`, and after a newer bring-up, a `down`, a `logout` or a
     /// change of the profile. The retry then chooses as at boot, without the config file.
     retry_key: Option<StartKey>,
-    /// Why the daemon's own start failed ([`record_failed_start`](Backend::record_failed_start)),
-    /// for `tnet status`. `None` once a bring-up begins.
+    /// That the daemon's own start failed ([`record_failed_start`](Backend::record_failed_start)), or
+    /// that the engine ended by itself, and why, for `tnet status`. `None` once a bring-up begins.
     failed_start: Option<String>,
+    /// The starts that [`restart_loop`] makes by itself, while the node is down but is meant to be up.
+    restarts: Restarts,
     /// **Cache** of "is there a persisted node key on disk for the current profile" — the
     /// [`have_node_key`](crate::localapi::StatusReport::have_node_key) fact reported by `status`. It
     /// mirrors what [`has_persisted_node_key`](Backend::has_persisted_node_key) would compute, but
@@ -5618,6 +5625,7 @@ impl Backend {
             boot_attempted_up: false,
             retry_key: None,
             failed_start: None,
+            restarts: Restarts::default(),
             lifecycle_tx,
             prefs_tx,
             client_version: None,
@@ -6406,6 +6414,7 @@ impl Backend {
         self.boot_attempted_up = false;
         self.retry_key = None;
         self.failed_start = None;
+        self.restarts.planned = 0;
         // The same profile-change edge as a switch (see `activate_profile`).
         self.reset_always_on_override("new profile");
         self.reset_exit_node_policy_override("new profile");
@@ -6666,6 +6675,7 @@ impl Backend {
         self.boot_attempted_up = false;
         self.retry_key = None;
         self.failed_start = None;
+        self.restarts.planned = 0;
         // Adopt the target profile's node-key fact (computed above against the new `key_path`).
         self.has_node_key = has_node_key;
         // An always-on exemption belongs to the profile whose operator asked for it, so it does not
@@ -6764,6 +6774,7 @@ impl Backend {
     /// The captive-portal warning is about the connection of the old device, so it ends here.
     fn bump_generation(&mut self) {
         self.generation += 1;
+        self.restarts.cancel();
         self.set_captive_portal_detected(false);
         let _ = self.lifecycle_tx.send(self.generation);
     }
@@ -8195,6 +8206,11 @@ impl Backend {
         // bring-up or the session that earned the override, so the override stands.
         if !resume {
             self.retry_key = None;
+            // Also if this bring-up fails before it begins a new generation.
+            self.restarts.cancel();
+            if origin == UpOrigin::Operator {
+                self.restarts.planned = 0;
+            }
             self.reset_exit_node_policy_override("up");
         }
         self.record_exit_node_edit(exit_node_edit, "up");
@@ -8909,10 +8925,10 @@ impl Backend {
                     })
                     .await;
                     if settled.is_err() && self.has_writer_pending_key_write(&self.key_path) {
-                        return Err(anyhow!("a node-key save is still running; retry shortly"));
+                        return Err(temporary("a node-key save is still running; retry shortly"));
                     }
                 } else {
-                    return Err(anyhow!("a node-key save is still running; retry shortly"));
+                    return Err(temporary("a node-key save is still running; retry shortly"));
                 }
             }
             if self.has_unsaved_key(&self.key_path) {
@@ -9102,12 +9118,12 @@ impl Backend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(self.key_path.clone(), retry);
-        Err(anyhow!(
+        Err(temporary(format!(
             "up: the node key control accepted last could not be saved to {}, which still holds \
              the key it replaced; bring-up aborted before anything was persisted. Fix the disk and \
              retry `up`, or discard the key with `up --force-reauth` or `logout`",
             self.key_path.display()
-        ))
+        )))
     }
 
     /// The file removal behind [`discard_node_key`](Backend::discard_node_key).
@@ -11342,7 +11358,7 @@ impl Backend {
                     Err(_) if feeds.borrow().iter().any(KeyWriterFeed::is_open) => {
                         Err(key_feed_held_open())
                     }
-                    Err(_) => Err(anyhow!("a node-key save is still running; retry shortly")),
+                    Err(_) => Err(temporary("a node-key save is still running; retry shortly")),
                 }
             }
         }
@@ -11382,7 +11398,7 @@ impl Backend {
                 if feed_open {
                     Err(key_feed_held_open())
                 } else {
-                    Err(anyhow!("a node-key save is still running; retry shortly"))
+                    Err(temporary("a node-key save is still running; retry shortly"))
                 }
             }
         }
@@ -12688,7 +12704,7 @@ mod tests {
 
     /// A throwaway `Backend` pointed at `dir`, used only to exercise `has_persisted_node_key`. We
     /// construct it directly rather than via `Backend::load` so the test is independent of prefs I/O.
-    fn backend_for(dir: &std::path::Path) -> Backend {
+    pub(super) fn backend_for(dir: &std::path::Path) -> Backend {
         Backend {
             prefs: Prefs::default(),
             state_dir: dir.to_path_buf(),
@@ -12721,6 +12737,7 @@ mod tests {
             boot_attempted_up: false,
             retry_key: None,
             failed_start: None,
+            restarts: Restarts::default(),
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
             prefs_tx: tokio::sync::watch::channel(PrefsTick::default()).0,
             client_version: None,
@@ -29499,7 +29516,7 @@ mod tests {
     }
 
     /// A backend on the default profile, and a profile `work` that has its login on `control`.
-    async fn backend_with_work(
+    pub(super) async fn backend_with_work(
         name: &str,
         change: impl FnOnce(&mut Prefs),
     ) -> (Backend, std::path::PathBuf, std::net::TcpListener) {
@@ -29713,7 +29730,7 @@ mod tests {
 
     /// Makes each build of the current profile fail until the returned path is removed: the build cannot
     /// clear a cache that is a file.
-    async fn block_builds(be: &mut Backend) -> std::path::PathBuf {
+    pub(super) async fn block_builds(be: &mut Backend) -> std::path::PathBuf {
         let profile = be.current_profile.clone();
         let cache = profile::profile_netmap_cache_dir(&be.state_dir, &profile);
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -31972,3 +31989,5 @@ pub(crate) mod late_start_tests;
 mod lock_tests;
 #[cfg(test)]
 mod relogin_tests;
+#[cfg(test)]
+mod restart_tests;

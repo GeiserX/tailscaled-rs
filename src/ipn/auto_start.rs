@@ -1,5 +1,6 @@
 //! The start that the daemon makes by itself, without an operator's `up`: at boot, again after a
-//! SIGHUP, after a `reload-config` on a node that is down, and after a `switch`. All four go through
+//! SIGHUP or by [`restart_loop`](super::restart_loop), after a `reload-config` on a node that is down,
+//! and after a `switch`. All of them go through
 //! [`Backend::begin_auto_start`], so the choice of the key and the checks are the same.
 
 use anyhow::Result;
@@ -13,6 +14,8 @@ use super::{
 /// The start of the health warning about a start of the daemon's own that failed. `tnet status` looks
 /// for it.
 pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
+/// The same for an engine that ended by itself.
+pub const WARN_ENGINE_ENDED: &str = "The node is down, because its engine stopped";
 
 /// Which auth key a start of the daemon's own may use.
 #[derive(Clone)]
@@ -23,9 +26,10 @@ pub(super) enum StartKey {
     KeepLogin,
 }
 
-type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
+pub(super) type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
 
-/// The auto-start against a shared [`Backend`], for the retry after a SIGHUP. No operator asked for
+/// The auto-start against a shared [`Backend`], for the retry after a SIGHUP and for the starts of
+/// [`restart_loop`](super::restart_loop). No operator asked for
 /// it: it resumes the saved prefs, so a combination that only an operator's `up` is refused for does
 /// not keep the node down. It uses the auth key of the start that failed, or none if that one used none
 /// ([`Backend::retry_key`]).
@@ -227,19 +231,36 @@ impl Backend {
         let env_authkey = config::env_auth_key().map(SecretString::from);
         let keys = [authkey, env_authkey.as_ref()];
         let cause = without_secrets(&error.root_cause().to_string(), &keys);
-        self.failed_start = Some(cause.trim_end_matches('.').to_string());
+        let cause = cause.trim_end_matches('.');
+        self.failed_start = Some(format!("{WARN_NODE_NOT_STARTED}: {cause}"));
+        self.plan_start_after(error);
         let _ = self.lifecycle_tx.send(self.generation);
     }
 
-    /// The health warning about a start that failed, while the node is down because of it.
+    /// The same for an engine that ended by itself. `router_warning` is what the engine last said about
+    /// the routes and the firewall.
+    pub(super) fn record_ended_engine(&mut self, router_warning: Option<String>) {
+        let cause = router_warning.map(|warning| without_secrets(&warning, &[]));
+        // Not "because of": the engine can also have ended for another reason.
+        let last = |cause: String| {
+            let cause = cause.trim_end_matches('.');
+            format!(". The last router warning was: {cause}")
+        };
+        let cause = cause.map(last).unwrap_or_default();
+        self.failed_start = Some(format!("{WARN_ENGINE_ENDED}{cause}"));
+    }
+
+    /// The health warning about a start that failed or an engine that ended, while the node is down
+    /// because of it.
     pub(super) fn failed_start_health(&self) -> Option<String> {
         if self.device.is_some() || !self.wants_running() {
             return None;
         }
-        let cause = self.failed_start.as_ref()?;
-        Some(format!(
-            "{WARN_NODE_NOT_STARTED}: {cause}. The log of tailnetd has the details."
-        ))
+        let why = self.failed_start.as_ref()?;
+        let next = self.next_start_health();
+        let next = next.map(|next| format!(" {next}."));
+        let next = next.unwrap_or_default();
+        Some(format!("{why}.{next} The log of tailnetd has the details."))
     }
 }
 

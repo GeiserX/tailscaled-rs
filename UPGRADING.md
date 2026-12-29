@@ -29,6 +29,23 @@ repaired without a restart.
   read the config file. It now uses the auth key of the start that failed, or none if that start used none. While
   the node is starting, it does nothing.
 
+### `tailnetd` starts a node again that went down by itself
+
+The engine of a node can stop long after a start that worked, for example because `ip` could not set the first
+routes. Before, `tnet status` still said `Running`, a SIGHUP did nothing, and the node stayed down until
+`tailnetd` restarted. Now `tailnetd` starts the node again: after 5 seconds, then after 10, 20 and so on, up to
+5 minutes. A node that ran for 5 minutes begins at 5 seconds again. The same goes for a start of the daemon's
+own, at boot, after a reload or after a switch, if it failed for a reason that can go away.
+
+- While the node waits, `tnet status` ends with exit code 1. It says that the node is down, why, and when the next
+  start comes. A script that takes `NeedsLogin` for "a person must log in" must look at the `Health` list too.
+- **The routes, the DNS settings and the firewall rules of the node are not in place during the wait. With an
+  exit node, the traffic of the host then goes out directly.** It is the same in Go while `tailscaled` restarts. If
+  that must not happen, block it with a firewall rule of your own.
+- `kill -HUP` starts the node at once. `tnet down`, `tnet logout`, `tnet switch` and `tnet up` end the wait.
+- A wrong setting, a damaged key file or a `tnet up` that fails is not tried again. A refused auth key is not a
+  failed start: the node stays up and says why in `tnet status`.
+
 ### `tnet switch` connects the profile that you switch to
 
 After `tnet switch <profile>`, the node now connects with that profile, as in Go. Before, it stayed down until
