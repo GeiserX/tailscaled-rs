@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `6a86a09e` (an unreleased commit after v0.70.0, since 2026-12-25) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `d71e119e` (tag v0.71.0, since 2026-12-29) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -26,6 +26,15 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump 6a86a09e → d71e119e (v0.71.0), 2026-12-29.** One API change reached the daemon:
+> `StatusNode` has `protocol` and `last_protocol`, which the daemon does not show yet. The rest of the
+> changes are in the behaviour of the engine, and [UPGRADING.md](../UPGRADING.md) lists those that a
+> user can notice: the Linux firewall, time limits for host programs, the SSH server, certificates, DNS
+> over HTTPS, search domains, the forwarder, Taildrop, login links and packet filters. `Device::logout`
+> can now say that control confirmed the logout but the saved network map is still there; the daemon
+> removes that map itself. Capability version stays at 152. The lockfile gains `rustls-native-certs` and `same-file`,
+> with the packages that they need, because control and DERP now also trust the root certificates of the system.
 
 > **Pin bump b9f843c4 → 6a86a09e (8 commits after v0.70.0), 2026-12-25.** An exit-node suggestion
 > carries its `location`, and no other API change reached the daemon. `Device::set_exit_node` now

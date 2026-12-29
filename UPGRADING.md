@@ -68,14 +68,16 @@ The list of root certificates that is built into `tailnetd` follows the one of M
 longer in it: DigiCert Trusted Root G4, QuoVadis Root CA 1 G3 and 3 G3, Buypass Class 2 and Class 3 Root CA,
 Certigna Root CA, emSign Root CA C1 and emSign ECC Root CA C3.
 
-If your own control server, DERP relay or the HTTPS backend of a Tailscale Service has a certificate from one of
-them, `tailnetd` now refuses the connection. Before you upgrade, do one of these:
+For your own control server and DERP relays, `tailnetd` now also trusts the root certificates of the operating
+system, as Go does. So such a server with a certificate from one of these authorities still works if the system
+trusts that authority. The HTTPS backend of a Tailscale Service is checked against the built-in list only, and is
+now refused. Before you upgrade, do one of these:
 
 - Get a certificate from another authority for that server.
-- For a control server or a DERP relay, you can also put the root certificate in a PEM file and set
-  `TS_RS_EXTRA_CA_PEM=<path of the file>` in the environment of `tailnetd`. This also works for a private
-  authority. Where to set it: [packaging/README.md](packaging/README.md), section 2c. Then restart `tailnetd`. The
-  backend of a Tailscale Service does not use this file.
+- For a control server or a DERP relay, you can also add the root certificate to those of the system. Or put it in
+  a PEM file and set `TS_RS_EXTRA_CA_PEM=<path of the file>` in the environment of `tailnetd`. Both also work for a
+  private authority. Where to set it: [packaging/README.md](packaging/README.md), section 2c. Then restart
+  `tailnetd`.
 
 ### Funnel and web Services close some connections
 
@@ -83,6 +85,94 @@ Funnel and Tailscale Services for HTTP or HTTPS answer a request with both `Cont
 `Transfer-Encoding` as before, and then close the connection, as RFC 9112 requires. A client that sends such
 requests opens a new connection for the next one. Most clients never send both. A Service for TCP passes the bytes
 on, so there the backend decides when the connection closes.
+
+### The Linux firewall lets WireGuard in
+
+In TUN mode with `--netfilter-mode=on`, which is the default, the node now opens its UDP port in the firewall of the
+host, as Go does. Its rule comes before the other rules of the `INPUT` chain, so a rule of your own there can no
+longer drop these packets. Peers then connect directly more often.
+
+- If that port may be open, you have nothing to do.
+- If your own rules must decide, run `tnet set --netfilter-mode=nodivert`. The node then keeps its chains up to date,
+  and you add the calls to `ts-input`, `ts-forward` and `ts-postrouting` in the order that you want.
+- If you drop incoming packets in an nftables chain of your own, open the port there too.
+
+### A host program that hangs is stopped
+
+In TUN mode the node runs programs such as `ip` and `iptables`. If one of them hangs, the node now stops it after a
+time limit. Before, the node waited for it without end.
+
+- If the first routes cannot go in, the node goes down after about 10 seconds and starts again by itself, as above.
+  `tnet status` shows it.
+- The node takes these programs only from absolute directories in `PATH`. If you wrote your own service file, check
+  its `PATH`. Replace a relative directory, `.` or an empty entry with the full path.
+
+### SSH: a rule for all users but root no longer allows root
+
+A rule of the SSH policy with `autogroup:nonroot` let a client log in as root, and as a user that the host does not
+have. Now the next rule is tried, as in Go.
+
+- If people log in as root on purpose, add `root` to the `users` of a rule for them before you upgrade. Otherwise you
+  have nothing to do.
+
+### SSH: a login shell can outlive its client
+
+When an SSH client leaves or loses its connection, its shell now gets a hangup, as in Go. Before, it was killed. So
+`nohup` works, and a shell that ignores the hangup runs on.
+
+- To limit how long such a shell can run, set a session duration (`sessionDuration`) in the SSH policy.
+- To stop it at once, end its processes on the host. Taking the access away in the policy stops it only while the
+  connection is still open.
+- These variables of Go now work in the environment of `tailnetd`: `TS_SSH_LOGIN_GRACE_TIME`,
+  `TS_SSH_DISABLE_PTY`, `TS_SSH_IO_DRAIN_TIMEOUT` and `TS_SSH_HUP_ESCALATION`. If one is set there already, check that
+  you want what it does. With `TS_SSH_DISABLE_PTY=true`, no SSH session starts.
+
+### New certificates take longer
+
+- `tnet cert` and the first HTTPS connection to a served port take about 30 seconds longer when they need a new
+  certificate, because the node waits until the DNS records have spread, as Go does. Check the time limits of your
+  scripts.
+- If the certificate authority limits how much it issues, `tnet cert` says how long to wait. The node asks nothing
+  before that time, so try again after it.
+- The node refuses HTTPS connections for a name that the control server has taken away from it.
+
+### DNS: TLS 1.3 for your own nameserver, and search domains
+
+- A custom `https://` nameserver needs TLS 1.3 now, as in Go. If yours has only TLS 1.2, turn on TLS 1.3 before you
+  upgrade, or set another nameserver in the DNS settings of the tailnet. Otherwise names that only this server knows
+  do not resolve. The public providers need no change.
+- Names under a custom search domain now go to the nameservers of the tailnet. Before, the node said that they do not
+  exist. If you worked around that, for example with entries in `/etc/hosts`, you can remove them.
+
+### Subnet routers share their capacity between peers
+
+One peer can no longer take all of what a subnet router forwards. The limits per port are gone. All flows
+together have room for 3072 TCP connections, and one peer gets at most two thirds of it.
+
+- These connections can take up to 1.5 GiB of memory. On a busy router, keep that much free. `tailnetd` has no setting
+  for it.
+- Forwarded flows use at most three quarters of the files that `tailnetd` may open. It raises its soft limit by
+  itself, so look only at the hard limit: all 3072 connections need 4096 files or more.
+- A forwarded UDP flow now keeps the source port of the client if that port is free. If a firewall behind the router
+  allows only some source ports, check its rules.
+
+### Taildrop
+
+- An upload that has started now completes, also if the sender loses the permission meanwhile. It ends if no data
+  arrives for 5 minutes. To stop one at once, run `tnet down`.
+- If the same file is sent again while the first one still waits, it is no longer kept as a second, numbered copy. If
+  a script counts the files, change it.
+
+### Servers of your own: login links, DERP certificates and access rules
+
+- The node no longer shows a login link with `http://` if it reaches the control server over `https://`, and the
+  login fails. If you run your own control server, make sure that its links start with `https://`. For Headscale, that
+  is `server_url`.
+- A DERP certificate that is pinned with `sha256-raw:` must be valid today and must name the host in its SAN. If yours
+  is not, make a new one before you upgrade, and put its new hash in the DERP map.
+- If the access rules from the control server have a rule that the node cannot apply, the node now lets nothing in, as
+  in Go. If peers cannot reach a node after the upgrade, look for the rule with `SrcBits` or `Bits` in what your control
+  server sends.
 
 ## 0.74.0
 
