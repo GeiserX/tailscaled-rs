@@ -185,7 +185,7 @@ impl Backend {
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
             .await;
         // Also if it failed, and after the bring-up, which forgets the choice of the start before.
-        self.retry_key = Some(retry_key);
+        self.remember_start(retry_key);
         match begun {
             Ok(mut pending) => {
                 if keep_login {
@@ -198,6 +198,14 @@ impl Backend {
                 Err(e)
             }
         }
+    }
+
+    /// Remember the auth key of a start for its retry. In the locked step that replaces the device, or
+    /// that finds that it stays: [`enrolment_loop`](super::enrolment_loop) looks again then, and forgets
+    /// the choice if the node is `Running`.
+    pub(super) fn remember_start(&mut self, key: StartKey) {
+        self.retry_key = Some(key);
+        let _ = self.lifecycle_tx.send(self.generation);
     }
 
     /// Keep why the daemon's own start failed, for `tnet status`: nobody waits for that start, so it

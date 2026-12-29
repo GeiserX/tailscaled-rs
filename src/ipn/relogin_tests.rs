@@ -192,7 +192,7 @@ pub(super) async fn after_a_rebuild(be: Backend) {
 
     // A `set` that rebuilds the device goes on with the login.
     let generation = be.lock().await.generation;
-    rebuild_running_device(&be, "set", generation, &mut None)
+    rebuild_running_device(&be, "set", generation, &mut None, None)
         .await
         .unwrap();
     asked(&be, 1).await;
@@ -221,7 +221,7 @@ pub(super) async fn with_an_environment_key(be: Backend) {
     let be = running(be, &answer, None).await;
     let k1 = key(&be).await;
     let generation = be.lock().await.generation;
-    rebuild_running_device(&be, "set", generation, &mut None)
+    rebuild_running_device(&be, "set", generation, &mut None, None)
         .await
         .unwrap();
     status(&be, "rebuilt", |s| s.self_ipv4.is_some()).await;
@@ -252,7 +252,7 @@ pub(super) async fn with_an_environment_key_for_another_server(be: Backend) {
         be.prefs.control_url = Some(control(answer.subscribe()).await);
         be.generation
     };
-    rebuild_running_device(&be, "set", generation, &mut None)
+    rebuild_running_device(&be, "set", generation, &mut None, None)
         .await
         .unwrap();
     status(&be, "moved", |s| s.self_ipv4.is_some()).await;
@@ -437,6 +437,41 @@ pub(super) async fn a_sighup_after_a_refusal(be: Backend, up: bool) {
     };
     let forgotten = tokio::time::timeout(Duration::from_secs(40), forgotten);
     forgotten.await.expect("a node that runs forgets it");
+    watching.abort();
+    be.lock().await.stop_device().await;
+}
+
+/// Between the decision to rebuild and the rebuild, the device of before is still `Running`. If the daemon
+/// looks at it then, it does not forget the choice of the reload: a new device that the server refuses still
+/// has it.
+pub(super) async fn a_reload_choice_outlives_the_old_device(be: Backend) {
+    let answer = watch::Sender::new(Answer::Accept);
+    let be = running(be, &answer, None).await;
+    let watching = tokio::spawn(super::enrolment_loop(be.clone()));
+    let (key, generation, looks) = {
+        let mut be = be.lock().await;
+        be.record_enrolment().await.unwrap();
+        let file = serde_json::json!({ "version": "alpha0", "AuthKey": "tskey-auth-reload" });
+        let dir = be.state_dir.clone();
+        super::tests::use_config(&mut be, &dir, &file.to_string());
+        let (action, key) = be.reload().await.unwrap().unwrap();
+        assert_eq!(action, super::ReloadAction::Rebuild);
+        (key, be.generation, be.lifecycle_tx.clone())
+    };
+    for _ in 0..3 {
+        looks.send_replace(generation);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    answer.send_replace(Answer::Refusal);
+    rebuild_running_device(&be, "reload-config", generation, &mut None, Some(key))
+        .await
+        .unwrap();
+    status(&be, "refused", |s| {
+        s.state == "NeedsLogin" && s.error.is_some()
+    })
+    .await;
+    let kept = be.lock().await.retry_key.clone();
+    assert!(matches!(kept, Some(super::StartKey::KeepLogin)));
     watching.abort();
     be.lock().await.stop_device().await;
 }
