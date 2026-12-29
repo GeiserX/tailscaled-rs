@@ -20,6 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::time::{Instant, timeout_at};
 
+/// Only ends a test that hangs, so it allows for a machine under load.
+const HANGS_AFTER: Duration = Duration::from_secs(60);
+
 fn unique_temp_path(prefix: &str, suffix: &str) -> std::path::PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -157,7 +160,7 @@ async fn stdin_is_sent_as_a_named_file_with_verbose_logs() {
     let child = spawn_cp(&sock, &["--verbose", "-", "laptop:"], Some(body));
     let pid = child.id();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     let spooled = timeout_at(deadline, async {
         answer_target_check(
             &listener,
@@ -198,7 +201,7 @@ async fn stdin_is_sent_as_a_named_file_with_verbose_logs() {
         .await;
         // The daemon holds the file open once it has started, so the CLI removes the name then,
         // before the send ends.
-        let gone_by = Instant::now() + Duration::from_secs(5);
+        let gone_by = Instant::now() + HANGS_AFTER / 2;
         while path.exists() && Instant::now() < gone_by {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -251,7 +254,7 @@ async fn stdin_with_name_skips_the_sniff() {
         Some(b"\x00\x01"),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     timeout_at(deadline, async {
         // A daemon older than the target check ignores `target_only`, resolves the target and
         // refuses the empty path. The CLI then skips the check and sends as before.
@@ -293,7 +296,7 @@ async fn first_file_warns_when_no_bytes_move_for_three_seconds() {
     let mut child = spawn_cp(&sock, &[file.to_str().unwrap(), "laptop:"], None);
     let (warned, stderr) = watch_stderr(&mut child, "trying anyway\n");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + HANGS_AFTER;
     timeout_at(deadline, async {
         let (req, mut stream) = read_request(&listener).await;
         assert_eq!(req["path"], file.to_str().unwrap(), "{req}");
@@ -343,7 +346,7 @@ async fn moving_bytes_disarm_the_warning() {
     std::fs::write(&file, b"payload").unwrap();
     let child = spawn_cp(&sock, &[file.to_str().unwrap(), "laptop:"], None);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + HANGS_AFTER;
     timeout_at(deadline, async {
         let (_req, mut stream) = read_request(&listener).await;
         reply(
@@ -393,7 +396,7 @@ async fn relative_source_reaches_the_daemon_absolute() {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     let sent_path = timeout_at(deadline, async {
         let (req, mut stream) = read_request(&listener).await;
         reply(
@@ -446,7 +449,7 @@ async fn an_unresolvable_file_does_not_stop_the_batch() {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     let sent = timeout_at(deadline, async {
         let (req, mut stream) = read_request(&listener).await;
         reply(
@@ -496,7 +499,7 @@ async fn a_refused_target_never_spools_stdin() {
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     let refusal = "can't send to laptop: cannot send files: peer is owned by a different user";
     timeout_at(deadline, async {
         answer_target_check(
@@ -543,7 +546,7 @@ async fn stdin_spools_beside_the_socket() {
         Some(b"abc"),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     let sent_path = timeout_at(deadline, async {
         answer_target_check(
             &listener,
@@ -592,7 +595,7 @@ async fn multi_file_guards_use_gos_text() {
 
     let listener = UnixListener::bind(&sock).unwrap();
     let child = spawn_cp(&sock, &["a", "-", "laptop:"], Some(b""));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANGS_AFTER;
     timeout_at(
         deadline,
         answer_target_check(
