@@ -21,15 +21,29 @@ you upgrade, check the date of each such server:
 - To log a node in again, run `tnet up --auth-key <new key>`. On Headscale, it stays the same node and keeps its
   address.
 - To log in with a link, run `tnet logout` and then `tnet up`. On Headscale, the server then has a new node with a
-  new address. The old, expired node stays in its list until you delete it. `tnet up` without an auth key gives no link for an expired node
-  and says `node key expired`.
+  new address. The old, expired node stays in its list until you delete it. `tnet up` without an auth key gives no
+  link for an expired node and says `node key expired`.
 - A restart of `tailnetd` still sends the auth key if `TS_AUTH_KEY` is set or the config file has an `AuthKey`.
   If the server takes that key, the node is logged in again. For the config file it is the same in Go.
 
 **To keep a node out for good, revoke its auth key and also delete the node on the control server.** To expire the
 node is not enough if its host still has the key and `tailnetd` restarts. On Headscale 0.28.0, one of the two steps
 alone is not enough either, also with Go: a deleted node joins again with a reusable key, and an expired node that is
-still in the list is let in again with its revoked key.
+still in the list is let in again with its revoked key. Tailscale's own server can differ: we did not measure it.
+
+### `TS_AUTH_KEY` is no longer used for a node that has its login
+
+If `TS_AUTH_KEY` is set and the node has a login on its control server, `tnet set`, `tnet reload-config` and
+`tnet down` followed by `tnet up` now keep that login. Before, they registered the node again with the key. That
+used up a one-time key, and the key of another user added a second node on the server. With a malformed key, the
+node went to `NeedsLogin`.
+
+- To log in again with a key, run `tnet up --auth-key <key>`, or `tnet up --force-reauth` for the key in
+  `TS_AUTH_KEY`.
+- A node without a login still uses `TS_AUTH_KEY`, also if its first start failed. A start of `tailnetd` uses it
+  as before, also for a node with a login.
+- These commands no longer use `TS_CLIENT_ID`, `TS_CLIENT_SECRET`, `TS_ID_TOKEN` and `TS_AUDIENCE` for such a
+  node either.
 
 ## 0.75.0
 

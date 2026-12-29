@@ -194,6 +194,9 @@ impl Backend {
             Ok(mut pending) => {
                 if keep_login {
                     pending.start_with_the_login();
+                } else {
+                    // As for the auth key, a start at boot uses them also with a login.
+                    config::use_env_workload_identity(&mut pending.config);
                 }
                 Ok(Some((pending, authkey)))
             }

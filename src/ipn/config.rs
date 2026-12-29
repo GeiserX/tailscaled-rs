@@ -854,13 +854,24 @@ fn check_key_dir_creatable(key_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The auth key in `TS_AUTHKEY` or `TS_AUTH_KEY`, which every build carries.
+/// The auth key in `TS_AUTHKEY` or `TS_AUTH_KEY`. Only a build of a node without a login carries it.
 pub(super) fn env_auth_key() -> Option<String> {
     #[cfg(test)]
     if let Some(key) = super::tests::ENV_AUTH_KEY.with(|k| k.borrow().clone()) {
         return Some(key);
     }
     tailscale::config::auth_key_from_env()
+}
+
+/// Set the workload-identity fields to those of the environment. The engine gets an auth key with them.
+pub(super) fn use_env_workload_identity(config: &mut tailscale::Config) {
+    let env = tailscale::Config::default_from_env();
+    config.client_id = env.client_id;
+    config.client_secret = env.client_secret;
+    config.id_token = env.id_token;
+    config.audience = env.audience;
+    #[cfg(test)]
+    super::tests::ENV_CLIENT_SECRET.with(|s| config.client_secret.clone_from(&s.borrow()));
 }
 
 /// The control server that a device built with this [`Prefs::control_url`] talks to: that URL, else
@@ -911,6 +922,7 @@ pub(super) fn build_config_with_key(
 ) -> Result<tailscale::Config> {
     let mut config = tailscale::Config::default_from_env();
     config.auth_key = env_auth_key();
+    use_env_workload_identity(&mut config);
     // An admin who expires a node wants a new login. The engine would register it again by itself with
     // the auth key it keeps. Go keeps the key too, but waits for a login (v1.106.8
     // `ipn/ipnlocal/local.go:7305-7310`).
