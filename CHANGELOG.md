@@ -27,6 +27,21 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.76.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.75.0...v0.76.0) (2026-12-30)
+
+
+### Features
+
+* **daemon:** log an expired node in again as the same node ([79b2612](https://github.com/GeiserX/tailscaled-rs/commit/79b2612ef2078d0a597f7c1ca48977eda50be4a2))
+* **engine:** move to the engine's 0.72.0 ([90f94c7](https://github.com/GeiserX/tailscaled-rs/commit/90f94c708f59a68483bd7ed5fa1c35e0b3e5051d))
+
+
+### Bug Fixes
+
+* **daemon:** keep a node logged out when its login expires ([4209a9b](https://github.com/GeiserX/tailscaled-rs/commit/4209a9b893f1f8896c3b3586a2c006412f875480))
+* **daemon:** keep the login of a node when it gets a new device ([7e2d179](https://github.com/GeiserX/tailscaled-rs/commit/7e2d17925e8ee0d926f1f927bbd81cda25303d8a))
+* **daemon:** keep the node on `up --force-reauth` with an auth key ([32ec1d9](https://github.com/GeiserX/tailscaled-rs/commit/32ec1d9c2dbb23d7e86c187a4e9fb718a61ca062))
+
 ## [0.75.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.74.0...v0.75.0) (2026-12-29)
 
 
