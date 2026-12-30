@@ -30,6 +30,8 @@ back.
 - **What this costs:** a `tailnetd` that somebody takes over can then change the files in `/etc`, and so take over the
   host. The unit for a node without TUN mode stays closed. If your host uses systemd-resolved, `tailnetd` does not write
   to `/etc`, and you can close it again: a comment in the new unit says how.
+- **After a crash of `tailnetd`, names do not resolve on such a host** until the old settings are back. The systemd unit
+  sees to that by itself. Without the unit, start `tailnetd` again as root, or run `sudo tailnetd --cleanup`.
 - To keep the DNS settings of the host as they are, run `sudo tnet set --accept-dns=false`.
 - In a container with a read-only `/etc`, the node also works without the DNS settings, and `tnet status` says so.
 
