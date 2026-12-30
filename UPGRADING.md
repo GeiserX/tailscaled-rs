@@ -25,6 +25,8 @@ back.
     ReadWritePaths=/etc
     ReadWritePaths=-/run/resolvconf
     ```
+- **With Homebrew, do not run `sudo tnet install`:** it starts a second `tailnetd` beside the one of Homebrew. The service
+  file that Homebrew makes on Linux does not close `/etc`, so upgrade with `brew` as before.
 - **What this costs:** a `tailnetd` that somebody takes over can then change the files in `/etc`, and so take over the
   host. The unit for a node without TUN mode stays closed. If your host uses systemd-resolved, `tailnetd` does not write
   to `/etc`, and you can close it again: a comment in the new unit says how.
@@ -39,7 +41,7 @@ the host, and on macOS also its routes into a `utun` that is gone. Before, it re
 If Go's `tailscaled` runs on the same host, `--cleanup` leaves the network settings alone and ends with 1. It also ends
 with 1 if something could not be removed. A script that checks the exit code has to expect that. The systemd units
 ignore this exit code. With an older unit, the service can show as failed after a clean stop, so install the unit
-again with `sudo tnet install`.
+again as above. The service of Homebrew does not run `--cleanup`.
 
 ## 0.76.2
 
