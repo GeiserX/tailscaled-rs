@@ -1866,9 +1866,10 @@ async fn sleep_until_armed(armed: Option<&ReconnectTimer>) {
     }
 }
 
-/// Fire one due reconnect: re-check Go's two guards under the lock, then bring the node up off-lock
-/// and log the outcome in Go's words (`automatically reconnected as %q after %v`, or the matching
-/// failure line).
+/// Fire one due reconnect: re-check Go's two guards and begin the bring-up in one locked step, then
+/// build off-lock and log the outcome in Go's words (`automatically reconnected as %q after %v`, or the
+/// matching failure line). Go too holds `b.mu` from the guards to the edit. Between two steps, a `switch`
+/// could load another profile, or a `down` could want this one to stay down.
 ///
 /// The bring-up carries **no auth key**, which is what Go's `WantRunning:true` edit amounts to: the
 /// node resumes from the registration it still holds. A profile whose key a `logout` discarded has
@@ -1878,7 +1879,8 @@ async fn reconnect_now(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     armed: &ReconnectTimer,
 ) {
-    let profile = {
+    let origin = UpOrigin::Daemon;
+    let (profile, begun) = {
         let mut be = backend.lock().await;
         if !be.claim_due_reconnect(armed) {
             return;
@@ -1886,21 +1888,22 @@ async fn reconnect_now(
         // Go names the profile's login name in the message; this fork has no user profile on the
         // backend, so it names the profile the way every other operator-facing line here does (the
         // display name, falling back to the id) — the same choice the always-on audit record makes.
-        be.current_profile_name().await
+        let profile = be.current_profile_name().await;
+        let authkey = be.policy_auth_key(origin).await;
+        // A failed save is in the log, and in the health warning.
+        let begun = be
+            .begin_up_from(UpOptions::default(), None, origin, None)
+            .await;
+        (profile, begun.map(|pending| (pending, authkey)))
     };
     let after = armed.after_go();
-    // A failed save is in the log, and in the health warning.
-    let failed = &mut None;
-    match drive_up_as(
-        backend,
-        None,
-        None,
-        UpOptions::default(),
-        UpOrigin::Daemon,
-        failed,
-    )
-    .await
-    {
+    let up = match begun {
+        Ok((pending, authkey)) => {
+            build_until_settled(backend, pending, authkey, None, origin, false).await
+        }
+        Err(e) => Err(e),
+    };
+    match up {
         Ok(()) => tracing::info!(
             "always-on: automatically reconnected as {} after {after}",
             syspolicy::quoted(&profile)
@@ -3521,7 +3524,7 @@ pub async fn drive_up(
 ) -> Result<()> {
     let interactive = authkey.is_none() && wif.is_none();
     let mut failed = None;
-    let result = drive_up_as(backend, authkey, wif, opts, UpOrigin::Operator, &mut failed).await;
+    let result = drive_up_inner(backend, authkey, wif, opts, &mut failed).await;
     let is_up = result.is_ok();
     report_unsaved(backend, failed, result).await.map_err(|e| {
         // `tnet up` waits for the login link only after a success. Whether the node must log in is not
@@ -3534,14 +3537,12 @@ pub async fn drive_up(
     })
 }
 
-/// [`drive_up`] for a bring-up of the given [`UpOrigin`]: the always-on reconnect is the daemon's
-/// own, so an old saved exit-node pair does not keep the node down.
-async fn drive_up_as(
+/// [`drive_up`] without the error for a failed save.
+async fn drive_up_inner(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     authkey: Option<secrecy::SecretString>,
     wif: Option<WifCreds>,
     opts: UpOptions,
-    origin: UpOrigin,
     failed: &mut Option<UnsavedPrefs>,
 ) -> Result<()> {
     // Phase 1: brief lock — prep + persist prefs, build Config (folding in any transient WIF creds),
@@ -3550,10 +3551,8 @@ async fn drive_up_as(
     // any device down, so a gate read after it would be reading the state this very `up` created,
     // not the state the node was in when the operator asked.
     let (mut authkey, mut opts) = (authkey, opts);
-    let can_change_user = match origin {
-        UpOrigin::Operator => ask_change_user(backend, None, opts.ssh, opts.reset).await,
-        UpOrigin::Daemon => None,
-    };
+    let origin = UpOrigin::Operator;
+    let can_change_user = ask_change_user(backend, None, opts.ssh, opts.reset).await;
     let pending = {
         let mut be = backend.lock().await;
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
@@ -20381,19 +20380,18 @@ mod tests {
             .expect("the daemon's rebuild is not refused over a saved pair");
         assert!(backend.lock().await.device.is_some());
         // The always-on reconnect.
-        backend.lock().await.stop_device().await;
-        drive_up_as(
-            &backend,
-            None,
-            None,
-            UpOptions::default(),
-            UpOrigin::Daemon,
-            &mut None,
-        )
-        .await
-        .expect("the always-on reconnect is not refused over a saved pair");
+        let armed = {
+            let mut be = backend.lock().await;
+            be.stop_device().await;
+            permitted_disconnect(&mut be, Some(Duration::ZERO));
+            be.reconnect_tx.borrow().clone().expect("armed")
+        };
+        reconnect_now(&backend, &armed).await;
         let mut be = backend.lock().await;
-        assert!(be.device.is_some());
+        assert!(
+            be.device.is_some(),
+            "the always-on reconnect is not refused over a saved pair"
+        );
         // An operator naming a pref (here an unrelated one) is still judged on the result.
         let Err(err) = be
             .begin_up(
@@ -22222,6 +22220,48 @@ mod tests {
             ENV_CONTROL_URL.with(|u| *u.borrow_mut() = None);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The lock is fair, so a command that waits for it gets it as soon as the reconnect lets go. In Go
+    /// the reconnect lets go only after it has begun the bring-up.
+    #[tokio::test]
+    async fn no_command_gets_between_the_check_of_a_reconnect_and_its_start() {
+        for command in ["switch", "down"] {
+            // `work` is down, and its user left it so.
+            let (mut be, dir, held) =
+                backend_with_work("reconnect-race", |work| work.want_running = false).await;
+            permitted_disconnect(&mut be, Some(Duration::ZERO));
+            let armed = be.reconnect_tx.borrow().clone().expect("armed");
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+
+            let first = be.clone().lock_owned().await;
+            let reconnect = tokio::spawn({
+                let be = be.clone();
+                async move { reconnect_now(&be, &armed).await }
+            });
+            tokio::task::yield_now().await;
+            let then = tokio::spawn({
+                let be = be.clone();
+                async move {
+                    let mut be = be.lock().await;
+                    match command {
+                        "switch" => be.switch_profile("work").await.map(drop),
+                        _ => be.down(alwayson::Actor::Daemon).await,
+                    }
+                }
+            });
+            tokio::task::yield_now().await;
+            drop(first);
+            then.await.unwrap().unwrap();
+            reconnect.await.unwrap();
+
+            let mut be = be.lock().await;
+            assert!(!be.prefs.want_running, "{command}");
+            assert!(be.device.is_none(), "{command}");
+            be.stop_device().await;
+            drop(held);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
