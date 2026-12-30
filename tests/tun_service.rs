@@ -10,6 +10,7 @@
 //! `TAILNETD_HS_AUTHKEY` for a Headscale with MagicDNS.
 #![cfg(all(target_os = "linux", feature = "tun"))]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant, SystemTime};
@@ -84,9 +85,22 @@ fn files_in_etc() -> String {
 }
 
 /// Every file where the daemon can have DNS settings, with a sum of what is in it, or where a link leads.
-fn contents() -> String {
-    sh("dirs=/etc; [ ! -d /run/resolvconf ] || dirs='/etc /run/resolvconf'
-        { find $dirs -type f -exec sha256sum '{}' +; find $dirs ! -type f -printf '%y %p %l\\n'; } | sort")
+fn contents() -> BTreeSet<String> {
+    let listed = sh(
+        "dirs=/etc; [ ! -d /run/resolvconf ] || dirs='/etc /run/resolvconf'
+        find $dirs -type f -exec sha256sum '{}' +; find $dirs ! -type f -printf '%y %p %l\\n'",
+    );
+    listed.lines().map(str::to_owned).collect()
+}
+
+/// Two lists of [`contents`] are the same. If not, say only what differs.
+fn assert_same(is: &BTreeSet<String>, should: &BTreeSet<String>, when: &str) {
+    let new: Vec<_> = is.difference(should).collect();
+    let gone: Vec<_> = should.difference(is).collect();
+    assert!(
+        new.is_empty() && gone.is_empty(),
+        "{when}: new {new:?}, gone {gone:?}"
+    );
 }
 
 fn resolv_conf() -> String {
@@ -284,10 +298,18 @@ fn root_a_node_with_the_tun_unit_of_0_76_1_works_without_host_dns() {
     assert_eq!(resolv_conf(), host.servers);
 }
 
-/// The service sets the DNS of the host and puts every file back, at a stop and after a crash. `while_up` looks
-/// at the files in between.
-fn the_service_sets_dns_and_puts_it_back(node: &Node, what: &str, while_up: impl Fn()) {
-    let before = contents();
+/// The service sets the DNS of the host and puts every file back, at a stop and after a crash. Only `stays`,
+/// entries of [`contents`], may be new then, and has to be. `while_up` looks at the files in between.
+fn the_service_sets_dns_and_puts_it_back(
+    node: &Node,
+    what: &str,
+    stays: &[&str],
+    while_up: impl Fn(),
+) {
+    let mut after = contents();
+    for entry in stays {
+        assert!(after.insert((*entry).to_owned()), "{what}: {entry}");
+    }
     let host_has = resolv_conf();
     for crash in [false, true] {
         let when = format!("{what}, crash: {crash}");
@@ -308,13 +330,13 @@ fn the_service_sets_dns_and_puts_it_back(node: &Node, what: &str, while_up: impl
             assert_stopped_in_order();
         }
         assert_eq!(resolv_conf(), host_has, "{when}");
-        assert_eq!(contents(), before, "{when}");
+        assert_same(&contents(), &after, &when);
     }
     // What a crash leaves besides DNS goes with the next node.
     sh("systemctl reset-failed tailnetd && systemctl start tailnetd");
     node.has_dns();
     assert_stopped_in_order();
-    assert_eq!(contents(), before, "{what}, at the end");
+    assert_same(&contents(), &after, &format!("{what}, at the end"));
 }
 
 /// The unit that we ship, for each way in which a host has its `/etc/resolv.conf`.
@@ -328,7 +350,7 @@ fn root_the_tun_unit_lets_the_node_set_dns_and_put_it_back() {
     let node = Node::up(Path::new(STATE), "new-unit");
     assert_stopped_in_order();
 
-    the_service_sets_dns_and_puts_it_back(&node, "a file", || {
+    the_service_sets_dns_and_puts_it_back(&node, "a file", &[], || {
         assert_eq!(std::fs::read_to_string(BACKUP).unwrap(), host.servers);
     });
 
@@ -337,7 +359,7 @@ fn root_the_tun_unit_lets_the_node_set_dns_and_put_it_back() {
     std::fs::write(target, &host.servers).unwrap();
     std::fs::remove_file(RESOLV_CONF).unwrap();
     std::os::unix::fs::symlink(target, RESOLV_CONF).unwrap();
-    the_service_sets_dns_and_puts_it_back(&node, "a link into /run", || {
+    the_service_sets_dns_and_puts_it_back(&node, "a link into /run", &[], || {
         assert_eq!(std::fs::read_link(BACKUP).unwrap(), Path::new(target));
         assert_eq!(std::fs::read_to_string(target).unwrap(), host.servers);
     });
@@ -348,7 +370,8 @@ fn root_the_tun_unit_lets_the_node_set_dns_and_put_it_back() {
     host.has_a_file();
     let install = format!(
         "set -e; cd /run; export DEBIAN_FRONTEND=noninteractive
-         curl -fsSL --retry 3 -o resolvconf.deb {RESOLVCONF_DEB}
+         curl -fsSL --retry 3 -o resolvconf.deb {RESOLVCONF_DEB} || {{
+             echo 'the download of resolvconf from Debian failed' >&2; exit 1; }}
          echo '{RESOLVCONF_SHA256}  resolvconf.deb' | sha256sum -c -
          apt-get update; apt-get install -y ./resolvconf.deb
          systemctl stop resolvconf-pull-resolved.path; resolvconf -d systemd-resolved"
@@ -364,7 +387,9 @@ fn root_the_tun_unit_lets_the_node_set_dns_and_put_it_back() {
     ));
     std::fs::remove_file(target).unwrap();
     assert!(resolv_conf().contains("nameserver "), "{}", resolv_conf());
-    the_service_sets_dns_and_puts_it_back(&node, "resolvconf", || {
+    // Like Go's, the engine takes its script away and leaves the folder that it made for it, empty.
+    let folder = "d /etc/resolvconf/update-libc.d ";
+    the_service_sets_dns_and_puts_it_back(&node, "resolvconf", &[folder], || {
         for file in [
             "/etc/resolvconf/update-libc.d/tailscale",
             "/run/resolvconf/interface/tun-tailscale.inet",
