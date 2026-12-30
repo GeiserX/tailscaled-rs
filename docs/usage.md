@@ -85,10 +85,18 @@ control server refuses the login, `tnet status` shows `login failed:` with the r
 keeps its key. Add `--timeout` to wait until the login is finished; a refused login then exits non-zero.
 
 The connection restarts for a moment when the command also changes a setting, or when the node was
-brought up with an auth key. The old key is discarded first, as before, when you pass an auth key or
-change the control server, and when the node has no working login. On a tailnet with Tailnet Lock the
-command is refused, because the new key would need a new signature. So still avoid running it over a
-remote SSH/RDP session you could lock yourself out of.
+brought up with an auth key. So still avoid running it over a remote SSH/RDP session you could lock
+yourself out of.
+
+With an auth key, from the command or from `TS_AUTH_KEY`, there is no URL. The node goes offline, logs in
+with a new node key, and stays the same node with the same address. If the server refuses the auth key, run
+`tnet up`: the node still has its old login. If `tailnetd` stops in the moment after the server has accepted
+the new key and before the key is saved, the node needs one more login, and a one-time auth key is used up
+by then. When you change the control server, or when the node has no login, the key file is discarded first
+and the node registers as a new one.
+
+On a tailnet with Tailnet Lock the command is refused, because the new key would need a new signature. An
+auth key that is signed for the lock (`tnet lock sign`) works.
 
 `tnet up` also answers to the spellings Go's `tailscale up` uses, so a command line copied from Go
 runs unedited: `--auth-key` is an alias of `--authkey` (and, like Go, a value of `file:<path>` under

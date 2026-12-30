@@ -72,7 +72,7 @@ path = "src/bin/tnet.rs"
 # here with `scripts/check-engine-on-crates-io.sh`, and that the facade was cut from this rev with
 # `scripts/check-engine-rev-released.sh`.
 #
-# The pin is the commit of the engine's tag v0.71.0.
+# The pin is the commit of the engine's tag v0.72.0.
 # Since v0.57.5 the engine stores the Serve config
 # in Go's `ipn.ServeConfig` shape, which `src/ipn/serve.rs` maps onto (docs/ENGINE_ASKS.md ask
 # #47), and since v0.57.7 its IPN bus ticks on a self-only netmap change (ask #46). Since v0.57.8 a stalled map poll
@@ -108,7 +108,7 @@ path = "src/bin/tnet.rs"
 #   paths = ["/path/to/your/tailscale-rs/checkout"]
 # transparently overrides this git dep when the local checkout's version matches the pin —
 # so you can edit the engine and rebuild the daemon with no manifest change. See docs/development.md.
-tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "d71e119ed9d7bc0ae4dbef064c28ff6aaa939107" }
+tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "6d5ea43f48e2065088abd86d6d7229289e9c4751" }
 # The engine's control crate, pinned to the SAME rev as `tailscale` above (Cargo unifies it to the
 # identical crate instance, so its types ARE the ones the `tailscale` facade's signatures use). We
 # need it directly only to NAME `ts_control::FunnelOptions` for `Device::listen_funnel`: the engine
@@ -116,25 +116,25 @@ tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/t
 # NOT `FunnelOptions`/`FunnelError`, so the funnel listener is otherwise uncallable from outside the
 # engine crate. Keep this rev in lockstep with `tailscale`'s. Not needed once the engine re-exports the
 # Funnel types at its root.
-ts_control = { package = "geiserx_ts_control", git = "https://github.com/GeiserX/tailscale-rs", rev = "d71e119ed9d7bc0ae4dbef064c28ff6aaa939107" }
+ts_control = { package = "geiserx_ts_control", git = "https://github.com/GeiserX/tailscale-rs", rev = "6d5ea43f48e2065088abd86d6d7229289e9c4751" }
 
 # The engine's capability-version constant (`CapabilityVersion::CURRENT`), needed to report `cap` in
 # `tnet version --json` (Go's `version.Meta.cap`). Already an engine transitive dep + a published
 # crate; the facade does not re-export it, so name it directly — same workaround pattern as the
 # `ts_control` dep above. Keep this rev in lockstep with `tailscale`'s.
-ts_capabilityversion = { package = "geiserx_ts_capabilityversion", git = "https://github.com/GeiserX/tailscale-rs", rev = "d71e119ed9d7bc0ae4dbef064c28ff6aaa939107" }
+ts_capabilityversion = { package = "geiserx_ts_capabilityversion", git = "https://github.com/GeiserX/tailscale-rs", rev = "6d5ea43f48e2065088abd86d6d7229289e9c4751" }
 
 # The engine's Tailnet Lock crate, for its AUM CBOR decoder (`ts_tka::Aum::from_cbor`) and hash.
 # `tnet lock log --json=1` decodes each update the way Go's `PrintTailnetLockLogJSONV1` does, and
 # a second, hand-written decoder of a consensus-relevant format would be the wrong thing to own.
 # Already an engine transitive dep; the facade does not re-export it. Keep this rev in lockstep
 # with `tailscale`'s.
-ts_tka = { package = "geiserx_ts_tka", git = "https://github.com/GeiserX/tailscale-rs", rev = "d71e119ed9d7bc0ae4dbef064c28ff6aaa939107" }
+ts_tka = { package = "geiserx_ts_tka", git = "https://github.com/GeiserX/tailscale-rs", rev = "6d5ea43f48e2065088abd86d6d7229289e9c4751" }
 
 # The engine's netcheck. `Device::run_netcheck` replaces the report that the node itself goes by, so
 # `tnet netcheck` runs its own (Go's CLI does the same). The facade re-exports the types but not
 # `run_report`. Already an engine transitive dep. Keep this rev in lockstep with `tailscale`'s.
-ts_netcheck = { package = "geiserx_ts_netcheck", git = "https://github.com/GeiserX/tailscale-rs", rev = "d71e119ed9d7bc0ae4dbef064c28ff6aaa939107" }
+ts_netcheck = { package = "geiserx_ts_netcheck", git = "https://github.com/GeiserX/tailscale-rs", rev = "6d5ea43f48e2065088abd86d6d7229289e9c4751" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
 serde = { version = "1", features = ["derive"] }
@@ -293,7 +293,7 @@ tokio = { version = "1", features = ["test-util"] }
 hyper = { version = "1", default-features = false, features = ["http2", "server"] }
 noise-protocol = "0.2"
 noise-rust-crypto = "0.6"
-ts_control_noise = { package = "geiserx_ts_control_noise", git = "https://github.com/GeiserX/tailscale-rs", rev = "d71e119ed9d7bc0ae4dbef064c28ff6aaa939107" }
+ts_control_noise = { package = "geiserx_ts_control_noise", git = "https://github.com/GeiserX/tailscale-rs", rev = "6d5ea43f48e2065088abd86d6d7229289e9c4751" }
 
 [profile.release]
 strip = true

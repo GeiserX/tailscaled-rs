@@ -23,7 +23,7 @@ use tailscaled_rs::goduration::{format_go_duration, parse_go_duration};
 use tailscaled_rs::ipn::selfupdate::{
     homebrew_update_refusal, host_release_triple, running_binary_homebrew_formula,
 };
-use tailscaled_rs::localapi::{Request, Response, RevertedPref};
+use tailscaled_rs::localapi::{KEY_NEEDS_SIGNATURE, Request, Response, RevertedPref};
 use tailscaled_rs::prefs::{mask_tskey_in_output, redact_url_credentials_in_text};
 
 /// Env var consulted for the auth key when neither `--authkey` nor `--authkey-file` is given.
@@ -5396,12 +5396,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                         } else if kept {
                             eprintln!("{}", login_failure_text(&reason));
                         } else {
-                            eprintln!();
-                            eprintln!("registration failed: {}", failure_reason_text(&reason));
-                            eprintln!(
-                                "(this is a permanent failure — re-run `tnet up --authkey <NEW_KEY>` \
-                                 with a fresh key; the same key will keep failing)"
-                            );
+                            eprint!("{}", registration_failure_text(&reason));
                         }
                         std::process::exit(1);
                     }
@@ -5891,13 +5886,17 @@ fn health_block(health: &[String]) -> String {
 }
 
 /// A terminal registration failure: the engine's retries and a re-run with the same key both
-/// loop forever, so spell out that the operator must re-authenticate with a fresh key.
+/// loop forever, so spell out that the operator must re-authenticate with a fresh key. A reason that says
+/// what to do stands alone.
 fn registration_failure_text(reason: &str) -> String {
-    format!(
-        "\nregistration failed: {}\n(this is a permanent failure — re-run `tnet up --authkey \
-         <NEW_KEY>` with a fresh key; the same key will keep failing)\n",
-        failure_reason_text(reason)
-    )
+    let advice = if reason == KEY_NEEDS_SIGNATURE {
+        ""
+    } else {
+        "(this is a permanent failure — re-run `tnet up --authkey <NEW_KEY>` with a fresh key; the \
+         same key will keep failing)\n"
+    };
+    let reason = failure_reason_text(reason);
+    format!("\nregistration failed: {reason}\n{advice}")
 }
 
 /// `debug capture`: send DebugCapture (a long-lived write — the daemon taps the dataplane for
@@ -17412,11 +17411,15 @@ fn render_status_html(s: &tailscaled_rs::localapi::StatusReport) -> String {
             href = html_escape(url),
         ));
     } else if let Some(err) = &s.error {
+        let advice = if err == KEY_NEEDS_SIGNATURE {
+            ""
+        } else {
+            "<br><span class=\"k\">This is a permanent failure — re-authenticate with a fresh key \
+             (`tnet up --authkey &lt;NEW_KEY&gt;`); the same key will keep failing.</span>"
+        };
         h.push_str(&format!(
             "<div style=\"margin-top:1rem;padding:12px;border:1px solid #c0392b;background:#fdecea;\">\
-             <strong>Registration failed:</strong> {}<br>\
-             <span class=\"k\">This is a permanent failure — re-authenticate with a fresh key \
-             (`tnet up --authkey &lt;NEW_KEY&gt;`); the same key will keep failing.</span></div>",
+             <strong>Registration failed:</strong> {}{advice}</div>",
             html_escape(err),
         ));
     }
@@ -21603,6 +21606,23 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    /// A new auth key without a signature does not help, so that advice would be wrong.
+    #[test]
+    fn a_login_that_needs_a_signature_gets_only_its_own_advice() {
+        let status = tailscaled_rs::localapi::StatusReport {
+            error: Some(KEY_NEEDS_SIGNATURE.to_string()),
+            ..Default::default()
+        };
+        for shown in [
+            registration_failure_text(KEY_NEEDS_SIGNATURE),
+            render_status_html(&status),
+        ] {
+            assert!(shown.contains("tnet lock local-disable"), "{shown}");
+            assert!(!shown.contains("keep failing"), "{shown}");
+        }
+        assert!(registration_failure_text("no such key").contains("keep failing"));
     }
 
     #[test]
@@ -29650,6 +29670,7 @@ mod tests {
         };
         let fhtml = render_status_html(&failed);
         assert!(fhtml.contains("Registration failed") && fhtml.contains("bad key &lt;x&gt;"));
+        assert!(fhtml.contains("keep failing"));
         assert!(
             !fhtml.contains("Log in to authenticate"),
             "a terminal failure must not offer a login link (re-running won't help)"

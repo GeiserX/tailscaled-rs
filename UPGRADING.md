@@ -18,11 +18,11 @@ you upgrade, check the date of each such server:
   the login has no end.
 - To turn the expiry off, use "Disable key expiry" for the node in the Tailscale admin console. On Headscale, set
   a later date with `headscale nodes expire --identifier <id> --expiry <date>`.
-- To log a node in again, run `tnet up --auth-key <new key>`. On Headscale, it stays the same node and keeps its
-  address.
-- To log in with a link, run `tnet logout` and then `tnet up`. On Headscale, the server then has a new node with a
-  new address. The old, expired node stays in its list until you delete it. `tnet up` without an auth key gives no
-  link for an expired node and says `node key expired`.
+- To log a node in again, run `tnet up` and open the link that it prints, or run `tnet up --auth-key <new key>`. It
+  stays the same node and keeps its address. Before, `tnet up` gave no link for an expired node and said
+  `node key expired`.
+- If Tailnet Lock is on, the new login needs an auth key that is signed for it (`tnet lock sign`). If the tailnet no
+  longer uses the lock but the node still does, run `tnet lock local-disable`. The login then goes on by itself.
 - A restart of `tailnetd` still sends the auth key if `TS_AUTH_KEY` is set or the config file has an `AuthKey`.
   If the server takes that key, the node is logged in again. For the config file it is the same in Go.
 
@@ -30,6 +30,15 @@ you upgrade, check the date of each such server:
 node is not enough if its host still has the key and `tailnetd` restarts. On Headscale 0.28.0, one of the two steps
 alone is not enough either, also with Go: a deleted node joins again with a reusable key, and an expired node that is
 still in the list is let in again with its revoked key. Tailscale's own server can differ: we did not measure it.
+
+### `tnet up --force-reauth` with an auth key keeps the node
+
+With an auth key, from the command or from `TS_AUTH_KEY`, `tnet up --force-reauth` now keeps the node and its
+address, as in Go. Only the node key is new. Before, the control server got a second node with a new address, and
+the old one stayed in its list.
+
+- If the server refuses the auth key, run `tnet up`. The node still has its old login.
+- To get a new node on purpose, run `tnet logout` and then `tnet up`.
 
 ### `TS_AUTH_KEY` is no longer used for a node that has its login
 
@@ -55,6 +64,15 @@ node went to `NeedsLogin`.
   `tnet reload-config`. Before, that needed a restart. Go does not do this. With the same `AuthKey` as before, the
   node stays logged out, as in Go, and the command now says so and what to do. A node that still has its login keeps
   it.
+
+### Linux: a TUN interface of your own after a crash
+
+This is only for a node in TUN mode on an interface that you made yourself and that stays when `tailnetd` ends. After
+a crash, `tailnetd` refused to start until somebody removed its old routes from route table 52. Now the next start
+takes them over.
+
+- After a crash of an older version, remove those routes once by hand. The error names the route and gives the
+  command.
 
 ## 0.75.0
 

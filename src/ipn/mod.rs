@@ -3008,9 +3008,18 @@ pub struct PendingUp {
     can_change_user: Option<Result<()>>,
     /// The node starts with the login that it has: no auth key, also not the one from the environment.
     keep_login: bool,
+    /// The first registration gives the node a new key ([`ForcedLogin::AtStart`]).
+    new_node_key: bool,
+    /// Tells of a later [`generation`](Backend::generation) than the one of this build.
+    lifecycle: tokio::sync::watch::Receiver<u64>,
 }
 
 impl PendingUp {
+    /// Whether something has replaced this build already.
+    fn is_replaced(&self) -> bool {
+        self.lifecycle.has_changed().unwrap_or(false) && *self.lifecycle.borrow() != self.generation
+    }
+
     /// Set [`keep_login`](PendingUp::keep_login).
     fn start_with_the_login(&mut self) {
         self.keep_login = true;
@@ -3037,6 +3046,17 @@ pub(crate) async fn ask_change_user(
         (cfg!(feature = "ssh") && runs_ssh).then_some(be.change_user)?
     };
     tokio::task::spawn_blocking(check).await.ok()
+}
+
+/// How `up --force-reauth` logs in on a new device, if the node stays the same node: it keeps its machine
+/// key, and its old node key until control has accepted the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForcedLogin {
+    /// The node starts with the key that it has, and works with it until a person has logged in.
+    AfterStart,
+    /// The first registration is the login. It has an auth key, which can be good for one registration
+    /// only. Go does the same (`Start` and `StartLoginInteractive`, `cmd/tailscale/cli/up.go:706-719`).
+    AtStart,
 }
 
 /// A superseded device returned by [`Backend::finish_up`] for off-lock teardown by
@@ -3391,9 +3411,22 @@ async fn build_device_with_wait_timeout(
             ));
         }
     }
+    // The server could accept the new key of a device that nobody installs: that key would be lost, and
+    // a one-time auth key used up.
+    if pending.new_node_key && pending.is_replaced() {
+        return Err(anyhow!("a later change replaced this start"));
+    }
     #[cfg(test)]
-    tests::record_build(&pending.cache_dir, &pending.config, authkey.as_ref());
-    let built = tailscale::Device::new_with_secret(&pending.config, authkey).await;
+    tests::record_build(pending, authkey.as_ref());
+    let built = if pending.new_node_key {
+        use secrecy::ExposeSecret as _;
+        // As `new_with_secret` does it.
+        let authkey = authkey.map(|key| key.expose_secret().to_owned());
+        let flags = tailscale::LoginFlags::INTERACTIVE;
+        tailscale::Device::new_with_login(&pending.config, authkey, flags).await
+    } else {
+        tailscale::Device::new_with_secret(&pending.config, authkey).await
+    };
     #[cfg(test)]
     tests::record_build_finished(&pending.cache_dir);
     built.map_err(|e| engine_error(&e, format!("engine start failed: {e:?}")))
@@ -5077,9 +5110,9 @@ pub struct Backend {
     /// The login `up --force-reauth` started on the installed device, and its result. Ends with the
     /// device.
     relogin: Option<Relogin>,
-    /// The device that is built now must log in again once it is up. Set by
+    /// The device that is built now logs in again, for `up --force-reauth`. Set by
     /// [`begin_up`](Backend::begin_up), taken by [`finish_up`](Backend::finish_up).
-    login_after_start: bool,
+    forced_login: Option<ForcedLogin>,
     /// The profile has logged in, and saving that failed. See
     /// [`record_enrolment`](Backend::record_enrolment).
     login_unsaved: bool,
@@ -5655,7 +5688,7 @@ impl Backend {
             outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
             relogin: None,
-            login_after_start: false,
+            forced_login: None,
             login_unsaved: false,
             device_server: None,
             built_with_credentials: false,
@@ -7879,8 +7912,9 @@ impl Backend {
     }
 
     /// Whether `up --force-reauth`, which has to build a new device, can start it with the key the
-    /// node has and log in after that. Otherwise the key is discarded, so that the registration is
-    /// the login:
+    /// node has and log in after that. Otherwise the registration is the login:
+    /// [`can_log_in_at_start`](Backend::can_log_in_at_start) decides if the node keeps its identity, or
+    /// if the key is discarded.
     ///
     /// - without a key that control has accepted there is nothing to keep;
     /// - a key that control refuses, or that waits for a person or an admin, does not bring the node
@@ -7900,6 +7934,21 @@ impl Backend {
             && !opts.has_auth_key
             && wif.is_none()
             && config::env_auth_key().is_none()
+            && self.keeps_control_server(opts, true)
+    }
+
+    /// Whether `up --force-reauth` with an auth key, or with workload-identity credentials, can give the
+    /// node a new key at the start of its new device. It needs a login on the server that it stays on.
+    fn can_log_in_at_start(&self, opts: &UpOptions, wif: Option<&WifCreds>) -> bool {
+        let has_credentials =
+            opts.has_auth_key || wif.is_some() || config::env_auth_key().is_some();
+        let server = config::control_server(self.prefs.control_url.as_deref());
+        // An older release recorded no server.
+        let confirmed = self.confirmed_server().map(login_server_name);
+        let login = confirmed.or_else(|| self.recorded_login_server());
+        has_credentials
+            && self.is_enrolled()
+            && server.is_ok_and(|server| names_login_server(login.as_deref(), &server))
             && self.keeps_control_server(opts, true)
     }
 
@@ -7949,7 +7998,7 @@ impl Backend {
         &mut self,
         force_reauth: bool,
         keep_login: bool,
-        login_after_start: &mut bool,
+        forced_login: &mut Option<ForcedLogin>,
     ) -> Result<()> {
         // Tear down any existing device first so `up` is idempotent / reconfiguring.
         // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
@@ -7985,11 +8034,12 @@ impl Backend {
         // cannot save it discards the key below, which also clears the entry.
         if !force_reauth {
             self.save_unsaved_key().await?;
-        } else if *login_after_start {
-            *login_after_start =
-                self.save_unsaved_key().await.is_ok() && self.has_persisted_node_key().await;
+        } else if forced_login.is_some()
+            && !(self.save_unsaved_key().await.is_ok() && self.has_persisted_node_key().await)
+        {
+            *forced_login = None;
         }
-        self.login_after_start = *login_after_start;
+        self.forced_login = *forced_login;
         // `--reset` (Go `tailscale up --reset`): the one path where `up` is a true wholesale REPLACE.
         // Reset every up-managed pref to its default FIRST, then let the overrides below layer on top
         // — so `up --reset --ssh` ends with only `ssh_enabled` set and every other up-managed pref
@@ -8016,7 +8066,7 @@ impl Backend {
         // live backend's in-memory prefs reset-to-default while nothing was persisted (which a
         // same-process retry / a later `set` would then wrongly read or persist). With this ordering,
         // an aborted `up --reset --force-reauth` is fully no-op on prefs, matching the on-disk state.
-        if force_reauth && !*login_after_start {
+        if force_reauth && forced_login.is_none() {
             self.discard_node_key()
                 .await
                 .context("up --force-reauth: bring-up aborted before anything was persisted")?;
@@ -8185,19 +8235,26 @@ impl Backend {
 
         // Whether `--force-reauth` lets the node start with the key it has and logs in after that, as
         // Go does. A rebuild goes on with a login that is still open.
-        let mut login_after_start = if opts.force_reauth {
-            self.can_log_in_after_start(&opts, wif).await
+        let mut forced_login = if opts.force_reauth {
+            if self.can_log_in_after_start(&opts, wif).await {
+                Some(ForcedLogin::AfterStart)
+            } else {
+                self.can_log_in_at_start(&opts, wif)
+                    .then_some(ForcedLogin::AtStart)
+            }
+        } else if resume {
+            let waiting = self.relogin.as_ref().is_some_and(Relogin::is_waiting);
+            self.forced_login
+                .or(waiting.then_some(ForcedLogin::AfterStart))
         } else {
-            resume
-                && (self.login_after_start
-                    || self.relogin.as_ref().is_some_and(Relogin::is_waiting))
+            None
         };
         let undo = self.save_before_bring_up(&opts).await?;
         // Before the prefs name the new server.
         self.prefs.login_server = self.recorded_login_server();
         if let Err(e) = self
             // Recording a login saves the prefs in use, which still name the old server.
-            .stop_and_clear_key(opts.force_reauth, undo.is_none(), &mut login_after_start)
+            .stop_and_clear_key(opts.force_reauth, undo.is_none(), &mut forced_login)
             .await
         {
             // The prefs in use have not changed, so the file gets its old content back.
@@ -8286,7 +8343,12 @@ impl Backend {
         // A node with a login on this server needs no auth key, so it gets none from the environment. That
         // could use up a one-time key, register the node for another user, or log in a node that an admin
         // has expired. What a caller gives still counts: its auth key does not come from here.
-        if self.prefs.has_logged_in && self.login_is_for(&config.control_server_url) {
+        // Never without the credentials: that would ask for a login that nobody wants.
+        let new_node_key = forced_login == Some(ForcedLogin::AtStart) && !withhold_credentials;
+        if !new_node_key
+            && self.prefs.has_logged_in
+            && self.login_is_for(&config.control_server_url)
+        {
             config.auth_key = None;
             if wif.is_none() {
                 WifCreds::clear_from_config(&mut config);
@@ -8335,6 +8397,8 @@ impl Backend {
             has_credentials,
             can_change_user: None,
             keep_login: false,
+            new_node_key,
+            lifecycle: self.watch_lifecycle(),
         })
     }
 
@@ -8450,6 +8514,8 @@ impl Backend {
             has_credentials,
             can_change_user,
             keep_login: _,
+            new_node_key: _,
+            lifecycle: _,
         } = pending;
         if self.building_generation == Some(pending_generation) {
             self.building_generation = None;
@@ -8540,7 +8606,7 @@ impl Backend {
         // Persist the node key control accepts after a re-auth (the engine publishes it; the file
         // `build_config` loaded still holds the replaced one). Holds the key feed, not the device.
         self.start_key_writer(device.watch_key_state(), tailscale::config::save_key_file);
-        if std::mem::take(&mut self.login_after_start)
+        if self.forced_login.take() == Some(ForcedLogin::AfterStart)
             && let Some(saved) = self.key_saved(&device)
         {
             self.relogin = Some(Relogin::after_start(&device, saved));
@@ -12830,7 +12896,7 @@ mod tests {
             outgoing_files: outgoing::OutgoingFiles::default(),
             suggestion_task: None,
             relogin: None,
-            login_after_start: false,
+            forced_login: None,
             login_unsaved: false,
             device_server: None,
             built_with_credentials: false,
@@ -28042,6 +28108,7 @@ mod tests {
         pub(super) authkey: Option<u64>,
         client_id: Option<String>,
         pub(super) client_secret: Option<u64>,
+        pub(super) new_node_key: bool,
         /// The engine call returned, so the build is on its way to install its device.
         finished: bool,
     }
@@ -28073,14 +28140,11 @@ mod tests {
     type BuildLog = Vec<(std::path::PathBuf, RecordedBuild)>;
     static BUILDS: std::sync::Mutex<BuildLog> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) fn record_build(
-        cache_dir: &std::path::Path,
-        config: &tailscale::Config,
-        authkey: Option<&secrecy::SecretString>,
-    ) {
+    pub(super) fn record_build(pending: &PendingUp, authkey: Option<&secrecy::SecretString>) {
         use secrecy::ExposeSecret as _;
+        let config = &pending.config;
         BUILDS.lock().unwrap().push((
-            cache_dir.to_path_buf(),
+            pending.cache_dir.clone(),
             RecordedBuild {
                 hostname: config.requested_hostname.clone(),
                 advertise_exit_node: config.advertise_exit_node,
@@ -28091,6 +28155,7 @@ mod tests {
                     .map(|k| secret_marker(&k)),
                 client_id: config.client_id.clone(),
                 client_secret: config.client_secret.as_deref().map(secret_marker),
+                new_node_key: pending.new_node_key,
                 finished: false,
             },
         ));
@@ -28134,7 +28199,7 @@ mod tests {
 
     /// Hold every build of the current profile before it starts, until the returned sender is
     /// dropped: it poses as a build from before a logout that is still shutting down.
-    async fn hold_builds(be: &mut Backend) -> tokio::sync::watch::Sender<bool> {
+    pub(super) async fn hold_builds(be: &mut Backend) -> tokio::sync::watch::Sender<bool> {
         let profile = be.current_profile.clone();
         be.profile_cache_coordinator(&profile)
             .inner
@@ -28161,7 +28226,9 @@ mod tests {
         (be, dir, control)
     }
 
-    async fn wait_for_bring_up_in_flight(backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>) {
+    pub(super) async fn wait_for_bring_up_in_flight(
+        backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+    ) {
         for _ in 0..1000 {
             if backend.lock().await.bring_up_in_flight() {
                 return;
@@ -30190,12 +30257,18 @@ mod tests {
             let reauth = UpOptions {
                 control_url: to_other.then(|| second.clone()),
                 force_reauth: true,
-                has_auth_key: true,
+                has_auth_key: to_other,
                 ..UpOptions::default()
             };
             let wrong = || Some(secrecy::SecretString::from("tskey-auth-wrong"));
             if name.starts_with("force-reauth") {
-                be.up(wrong(), reauth).await.unwrap();
+                // On its own server, a node that waits for an approval gives up its key.
+                let waits = tailscale::DeviceState::NeedsMachineAuth;
+                be.test_device_states.lock().unwrap().push_back(waits);
+                let key = std::fs::read(&key_file).unwrap();
+                be.up(to_other.then(wrong).flatten(), reauth).await.unwrap();
+                assert_ne!(std::fs::read(&key_file).unwrap(), key, "{name}");
+                be.test_device_states.lock().unwrap().clear();
             } else if name.starts_with("lost while") {
                 assert!(be.auto_start(None).await.unwrap());
                 if down {
@@ -30280,10 +30353,13 @@ mod tests {
             let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
             // A file where the netmap cache should be: the wipe stops there, before the key.
             std::fs::write(&cache_dir, "").unwrap();
+            // On its own server, a node that waits for an approval gives up its key.
+            let waits = tailscale::DeviceState::NeedsMachineAuth;
+            be.test_device_states.lock().unwrap().push_back(waits);
             let opts = UpOptions {
                 control_url: to_other.then(|| second.clone()),
                 force_reauth: true,
-                has_auth_key: true,
+                has_auth_key: to_other,
                 ..UpOptions::default()
             };
             be.begin_up(opts, None).await.err().expect("the key stays");
@@ -31000,7 +31076,7 @@ mod tests {
             let policy = serde_json::json!({ "LoginURL": url }).to_string();
             be.test_sys_policy = Some(syspolicy::resolve_json_for_test(&policy).unwrap());
         }
-        let cases: [(&str, bool, Prepare); 21] = [
+        let cases: [(&str, bool, Prepare); 25] = [
             ("accepted", true, |_, _| {}),
             ("running", true, |be, _| in_state(be, D::Running)),
             ("expired", true, |be, _| in_state(be, D::Expired)),
@@ -31067,7 +31143,23 @@ mod tests {
                 be.prefs.control_url = Some("https://hs.example.com".into());
                 opts.control_url = Some("HTTPS://HS.Example.com:443/".into());
             }),
-            ("auth key", false, |_, opts| opts.has_auth_key = true),
+            ("auth key", true, |_, opts| opts.has_auth_key = true),
+            ("auth key, refused", true, |be, opts| {
+                in_state(be, D::Failed(RegistrationError::AuthRejected("no".into())));
+                opts.has_auth_key = true;
+            }),
+            ("auth key, another server", false, |_, opts| {
+                opts.control_url = Some("https://hs.example.com".into());
+                opts.has_auth_key = true;
+            }),
+            ("auth key, a login of another server", false, |be, opts| {
+                be.prefs.login_server = Some("https://hs.example.com".into());
+                opts.has_auth_key = true;
+            }),
+            ("auth key, no login", false, |be, opts| {
+                be.prefs.has_logged_in = false;
+                opts.has_auth_key = true;
+            }),
             ("approval", false, |be, _| in_state(be, D::NeedsMachineAuth)),
             ("first login", false, |be, _| {
                 in_state(
@@ -31092,6 +31184,10 @@ mod tests {
             prepare(&mut be, &mut opts);
             let login = be.recorded_login_server();
             assert_eq!(login.is_some(), be.prefs.has_logged_in, "{name}");
+            let forced = match opts.has_auth_key {
+                true => ForcedLogin::AtStart,
+                false => ForcedLogin::AfterStart,
+            };
             assert_ok(be.begin_up(opts, None).await);
             let after = std::fs::read(&be.key_path).unwrap();
             assert_eq!(before == after, kept, "{name}");
@@ -31103,10 +31199,10 @@ mod tests {
             assert_eq!(be.prefs.login_server, login, "{name}");
             let saved = Prefs::load(&be.prefs_path).await.unwrap();
             assert_eq!(saved.login_server, login, "{name}");
-            assert_eq!(be.login_after_start, kept, "{name}");
+            assert_eq!(be.forced_login, kept.then_some(forced), "{name}");
             // The next plain `up` asks for no login.
             assert_ok(be.begin_up(UpOptions::default(), None).await);
-            assert!(!be.login_after_start, "{name}");
+            assert_eq!(be.forced_login, None, "{name}");
             ENV_CONTROL_URL.with(|u| *u.borrow_mut() = None);
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
@@ -31138,7 +31234,7 @@ mod tests {
             let key = std::fs::read(&be.key_path).unwrap();
             assert_ne!(key, k1);
             assert_eq!(key == k2, disk_works);
-            assert_eq!(be.login_after_start, disk_works);
+            assert_eq!(be.forced_login.is_some(), disk_works);
             assert!(be.unsaved_keys.lock().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -1,20 +1,27 @@
 //! The `Lock...` requests on real engine nodes, against a control server on 127.0.0.1 that holds a
 //! real lock. The server checks every signature it gets, and the nodes check everything it sends.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tailscale::Device;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use ts_tka::{Aum, AumHash, Authority, MemAumStore, SyncOffer};
 
 use super::{
+    Backend, UpOptions,
     diag::encode_hex,
-    late_start_tests::{Answer, Tailnet, control_for},
+    drive_up,
+    late_start_tests::{Answer, Tailnet, control_for, login_url},
     lock::command,
+    profile,
+    tests::backend_for,
 };
-use crate::localapi::{LOCK_NOT_TRUSTED, LockReport, LockTrustedKey, Request, Response};
+use crate::localapi::{
+    KEY_NEEDS_SIGNATURE, LOCK_NOT_TRUSTED, LockReport, LockTrustedKey, Request, Response,
+    StatusReport,
+};
 
 /// Tailnet Lock as control keeps it.
 #[derive(Default)]
@@ -182,7 +189,7 @@ impl Lock {
 struct Net {
     url: String,
     tailnet: watch::Sender<Tailnet>,
-    _answer: watch::Sender<Answer>,
+    answer: watch::Sender<Answer>,
 }
 
 impl Net {
@@ -192,7 +199,7 @@ impl Net {
         Self {
             url: control_for(answer.subscribe(), tailnet.clone()).await,
             tailnet,
-            _answer: answer,
+            answer,
         }
     }
 
@@ -560,4 +567,105 @@ async fn a_signed_auth_key_and_a_local_disable() {
     for node in [a, b] {
         node.shutdown(Some(Duration::from_secs(5))).await;
     }
+}
+
+/// The first status that `wanted` accepts.
+async fn status(
+    be: &Mutex<Backend>,
+    what: &str,
+    wanted: impl Fn(&StatusReport) -> bool,
+) -> StatusReport {
+    let mut last = None;
+    let seen = async {
+        loop {
+            let status = be.lock().await.status().await;
+            if wanted(&status) {
+                return status;
+            }
+            last = Some((status.state, status.auth_url, status.error));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(40), seen).await;
+    seen.unwrap_or_else(|_| panic!("{what}: {last:?}"))
+}
+
+/// The login of a node ended while it was down, and the tailnet no longer uses its lock. The node still has
+/// the lock and sends no new key. `lock local-disable` works then, and the login goes on with a link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_disable_lets_an_expired_node_log_in() {
+    let net = Net::new().await;
+    let dir = std::env::temp_dir().join(format!("tailnetd-lock-expired-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut be = backend_for(&dir);
+    be.prefs.control_url = Some(net.url.clone());
+    let be = Arc::new(Mutex::new(be));
+    let up = async || {
+        let up = drive_up(&be, None, None, UpOptions::default()).await;
+        up.unwrap();
+    };
+    let runs = |s: &StatusReport| s.state == "Running" && s.self_ipv4.is_some();
+    up().await;
+    let address = status(&be, "up", runs).await.self_ipv4;
+
+    let secret = [7; 32];
+    let device = async || be.lock().await.device_handle().unwrap();
+    let node = device().await;
+    let init = Request::LockInit {
+        trusted_keys: vec![trusted(&report(&node).await.public_key)],
+        disablement_values: vec![encode_hex(&ts_tka::disablement_value(&secret))],
+        support_disablement: None,
+    };
+    ok(&node, init).await;
+    until(&node, "locked", |s| s.enabled && s.node_key_signed).await;
+    drop(node);
+    let chain = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID)
+        .join(ts_control::TKA_CHAIN_CACHE_FILE);
+    let saved = async {
+        while !chain.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
+    saved.expect("the lock is on disk");
+
+    // `up --force-reauth` with an auth key that is not signed sends nothing, and the login is not lost.
+    let force = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    let before = net.tailnet.borrow().accepted();
+    drive_up(&be, Some("tskey-auth-K".into()), None, force)
+        .await
+        .unwrap();
+    let refused = status(&be, "refused", |s| s.error.is_some()).await;
+    assert_eq!(refused.error.as_deref(), Some(KEY_NEEDS_SIGNATURE));
+    assert_eq!(net.tailnet.borrow().accepted(), before);
+    up().await;
+    assert_eq!(status(&be, "up", runs).await.self_ipv4, address);
+    assert_eq!(net.tailnet.borrow().accepted(), before);
+
+    be.lock().await.stop_device().await;
+    net.tailnet.send_modify(|tailnet| {
+        tailnet.expire();
+        tailnet.lock.disabled_with = Some(secret.to_vec());
+    });
+    net.answer.send_replace(Answer::LoginUrl(1));
+    up().await;
+    let refused = status(&be, "refused", |s| s.error.is_some()).await;
+    assert_eq!(
+        (refused.state.as_str(), refused.auth_url, refused.error),
+        ("NeedsLogin", None, Some(KEY_NEEDS_SIGNATURE.to_owned()))
+    );
+
+    ok(&*device().await, Request::LockLocalDisable).await;
+    let url = login_url(1);
+    let asks = |s: &StatusReport| s.auth_url.as_ref() == Some(&url);
+    let asked = status(&be, "a login link", asks).await;
+    assert_eq!((asked.state.as_str(), asked.error), ("NeedsLogin", None));
+    net.answer.send_replace(Answer::Accept);
+    assert_eq!(status(&be, "up again", runs).await.self_ipv4, address);
+    be.lock().await.stop_device().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

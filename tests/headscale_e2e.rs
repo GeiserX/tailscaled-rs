@@ -35,7 +35,7 @@
 //! # 3. Point the test at it and run the (otherwise-ignored) e2e.
 //! export TAILNETD_HS_URL=http://localhost:8080
 //! export TAILNETD_HS_AUTHKEY="$KEY"
-//! # Two tests also need an API key, to rename a node and to end its login:
+//! # Three tests also need an API key, to rename a node, to end its login and to approve a new one:
 //! export TAILNETD_HS_APIKEY=$(docker compose -f test-support/headscale/docker-compose.yml exec -T \
 //!     headscale headscale apikeys create --expiration 2h)
 //! cargo test --test headscale_e2e -- --ignored --nocapture
@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tailscaled_rs::ipn::alwayson::Actor;
-use tailscaled_rs::ipn::{Backend, SetOptions, drive_set};
+use tailscaled_rs::ipn::{Backend, SetOptions, drive_set, drive_up};
 use tailscaled_rs::localapi::StatusReport;
 use tokio::sync::Mutex;
 
@@ -852,10 +852,15 @@ async fn expired_node_stays_logged_out(
     let hostname = format!("tsd-expired-{case}-{}", std::process::id());
     let (mut node, address, state_dir) = join_peer(hs_url, auth_key, &hostname).await;
     let outcome = async {
+        let end = tokio::time::Instant::now() + after;
         api.expire(&address, after).await;
         let node = &node;
-        if !after.is_zero() && node.status().await.state != "Running" {
-            return Err("the node stopped before its login ran out".to_string());
+        while end.saturating_duration_since(tokio::time::Instant::now()) > Duration::from_secs(1) {
+            let state = node.status().await.state;
+            if state != "Running" {
+                return Err(format!("the node went to {state} before its login ran out"));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let expired = |r: &StatusReport| r.state == "NeedsLogin";
         settled_or_reason(wait_until(RUNNING_WAIT, move || node.status(), expired).await)
@@ -872,6 +877,117 @@ async fn expired_node_stays_logged_out(
     }
     .await;
     node.shutdown().await;
+    let _ = tokio::fs::remove_dir_all(&state_dir).await;
+    outcome
+}
+
+/// An expired node logs in again with `tnet up`, and stays the same node with the same address: with a
+/// login link, with a link after `--force-reauth`, and with an auth key. `--force-reauth` with a one-time
+/// auth key does the same, also for a node whose login is good.
+#[tokio::test]
+#[ignore = "requires a running headscale (test-support/headscale) + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY/TAILNETD_HS_APIKEY; see docs/development.md"]
+async fn headscale_expired_node_logs_in_again() {
+    let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(hs_url), Some(auth_key), Some(api_key)) = (
+        var("TAILNETD_HS_URL"),
+        var("TAILNETD_HS_AUTHKEY"),
+        var("TAILNETD_HS_APIKEY"),
+    ) else {
+        eprintln!(
+            "SKIP headscale_expired_node_logs_in_again: set TAILNETD_HS_URL, TAILNETD_HS_AUTHKEY \
+             and TAILNETD_HS_APIKEY; see test-support/headscale/README.md."
+        );
+        return;
+    };
+    if std::env::var("TS_RS_EXPERIMENT").as_deref() != Ok("this_is_unstable_software") {
+        eprintln!("SKIP headscale_expired_node_logs_in_again: export TS_RS_EXPERIMENT");
+        return;
+    }
+    let api = HeadscaleApi {
+        url: format!("{}/api/v1", hs_url.trim_end_matches('/')),
+        auth: format!("Bearer {api_key}"),
+    };
+    let (once, once2) = (api.one_time_key().await, api.one_time_key().await);
+    let (link, forced, key, forced_key, valid) = tokio::join!(
+        node_logs_in_again("link", &hs_url, &auth_key, &api, true, false, None),
+        node_logs_in_again("force", &hs_url, &auth_key, &api, true, true, None),
+        node_logs_in_again(
+            "key",
+            &hs_url,
+            &auth_key,
+            &api,
+            true,
+            false,
+            Some(&auth_key)
+        ),
+        node_logs_in_again("both", &hs_url, &auth_key, &api, true, true, Some(&once)),
+        node_logs_in_again("valid", &hs_url, &auth_key, &api, false, true, Some(&once2)),
+    );
+    let failed: Vec<_> = [
+        ("up", link),
+        ("up --force-reauth", forced),
+        ("up --auth-key", key),
+        ("up --force-reauth --auth-key", forced_key),
+        ("up --force-reauth --auth-key with a good login", valid),
+    ]
+    .into_iter()
+    .filter_map(|(way, outcome)| outcome.err().map(|why| format!("{way}: {why}")))
+    .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+async fn node_logs_in_again(
+    case: &str,
+    hs_url: &str,
+    auth_key: &str,
+    api: &HeadscaleApi,
+    expire: bool,
+    force_reauth: bool,
+    new_key: Option<&str>,
+) -> Result<(), String> {
+    let hostname = format!("tsd-again-{case}-{}", std::process::id());
+    let (node, address, state_dir) = join_peer(hs_url, auth_key, &hostname).await;
+    let (id, old_key) = api.node(&address).await;
+    let node = Arc::new(Mutex::new(node));
+    let status = || {
+        let node = node.clone();
+        async move { node.lock().await.status().await }
+    };
+    let outcome = async {
+        if expire {
+            api.expire(&address, Duration::ZERO).await;
+            let expired = |r: &StatusReport| r.state == "NeedsLogin";
+            settled_or_reason(wait_until(RUNNING_WAIT, status, expired).await)?;
+        }
+        let up = tailscaled_rs::ipn::UpOptions {
+            force_reauth,
+            ..Default::default()
+        };
+        let key = new_key.map(|k| secrecy::SecretString::from(k.to_string()));
+        let up = drive_up(&node, key, None, up).await;
+        up.map_err(|e| format!("{e:#}"))?;
+        if new_key.is_none() {
+            let asks = |r: &StatusReport| r.auth_url.is_some();
+            let asked = settled_or_reason(wait_until(RUNNING_WAIT, status, asks).await)
+                .map_err(|why| format!("no login link: {why}"))?;
+            api.approve(&asked.auth_url.unwrap()).await;
+        }
+        let runs = |r: &StatusReport| r.state == "Running" && r.self_ipv4.is_some();
+        let again = settled_or_reason(wait_until(RUNNING_WAIT, status, runs).await)?;
+        let now = again.self_ipv4.unwrap();
+        let (now_id, new_key) = api.node(&now).await;
+        if (&now_id, &now) != (&id, &address) {
+            return Err(format!(
+                "was node {id} at {address}, and is {now_id} at {now}"
+            ));
+        }
+        if force_reauth && new_key == old_key {
+            return Err("the node still has its old key".to_string());
+        }
+        Ok(())
+    }
+    .await;
+    node.lock().await.shutdown().await;
     let _ = tokio::fs::remove_dir_all(&state_dir).await;
     outcome
 }
@@ -913,15 +1029,30 @@ impl HeadscaleApi {
         key["preAuthKey"]["key"].as_str().unwrap().to_string()
     }
 
-    /// End the login of the node with this tailnet address `after` that time.
-    async fn expire(&self, address: &str, after: Duration) {
+    /// The id and the node key of the node with this tailnet address.
+    async fn node(&self, address: &str) -> (String, String) {
         let list = self.call("node", None).await;
         let has_address = |n: &&serde_json::Value| {
             let addresses = n["ipAddresses"].as_array();
             addresses.is_some_and(|a| a.iter().any(|ip| ip == address))
         };
         let node = list["nodes"].as_array().unwrap().iter().find(has_address);
-        let id = node.unwrap()["id"].as_str().unwrap();
+        let field = |name: &str| node.unwrap()[name].as_str().unwrap().to_string();
+        (field("id"), field("nodeKey"))
+    }
+
+    /// Approve the login at this link.
+    async fn approve(&self, link: &str) {
+        let users = self.call("user", None).await;
+        let user = users["users"][0]["name"].as_str().unwrap();
+        let key = link.rsplit('/').next().unwrap();
+        let path = format!("node/register?user={user}&key={key}");
+        self.call(&path, Some(serde_json::json!({}))).await;
+    }
+
+    /// End the login of the node with this tailnet address `after` that time.
+    async fn expire(&self, address: &str, after: Duration) {
+        let (id, _) = self.node(address).await;
         let at = chrono::Utc::now() + after;
         let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let path = format!("node/{id}/expire?expiry={at}");
