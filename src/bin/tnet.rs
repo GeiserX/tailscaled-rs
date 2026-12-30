@@ -5351,7 +5351,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
             if interactive_up {
                 // If the deadline expires here, let the shared wait below report the timeout.
                 match deadline
-                    .run(poll_for_auth_url(socket))
+                    .run(poll_for_auth_url(socket, json))
                     .await
                     .unwrap_or(AuthOutcome::None)
                 {
@@ -5400,7 +5400,20 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                         }
                         std::process::exit(1);
                     }
-                    AuthOutcome::None => {}
+                    // With `--timeout`, the wait below goes on and gives the result.
+                    AuthOutcome::NotConnected(state) if up_timeout.is_none() => {
+                        let text = not_connected_text(&state);
+                        if json {
+                            println!("{}", up_json_string(None, Some(&state), Some(&text)));
+                        } else {
+                            eprintln!("{text}");
+                        }
+                        std::process::exit(1);
+                    }
+                    AuthOutcome::NeedsApproval if !json => println!("{NEEDS_APPROVAL}"),
+                    AuthOutcome::NotConnected(_)
+                    | AuthOutcome::NeedsApproval
+                    | AuthOutcome::None => {}
                 }
             }
             // `up --timeout`: bound the wait for the node to reach Running (Go `tailscale up
@@ -5646,7 +5659,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
             let deadline = WaitDeadline::new(login_timeout)?;
             if interactive {
                 match deadline
-                    .run(poll_for_auth_url(socket))
+                    .run(poll_for_auth_url(socket, false))
                     .await
                     .unwrap_or(AuthOutcome::None)
                 {
@@ -5663,7 +5676,12 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
                         eprintln!("login failed: {}", failure_reason_text(&reason));
                         std::process::exit(1);
                     }
-                    AuthOutcome::None => {}
+                    AuthOutcome::NotConnected(state) if login_timeout.is_none() => {
+                        eprintln!("{}", not_connected_text(&state));
+                        std::process::exit(1);
+                    }
+                    AuthOutcome::NeedsApproval => println!("{NEEDS_APPROVAL}"),
+                    AuthOutcome::NotConnected(_) | AuthOutcome::None => {}
                 }
             }
             if login_timeout.is_some()
@@ -16749,8 +16767,11 @@ enum AuthOutcome {
     /// The login of `--force-reauth` ended without a new key, for control's reason. The node keeps the
     /// key it had.
     LoginFailed(String),
-    /// Nothing to prompt: the node authorized instantly (pre-approved / `Running`) or no URL/error
-    /// appeared before the deadline. The operator can re-run `tnet status`.
+    /// Neither a URL nor an error came before the deadline, and the node is in this state.
+    NotConnected(String),
+    /// The login is done, and the node waits for an admin's approval.
+    NeedsApproval,
+    /// Nothing to prompt: the node runs.
     None,
 }
 
@@ -16798,13 +16819,14 @@ fn login_failure_text(reason: &str) -> String {
 /// `NeedsLogin(url)` ~10s after registration begins, so we wait a generous 20s for a URL; but a
 /// permanent failure (`error`) short-circuits immediately — there is no point dwelling the full
 /// window for a login that will never help. If the node authorizes instantly (pre-approved) or
-/// never needs login, returns [`AuthOutcome::None`] and the operator can re-run `tnet status`.
+/// never needs login, returns [`AuthOutcome::None`].
 ///
 /// Prints a one-time "contacting…" line on the first poll so an interactive `up` doesn't look
-/// frozen during the ~10s the engine needs.
-async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
+/// frozen during the ~10s the engine needs. With `json` it prints nothing.
+async fn poll_for_auth_url(socket: &std::path::Path, json: bool) -> AuthOutcome {
     let deadline = tokio::time::Instant::now() + AUTH_URL_POLL;
-    let mut announced = false;
+    let mut announced = json;
+    let mut last = None;
     while tokio::time::Instant::now() < deadline {
         if let Ok(Response::Status(s)) = round_trip(socket, &Request::status()).await {
             match classify_auth(&s) {
@@ -16822,8 +16844,9 @@ async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
                     return AuthOutcome::None;
                 }
                 // Still in flight (e.g. NoState/Starting and no URL yet) — keep polling.
-                AuthOutcome::None => {}
+                AuthOutcome::None | AuthOutcome::NeedsApproval | AuthOutcome::NotConnected(_) => {}
             }
+            last = Some(s.state);
         }
         if !announced {
             announced = true;
@@ -16831,7 +16854,29 @@ async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
         }
         tokio::time::sleep(AUTH_URL_POLL_INTERVAL).await;
     }
-    AuthOutcome::None
+    match last {
+        Some(state) if state == "NeedsMachineAuth" => AuthOutcome::NeedsApproval,
+        state => AuthOutcome::NotConnected(state.unwrap_or_else(|| "NoState".to_owned())),
+    }
+}
+
+/// What to print for a login that waits for an admin. Go names a page of its admin console here
+/// (`printDeviceApprovalInfo`), which another control server does not have.
+const NEEDS_APPROVAL: &str = "The node is not connected yet: an admin must approve it. It connects by \
+                              itself after that; run `tnet status` to check.";
+
+/// What to print when a login got neither a link nor an answer in time. Go waits on without a limit.
+fn not_connected_text(state: &str) -> String {
+    let what = if state == "Running" {
+        "the login is not finished"
+    } else {
+        "the node is not connected"
+    };
+    format!(
+        "{what}: no login link came from the control server within {} seconds (state: {state}). \
+         The daemon keeps trying; run `tnet status` to see the link or the result.",
+        AUTH_URL_POLL.as_secs()
+    )
 }
 
 /// Resolve the pre-auth key from the available sources, in precedence order:

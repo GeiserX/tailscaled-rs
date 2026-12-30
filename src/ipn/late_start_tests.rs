@@ -40,6 +40,8 @@ pub(crate) enum Answer {
     /// request then waits for another answer.
     LoginUrl(u8),
     Refusal,
+    /// Success, but an admin must approve the node first.
+    Approval,
     /// Success, and the network map.
     Accept,
     /// The same, for a tailnet with Tailnet Lock.
@@ -316,7 +318,7 @@ async fn respond(
             _ if expired => true,
             Answer::LoginUrl(_) if known => true,
             Answer::LoginUrl(n) => offered != login_url(*n),
-            Answer::Refusal | Answer::Accept | Answer::AcceptLocked => true,
+            Answer::Refusal | Answer::Approval | Answer::Accept | Answer::AcceptLocked => true,
         };
         let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
         let answer = match answer {

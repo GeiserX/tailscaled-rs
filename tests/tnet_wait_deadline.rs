@@ -46,7 +46,8 @@ async fn serve(args: &[&str], reply: Option<(u64, &str)>, later: Option<&str>) -
         .spawn()
         .unwrap();
 
-    let finished = timeout(Duration::from_secs(5), async {
+    // An `up` without a key looks 20 seconds for a login link.
+    let finished = timeout(Duration::from_secs(40), async {
         if args[0] == "up" {
             request(&listener, "up")
                 .await
@@ -193,4 +194,47 @@ async fn up_timeout_json_reports_state_from_a_responsive_daemon() {
         json!({"BackendState": "Starting", "Error": TIMEOUT})
     );
     assert!(out.stderr.is_empty());
+}
+
+/// Go's `up` (v1.106.8 cmd/tailscale/cli/up.go:732-851) returns without an error only for a node that
+/// runs. Without `--timeout` this one gives up on the link after 20 seconds, and says what is missing.
+#[tokio::test]
+async fn up_without_a_link_is_not_a_success() {
+    let outcome = async |args: &[&str], state: &str| {
+        let status = json!({"kind": "status", "state": state}).to_string();
+        serve(args, Some((0, status.as_str())), Some(status.as_str())).await
+    };
+    let up = &["up"][..];
+    let up_json = &["up", "--json"][..];
+    let (expired, connecting, approval, expired_json, approval_json) = tokio::join!(
+        outcome(up, "NeedsLogin"),
+        outcome(up, "Starting"),
+        outcome(up, "NeedsMachineAuth"),
+        outcome(up_json, "NeedsLogin"),
+        outcome(up_json, "NeedsMachineAuth"),
+    );
+    for (out, state) in [(expired, "NeedsLogin"), (connecting, "Starting")] {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("the node is not connected: no login link came")
+                && stderr.contains(&format!("(state: {state})")),
+            "{out:?}"
+        );
+    }
+    assert!(approval.status.success(), "{approval:?}");
+    let stdout = String::from_utf8_lossy(&approval.stdout);
+    assert!(stdout.contains("an admin must approve it"), "{stdout}");
+
+    let object = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    assert_eq!(expired_json.status.code(), Some(1), "{expired_json:?}");
+    let expired = object(&expired_json);
+    assert_eq!(expired["BackendState"], "NeedsLogin");
+    let error = expired["Error"].as_str().unwrap();
+    assert!(error.contains("no login link came"), "{error}");
+    assert!(approval_json.status.success(), "{approval_json:?}");
+    assert_eq!(
+        object(&approval_json),
+        json!({"BackendState": "NeedsMachineAuth"})
+    );
 }

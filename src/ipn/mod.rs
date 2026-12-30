@@ -3620,8 +3620,7 @@ async fn build_until_settled(
         pending.can_change_user = ask_change_user(backend, None, None, false).await;
         let built_generation = pending.generation;
         let keep_login = pending.keep_login;
-        let mut replaced = None;
-        let (orphan, redo) = {
+        let (orphan, redo, replaced) = {
             let mut be = backend.lock().await;
             let finished = be.finish_up(pending, built).await;
             let orphan = finished.inspect_err(|e| record(&mut be, e))?;
@@ -3634,21 +3633,16 @@ async fn build_until_settled(
                     // Nobody builds the reserved generation now. Left in place, it would make every
                     // later `set` hand its change to a build that does not exist.
                     be.building_generation = None;
+                    be.wake_lifecycle_watchers();
                     record(&mut be, e);
                 }
                 Some(next)
             } else {
                 None
             };
-            // A reload replaced this build, and its own start failed. The start of the daemon has
-            // recorded that; a command must not end as if the node came up.
-            if redo.is_none()
-                && !own_start
-                && let Some(why) = be.failed_start_health()
-            {
-                replaced = Some(anyhow!("a newer start replaced this one. {why}"));
-            }
-            (orphan, redo)
+            // Without a device now, a newer start or a `down` replaced this build.
+            let replaced = redo.is_none() && !own_start && be.device.is_none();
+            (orphan, redo, replaced)
         };
         let next = match redo {
             Some(Ok(next)) => Some(next),
@@ -3664,12 +3658,41 @@ async fn build_until_settled(
             // SHUTDOWN_TIMEOUT) orphan teardown.
             drop((authkey, wif));
             shutdown_orphan(orphan).await;
-            return replaced.map_or(Ok(()), Err);
+            return if replaced {
+                newer_start(backend).await
+            } else {
+                Ok(())
+            };
         };
         // Lock released — settle the (rare) superseded device off-lock so a supersede never
         // blocks the lock for up to SHUTDOWN_TIMEOUT.
         shutdown_orphan(orphan).await;
         pending = next;
+    }
+}
+
+/// Wait for the start that replaced the one of a command, and give its result: the command must not end
+/// as if the node came up. Go's `up` waits in the same way, because it watches the state of the node
+/// (v1.106.8 `cmd/tailscale/cli/up.go:751-783`).
+async fn newer_start(backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>) -> Result<()> {
+    let mut lifecycle = backend.lock().await.watch_lifecycle();
+    loop {
+        {
+            let be = backend.lock().await;
+            lifecycle.borrow_and_update();
+            if !be.bring_up_in_flight() {
+                if be.device.is_some() || !be.wants_running() {
+                    return Ok(());
+                }
+                let why = be.failed_start_health().unwrap_or_else(|| {
+                    "It failed too. Run `tnet up` again, or see the log of tailnetd.".to_owned()
+                });
+                return Err(anyhow!("a newer start replaced this one. {why}"));
+            }
+        }
+        if lifecycle.changed().await.is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -6835,6 +6858,11 @@ impl Backend {
         let _ = self.lifecycle_tx.send(self.generation);
     }
 
+    /// Wake the lifecycle watchers for a build that ended without a device: the generation stays.
+    fn wake_lifecycle_watchers(&self) {
+        let _ = self.lifecycle_tx.send(self.generation);
+    }
+
     /// A receiver that wakes on every lifecycle change (`up`/`down`), carrying the current
     /// [`generation`](Backend::generation). A streaming `status` watcher uses this to re-derive the
     /// current device's state receiver when the device is replaced, so a `down`+`up` is *followed*
@@ -8520,6 +8548,9 @@ impl Backend {
         } = pending;
         if self.building_generation == Some(pending_generation) {
             self.building_generation = None;
+            if device.is_err() {
+                self.wake_lifecycle_watchers();
+            }
         }
         if pending_generation != self.generation {
             // Superseded by a later up/down while we were handshaking. The newer intent is
@@ -11985,10 +12016,14 @@ impl Backend {
         }
         let new_key = authkey.is_some() && !has_login;
         // Without an answer of the server nobody knows if the login has ended. The key is then still a new
-        // one for the next reload.
+        // one for the next reload. A node that waits for the approval of an admin has its answer: the
+        // server took the login.
         let settled = match new_key {
             true => self.wants_running(),
-            false => matches!(state, Some(State::Running | State::NeedsLogin)),
+            false => matches!(
+                state,
+                Some(State::Running | State::NeedsMachineAuth | State::NeedsLogin)
+            ),
         };
         if !settled {
             self.config_auth_key = key_before;
@@ -29442,6 +29477,79 @@ mod tests {
             ends(&be).await;
             let mut be = be.lock().await;
             assert_eq!(be.failed_start_health(), None, "{name}");
+            be.stop_device().await;
+            drop(control);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A newer start replaces the one of a `tnet up` and is still running when the older build ends. The
+    /// command must wait for it and give its result.
+    #[tokio::test]
+    async fn an_up_waits_for_the_start_that_replaced_it() {
+        #[derive(Debug)]
+        enum Newer {
+            Installs,
+            DaemonFails,
+            CommandFails,
+            Down,
+        }
+        for newer in [
+            Newer::Installs,
+            Newer::DaemonFails,
+            Newer::CommandFails,
+            Newer::Down,
+        ] {
+            let (mut be, dir, control) = racing_backend("up-replaced").await;
+            let older = be.begin_up(UpOptions::default(), None).await.unwrap();
+            let next = be.begin_up(UpOptions::default(), None).await.unwrap();
+            let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+            let mut up = tokio::spawn({
+                let be = be.clone();
+                async move {
+                    build_until_settled(&be, older, None, None, UpOrigin::Operator, false).await
+                }
+            });
+            let early = tokio::time::timeout(Duration::from_secs(3), &mut up).await;
+            assert!(early.is_err(), "{newer:?}: ended with {early:?}");
+
+            let orphan = match newer {
+                Newer::Installs => {
+                    let built = build_device(&next, None).await;
+                    let orphan = be.lock().await.finish_up(next, built).await;
+                    orphan.unwrap()
+                }
+                Newer::DaemonFails | Newer::CommandFails => {
+                    let mut be = be.lock().await;
+                    let failed = be.finish_up(next, Err(anyhow!("no such thing"))).await;
+                    let e = failed.err().unwrap();
+                    if matches!(newer, Newer::DaemonFails) {
+                        be.record_failed_start(&e, None);
+                    }
+                    None
+                }
+                Newer::Down => {
+                    be.lock().await.down(alwayson::Actor::Daemon).await.unwrap();
+                    None
+                }
+            };
+            assert!(orphan.is_none(), "{newer:?}");
+            let up = tokio::time::timeout(Duration::from_secs(30), up).await;
+            let up = up.expect("the command must end").unwrap();
+            let mut be = be.lock().await;
+            match newer {
+                Newer::Installs | Newer::Down => up.unwrap(),
+                Newer::DaemonFails => {
+                    let why = be.failed_start_health().unwrap();
+                    let err = up.unwrap_err().to_string();
+                    assert_eq!(err, format!("a newer start replaced this one. {why}"));
+                    assert!(err.contains("no such thing"), "{err}");
+                }
+                Newer::CommandFails => {
+                    let err = up.unwrap_err().to_string();
+                    assert!(err.contains("replaced this one. It failed too."), "{err}");
+                }
+            }
             be.stop_device().await;
             drop(control);
             let _ = tokio::fs::remove_dir_all(&dir).await;

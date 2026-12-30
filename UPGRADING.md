@@ -17,6 +17,15 @@ What to do before or after an upgrade, newest version first. Every change is in
   it. After `tnet down`, the first `tnet reload-config` can only start the node, because `tailnetd` does not know yet
   that the login has ended. If `tnet status` then shows `NeedsLogin`, run `tnet reload-config` once more.
 
+### `tnet up` exits with 1 if the node gets no login link
+
+`tnet up` and `tnet login` without an auth key now exit with 1 if no login link comes within 20 seconds and the
+node is not connected. Before, they exited with 0, as if the node had come up. The daemon keeps trying after that.
+For a node that waits for the approval of an admin, they still exit with 0 and now say so.
+
+A script on a slow network can use `--timeout`, for example `tnet up --timeout 2m`. The command then waits until
+the node is connected or the time is over.
+
 ## 0.76.0
 
 ### A node whose login expires stays logged out

@@ -432,6 +432,69 @@ async fn a_key_from_before_the_end_of_the_login_is_not_used() {
     node.end().await;
 }
 
+/// A node that got key B in its config file, and a reload, while it waited for the approval of an admin.
+/// It still waits.
+async fn node_with_a_key_from_the_wait_for_approval(
+    name: &str,
+    answer: &watch::Sender<Answer>,
+    tailnet: &watch::Sender<Tailnet>,
+) -> (Daemon, String) {
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server(name, server.clone(), LONG).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    let waits = async |be: &Backend| {
+        be.prefs.has_logged_in
+            && be.current_device_state() == Some(tailscale::DeviceState::NeedsMachineAuth)
+    };
+    node.up(Some("tskey-auth-USER")).await;
+    node.until("the node waits for the approval", waits).await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    node.until("the node waits again", waits).await;
+    enrolment.abort();
+    (node, server)
+}
+
+/// The same for a key that the file got while the node waited for the approval of an admin.
+#[tokio::test]
+async fn a_key_from_the_wait_for_approval_is_not_used_after_the_end_of_the_login() {
+    let answer = watch::Sender::new(Answer::Approval);
+    let tailnet = watch::Sender::new(Tailnet::default());
+    let (node, server) =
+        node_with_a_key_from_the_wait_for_approval("approved", &answer, &tailnet).await;
+    answer.send_replace(Answer::Accept);
+    node.until_running(true).await;
+
+    tailnet.send_modify(Tailnet::expire);
+    node.until("the login has ended", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    node.end().await;
+}
+
+/// The same if the login ends before an admin has approved the node. The reload says what to do.
+#[tokio::test]
+async fn a_key_from_the_wait_for_approval_is_not_used_if_the_login_ends_during_the_wait() {
+    let answer = watch::Sender::new(Answer::Approval);
+    let tailnet = watch::Sender::new(Tailnet::default());
+    let (node, _) =
+        node_with_a_key_from_the_wait_for_approval("not-approved", &answer, &tailnet).await;
+    answer.send_replace(Answer::LoginUrl(1));
+    node.until("the server asks for a login", async |be| {
+        be.engine_state().await == Some(super::State::NeedsLogin)
+    })
+    .await;
+    let (_, key, note) = node.be.lock().await.reload().await.unwrap().unwrap();
+    assert!(matches!(key, super::StartKey::KeepLogin));
+    let note = note.unwrap();
+    assert!(
+        note.contains("put a new AuthKey in the file and run \"tnet reload-config\""),
+        "{note}"
+    );
+    node.end().await;
+}
+
 /// The login of a node ended on the server. A plain `up` asks for a login with a link, also if the
 /// environment has an auth key, and the node keeps its address.
 #[tokio::test]
