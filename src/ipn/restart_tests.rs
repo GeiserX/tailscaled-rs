@@ -153,13 +153,22 @@ async fn a_node_starts_again_when_its_engine_ends() {
 
 /// The auth key of the environment is for the first login. A node that has logged in never gets it for a
 /// new device, also if the login has expired on the server: then an admin wants a new login. Before the
-/// first login, each start needs the key.
+/// first login, each start needs the key. After the end of a login, a reload uses a new key of the config
+/// file.
 #[tokio::test]
 async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
     let (key, secret) = ("tskey-auth-ENV", "tskey-client-ENV");
+    let of_the_file = "tskey-auth-FILE";
     ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(key.into()));
     for (login, expired) in [(false, false), (true, false), (true, true)] {
-        for way in ["set", "reload", "down, up", "engine ends"] {
+        for way in [
+            "set",
+            "reload",
+            "reload with the same key",
+            "reload without a key",
+            "down, up",
+            "engine ends",
+        ] {
             let name = format!("{way}, login: {login}, expired: {expired}");
             // The engine asks an OAuth server for a key before the first registration.
             ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = login.then(|| secret.into()));
@@ -172,10 +181,23 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
             let server = control_with_map(answer.subscribe(), map).await;
             let node = Daemon::on_server("env-key", server.clone(), SOON).await;
             let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
-            let file = serde_json::json!({
+            let mut file = serde_json::json!({
                 "version": "alpha0", "ServerURL": server, "Locked": false, "ShieldsUp": true,
+                "AuthKey": of_the_file,
             });
-            use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+            {
+                let mut be = node.be.lock().await;
+                let path = use_config(&mut be, &node.dir, &file.to_string());
+                if way.starts_with("reload ") {
+                    let config = crate::conffile::ConfigSource::File(path);
+                    let config = crate::conffile::load(&config).unwrap();
+                    be.apply_config(&config).await.unwrap();
+                }
+                if way == "reload without a key" {
+                    file.as_object_mut().unwrap().remove("AuthKey");
+                    use_config(&mut be, &node.dir, &file.to_string());
+                }
+            }
             node.up(Some("tskey-auth-USER")).await;
             if login {
                 node.until("the login is on record", async |be| be.prefs.has_logged_in)
@@ -188,6 +210,7 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
                 .await;
             }
             let before = node.builds().await;
+            let mut note = None;
             match way {
                 "set" => {
                     let shields = SetOptions {
@@ -196,7 +219,10 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
                     };
                     drive_set(&node.be, shields).await.unwrap();
                 }
-                "reload" => drop(drive_reload_config(&node.be).await.unwrap()),
+                "reload" | "reload with the same key" | "reload without a key" => {
+                    let done = super::drive_reload_config_with_note(&node.be).await;
+                    note = done.unwrap().unwrap().1;
+                }
                 "down, up" => {
                     node.be.lock().await.down(Actor::Daemon).await.unwrap();
                     node.up(None).await;
@@ -208,16 +234,202 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
                 }
             }
             let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+            node.until("a new build", async |_| builds_of(&cache).len() > before)
+                .await;
             let builds = &recorded_builds(&cache)[before..];
             assert_eq!(builds.len(), 1, "{name}");
-            let sent = (!login).then(|| secret_marker(key));
-            assert_eq!(builds[0].authkey, sent, "{name}");
-            assert_eq!(builds[0].client_secret, None, "{name}");
+            let sent = match (way, login, expired) {
+                ("reload" | "reload with the same key", false, _) | ("reload", _, true) => {
+                    Some(of_the_file)
+                }
+                (_, false, _) => Some(key),
+                _ => None,
+            };
+            assert_eq!(builds[0].authkey, sent.map(secret_marker), "{name}");
+            if sent.is_none() {
+                assert_eq!(builds[0].client_secret, None, "{name}");
+            }
+            let kept = expired && way.starts_with("reload ");
+            assert_eq!(note.is_some(), kept, "{name}: {note:?}");
+            if kept {
+                // The new device never runs, so it still has the choice of the reload.
+                node.end_engine().await;
+                node.until("one more build", async |_| {
+                    builds_of(&cache).len() > before + 1
+                })
+                .await;
+                assert_eq!(builds_of(&cache).last().unwrap().1, None, "{name}");
+            }
             enrolment.abort();
             node.end().await;
         }
     }
     ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
+}
+
+/// The next build after a reload of the config file with this server and key: which key it got.
+async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
+    let file = serde_json::json!({ "version": "alpha0", "ServerURL": server, "AuthKey": key });
+    use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+    let before = node.builds().await;
+    drive_reload_config(&node.be).await.unwrap();
+    let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+    node.until("a new device", async |be| {
+        builds_of(&cache).len() > before && be.device.is_some()
+    })
+    .await;
+    builds_of(&cache).last().unwrap().1
+}
+
+/// A node on a server that ends each login at once.
+async fn node_with_an_expired_login(
+    name: &str,
+    answer: &watch::Sender<Answer>,
+) -> (Daemon, String) {
+    let map = serde_json::json!({"Node": {"KeyExpiry": "2020-01-01T00:00:00Z"}});
+    let server = control_with_map(answer.subscribe(), map).await;
+    let node = Daemon::on_server(name, server.clone(), LONG).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    node.up(Some("tskey-auth-USER")).await;
+    node.until("the login has expired and is on record", async |be| {
+        be.prefs.has_logged_in && be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    enrolment.abort();
+    (node, server)
+}
+
+/// While the server has not answered the new login, another reload does not go back to the login that has
+/// ended, and a retry does not either.
+#[tokio::test]
+async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("renewing", &answer).await;
+    answer.send_replace(Answer::Down);
+    for key in ["tskey-auth-B", "tskey-auth-B", "tskey-auth-C"] {
+        let sent = reload_with(&node, &server, key).await;
+        assert_eq!(sent, Some(secret_marker(key)), "{key}");
+        let be = node.be.lock().await;
+        let Some(super::StartKey::NewLogin(kept)) = &be.retry_key else {
+            panic!("{key}: forgotten");
+        };
+        assert_eq!(secrecy::ExposeSecret::expose_secret(kept), key);
+    }
+
+    // The server takes the login and ends it at once. The same key does not start another one.
+    answer.send_replace(Answer::Accept);
+    node.until("the new login has ended too", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-C").await, None);
+    node.end().await;
+}
+
+/// A refusal of another server says nothing about the login on the server of before.
+#[tokio::test]
+async fn a_refusal_of_another_server_does_not_end_the_login() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let first = control(answer.subscribe()).await;
+    let node = Daemon::on_server("moved-back", first.clone(), LONG).await;
+    node.up(Some("tskey-auth-USER")).await;
+    node.until_running(false).await;
+    node.be.lock().await.record_enrolment().await.unwrap();
+
+    let refusal = watch::Sender::new(Answer::Refusal);
+    let second = control(refusal.subscribe()).await;
+    let sent = reload_with(&node, &second, "tskey-auth-B").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+    node.until("refused", async |be| {
+        be.engine_state().await == Some(super::State::NeedsLogin)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &first, "tskey-auth-C").await, None);
+    node.end().await;
+}
+
+/// A reload that could not start the node has not used its new key, so the next one does.
+#[tokio::test]
+async fn a_reload_that_fails_leaves_its_key_for_the_next_one() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("not-used", &answer).await;
+    let file = serde_json::json!({
+        "version": "alpha0", "ServerURL": server, "AuthKey": "tskey-auth-B",
+    });
+    let key_path = {
+        let mut be = node.be.lock().await;
+        use_config(&mut be, &node.dir, &file.to_string());
+        be.key_path.clone()
+    };
+    let node_key = std::fs::read(&key_path).unwrap();
+    std::fs::write(&key_path, "not a key").unwrap();
+    drive_reload_config(&node.be).await.unwrap_err();
+    std::fs::write(&key_path, node_key).unwrap();
+    let sent = reload_with(&node, &server, "tskey-auth-B").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+    node.end().await;
+}
+
+/// A reload that cannot know if the login has ended does not use a new key, and the next one still does:
+/// after a `down`, after a reload that switches the node off, and while the server does not answer.
+#[tokio::test]
+async fn a_new_key_stays_new_until_the_state_of_the_login_is_known() {
+    for way in ["down", "switched off", "no answer"] {
+        let answer = watch::Sender::new(Answer::Accept);
+        let (node, server) = node_with_an_expired_login("not-known", &answer).await;
+        if way == "switched off" {
+            let file = serde_json::json!({
+                "version": "alpha0", "ServerURL": server, "AuthKey": "tskey-auth-B", "Enabled": false,
+            });
+            use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+            drive_reload_config(&node.be).await.unwrap();
+        } else {
+            node.be.lock().await.down(Actor::Daemon).await.unwrap();
+        }
+        assert!(node.be.lock().await.device.is_none(), "{way}");
+        if way == "no answer" {
+            answer.send_replace(Answer::Down);
+            node.up(None).await;
+            let state = node.be.lock().await.engine_state().await;
+            assert_eq!(state, Some(super::State::Starting));
+        }
+        let sent = reload_with(&node, &server, "tskey-auth-B").await;
+        assert_eq!(sent, None, "{way}");
+
+        answer.send_replace(Answer::Accept);
+        node.until("the login has ended", async |be| {
+            be.current_device_state() == Some(tailscale::DeviceState::Expired)
+        })
+        .await;
+        let sent = reload_with(&node, &server, "tskey-auth-B").await;
+        let key = Some(secret_marker("tskey-auth-B"));
+        assert_eq!(sent, key, "{way}");
+        node.end().await;
+    }
+}
+
+/// A key that the file got while the login was good is no new one after the login has ended: an admin who
+/// ends it wants a new login.
+#[tokio::test]
+async fn a_key_from_before_the_end_of_the_login_is_not_used() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::new(Tailnet::default());
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("not-new", server.clone(), LONG).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    node.up(Some("tskey-auth-USER")).await;
+    node.until_running(true).await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    node.until_running(true).await;
+
+    tailnet.send_modify(Tailnet::expire);
+    node.until("the login has ended", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    enrolment.abort();
+    node.end().await;
 }
 
 /// The login of a node ended on the server. A plain `up` asks for a login with a link, also if the

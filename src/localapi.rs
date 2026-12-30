@@ -1264,9 +1264,9 @@ pub enum Request {
     /// WITHOUT `--config` is NOT an error: there is nothing to reload, so it replies
     /// [`Response::ReloadConfig`] `{ reloaded: false }` — Go's `(false, nil)` — and the CLI decides
     /// what that means to an operator. So the reply is [`Response::ReloadConfig`] (Go's `ok` bool) on
-    /// both non-failing paths, and [`Response::Error`] only on a genuine failure. NOTE: a reloaded
-    /// config's `AuthKey` is deliberately ignored (a reload is not a re-registration — see the
-    /// daemon's `reload_config`).
+    /// both non-failing paths, and [`Response::Error`] only on a genuine failure. The `AuthKey` of
+    /// the file is used only for a node without a login on its control server, or if it is a new one and
+    /// the server has ended the login (see the daemon's `reload_config`).
     ReloadConfig,
     /// Stop the daemon (Go's LocalAPI `shutdown` route → `serveShutdown`, `ipn/localapi/localapi.go`
     /// @ `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`; the client half is
@@ -1889,14 +1889,15 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         etag: String,
     },
-    /// The result of a [`Request::ReloadConfig`] — the faithful analogue of what Go's
-    /// `LocalBackend.ReloadConfig` hands back to its CLI: a bare `ok` bool.
+    /// The result of a [`Request::ReloadConfig`] — what Go's
+    /// `LocalBackend.ReloadConfig` hands back to its CLI, a bare `ok` bool, and an optional note.
     ///
     /// Go splits this verb across two layers, and so do we. The backend answers only "did I reload a
     /// config?"; `cmd/tailscale/cli/debug.go`'s `reloadConfig` owns BOTH operator-facing lines
-    /// (`config reloaded` on ok, `config mode not in use` + exit 1 otherwise). Keeping the daemon
-    /// wordless here is what keeps `tnet reload-config`'s output byte-identical to `tailscale debug
-    /// reload-config`'s — a daemon-authored sentence on this path is a divergence by construction.
+    /// (`config reloaded` on ok, `config mode not in use` + exit 1 otherwise). So the stdout
+    /// and the exit code of `tnet reload-config` are those of `tailscale debug reload-config`. The note
+    /// is ours: the login has ended and the file has no new `AuthKey`. The CLI prints it to
+    /// stderr.
     ///
     /// Note what is NOT here: which reconcile ran (rebuild / bring-down / persisted-only). Go has no
     /// such field, so it stays daemon-side, in the log line the server emits.
@@ -1906,6 +1907,9 @@ pub enum Response {
         /// found) and there was therefore nothing to reload. `false` is a REFUSAL, not a failure —
         /// nothing was mutated, and no error occurred.
         reloaded: bool,
+        /// Why the node still needs a login. Not in Go.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// One line of a `debug portmap` run's log (a streamed reply to [`Request::DebugPortmap`]).
     /// The daemon emits these as the run narrates itself and then closes the connection; the CLI
@@ -3971,17 +3975,28 @@ mod tests {
         // agree only on this JSON), and pin the ABSENCE of a daemon-authored message: adding one back
         // is how the CLI's output drifts away from `tailscale debug reload-config`'s.
         assert_eq!(
-            serde_json::to_string(&Response::ReloadConfig { reloaded: true }).unwrap(),
+            serde_json::to_string(&Response::ReloadConfig {
+                reloaded: true,
+                note: None
+            })
+            .unwrap(),
             r#"{"kind":"reload_config","reloaded":true}"#
         );
         assert_eq!(
-            serde_json::to_string(&Response::ReloadConfig { reloaded: false }).unwrap(),
+            serde_json::to_string(&Response::ReloadConfig {
+                reloaded: false,
+                note: None
+            })
+            .unwrap(),
             r#"{"kind":"reload_config","reloaded":false}"#
         );
         assert!(matches!(
             serde_json::from_str::<Response>(r#"{"kind":"reload_config","reloaded":false}"#)
                 .unwrap(),
-            Response::ReloadConfig { reloaded: false }
+            Response::ReloadConfig {
+                reloaded: false,
+                note: None
+            }
         ));
     }
 

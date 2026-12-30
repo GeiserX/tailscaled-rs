@@ -3923,6 +3923,15 @@ async fn drive_set_inner(
 pub async fn drive_reload_config(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
 ) -> Result<Option<ReloadAction>> {
+    let done = drive_reload_config_with_note(backend).await?;
+    Ok(done.map(|(action, _)| action))
+}
+
+/// [`drive_reload_config`], and why the reload left the node without a login, for the user who asked for
+/// it.
+pub(crate) async fn drive_reload_config_with_note(
+    backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
+) -> Result<Option<(ReloadAction, Option<&'static str>)>> {
     let mut failed = None;
     let result = drive_reload_config_inner(backend, &mut failed).await;
     report_unsaved(backend, failed, result).await
@@ -3932,16 +3941,21 @@ pub async fn drive_reload_config(
 async fn drive_reload_config_inner(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     failed: &mut Option<UnsavedPrefs>,
-) -> Result<Option<ReloadAction>> {
+) -> Result<Option<(ReloadAction, Option<&'static str>)>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action. A
     // start also begins here, so nothing can land between the decision and the start.
-    let (action, started, rebuild_key, decided_at) = {
+    let (action, note, started, rebuild_key, decided_at) = {
         let mut be = backend.lock().await;
         let saves = be.saves;
+        let key_before = be.config_auth_key.clone();
         let reloaded = be.reload().await;
+        let note = match &reloaded {
+            Ok(Some((_, _, note))) => *note,
+            _ => None,
+        };
         let mut rebuild_key = None;
         let (action, started) = match reloaded {
-            Ok(Some((ReloadAction::Start, key))) => {
+            Ok(Some((ReloadAction::Start, key, _))) => {
                 // As for a rebuild: a bad value must not end the device that is there.
                 let ready = match be.device.is_some() {
                     true => be.preflight_config().await,
@@ -3957,18 +3971,22 @@ async fn drive_reload_config_inner(
                             Some(be.begin_auto_start(key).await),
                         )
                     }
-                    Err(e) => (Err(e), None),
+                    Err(e) => {
+                        // Nothing has used the key of the file, so it is still a new one.
+                        be.config_auth_key = key_before;
+                        (Err(e), None)
+                    }
                 }
             }
-            Ok(Some((ReloadAction::Rebuild, key))) => {
+            Ok(Some((ReloadAction::Rebuild, key, _))) => {
                 rebuild_key = Some(key);
                 (Ok(Some(ReloadAction::Rebuild)), None)
             }
-            Ok(reloaded) => (Ok(reloaded.map(|(action, _)| action)), None),
+            Ok(reloaded) => (Ok(reloaded.map(|(action, _, _)| action)), None),
             Err(e) => (Err(e), None),
         };
         *failed = be.failed_save(saves);
-        (action, started, rebuild_key, be.generation)
+        (action, note, started, rebuild_key, be.generation)
     };
     let action = action?;
     // Not in config mode → no reconcile to run, and nothing was mutated.
@@ -4013,7 +4031,7 @@ async fn drive_reload_config_inner(
     // Report WHICH reconcile actually ran so the daemon can log it: the wire reply is Go's bare `ok`,
     // but "the engine was rebuilt" vs "the node was brought down" vs "only persisted" is exactly what
     // an operator reading the daemon log after an unexpected disconnect needs.
-    Ok(Some(action))
+    Ok(Some((action, note)))
 }
 
 /// A single live engine pref-setter that [`Backend::begin_set`] issued (under its brief lock) to
@@ -4948,6 +4966,9 @@ pub struct Backend {
     /// `--config`-less restart has no config to reload), and it is deliberately profile-independent: a
     /// `switch` does not change which `--config` source the daemon was launched with.
     config_source: Option<crate::conffile::ConfigSource>,
+    /// The `AuthKey` that a reload compares with the one in the file: the last one that was used, or that was
+    /// not needed. A reload that could not tell if it is needed leaves the one of before.
+    config_auth_key: Option<secrecy::SecretString>,
     /// Whether the config file in use locks the preferences and the serve config (Go
     /// `isConfigLocked_Locked`, `ipn/ipnlocal/local.go:5403-5410`). From the config that was applied
     /// last, so a reload can lock and unlock.
@@ -5632,6 +5653,7 @@ impl Backend {
             current_profile,
             prefs_path,
             key_path,
+            config_auth_key: None,
             // No `--config` by default; `tailnetd`'s `main()` calls `set_config_source` right after
             // this when a `--config` source actually loaded, so `reload_config` can later re-read it.
             config_source: None,
@@ -9259,6 +9281,15 @@ impl Backend {
         }
     }
 
+    /// What to tell a user after a logout: a start with an `AuthKey` in the config file logs the node in
+    /// again ([`Backend::apply_config_with_tun`]). It does not read the file, which can change before then.
+    pub(crate) fn logout_note(&self) -> Option<&'static str> {
+        self.config_source.is_some().then_some(
+            "An AuthKey in the config file can log the node in again when tailnetd starts. To keep the \
+             node logged out, remove the AuthKey from the file.",
+        )
+    }
+
     /// Log the node out — the Rust analogue of Go's `tailscale logout`. Distinct from
     /// [`down`](Backend::down): `down` keeps the node key for a seamless resume, whereas `logout`
     /// **ends the registration** and forces the next `up` to re-login from scratch.
@@ -11758,6 +11789,10 @@ impl Backend {
         tun_override: Option<bool>,
     ) -> Result<Option<secrecy::SecretString>> {
         let authkey = self.adopt_config(config, tun_override)?;
+        // Go does the same (`ipn/conf.go:83-86`). A reload does not end a logout, there too.
+        if authkey.is_some() {
+            self.prefs.logged_out = false;
+        }
         self.persist_prefs().await?;
         Ok(authkey)
     }
@@ -11822,6 +11857,7 @@ impl Backend {
         // System policy is applied AFTER the config merge, so a declarative config cannot outrank an
         // administrator's policy either, locked or not.
         self.reconcile_sys_policy("config apply");
+        self.config_auth_key = authkey.clone();
         Ok(authkey)
     }
 
@@ -11858,15 +11894,17 @@ impl Backend {
     ///
     /// It is used only for a node that has no login on the control server that it now talks to, by the
     /// [`ReloadAction::Start`] that the caller then makes. On that server a node keeps its login: a
-    /// reload never registers it again with that key, and a start uses none at all. If the file
-    /// names another server, that one gets the key, also if the node is running.
+    /// reload never registers it again with that key, and a start uses none at all. The one exception is
+    /// a new key after the server has ended the login. If the file names another server, that one gets
+    /// the key, also if the node is running.
     /// [`drive_reload_config`] is the caller that has the key.
     pub async fn reload_config(&mut self) -> Result<Option<ReloadAction>> {
-        Ok(self.reload().await?.map(|(action, _)| action))
+        Ok(self.reload().await?.map(|(action, _, _)| action))
     }
 
-    /// [`reload_config`](Backend::reload_config), with the auth key for a [`ReloadAction::Start`].
-    async fn reload(&mut self) -> Result<Option<(ReloadAction, StartKey)>> {
+    /// [`reload_config`](Backend::reload_config), with the auth key for a [`ReloadAction::Start`], and why
+    /// the node is left without a login.
+    async fn reload(&mut self) -> Result<Option<(ReloadAction, StartKey, Option<&'static str>)>> {
         let source = match &self.config_source {
             Some(s) => s.clone(),
             // Not in config mode — the daemon was started without `--config` (or with an `optional:`
@@ -11892,6 +11930,7 @@ impl Backend {
         // Before the comparison: the name of the server is no change that the file made.
         self.prefs.login_server = self.recorded_login_server();
         let prefs_before = serde_json::to_value(&self.prefs).ok();
+        let key_before = self.config_auth_key.clone();
         let authkey = self.adopt_config(&config, None)?;
         // Also without a change: the last save may have failed.
         self.save_prefs().await;
@@ -11900,20 +11939,64 @@ impl Backend {
         // node again. Without the node key there is no login to keep: ask the disk, because the file can
         // be lost while the daemon runs. A file that cannot be read is not lost. If the settings were
         // lost, nobody knows the server of the login, so the key is used, as at boot.
-        let has_login = self.is_enrolled()
+        let server = config::control_server(self.prefs.control_url.as_deref()).ok();
+        let on_record = self.is_enrolled()
             && !is_missing(&self.key_path).await
-            && config::control_server(self.prefs.control_url.as_deref())
-                .is_ok_and(|server| self.login_is_for(&server));
+            && server.as_ref().is_some_and(|s| self.login_is_for(s));
+        // The server has ended the login: a server that does not answer leaves the node at `Starting`. After a
+        // change of the server that failed, the device is still for the other one and says nothing about this
+        // login. Whoever writes another key into the file wants a new login. The same key does not say that,
+        // because a service manager can ask for a reload too. Go v1.106.8 uses neither key here (measured).
+        let device_server = self.device_server.as_ref().map(login_server_name);
+        let state = match server {
+            Some(s) if names_login_server(device_server.as_deref(), &s) => {
+                self.engine_state().await
+            }
+            _ => None,
+        };
+        let ended = on_record && state == Some(State::NeedsLogin);
+        let same_key = {
+            use secrecy::ExposeSecret as _;
+            let new = authkey.as_ref().map(|key| key.expose_secret());
+            new == key_before.as_ref().map(|key| key.expose_secret())
+        };
+        // A reload before this one has started that new login, and the server has not answered yet.
+        let renewing = !ended
+            && matches!(self.retry_key, Some(StartKey::NewLogin(_)))
+            && self.confirmed_server().is_none();
+        let new_login = on_record && authkey.is_some() && (renewing || ended && !same_key);
+        let has_login = on_record && !new_login;
+        let note = match (ended && has_login && self.wants_running(), &authkey) {
+            (false, _) => None,
+            (true, Some(_)) => Some(
+                "The login of this node has ended on its control server, and the AuthKey in the config \
+                 file is the same as before, so it was not used. To log in, put a new AuthKey in the \
+                 file and run \"tnet reload-config\", or restart tailnetd.",
+            ),
+            (true, None) => Some(
+                "The login of this node has ended on its control server. To log in, put an AuthKey in \
+                 the config file, and then run \"tnet reload-config\" or restart tailnetd.",
+            ),
+        };
         if has_login && authkey.is_some() {
             tracing::info!(
                 "reload-config: the node has a login on this control server, so the AuthKey is not used"
             );
         }
         let new_key = authkey.is_some() && !has_login;
-        let key = if has_login {
-            StartKey::KeepLogin
-        } else {
-            StartKey::AsAtBoot(authkey)
+        // Without an answer of the server nobody knows if the login has ended. The key is then still a new
+        // one for the next reload.
+        let settled = match new_key {
+            true => self.wants_running(),
+            false => matches!(state, Some(State::Running | State::NeedsLogin)),
+        };
+        if !settled {
+            self.config_auth_key = key_before;
+        }
+        let key = match authkey {
+            _ if has_login => StartKey::KeepLogin,
+            Some(key) if new_login => StartKey::NewLogin(key),
+            authkey => StartKey::AsAtBoot(authkey),
         };
         // Decide the reconcile path from the now-updated prefs + the live device. Go's
         // `ConfigVAlpha.ToPrefs` ALWAYS re-applies `WantRunning` on a reload (`WantRunningSet` is
@@ -11945,7 +12028,7 @@ impl Backend {
             // operator asking to disconnect — so the always-on gate does not apply (see
             // `alwayson::Actor::Daemon` for why refusing here would be the wrong shape).
             self.stop_node(alwayson::Actor::Daemon).await?;
-            return Ok(Some((ReloadAction::BringDown, key)));
+            return Ok(Some((ReloadAction::BringDown, key, note)));
         }
         let action = if self.device.is_some() {
             if new_key {
@@ -11971,7 +12054,7 @@ impl Backend {
         } else if action != ReloadAction::Rebuild {
             self.remember_start(key.clone());
         }
-        Ok(Some((action, key)))
+        Ok(Some((action, key, note)))
     }
 }
 
@@ -12791,6 +12874,7 @@ mod tests {
             current_profile: profile::DEFAULT_PROFILE_ID.to_string(),
             prefs_path: dir.join("prefs.json"),
             key_path: dir.join("node.key.json"),
+            config_auth_key: None,
             // No `--config` by default; the reload-config tests set this explicitly when exercising
             // the re-read path (`set_config_source`).
             config_source: None,
@@ -29950,6 +30034,7 @@ mod tests {
             let kept = |be: &Backend| match &be.retry_key {
                 Some(StartKey::AsAtBoot(Some(_))) => "the key",
                 Some(StartKey::AsAtBoot(None)) => "as at boot",
+                Some(StartKey::NewLogin(_)) => "a new login",
                 Some(StartKey::KeepLogin) => "the login",
                 None => "nothing",
             };
@@ -30305,6 +30390,32 @@ mod tests {
             wait_for_device(&be).await;
             assert_eq!(builds_of(&cache_dir), [(own, None)], "{to_other}");
             be.lock().await.stop_device().await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A start with an `AuthKey` in the config file logs in a node that was logged out, as in Go.
+    #[tokio::test]
+    async fn a_logout_lasts_until_a_start_with_a_key_in_the_config_file() {
+        for (file, logs_in) in [
+            (r#"{"version":"alpha0"}"#, false),
+            (r#"{"version":"alpha0","AuthKey":""}"#, false),
+            (r#"{"version":"alpha0","AuthKey":"tskey-auth-FAKE"}"#, true),
+            (
+                r#"{"version":"alpha0","AuthKey":"tskey-auth-FAKE","Enabled":false}"#,
+                false,
+            ),
+        ] {
+            let dir = writer_dir("logout-config-key").await;
+            let mut be = backend_for(&dir);
+            let path = use_config(&mut be, &dir, file);
+            be.logout(alwayson::Actor::Daemon).await.unwrap();
+
+            let mut be = Backend::load(&dir).await.unwrap();
+            assert!(!be.wants_running(), "{file}");
+            let config = crate::conffile::load(&crate::conffile::ConfigSource::File(path)).unwrap();
+            be.apply_config(&config).await.unwrap();
+            assert_eq!(be.wants_running(), logs_in, "{file}");
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
     }

@@ -470,7 +470,7 @@ pub(super) async fn a_reload_choice_outlives_the_old_device(be: Backend) {
         let file = serde_json::json!({ "version": "alpha0", "AuthKey": "tskey-auth-reload" });
         let dir = be.state_dir.clone();
         super::tests::use_config(&mut be, &dir, &file.to_string());
-        let (action, key) = be.reload().await.unwrap().unwrap();
+        let (action, key, _) = be.reload().await.unwrap().unwrap();
         assert_eq!(action, super::ReloadAction::Rebuild);
         (key, be.generation, be.lifecycle_tx.clone())
     };

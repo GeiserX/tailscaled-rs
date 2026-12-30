@@ -398,7 +398,7 @@ async fn reload_config_speaks_gos_exact_lines_and_exit_codes_over_the_wire() {
     // (1) No `--config` in use → `ok: false`, and NOT an error. (The harness's Backend::load records
     // no config path, exactly like a `tailnetd` started without the flag.)
     match harness.round_trip(r#"{"cmd":"reload_config"}"#).await {
-        Response::ReloadConfig { reloaded } => assert!(
+        Response::ReloadConfig { reloaded, .. } => assert!(
             !reloaded,
             "not being in config mode must report ok=false (Go's (false, nil))"
         ),
@@ -444,7 +444,7 @@ async fn reload_config_speaks_gos_exact_lines_and_exit_codes_over_the_wire() {
         .set_config_source(tailscaled_rs::conffile::ConfigSource::File(cfg_path));
 
     match harness.round_trip(r#"{"cmd":"reload_config"}"#).await {
-        Response::ReloadConfig { reloaded } => assert!(
+        Response::ReloadConfig { reloaded, .. } => assert!(
             reloaded,
             "a config that was re-read and adopted must report ok=true"
         ),

@@ -4783,21 +4783,26 @@ async fn dispatch_with_operator_match(
         // file is now malformed (running node untouched); NOT being in config mode is a refusal, not
         // a failure.
         //
-        // The reply is Go's bare `ok` bool and nothing else. `LocalBackend.ReloadConfig` returns
-        // `(ok bool, err error)` and the CLI — not the backend — owns the two operator-facing lines,
-        // so the daemon deliberately sends no sentence of its own here: any wording invented at this
-        // layer would diverge from `tailscale debug reload-config`'s output. The reconciled
-        // `ReloadAction` is logged rather than returned, which is where it is actually useful (an
-        // operator reading the daemon log after a reload that stopped their node).
-        Request::ReloadConfig => match ipn::drive_reload_config(backend).await {
-            Ok(Some(action)) => {
+        // The reply is Go's bare `ok` bool, and a note if the node still needs a login.
+        // `LocalBackend.ReloadConfig` returns `(ok bool, err error)` and the CLI, not the backend, owns
+        // the two operator-facing lines on stdout. The reconciled `ReloadAction` is logged rather than
+        // returned, which is where it is actually useful (an operator reading the daemon log after a
+        // reload that stopped their node).
+        Request::ReloadConfig => match ipn::drive_reload_config_with_note(backend).await {
+            Ok(Some((action, note))) => {
                 tracing::info!(?action, "reload-config reconciled");
-                Response::ReloadConfig { reloaded: true }
+                Response::ReloadConfig {
+                    reloaded: true,
+                    note: note.map(Into::into),
+                }
             }
             // Go's `(false, nil)`: no config in use, so nothing was reloaded and nothing failed.
             Ok(None) => {
                 tracing::info!("reload-config: config mode not in use");
-                Response::ReloadConfig { reloaded: false }
+                Response::ReloadConfig {
+                    reloaded: false,
+                    note: None,
+                }
             }
             Err(e) => Response::Error {
                 message: format!("{e:#}"),
@@ -5109,9 +5114,12 @@ async fn dispatch_with_operator_match(
             {
                 Ok(()) => {
                     tracing::info!("logout: node deregistered + key wiped");
-                    Response::Ok {
-                        message: "node logged out".to_string(),
+                    let mut message = "node logged out".to_string();
+                    if let Some(note) = be.logout_note() {
+                        message.push_str(". ");
+                        message.push_str(note);
                     }
+                    Response::Ok { message }
                 }
                 Err(e) => Response::Error {
                     message: format!("{e:#}"),
@@ -5612,6 +5620,36 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
+
+    /// A config file can log the node in again at the next start, so the logout says so.
+    #[tokio::test]
+    async fn a_logout_names_the_key_of_the_config_file_only_if_there_is_a_config_file() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-logout-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for with_config in [false, true] {
+            let mut be = Backend::load(&dir).await.unwrap();
+            if with_config {
+                let file = dir.join("config.json");
+                be.set_config_source(crate::conffile::ConfigSource::File(file));
+            }
+            let backend = Arc::new(Mutex::new(be));
+            let logout = Request::Logout { reason: None };
+            let reply = Box::pin(dispatch(logout, Access::ReadWrite, None, &backend)).await;
+            let Response::Ok { message } = reply else {
+                panic!("{reply:?}");
+            };
+            let expected = match with_config {
+                false => "node logged out",
+                true => {
+                    "node logged out. An AuthKey in the config file can log the node in again when \
+                     tailnetd starts. To keep the node logged out, remove the AuthKey from the file."
+                }
+            };
+            assert_eq!(message, expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Go builds `Notify.SelfChange` on the netmap-update path, re-sending the self node every time.
     /// `project_notify` must therefore put the fetched self on a netmap frame, still stream the peers
