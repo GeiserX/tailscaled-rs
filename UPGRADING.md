@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.76.2
 
 ### In TUN mode, a stop can take longer if a program of the host hangs
 
