@@ -27,6 +27,22 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.76.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.0...v0.76.1) (2026-12-30)
+
+
+### Before you upgrade
+
+These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.1/UPGRADING.md) says what to do for each one.
+
+- **[A node that you logged out can log in again](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.1/UPGRADING.md#the-authkey-of-the-config-file-logs-a-node-in-again-in-two-more-cases).** If the config file has an `AuthKey`, a restart of `tailnetd` after `tnet logout` now logs the node in, as in Go. To keep it logged out, remove the `AuthKey` from the file.
+- **[A new `AuthKey` works after a reload](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.1/UPGRADING.md#the-authkey-of-the-config-file-logs-a-node-in-again-in-two-more-cases).** If the control server has ended the login of a node, `tnet reload-config` with a new `AuthKey` in the file now logs it in. Before, that needed a restart.
+- **[`tnet up` can now fail in a script](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.1/UPGRADING.md#tnet-up-exits-with-1-if-the-node-gets-no-login-link).** Without an auth key, `tnet up` and `tnet login` now exit with 1 if no login link comes within 20 seconds and the node is not connected. Before, they exited with 0. On a slow network, use `--timeout`.
+
+### Bug Fixes
+
+* **daemon:** use the AuthKey of the config file after a logout or an expiry ([#878](https://github.com/GeiserX/tailscaled-rs/issues/878)) ([518c778](https://github.com/GeiserX/tailscaled-rs/commit/518c7784716ef1caadb869f9d558d041242f5361))
+* do not report success before the node is connected ([#881](https://github.com/GeiserX/tailscaled-rs/issues/881)) ([6aa4051](https://github.com/GeiserX/tailscaled-rs/commit/6aa405198ea68cf4c812bf7a542ee86a75a01df0))
+
 ## [0.76.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.75.0...v0.76.0) (2026-12-30)
 
 
