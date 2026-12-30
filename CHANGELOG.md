@@ -27,6 +27,14 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.76.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.0...v0.76.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **daemon:** use the AuthKey of the config file after a logout or an expiry ([#878](https://github.com/GeiserX/tailscaled-rs/issues/878)) ([518c778](https://github.com/GeiserX/tailscaled-rs/commit/518c7784716ef1caadb869f9d558d041242f5361))
+* do not report success before the node is connected ([#881](https://github.com/GeiserX/tailscaled-rs/issues/881)) ([6aa4051](https://github.com/GeiserX/tailscaled-rs/commit/6aa405198ea68cf4c812bf7a542ee86a75a01df0))
+
 ## [0.76.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.75.0...v0.76.0) (2026-12-30)
 
 
