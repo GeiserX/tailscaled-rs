@@ -42,8 +42,19 @@ pub(super) type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
 /// this profile. Nothing starts either while the node starts already or is up: that start can have an
 /// auth key that this one does not have.
 pub async fn drive_auto_start(backend: &Shared) -> Result<()> {
+    start_again(backend, None).await
+}
+
+/// [`drive_auto_start`], for the start that [`restart_loop`](super::restart_loop) planned in the
+/// [`generation`](Backend::generation) `planned`. Somebody can decide something else before this gets
+/// the lock, and then nothing starts.
+pub(super) async fn start_again(backend: &Shared, planned: Option<u64>) -> Result<()> {
     let begun = {
         let mut be = backend.lock().await;
+        if planned.is_some_and(|planned| planned != be.generation) {
+            tracing::info!("auto-start retry: a newer decision has replaced the planned start");
+            return Ok(());
+        }
         let state = be.status_with_peers(false).await.state;
         if be.bring_up_in_flight() || matches!(state.as_str(), "Running" | "Starting") {
             tracing::info!("auto-start retry: the node is starting already or is up");

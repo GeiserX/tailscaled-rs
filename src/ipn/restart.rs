@@ -11,7 +11,10 @@ use std::time::Duration;
 use tailscale::DeviceState;
 use tokio::{task::JoinSet, time::Instant};
 
-use super::{Backend, auto_start::Shared, auto_start::StartKey, drive_auto_start};
+use super::{
+    Backend,
+    auto_start::{Shared, StartKey, start_again},
+};
 
 /// The wait before the first new start. Each start that fails doubles it.
 const FIRST_WAIT: Duration = Duration::from_secs(5);
@@ -106,6 +109,8 @@ pub async fn restart_loop(backend: Shared) {
     // Not in this task: a start that hangs must not keep it from the device that replaces that start.
     let mut starts = JoinSet::new();
     loop {
+        // Not a branch below: the end of a start would begin the time of `follow` again.
+        while starts.try_join_next().is_some() {}
         let (engine, tried, longest, next) = {
             let be = backend.lock().await;
             lifecycle.borrow_and_update();
@@ -132,18 +137,21 @@ pub async fn restart_loop(backend: Shared) {
                 }
             }
             () = until(next) => {
-                if !backend.lock().await.take_next_start(next) {
-                    continue;
-                }
+                let planned = {
+                    let mut be = backend.lock().await;
+                    if !be.take_next_start(next) {
+                        continue;
+                    }
+                    be.generation
+                };
                 tracing::info!("starting the node again");
                 let backend = backend.clone();
                 starts.spawn(async move {
-                    if let Err(e) = drive_auto_start(&backend).await {
+                    if let Err(e) = start_again(&backend, Some(planned)).await {
                         tracing::warn!(error = %format!("{e:#}"), "the node did not start again");
                     }
                 });
             }
-            Some(_) = starts.join_next() => {}
         }
     }
 }

@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, watch};
 use super::{
     Backend, SetOptions, UpOptions, WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN,
     alwayson::Actor,
-    auto_start::Shared,
+    auto_start::{Shared, start_again},
     drive_auto_start, drive_reload_config, drive_set, drive_switch_profile, drive_up,
     late_start_tests::{Answer, Tailnet, control, control_for, control_with_map, login_url},
     profile, restart_loop,
@@ -772,6 +772,25 @@ async fn a_newer_decision_ends_the_wait() {
         drop(held);
         node.end().await;
     }
+}
+
+/// A planned start that gets the lock only after a newer `up` leaves the login link of that one alone.
+#[tokio::test]
+async fn a_planned_start_does_not_replace_a_newer_up() {
+    let answer = watch::Sender::new(Answer::LoginUrl(1));
+    let node = Daemon::on("planned-late", &answer, LONG).await;
+    node.up(None).await;
+    let has_link = async |be: &Backend| be.status().await.auth_url == Some(login_url(1));
+    node.until("a login link", has_link).await;
+    node.end_engine().await;
+    let planned = node.be.lock().await.generation;
+    node.up(None).await;
+    node.until("the link of the newer up", has_link).await;
+    let builds = node.builds().await;
+    start_again(&node.be, Some(planned)).await.unwrap();
+    assert_eq!(node.builds().await, builds);
+    assert!(has_link(&*node.be.lock().await).await);
+    node.end().await;
 }
 
 /// The login has gone with the key file, so the start that was planned finds nothing to do. It is over
