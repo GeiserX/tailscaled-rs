@@ -2066,12 +2066,16 @@ async fn stream_watch(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     backend: &Arc<Mutex<Backend>>,
 ) -> Result<()> {
-    // Subscribe to lifecycle and prefs BEFORE the first snapshot so an up/down or prefs edit
-    // (such as clearing a saved exit node on a stopped TUN profile) landing between the snapshot
-    // and the subscribe is never lost. Both start synced to the current generation.
-    let (mut life, mut prefs) = {
+    // Subscribe to lifecycle, prefs and the clean-up of the host BEFORE the first snapshot so an
+    // up/down or prefs edit (such as clearing a saved exit node on a stopped TUN profile) landing
+    // between the snapshot and the subscribe is never lost. All start synced to the current state.
+    let (mut life, mut prefs, mut cleanup) = {
         let be = backend.lock().await;
-        (be.watch_lifecycle(), be.watch_prefs())
+        (
+            be.watch_lifecycle(),
+            be.watch_prefs(),
+            be.watch_host_cleanup(),
+        )
     };
 
     // Outer loop: one "device epoch" per iteration. Re-entered whenever the device is replaced
@@ -2084,6 +2088,7 @@ async fn stream_watch(
             let be = backend.lock().await;
             let _ = life.borrow_and_update();
             let _ = prefs.borrow_and_update();
+            let _ = cleanup.borrow_and_update();
             (be.status().await, be.watch_state_receiver())
         };
         // Emit the snapshot FIRST (never rely on changed() to deliver the value). Write error =
@@ -2097,8 +2102,9 @@ async fn stream_watch(
 
         match dev_rx.as_mut() {
             // No device this epoch: nothing transitions in the engine, so wait for either a
-            // lifecycle change (an `up` installing a device) or a prefs change (e.g. clearing a
-            // saved exit node that drops a health warning), then re-derive at the top.
+            // lifecycle change (an `up` installing a device), a prefs change (e.g. clearing a
+            // saved exit node that drops a health warning) or the end of a stopped node's clean-up
+            // of the host (which drops one too), then re-derive at the top.
             None => {
                 tokio::select! {
                     res = life.changed() => {
@@ -2111,11 +2117,17 @@ async fn stream_watch(
                             return Ok(()); // prefs sender dropped (daemon gone)
                         }
                     }
+                    res = cleanup.changed() => {
+                        if res.is_err() {
+                            return Ok(()); // its sender dropped (daemon gone)
+                        }
+                    }
                 }
                 continue;
             }
-            // A device exists: stream its transitions and prefs updates, and break out on a
-            // lifecycle change so a replacement device is re-derived by the outer loop.
+            // A device exists: stream its transitions, prefs updates and the clean-up of the host
+            // after an earlier device, and break out on a lifecycle change so a replacement device
+            // is re-derived by the outer loop.
             Some(rx) => loop {
                 tokio::select! {
                     res = rx.changed() => {
@@ -2135,9 +2147,14 @@ async fn stream_watch(
                             return Ok(()); // client hung up
                         }
                     }
-                    res = prefs.changed() => {
+                    res = async {
+                        tokio::select! {
+                            res = prefs.changed() => res,
+                            res = cleanup.changed() => res,
+                        }
+                    } => {
                         if res.is_err() {
-                            return Ok(()); // prefs sender dropped (daemon gone)
+                            return Ok(()); // a sender dropped (daemon gone)
                         }
                         let report = {
                             let be = backend.lock().await;
