@@ -30,6 +30,12 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 ## [0.76.2](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.1...v0.76.2) (2026-12-30)
 
 
+### Before you upgrade
+
+This change can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.2/UPGRADING.md) says what to do.
+
+- **[In TUN mode, install the service file again](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.2/UPGRADING.md#in-tun-mode-a-stop-can-take-longer-if-a-program-of-the-host-hangs).** `tailnetd` now waits up to 45 seconds at its end until its network settings are off the host. The service file that you installed before can end it sooner. If you installed the TUN unit for systemd or the launchd file, install it again: run `sudo tnet install`, or copy the new file. **With Homebrew, do not run `sudo tnet install`:** it starts a second `tailnetd`. Upgrade with `brew` as before.
+
 ### Bug Fixes
 
 * **daemon:** wait until the network settings are off the host at the end ([#884](https://github.com/GeiserX/tailscaled-rs/issues/884)) ([7c29535](https://github.com/GeiserX/tailscaled-rs/commit/7c295356f7b1719a6bef889978a72eed57d31062))
