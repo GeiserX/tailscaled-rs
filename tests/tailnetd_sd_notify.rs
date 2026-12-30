@@ -85,23 +85,14 @@ fn the_localapi_answers_before_the_message() {
 /// process at once, and the exit is not a success.
 #[test]
 fn a_stop_does_not_wait_for_the_message() {
-    const SIGTERM: u32 = 15;
     let dir = dir_of("stop");
-    let notify = dir.join("notify");
+    let (notify, localapi) = (dir.join("notify"), dir.join("s"));
     let _systemd = FullQueue::new(&notify);
     let mut daemon = Daemon::start(dir, notify.as_os_str());
     let pid = daemon.child.id();
+    // It answers only when its start is done, so what is left to do is the message.
+    assert!(localapi_answers(&localapi, Duration::from_secs(30)));
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
-        let caught = u64::from_str_radix(caught.unwrap().trim(), 16).unwrap();
-        if caught & (1 << (SIGTERM - 1)) != 0 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no handler for SIGTERM");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let sent = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status();

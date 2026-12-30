@@ -332,6 +332,10 @@ const EXIT_BLOCKING_GRACE: Duration = Duration::from_secs(5);
 /// takes 5 seconds at most.
 const ENGINE_END_GRACE: Duration = Duration::from_secs(15);
 
+/// How long the start at boot goes on after a signal to stop. A start that does not hang is done by then,
+/// and the node is stopped as usual. Requests get the same time at the end (`server::DRAIN_TIMEOUT`).
+const BOOT_START_GRACE: Duration = Duration::from_secs(2);
+
 /// Run `fut` to completion on `runtime`, then shut the runtime down waiting at most `grace` for
 /// blocking jobs that are still running (see [`EXIT_BLOCKING_GRACE`]).
 fn block_on_with_bounded_exit<F: std::future::Future>(
@@ -713,16 +717,30 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
     // race the fresh TUN device or its routes. Best-effort and non-fatal (a failure is logged; it is
     // never a reason to refuse to bring the node up), a no-op off macOS / when not root, and
     // skippable with `TAILNETD_NO_REAP=1`.
-    if let Err(e) =
-        tokio::task::spawn_blocking(tailscaled_rs::hostreap::reap_stale_host_state).await
-    {
-        tracing::warn!(error = %e, "host-reap: the cleanup failed");
+    //
+    // From here on the daemon changes the host, so a signal to stop no longer ends the process at once.
+    // Before this, nothing has to be put back.
+    let stop = StopSignal::install();
+    tokio::select! {
+        biased;
+        () = stop.received() => return Ok(()),
+        reaped = tokio::task::spawn_blocking(tailscaled_rs::hostreap::reap_stale_host_state) => {
+            if let Err(e) = reaped {
+                tracing::warn!(error = %e, "host-reap: the cleanup failed");
+            }
+        }
     }
 
     // Auto-start if the persisted intent was "up". A `--config` auth key (if supplied, already a
     // `SecretString`) is threaded in as the registration credential, taking precedence over
     // `TS_AUTH_KEY`.
-    auto_start(&mut backend, config_authkey).await;
+    if stop
+        .received_during(auto_start(&mut backend, config_authkey))
+        .await
+    {
+        backend.shutdown().await;
+        return Ok(());
+    }
 
     let backend = Arc::new(Mutex::new(backend));
 
@@ -784,18 +802,18 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
             r = tailscaled_rs::server::serve_with_ready(
                 &socket_path,
                 server_backend,
-                shutdown_signal(),
+                stop.clone().wait(),
                 sd_notify_ready,
             ) => r,
             // The SOCKS5 proxy arm: a bind/serve error ends the daemon (matches Go). When no
             // `--socks5-server` was given, `run_optional_socks5` is `pending()` and never wins.
-            r = run_optional_socks5(socks5_addr, socks5_backend) => r,
+            r = run_optional_socks5(socks5_addr, socks5_backend, stop.clone()) => r,
             // The HTTP-proxy arm: same model — bind/serve error ends the daemon; `pending()` when the
             // `--outbound-http-proxy-listen` flag is absent.
-            r = run_optional_http_proxy(http_proxy_addr, http_proxy_backend) => r,
+            r = run_optional_http_proxy(http_proxy_addr, http_proxy_backend, stop.clone()) => r,
             // The debug-HTTP arm (Go `--debug`): same model — a bind/serve error ends the daemon;
             // `pending()` when `--debug` is absent.
-            r = run_optional_debug(debug_addr, debug_backend) => r,
+            r = run_optional_debug(debug_addr, debug_backend, stop.clone()) => r,
             // `sighup_reload_loop` never returns; this arm only wins if it somehow does (it logs and
             // exits the loop only if installing the SIGHUP handler fails), in which case we keep
             // serving — losing reload is not a reason to tear the daemon down.
@@ -803,7 +821,7 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
                 tracing::warn!("SIGHUP reload loop ended; continuing to serve without reload support");
                 // Re-await serve alone so the daemon still shuts down cleanly on SIGINT/SIGTERM.
                 let server_backend = Arc::clone(&backend);
-                tailscaled_rs::server::serve(&socket_path, server_backend, shutdown_signal()).await
+                tailscaled_rs::server::serve(&socket_path, server_backend, stop.clone().wait()).await
             }
         }
     };
@@ -951,13 +969,14 @@ async fn run_cleanup(socket_path: &Path) -> i32 {
 /// Returning a uniform `Result` future lets `main`'s `select!` treat the proxy as a peer of `serve`:
 /// when configured, a bind/serve error ends the daemon (Go does the same — a requested proxy that
 /// can't bind is a startup failure); when not configured, this is `pending()` and the arm never wins.
-/// The proxy shares the backend handle and shuts down with the daemon (its own `shutdown_signal`).
+/// The proxy shares the backend handle and shuts down with the daemon (on the same [`StopSignal`]).
 async fn run_optional_socks5(
     listen: Option<String>,
     backend: Arc<Mutex<tailscaled_rs::ipn::Backend>>,
+    stop: StopSignal,
 ) -> anyhow::Result<()> {
     match listen {
-        Some(addr) => tailscaled_rs::socks5::serve(&addr, backend, shutdown_signal()).await,
+        Some(addr) => tailscaled_rs::socks5::serve(&addr, backend, stop.wait()).await,
         // No proxy requested: never resolve, so this `select!` arm stays dormant for the daemon's life.
         None => std::future::pending().await,
     }
@@ -968,9 +987,10 @@ async fn run_optional_socks5(
 async fn run_optional_http_proxy(
     listen: Option<String>,
     backend: Arc<Mutex<tailscaled_rs::ipn::Backend>>,
+    stop: StopSignal,
 ) -> anyhow::Result<()> {
     match listen {
-        Some(addr) => tailscaled_rs::httpproxy::serve(&addr, backend, shutdown_signal()).await,
+        Some(addr) => tailscaled_rs::httpproxy::serve(&addr, backend, stop.wait()).await,
         None => std::future::pending().await,
     }
 }
@@ -981,27 +1001,72 @@ async fn run_optional_http_proxy(
 async fn run_optional_debug(
     listen: Option<String>,
     backend: Arc<Mutex<tailscaled_rs::ipn::Backend>>,
+    stop: StopSignal,
 ) -> anyhow::Result<()> {
     match listen {
-        Some(addr) => tailscaled_rs::debugserver::serve(&addr, backend, shutdown_signal()).await,
+        Some(addr) => tailscaled_rs::debugserver::serve(&addr, backend, stop.wait()).await,
         None => std::future::pending().await,
     }
 }
 
-/// Resolve when the process receives SIGINT or SIGTERM. **Deliberately not SIGHUP** — SIGHUP is a
-/// reload, handled by [`sighup_reload_loop`], and must never end `serve` (that would drop a healthy
-/// tunnel on a config re-read).
-async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    // PROOF: `signal()` registration only fails on resource exhaustion (out of memory/fds) or for a
-    // reserved signal already overridden by a non-default disposition; neither is reachable for
-    // SIGINT/SIGTERM at daemon startup (first handler install, on a fresh process), so the expect is
-    // safe — an early panic here is the correct response to an impossible-in-practice OS failure.
-    let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-    let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    tokio::select! {
-        _ = sigint.recv() => tracing::info!("SIGINT received, shutting down"),
-        _ = sigterm.recv() => tracing::info!("SIGTERM received, shutting down"),
+/// Tells that the process has received SIGINT or SIGTERM. **Deliberately not SIGHUP**: that is a reload,
+/// handled by [`sighup_reload_loop`], and must never end `serve` (that would drop a healthy tunnel on a
+/// config re-read).
+#[derive(Clone)]
+struct StopSignal(tokio::sync::watch::Receiver<bool>);
+
+impl StopSignal {
+    /// Take over both signals. From now on they do not end the process by themselves.
+    fn install() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        // PROOF: `signal()` registration only fails on resource exhaustion (out of memory/fds) or for a
+        // reserved signal already overridden by a non-default disposition; neither is reachable for
+        // SIGINT/SIGTERM at daemon startup (first handler install, on a fresh process), so the expect is
+        // safe — an early panic here is the correct response to an impossible-in-practice OS failure.
+        let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sigint.recv() => tracing::info!("SIGINT received, shutting down"),
+                _ = sigterm.recv() => tracing::info!("SIGTERM received, shutting down"),
+            }
+            sender.send_replace(true);
+        });
+        Self(receiver)
+    }
+
+    /// Resolve when a signal has come, also if that was before this call.
+    async fn received(&self) {
+        // It fails only if the task above is gone without a signal, which is the end of the runtime.
+        if self.0.clone().wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// [`received`](Self::received), for a future that has to own it.
+    async fn wait(self) {
+        self.received().await;
+    }
+
+    /// Run `start`, and say whether a signal came before it was done. It then gets [`BOOT_START_GRACE`] to
+    /// end, so that it leaves a node that can be stopped. A start that still runs after that is dropped.
+    async fn received_during(&self, start: impl Future<Output = ()>) -> bool {
+        if *self.0.borrow() {
+            return true;
+        }
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            () = self.received() => {}
+            () = &mut start => return false,
+        }
+        if tokio::time::timeout(BOOT_START_GRACE, start).await.is_err() {
+            tracing::warn!(
+                "the start of the node did not end within {BOOT_START_GRACE:?}; dropping it"
+            );
+        }
+        true
     }
 }
 
@@ -1770,6 +1835,40 @@ mod tests {
         be.shutdown().await;
         drop(be);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A signal during the start at boot: a start that is done soon goes on to its end, and one that
+    /// hangs is dropped after a limit. One that came before the start does not begin it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_start_at_boot_has_a_limit() {
+        let (signal, receiver) = tokio::sync::watch::channel(false);
+        let stop = StopSignal(receiver);
+        assert!(!stop.received_during(async {}).await, "no signal");
+
+        let begun = tokio::time::Instant::now();
+        let mut done = false;
+        let slow = async {
+            signal.send_replace(true);
+            tokio::time::sleep(BOOT_START_GRACE / 2).await;
+            done = true;
+        };
+        assert!(stop.received_during(slow).await);
+        assert!(done, "the start was cut off");
+        assert_eq!(begun.elapsed(), BOOT_START_GRACE / 2);
+
+        signal.send_replace(false);
+        let begun = tokio::time::Instant::now();
+        let hangs = async {
+            signal.send_replace(true);
+            std::future::pending().await
+        };
+        assert!(stop.received_during(hangs).await);
+        assert_eq!(begun.elapsed(), BOOT_START_GRACE);
+
+        assert!(stop.received_during(async { panic!("it began") }).await);
+        // A later wait sees the signal too, also after the end of the sender.
+        drop(signal);
+        stop.wait().await;
     }
 
     fn idle() -> tokio::task::JoinHandle<()> {
