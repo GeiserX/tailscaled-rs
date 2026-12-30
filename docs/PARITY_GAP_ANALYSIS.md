@@ -126,13 +126,11 @@ are at the pin, readable with `git show eabd2cf2:<path>` in the engine repo.
 - **Daemon and OS integration.** On Linux the daemon is a solid userspace-netstack node: a hardened
   systemd unit with `Type=notify`, `--cleanup`, `--port`, `--config`, `--tun` in Go's grammar, SOCKS5
   and HTTP CONNECT proxies, and a metrics debug server. TUN mode has Go's policy routing in table 52, Go's
-  `ts-*` firewall chains, and IPv6. It programs DNS only through `resolvectl`, and has no other DNS
-  backend. macOS has no release binary (`.github/workflows/release.yml:42-43`). Windows does not exist. Someone moving a node off Go hits
-  four things first:
+  `ts-*` firewall chains, and IPv6. It programs DNS in Go's five ways. macOS has no release binary (`.github/workflows/release.yml:42-43`). Windows does not exist. Someone moving a node off Go hits
+  three things first:
   1. Go's own systemd and openrc command lines exit 2, because there is no `--state` flag.
   2. `--advertise-exit-node` advertises an exit node that drops all exit traffic.
   3. The SOCKS5 and HTTP proxies cannot reach a bare tailnet IP.
-  4. TUN-mode DNS is skipped, with only a debug log, on any distro without systemd-resolved.
 - **The engine boundary.** The pin `eabd2cf2` is 10 commits behind engine main at `f311bba`. Twelve
   asks are closed in the engine and are now marked closed in `docs/ENGINE_ASKS.md`. Twenty-seven stay
   open, two of them in part (#7 and #17). Engine main at `50611ab` changes the Serve config's wire
@@ -256,7 +254,7 @@ The daemon audit rated severity as blocks-parity, minor or product-decision.
 | closed | Linux policy routing: table 52, `ip rule`, fwmark bypass for magicsock sockets (`wgengine/router/osrouter/router_linux.go:1528, 1247-1262`; `net/netns/netns_linux.go:115`) | engine v0.68.0: TUN routes in table 52 behind Go's four policy rules for IPv4 and IPv6 (engine #884, #908); `SO_MARK 0x80000` on every underlay, control, netcheck and portmapper socket, and `IP_BOUND_IF` on macOS (engine `ts_netns`, #879, #904) | Engine-owned. Before v0.68.0 the daemon refused an exit node in TUN mode because of this gap; the pin bump to v0.68.0 lifted that rule. |
 | closed | Netfilter: CGNAT anti-spoof DROP, SNAT, stateful filter (`util/linuxfw/iptables_runner.go:228-254, 453, 481`; `router_linux.go:768-889`) | the engine writes Go's `ts-*` chains with iptables or nft (engine `ts_host_net/src/linux_netfilter.rs`), and `up`, `login` and `set` have the three flags | Ask #21. |
 | blocks-parity | IPv6 tailnet addresses and routes | In TUN mode the node has its IPv6 address on the interface and uses IPv6 routes. In netstack mode the node has no IPv6 address. IPv6 and 4via6 subnet routes are advertised in both modes since engine v0.70.0 | No row before this audit. |
-| blocks-parity | Linux DNS backends: direct, resolved, NetworkManager, debian-resolvconf, openresolv (`net/dns/manager_linux.go:103-123`) | `resolvectl` only; without it DNS is skipped with a debug log (engine `ts_host_net/src/linux.rs:87, 227-232`) | `tsd-m8s`. |
+| closed | Linux DNS backends: direct, resolved, NetworkManager, debian-resolvconf, openresolv (`net/dns/manager_linux.go:103-123`) | engine v0.73.0 has all five and picks one as Go does (engine `ts_host_net/src/linux_dns.rs`) | `tsd-m8s`. The TUN unit opens `/etc` for it. |
 | blocks-parity | Port mapper feeding magicsock (`wgengine/magicsock/magicsock.go:1303, 1348`) | diagnostic only (`src/server.rs:1625-1641`); UPnP mapping not ported (`src/portmap.rs:34-35`) | `tsd-vxb`, no ask filed. Fewer direct paths behind NAT. |
 | blocks-parity | SOCKS5 and HTTP proxies dial any IP literal (`net/tsdial/tsdial.go:645-661`) | `connect_by_name` is name-only (`src/socks5.rs:24-27, 152`; `src/httpproxy.rs:212`; engine `src/lib.rs:551-563`). Engine `Device::dial` parses literals (engine `src/lib.rs:614-625, 658`). | Daemon-buildable. No row before this audit. |
 | blocks-parity | Exit-node egress once advertised and approved | the daemon never sets `forward_exit_egress`, so the engine drops 0.0.0.0/0 flows (`src/prefs.rs:66-69`; `src/ipn/config.rs:36, 88`; engine `src/config.rs:145-155`) | No pref, flag or env enables it. No row before this audit. |
@@ -714,8 +712,8 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Subsystem | Bead | Note |
 | --- | --- | --- |
 | **Windows support** (wintun + Windows service/SCM + named-pipe LocalAPI + route/DNS via WFP/NRPT) | `tsd-1yw` | The single largest gap; Go has a full `tailscaled_windows.go` + `winRouter` + `windowsManager`. Also engine ask **#18** (Windows host route/DNS in `ts_host_net`). |
-| **Linux OS-DNS configurator** (systemd-resolved / NetworkManager / resolvconf / direct `/etc/resolv.conf` matrix, with trample detection) | `tsd-m8s` | The engine's `ts_host_net` has one backend, `resolvectl`, and skips DNS with a debug log when it is missing (engine `ts_host_net/src/linux.rs:87, 227-232`). There is no matrix to verify yet: the NetworkManager, resolvconf and direct `/etc/resolv.conf` backends have to be built first. |
-| **MagicDNS OS integration** (the `100.100.100.100` resolver wired into the host) | `tsd-ioh` | Depends on the OS-DNS configurator (`tsd-m8s`). |
+| **Linux OS-DNS configurator** (systemd-resolved / NetworkManager / resolvconf / direct `/etc/resolv.conf` matrix, with trample detection) | `tsd-m8s` | **Done** in engine v0.73.0: all five backends, Go's choice between them, and trample detection. CI runs `/etc/resolv.conf` and Debian's `resolvconf` under the shipped unit (`tests/tun_service.rs`). |
+| **MagicDNS OS integration** (the `100.100.100.100` resolver wired into the host) | `tsd-ioh` | **Done** with the OS-DNS configurator (`tsd-m8s`). |
 | **Serve / Funnel runtime** (`--service`/`--tun`/`--proxy-protocol`; service `drain`/`clear`/`advertise`/`get-config`/`set-config`) | `tsd-z40` | The v2 flag grammar, the foreground default and `--tls-terminated-tcp` now ship (`tsd-c3w`). What is left is the *serving* half of Tailscale Services (VIP) — engine-gated — plus `--tun` (netstack-only serve lanes) and `--proxy-protocol` (the engine's TCP serve target cannot emit the header). All three are *parsed* and refused by name, so a ported Go command line says what is missing. |
 | **`--state mem:` / non-file state backends** | `tsd-iqq.10` | Go's `--state` supports `mem:`/`kube:`/`arn:aws:ssm:` prefixes; this fork has no `--state` flag at all (only `--statedir`), so the whole flag, not just the prefixes, is the gap. |
 | **LocalAPI → HTTP/1-over-UDS** (the eventual transport, matching Go's LocalAPI exactly) | `tsd-euv` | Currently newline-delimited JSON; Go is HTTP/1 with `PermitRead`/`PermitWrite`. A faithfulness upgrade, not a feature gap. |

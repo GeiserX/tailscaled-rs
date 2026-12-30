@@ -3,6 +3,44 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### In TUN mode on Linux, the node also sets DNS without systemd-resolved
+
+On a Linux host without systemd-resolved, a node in TUN mode now uses the DNS settings of the tailnet, as Go does.
+Before, it left the DNS of such a host as it was. The daemon now writes `/etc/resolv.conf` there, or gives its settings
+to `resolvconf` or NetworkManager if one of them manages that file. When the node stops, the host gets its own settings
+back.
+
+- **If you use the systemd unit for TUN mode, install it again.** The old unit does not let `tailnetd` write to `/etc`.
+  The node still connects and works with it, but the host does not get the DNS settings, and `tnet status` says so. There
+  are two ways:
+  - Install the new unit: run `sudo tnet install`. If you copied the file yourself, run
+    `sudo cp packaging/systemd/tailnetd-tun.service /etc/systemd/system/tailnetd.service`,
+    `sudo systemctl daemon-reload` and `sudo systemctl restart tailnetd`.
+  - Or keep your unit and open the folders for it. Run `sudo systemctl edit tailnetd`, add this, and restart the service:
+
+    ```ini
+    [Service]
+    ReadWritePaths=/etc
+    ReadWritePaths=-/run/resolvconf
+    ```
+- **What this costs:** a `tailnetd` that somebody takes over can then change the files in `/etc`, and so take over the
+  host. The unit for a node without TUN mode stays closed. If your host uses systemd-resolved, `tailnetd` does not write
+  to `/etc`, and you can close it again: a comment in the new unit says how.
+- To keep the DNS settings of the host as they are, run `sudo tnet set --accept-dns=false`.
+- In a container with a read-only `/etc`, the node also works without the DNS settings, and `tnet status` says so.
+
+### `tailnetd --cleanup` puts more back, and can end with 1
+
+In a build with TUN and as root, `tailnetd --cleanup` now removes the DNS settings that a killed `tailnetd` left on
+the host, and on macOS also its routes into a `utun` that is gone. Before, it removed only the socket.
+
+If Go's `tailscaled` runs on the same host, `--cleanup` leaves the network settings alone and ends with 1. It also ends
+with 1 if something could not be removed. A script that checks the exit code has to expect that. The systemd units
+ignore this exit code. With an older unit, the service can show as failed after a clean stop, so install the unit
+again with `sudo tnet install`.
+
 ## 0.76.2
 
 ### In TUN mode, a stop can take longer if a program of the host hangs
@@ -33,16 +71,6 @@ seconds. In the rare case that a program such as `ip` hangs, a stop or a restart
   takes them over or removes them.
 - In a container, give the stop enough time too, for example `docker stop -t 90`. Without that, Docker ends a container
   on Linux after 10 seconds.
-
-### `tailnetd --cleanup` puts more back, and can end with 1
-
-In a build with TUN and as root, `tailnetd --cleanup` now removes the DNS settings that a killed `tailnetd` left on
-the host, and on macOS also its routes into a `utun` that is gone. Before, it removed only the socket.
-
-If Go's `tailscaled` runs on the same host, `--cleanup` leaves the network settings alone and ends with 1. It also ends
-with 1 if something could not be removed. A script that checks the exit code has to expect that. The systemd units
-ignore this exit code. With an older unit, the service can show as failed after a clean stop, so install the unit
-again with `sudo tnet install`.
 
 ## 0.76.1
 
