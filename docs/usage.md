@@ -151,6 +151,21 @@ not do. `--nickname` is the exception among them: like Go, it also renames the c
 so the name you pick is what `tnet switch --list` shows and what `tnet switch <name>` resolves
 against. `set` never re-authenticates and never changes whether the node is up or down.
 
+### Certificates for `tnet cert` and `tnet serve --https`
+
+The node gets these certificates from Let's Encrypt and keeps them only in memory. A new node inside `tailnetd` starts
+without them, and orders a new certificate as soon as it needs one. These are examples of what makes a new node:
+
+- a start of `tailnetd`
+- `tnet up` after `tnet down`
+- a switch to another profile
+- `tnet set` with `--shields-up`, `--ssh`, `--advertise-tags`, `--advertise-connector` or `--auto-update`
+- `tnet reload-config`
+
+Let's Encrypt gives [at most 5 certificates in 7 days for the same names](https://letsencrypt.org/docs/rate-limits/).
+After that, the node can get no new one for up to 34 hours, and HTTPS connections to its served ports fail. So do not
+restart a node with HTTPS again and again. The files that `tnet cert` wrote stay valid until they expire.
+
 ### The Linux firewall
 
 On Linux in TUN mode the node manages firewall rules, as Go does. They let tailnet traffic in, drop
