@@ -23,7 +23,8 @@
 //! `tun_host_magicdns_answers_through_the_tun` covers 4, and also asks quad-100 directly over UDP
 //! and TCP. `tun_host_firewall_follows_the_settings` covers 5.
 //! `tun_host_node_starts_again_after_refused_routes` runs the daemon itself, with an `ip` that refuses
-//! routes at first, and checks that the node says so and comes back. CI runs all four.
+//! routes at first, and checks that the node says so and comes back.
+//! `tun_host_stop_waits_for_a_program_that_hangs` stops it while `ip` hangs. CI runs all five.
 //!
 //! Host commands block until they finish, and a DNS query only gets its answer if the engine's
 //! tasks keep running meanwhile. So every command runs on tokio's blocking pool, on a
@@ -657,7 +658,8 @@ async fn host_is_clean() -> Result<(), String> {
     firewall_until(|rules| !has_daemon_chain(rules)).await
 }
 
-/// A `tailnetd` of its own, whose `ip` refuses routes while the file `broken` exists.
+/// A `tailnetd` of its own, whose `ip` refuses routes while the file `broken` exists, and hangs while the
+/// file `hangs` exists.
 struct Daemon {
     child: std::process::Child,
     dir: PathBuf,
@@ -670,18 +672,17 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let (_, real) = host("sh", &["-c", "command -v ip"]);
-        let broken = dir.join("broken");
         let script = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" route add \"*|*\" route replace \"*)\n\
+            "#!/bin/sh\n[ -e '{}' ] && exec sleep 60\ncase \" $* \" in *\" route add \"*|*\" route replace \"*)\n\
              [ -e '{}' ] && {{ echo 'the test refuses this route' >&2; exit 2; }};; esac\n\
              exec {} \"$@\"\n",
-            broken.display(),
+            dir.join("hangs").display(),
+            dir.join("broken").display(),
             real.trim()
         );
         let ip = dir.join("bin/ip");
         std::fs::write(&ip, script).unwrap();
         std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(&broken, "").unwrap();
         let path = std::env::var("PATH").unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_tailnetd"))
             .arg("--statedir")
@@ -695,6 +696,24 @@ impl Daemon {
             .spawn()
             .unwrap();
         Self { child, dir }
+    }
+
+    /// Make every `ip` of the daemon do `what` (`broken` or `hangs`) from now on.
+    fn ip_is(&self, what: &str) {
+        std::fs::write(self.dir.join(what), "").unwrap();
+    }
+
+    /// Ask the daemon to end, and wait up to `limit`. How long it took, or `None` if it still runs.
+    fn stop(&mut self, limit: Duration) -> Option<Duration> {
+        let begin = std::time::Instant::now();
+        let _ = host("kill", &["-TERM", &self.child.id().to_string()]);
+        while begin.elapsed() < limit {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return Some(begin.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        None
     }
 
     fn tnet(&self, args: &[&str]) -> Command {
@@ -726,12 +745,8 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         // Not SIGKILL first: the daemon has to take its routes out.
-        let _ = host("kill", &["-TERM", &self.child.id().to_string()]);
-        for _ in 0..100 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.stop(Duration::from_secs(20));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -750,6 +765,7 @@ async fn tun_host_node_starts_again_after_refused_routes() {
         return;
     };
     let daemon = Daemon::start();
+    daemon.ip_is("broken");
     let outcome = async {
         daemon.status_until(|_, out| !out.is_empty()).await?;
         let up = daemon
@@ -781,6 +797,51 @@ async fn tun_host_node_starts_again_after_refused_routes() {
     }
     .await;
     drop(daemon);
+    if let Err(why) = outcome {
+        panic!("{why}");
+    }
+    host_is_clean()
+        .await
+        .unwrap_or_else(|e| panic!("something outlived the daemon: {e}"));
+}
+
+/// `ip` hangs from the stop on. The engine gives up on it after about 15 seconds and only then removes its
+/// firewall rules, so a daemon that ends before that leaves them on the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and iptables, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
+async fn tun_host_stop_waits_for_a_program_that_hangs() {
+    let Some((url, key)) = live_env("tun_host_stop_waits_for_a_program_that_hangs") else {
+        return;
+    };
+    let mut daemon = Daemon::start();
+    let outcome = async {
+        daemon.status_until(|_, out| !out.is_empty()).await?;
+        let up = daemon
+            .tnet(&["up", "--tun", "--timeout=60s", "--login-server", &url])
+            .args(["--auth-key", &key])
+            .output()
+            .unwrap();
+        eprintln!("up: {}", String::from_utf8_lossy(&up.stderr));
+        host_until("ip", &["-4", "rule"], |ok, out| ok && has_policy_rules(out)).await?;
+        firewall_until(has_daemon_chain).await?;
+
+        daemon.ip_is("hangs");
+        let took = tokio::task::block_in_place(|| daemon.stop(Duration::from_secs(80)));
+        let took = took.ok_or("the daemon still runs after 80 seconds")?;
+        eprintln!("the daemon ended after {took:?}");
+        firewall_until(|rules| !has_daemon_chain(rules))
+            .await
+            .map_err(|e| format!("firewall chains are left after a stop of {took:?}: {e}"))
+    }
+    .await;
+    drop(daemon);
+    // The engine could not remove these, because its `ip` hung.
+    for family in ["-4", "-6"] {
+        for (pref, _) in POLICY_RULES {
+            host("ip", &[family, "rule", "del", "pref", pref]);
+        }
+        host("ip", &[family, "route", "flush", "table", TABLE]);
+    }
     if let Err(why) = outcome {
         panic!("{why}");
     }
