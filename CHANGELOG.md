@@ -27,6 +27,14 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.76.2](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.1...v0.76.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **daemon:** wait until the network settings are off the host at the end ([#884](https://github.com/GeiserX/tailscaled-rs/issues/884)) ([7c29535](https://github.com/GeiserX/tailscaled-rs/commit/7c295356f7b1719a6bef889978a72eed57d31062))
+* do not connect a node that its user has just left down ([#882](https://github.com/GeiserX/tailscaled-rs/issues/882)) ([0133f8f](https://github.com/GeiserX/tailscaled-rs/commit/0133f8f26a1d2be90126cd401ea8b2dcd67f8e5f))
+
 ## [0.76.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.0...v0.76.1) (2026-12-30)
 
 
