@@ -40,8 +40,10 @@ seconds. In the rare case that a program such as `ip` hangs, a stop or a restart
   `launchctl bootstrap`.
 - `tnet down` still ends after about 5 seconds. A start after it waits until the old node is done, and `tnet up` and
   `tnet status` say so. `tnet up --timeout` counts that wait.
-- In a container, give the stop enough time too, for example `docker stop --time 90`. Without that, Docker ends a
-  container on Linux after 10 seconds.
+- A node that is still starting when `tailnetd` ends can still leave settings on the host, as before. The next start
+  takes them over or removes them.
+- In a container, give the stop enough time too, for example `docker stop -t 90`. Without that, Docker ends a container
+  on Linux after 10 seconds.
 
 ## 0.76.0
 

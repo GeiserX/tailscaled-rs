@@ -2984,6 +2984,42 @@ impl ProfileCacheState {
     }
 }
 
+/// The netmap-cache directory that an engine was built with.
+struct EngineCache {
+    dir: PathBuf,
+    /// The [`wipe_epoch`](ProfileCacheState::wipe_epoch) of its build.
+    wipe_epoch: u64,
+    coord: std::sync::Arc<ProfileCacheCoordinator>,
+}
+
+impl EngineCache {
+    /// Remove what an engine that has ended wrote after a logout, a force-reauth or a profile deletion had
+    /// wiped the directory. Not if a newer build has the directory now.
+    async fn remove_late_writes(&self) {
+        let mut state = self.coord.inner.lock().await;
+        if state.wipe_epoch == self.wipe_epoch {
+            return;
+        }
+        if state.has_owner_at_current_epoch() {
+            // A post-wipe build or installed device owns the directory now; leave its cache intact. If only
+            // an in-flight build owns it (not yet installed), mark dirty so a later login still clears any
+            // late writes this engine flushed if that build fails or is cancelled.
+            if state.installed_epoch != Some(state.wipe_epoch) {
+                state.dirty = true;
+            }
+        } else if let Err(e) = tokio::fs::remove_dir_all(&self.dir).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            state.dirty = true;
+            tracing::warn!(
+                path = %self.dir.display(),
+                error = %e,
+                "failed to clear netmap-cache directory recreated by an engine that was stopped"
+            );
+        }
+    }
+}
+
 /// An in-progress bring-up handed between [`Backend::begin_up`] (locked, fast) and
 /// [`Backend::finish_up`] (locked, fast), across the unlocked [`build_device`] handshake.
 ///
@@ -3093,12 +3129,10 @@ enum ForcedLogin {
 /// [`shutdown_orphan`].
 pub struct OrphanDevice {
     device: std::sync::Arc<tailscale::Device>,
-    /// Profile netmap-cache directory, checked under [`cache_coord`] AFTER `device.shutdown(...)`
+    /// Profile netmap-cache directory, checked AFTER `device.shutdown(...)`
     /// completes so a pre-wipe orphan removes stale files if no post-wipe build has claimed the
     /// directory yet, and never deletes a post-wipe build's cache.
-    cache_dir: std::path::PathBuf,
-    cache_wipe_epoch: u64,
-    cache_coord: std::sync::Arc<ProfileCacheCoordinator>,
+    cache: EngineCache,
     /// Held until both `device.shutdown(...)` and any stale cache removal complete.
     _in_flight_done: tokio::sync::watch::Sender<bool>,
     /// For a device in TUN mode, which can have settings on the host.
@@ -3485,9 +3519,7 @@ async fn build_device_with_wait_timeout(
 pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
     if let Some(OrphanDevice {
         device,
-        cache_dir,
-        cache_wipe_epoch,
-        cache_coord,
+        cache,
         _in_flight_done,
         cleaning,
     }) = orphan
@@ -3514,29 +3546,7 @@ pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
                 );
             }
         }
-        {
-            let mut state = cache_coord.inner.lock().await;
-            if state.wipe_epoch != cache_wipe_epoch {
-                if state.has_owner_at_current_epoch() {
-                    // A post-wipe build or installed device owns the directory now; leave its
-                    // cache intact. If only an in-flight build owns it (not yet installed), mark
-                    // dirty so a later login still clears any late writes this orphan flushed if
-                    // that build fails or is cancelled.
-                    if state.installed_epoch != Some(state.wipe_epoch) {
-                        state.dirty = true;
-                    }
-                } else if let Err(e) = tokio::fs::remove_dir_all(&cache_dir).await
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    state.dirty = true;
-                    tracing::warn!(
-                        path = %cache_dir.display(),
-                        error = %e,
-                        "failed to clear netmap-cache directory recreated by superseded build"
-                    );
-                }
-            }
-        }
+        cache.remove_late_writes().await;
         drop(_in_flight_done);
     }
 }
@@ -5053,8 +5063,12 @@ pub struct Backend {
     /// unchanged through `Arc`'s `Deref`. Other holders do not keep the engine running: a teardown
     /// calls [`Device::stop`](tailscale::Device::stop), which ends it under them.
     device: Option<std::sync::Arc<tailscale::Device>>,
-    /// Whether [`device`](Backend::device) is in TUN mode. The prefs can name another mode already.
-    device_tun: bool,
+    /// The cache directory of [`device`](Backend::device) if that is in TUN mode. The prefs can name another
+    /// mode already.
+    tun_cache: Option<EngineCache>,
+    /// Poses as a program of the host that hangs: an engine that is stopped ends only after the sender is gone.
+    #[cfg(test)]
+    host_hangs: Option<tokio::sync::watch::Receiver<()>>,
     /// The engines that were stopped and still take their settings off the host.
     host_cleanup: HostCleanup,
     /// The spawned Tailscale SSH server task, when SSH is running (the node is up **and**
@@ -5727,7 +5741,9 @@ impl Backend {
             // `main()` calls `set_listen_port` right after this when `--port`/`PORT` was given.
             listen_port: None,
             device: None,
-            device_tun: false,
+            tun_cache: None,
+            #[cfg(test)]
+            host_hangs: None,
             host_cleanup: HostCleanup::default(),
             ssh_task: None,
             change_user: change_user::check,
@@ -8605,7 +8621,7 @@ impl Backend {
         if pending_generation != self.generation {
             // Superseded by a later up/down while we were handshaking. The newer intent is
             // authoritative; hand any built device back (wrapped in `OrphanDevice` so the caller
-            // settles it off-lock) to be torn down. `shutdown_orphan` checks `cache_coord` after
+            // settles it off-lock) to be torn down. `shutdown_orphan` checks the cache after
             // `owned.shutdown(...)` finishes so the wipe decision has no TOCTOU window.
             tracing::debug!(
                 stale_generation = pending_generation,
@@ -8614,9 +8630,11 @@ impl Backend {
             );
             return Ok(device.ok().map(|dev| OrphanDevice {
                 device: std::sync::Arc::new(dev),
-                cache_dir: pending_cache_dir,
-                cache_wipe_epoch: pending_cache_wipe_epoch,
-                cache_coord: pending_cache_coord,
+                cache: EngineCache {
+                    dir: pending_cache_dir,
+                    wipe_epoch: pending_cache_wipe_epoch,
+                    coord: pending_cache_coord,
+                },
                 _in_flight_done,
                 cleaning: tun.then(|| self.host_cleanup.begin()),
             }));
@@ -8648,7 +8666,6 @@ impl Backend {
         self.apply_peer_state_edits_made_during_bring_up(&device, &pending_config)
             .await;
         self.device = Some(device.clone());
-        self.device_tun = tun;
         self.device_server = Some(pending_config.control_server_url.clone());
         {
             let mut state = pending_cache_coord.inner.lock().await;
@@ -8657,6 +8674,11 @@ impl Backend {
                 state.dirty = false;
             }
         }
+        self.tun_cache = tun.then_some(EngineCache {
+            dir: pending_cache_dir,
+            wipe_epoch: pending_cache_wipe_epoch,
+            coord: pending_cache_coord,
+        });
         // Make the device-installed transition its OWN lifecycle wake edge. `begin_up` already bumped
         // the generation while `self.device` was STILL `None` (the device is built off-lock and only
         // installed here), so a `status --watch` parked on `watch_lifecycle()` could wake on THAT
@@ -11521,10 +11543,17 @@ impl Backend {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             // Logged only when a device was actually present, so a no-op teardown (already-down
             // node) stays quiet.
+            #[cfg(test)]
+            let hangs = self.host_hangs.take();
             let ended = async move {
                 dev.stopped(None).await;
+                #[cfg(test)]
+                if let Some(mut hangs) = hangs {
+                    let _ = hangs.changed().await;
+                }
             };
-            if self.host_cleanup.settle(self.device_tun, left, ended).await {
+            let cache = self.tun_cache.take();
+            if self.host_cleanup.settle(cache, left, ended).await {
                 tracing::info!("engine stopped, device torn down");
             }
         }
@@ -12983,7 +13012,9 @@ mod tests {
             // No fixed listen port by default (ephemeral); tests that exercise it set it explicitly.
             listen_port: None,
             device: None,
-            device_tun: false,
+            tun_cache: None,
+            #[cfg(test)]
+            host_hangs: None,
             host_cleanup: HostCleanup::default(),
             ssh_task: None,
             change_user: change_user::check,

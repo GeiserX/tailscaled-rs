@@ -5,7 +5,7 @@ use std::{future::pending, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 
 use super::{
-    Backend, UpOptions, WARN_HOST_CLEANUP,
+    Backend, EngineCache, UpOptions, WARN_HOST_CLEANUP,
     alwayson::Actor,
     auto_start::Shared,
     drive_up,
@@ -13,6 +13,14 @@ use super::{
     profile,
     tests::{backend_with_work, recorded_builds, wait_for_bring_up_in_flight},
 };
+
+fn cache(tun: bool) -> Option<EngineCache> {
+    tun.then(|| EngineCache {
+        dir: PathBuf::from("/nonexistent"),
+        wipe_epoch: 0,
+        coord: Default::default(),
+    })
+}
 
 /// An engine in TUN mode that hangs is kept until its time is over. One without TUN is dropped at once.
 #[tokio::test(start_paused = true)]
@@ -27,7 +35,7 @@ async fn only_an_engine_with_settings_on_the_host_gets_more_time() {
             pending::<()>().await;
             drop(held);
         };
-        assert!(!host.settle(tun, left, hangs).await);
+        assert!(!host.settle(cache(tun), left, hangs).await);
         assert_eq!(begin.elapsed(), left);
         assert_eq!(
             (host.is_running(), Arc::strong_count(&engine) == 2),
@@ -41,12 +49,12 @@ async fn only_an_engine_with_settings_on_the_host_gets_more_time() {
         // One that ends in the background ends the wait.
         let begin = Instant::now();
         let slow = tokio::time::sleep(Duration::from_secs(20));
-        assert!(!host.settle(tun, left, slow).await);
+        assert!(!host.settle(cache(tun), left, slow).await);
         host.ended().await;
         let end = Duration::from_secs(if tun { 20 } else { 5 });
         assert!(begin.elapsed() - end < Duration::from_millis(10), "{tun}");
 
-        assert!(host.settle(tun, left, async {}).await);
+        assert!(host.settle(cache(tun), left, async {}).await);
         assert!(!host.is_running());
     }
 }
@@ -155,4 +163,85 @@ async fn a_later_decision_ends_a_start_that_waits_for_the_host() {
         drop(control);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// A logout, a new login and the deletion of a profile do not wait for an engine that hangs. The engine has
+/// closed its key feed, so no late save brings the node key back. What it writes to its cache after that goes
+/// at its end, and a profile that was not wiped keeps its cache.
+#[tokio::test]
+async fn an_engine_that_hangs_brings_nothing_of_a_wiped_profile_back() {
+    let cases = ["logout", "new login", "deletion", "switch and back"];
+    let done = cases.map(|what| async move {
+        let name = format!("host-wipe-{}", what.replace(' ', "-"));
+        let (mut be, dir, control) =
+            backend_with_work(&name, |work| work.want_running = false).await;
+        be.up(None, UpOptions::default()).await.unwrap();
+        let id = profile::DEFAULT_PROFILE_ID;
+        if what == "deletion" {
+            // The default profile cannot be deleted.
+            be.stop_device().await;
+            be.switch_profile("work").await.unwrap();
+            be.up(None, UpOptions::default()).await.unwrap();
+        }
+        let id = if what == "deletion" { "work" } else { id };
+        let files = profile::profile_netmap_cache_dir(&dir, id);
+        let key = be.key_path.clone();
+        assert!(key.exists(), "{what}");
+        let coord = be.profile_cache_coordinator(id);
+        let wipe_epoch = coord.inner.lock().await.wipe_epoch;
+        // The test has no TUN device. This poses as one whose clean-up of the host hangs.
+        be.tun_cache = Some(EngineCache {
+            dir: files.clone(),
+            wipe_epoch,
+            coord,
+        });
+        // Without its server, a logout does not wait for an answer.
+        drop(control);
+        let (hangs, hang) = tokio::sync::watch::channel(());
+        be.host_hangs = Some(hang);
+
+        let actor = Actor::Operator { reason: None };
+        let mut new_login = None;
+        match what {
+            "logout" => be.logout(actor).await.unwrap(),
+            "new login" => {
+                let opts = UpOptions {
+                    force_reauth: true,
+                    ..UpOptions::default()
+                };
+                let old = std::fs::read(&key).unwrap();
+                new_login = Some((be.begin_up(opts, None).await.unwrap(), old));
+            }
+            "deletion" => {
+                be.switch_profile(profile::DEFAULT_PROFILE_ID)
+                    .await
+                    .unwrap();
+                be.delete_profile("work").await.map(drop).unwrap();
+            }
+            _ => {
+                be.switch_profile("work").await.unwrap();
+                be.switch_profile(id).await.unwrap();
+            }
+        }
+        assert!(be.host_cleanup.is_running(), "{what}");
+        let key_now = std::fs::read(&key).ok();
+
+        // The engine goes on, and a peer expires.
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("late"), "peers of the old login").unwrap();
+        drop(hangs);
+        be.host_cleanup.ended().await;
+        let kept = what == "switch and back";
+        assert_eq!(files.join("late").exists(), kept, "{what}");
+        assert_eq!(std::fs::read(&key).ok(), key_now, "{what}: a late save");
+        match &new_login {
+            // The build has a new key already.
+            Some((_, old)) => assert_ne!(key_now.as_ref(), Some(old), "{what}"),
+            None => assert_eq!(key_now.is_some(), kept, "{what}"),
+        }
+        be.stop_device().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+    let [a, b, c, d] = done;
+    tokio::join!(a, b, c, d);
 }

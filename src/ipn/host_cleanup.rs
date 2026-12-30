@@ -10,6 +10,8 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 
+use super::EngineCache;
+
 /// How long an engine in TUN mode gets to end, from its stop on.
 ///
 /// The engine says that it can take about 41 seconds on Linux if every program of the host hangs, and that it
@@ -43,11 +45,14 @@ impl HostCleanup {
 
     /// Wait for `engine`, which ends with a stopped engine and owns it, for at most `left`. Whether it ended.
     ///
-    /// If not, an engine in TUN mode (`tun`) goes on in the background for the rest of
+    /// If not, an engine in TUN mode, which has a `tun_cache`, goes on in the background for the rest of
     /// [`HOST_CLEANUP_TIMEOUT`]. Another one has nothing on the host and is dropped.
+    ///
+    /// Until its end the engine can write its netmap cache, for example when a peer expires. A logout or a
+    /// deletion of the profile does not wait for it, so what it wrote after that is removed at its end.
     pub(super) async fn settle(
         &self,
-        tun: bool,
+        tun_cache: Option<EngineCache>,
         left: Duration,
         engine: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
@@ -56,7 +61,7 @@ impl HostCleanup {
         if tokio::time::timeout(left, &mut engine).await.is_ok() {
             return true;
         }
-        if tun {
+        if let Some(cache) = tun_cache {
             tracing::warn!(
                 "the engine did not stop within {left:.0?}; it goes on taking its network settings off the host"
             );
@@ -67,6 +72,7 @@ impl HostCleanup {
                 } else {
                     log_left_behind();
                 }
+                cache.remove_late_writes().await;
                 drop(cleaning);
             });
         } else {
