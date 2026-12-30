@@ -3516,14 +3516,26 @@ async fn build_device_with_wait_timeout(
 /// When a logout, force-reauth, or profile delete wiped the profile's netmap cache while this
 /// build was in flight, `shutdown_orphan` removes `stale_cache_dir` AFTER `device.shutdown(...)`
 /// completes, so late netmap or Tailnet-Lock writes flushed during shutdown cannot survive on disk.
+///
+/// It goes on in a task of its own if the caller is cancelled. The end of the daemon does that to a request
+/// that takes too long, and [`Backend::shutdown`] must still see that the host is not clean.
 pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
-    if let Some(OrphanDevice {
-        device,
-        cache,
-        _in_flight_done,
-        cleaning,
-    }) = orphan
+    if let Some(orphan) = orphan
+        && let Err(e) = tokio::spawn(orphan.end()).await
     {
+        tracing::error!(error = %e, "stopping a superseded device failed");
+    }
+}
+
+impl OrphanDevice {
+    /// The work of [`shutdown_orphan`].
+    async fn end(self) {
+        let OrphanDevice {
+            device,
+            cache,
+            _in_flight_done,
+            cleaning,
+        } = self;
         match std::sync::Arc::into_inner(device) {
             // The normal path: a superseded orphan is uniquely owned, so we reclaim the `Device` and
             // shut it down gracefully (bounded; the engine's `Runtime::drop` also kills its actors if
@@ -3548,6 +3560,7 @@ pub async fn shutdown_orphan(orphan: Option<OrphanDevice>) {
         }
         cache.remove_late_writes().await;
         drop(_in_flight_done);
+        drop(cleaning);
     }
 }
 
@@ -6930,6 +6943,12 @@ impl Backend {
     /// starts synced to the current generation and only wakes on genuinely later events.
     pub fn watch_lifecycle(&self) -> tokio::sync::watch::Receiver<u64> {
         self.lifecycle_tx.subscribe()
+    }
+
+    /// A receiver that wakes when an engine begins or ends to take its settings off the host in the
+    /// background. The health warning [`WARN_HOST_CLEANUP`] comes and goes with that.
+    pub fn watch_host_cleanup(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.host_cleanup.watch()
     }
 
     /// Whether the persisted intent is to be running (used by the daemon to auto-start on launch).
