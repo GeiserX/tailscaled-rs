@@ -27,6 +27,9 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// The file of the host, while ours is in its place.
 const BACKUP: &str = "/etc/resolv.pre-tailscale-backup.conf";
 const QUAD_100: &str = "100.100.100.100";
+const RESOLVCONF_DEB: &str =
+    "https://deb.debian.org/debian/pool/main/r/resolvconf/resolvconf_1.94_all.deb";
+const RESOLVCONF_SHA256: &str = "dfcc4c792e59c2b3fe6d2ae01dd7ff64f1e39d1c261a79d5a42c321f2aadc110";
 /// The engine tries again after 1, 2, 4 seconds and so on, up to 60.
 const STAYS_UP: Duration = Duration::from_secs(100);
 
@@ -340,14 +343,19 @@ fn root_the_tun_unit_lets_the_node_set_dns_and_put_it_back() {
     });
     std::fs::remove_file(target).unwrap();
 
-    // Debian's `resolvconf`, as its package sets it up, with what a DHCP client gives it. Its package
-    // takes systemd-resolved off the host.
+    // Debian's `resolvconf`, as its package sets it up, with what a DHCP client gives it. Ubuntu has only
+    // the one of systemd-resolved, which this package takes off the host.
     host.has_a_file();
-    sh_within(
-        300,
-        "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y resolvconf",
+    let install = format!(
+        "set -e; cd /run; export DEBIAN_FRONTEND=noninteractive
+         curl -fsSL --retry 3 -o resolvconf.deb {RESOLVCONF_DEB}
+         echo '{RESOLVCONF_SHA256}  resolvconf.deb' | sha256sum -c -
+         apt-get update; apt-get install -y ./resolvconf.deb
+         systemctl stop resolvconf-pull-resolved.path; resolvconf -d systemd-resolved"
     );
-    assert!(sh("resolvconf --version").starts_with("Debian resolvconf"));
+    sh_within(300, &install);
+    let version = sh("resolvconf --version");
+    assert!(version.starts_with("Debian resolvconf"), "{version}");
     std::fs::remove_file(RESOLV_CONF).ok();
     std::os::unix::fs::symlink("../run/resolvconf/resolv.conf", RESOLV_CONF).unwrap();
     std::fs::write(target, &host.servers).unwrap();
