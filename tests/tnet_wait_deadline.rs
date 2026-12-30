@@ -201,24 +201,31 @@ async fn up_timeout_json_reports_state_from_a_responsive_daemon() {
 #[tokio::test]
 async fn up_without_a_link_is_not_a_success() {
     let outcome = async |args: &[&str], state: &str| {
-        let status = json!({"kind": "status", "state": state}).to_string();
+        let wants = state != "Stopped";
+        let status = json!({"kind": "status", "state": state, "want_running": wants}).to_string();
         serve(args, Some((0, status.as_str())), Some(status.as_str())).await
     };
     let up = &["up"][..];
     let up_json = &["up", "--json"][..];
-    let (expired, connecting, approval, expired_json, approval_json) = tokio::join!(
+    let (expired, connecting, stopped, approval, expired_json, approval_json) = tokio::join!(
         outcome(up, "NeedsLogin"),
         outcome(up, "Starting"),
+        // A `tnet down` during the wait.
+        outcome(up, "Stopped"),
         outcome(up, "NeedsMachineAuth"),
         outcome(up_json, "NeedsLogin"),
         outcome(up_json, "NeedsMachineAuth"),
     );
-    for (out, state) in [(expired, "NeedsLogin"), (connecting, "Starting")] {
+    for (out, state, next) in [
+        (expired, "NeedsLogin", "The daemon keeps trying"),
+        (connecting, "Starting", "The daemon keeps trying"),
+        (stopped, "Stopped", "Run `tnet status` to see why"),
+    ] {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.starts_with("the node is not connected: no login link came")
-                && stderr.contains(&format!("(state: {state})")),
+                && stderr.contains(&format!("(state: {state}). {next}")),
             "{out:?}"
         );
     }

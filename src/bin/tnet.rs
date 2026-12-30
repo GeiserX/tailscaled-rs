@@ -5401,10 +5401,10 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
                         std::process::exit(1);
                     }
                     // With `--timeout`, the wait below goes on and gives the result.
-                    AuthOutcome::NotConnected(state) if up_timeout.is_none() => {
-                        let text = not_connected_text(&state);
+                    AuthOutcome::NotConnected(last) if up_timeout.is_none() => {
+                        let text = not_connected_text(&last);
                         if json {
-                            println!("{}", up_json_string(None, Some(&state), Some(&text)));
+                            println!("{}", up_json_string(None, Some(&last.state), Some(&text)));
                         } else {
                             eprintln!("{text}");
                         }
@@ -5676,8 +5676,8 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
                         eprintln!("login failed: {}", failure_reason_text(&reason));
                         std::process::exit(1);
                     }
-                    AuthOutcome::NotConnected(state) if login_timeout.is_none() => {
-                        eprintln!("{}", not_connected_text(&state));
+                    AuthOutcome::NotConnected(last) if login_timeout.is_none() => {
+                        eprintln!("{}", not_connected_text(&last));
                         std::process::exit(1);
                     }
                     AuthOutcome::NeedsApproval => println!("{NEEDS_APPROVAL}"),
@@ -5874,23 +5874,29 @@ async fn run_status(
 fn not_running_status(s: &tailscaled_rs::localapi::StatusReport) -> Option<String> {
     let description = is_running_or_starting(&s.state, s.auth_url.as_deref())?;
     let mut out = String::new();
-    use tailscaled_rs::ipn::{WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN};
-    let not_started =
-        |h: &String| h.starts_with(WARN_NODE_NOT_STARTED) || h.starts_with(WARN_ENGINE_ENDED);
-    let starts_again = |h: &String| not_started(h) && h.contains(WARN_STARTS_AGAIN);
+    let again = starts_again(s);
     let explains = s.state == tailscaled_rs::ipn::State::NoState.as_str();
-    if !s.health.is_empty() && (explains || s.health.iter().any(not_started)) {
+    if !s.health.is_empty() && (explains || again.is_some()) {
         out.push_str(&health_block(&s.health));
         out.push('\n');
     }
     // The login is not what is missing then.
-    if s.health.iter().any(starts_again) {
+    if again == Some(true) {
         out.push_str("The node is down, and tailnetd starts it again by itself.");
     } else {
         out.push_str(&description);
     }
     out.push('\n');
     Some(out)
+}
+
+/// Whether the daemon starts the node again by itself, or `None` if no start of its own has failed.
+fn starts_again(s: &tailscaled_rs::localapi::StatusReport) -> Option<bool> {
+    use tailscaled_rs::ipn::{WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN};
+    let failed =
+        |h: &&String| h.starts_with(WARN_NODE_NOT_STARTED) || h.starts_with(WARN_ENGINE_ENDED);
+    let why = s.health.iter().find(failed)?;
+    Some(why.contains(WARN_STARTS_AGAIN))
 }
 
 /// Go's `printHealth` block (`cmd/tailscale/cli/status.go:140-145`). The texts go through the same
@@ -16767,8 +16773,8 @@ enum AuthOutcome {
     /// The login of `--force-reauth` ended without a new key, for control's reason. The node keeps the
     /// key it had.
     LoginFailed(String),
-    /// Neither a URL nor an error came before the deadline, and the node is in this state.
-    NotConnected(String),
+    /// Neither a URL nor an error came before the deadline. The last report of the daemon.
+    NotConnected(Box<tailscaled_rs::localapi::StatusReport>),
     /// The login is done, and the node waits for an admin's approval.
     NeedsApproval,
     /// Nothing to prompt: the node runs.
@@ -16846,7 +16852,7 @@ async fn poll_for_auth_url(socket: &std::path::Path, json: bool) -> AuthOutcome 
                 // Still in flight (e.g. NoState/Starting and no URL yet) — keep polling.
                 AuthOutcome::None | AuthOutcome::NeedsApproval | AuthOutcome::NotConnected(_) => {}
             }
-            last = Some(s.state);
+            last = Some(Box::new(s));
         }
         if !announced {
             announced = true;
@@ -16855,8 +16861,12 @@ async fn poll_for_auth_url(socket: &std::path::Path, json: bool) -> AuthOutcome 
         tokio::time::sleep(AUTH_URL_POLL_INTERVAL).await;
     }
     match last {
-        Some(state) if state == "NeedsMachineAuth" => AuthOutcome::NeedsApproval,
-        state => AuthOutcome::NotConnected(state.unwrap_or_else(|| "NoState".to_owned())),
+        Some(s) if s.state == "NeedsMachineAuth" => AuthOutcome::NeedsApproval,
+        Some(s) => AuthOutcome::NotConnected(s),
+        None => AuthOutcome::NotConnected(Box::new(tailscaled_rs::localapi::StatusReport {
+            state: "NoState".to_owned(),
+            ..Default::default()
+        })),
     }
 }
 
@@ -16866,15 +16876,22 @@ const NEEDS_APPROVAL: &str = "The node is not connected yet: an admin must appro
                               itself after that; run `tnet status` to check.";
 
 /// What to print when a login got neither a link nor an answer in time. Go waits on without a limit.
-fn not_connected_text(state: &str) -> String {
+/// `last` is what the daemon said last. A `down` or a `logout` during the wait ends the attempt, and so
+/// does a start that failed for a reason that stays.
+fn not_connected_text(last: &tailscaled_rs::localapi::StatusReport) -> String {
+    let state = &last.state;
     let what = if state == "Running" {
         "the login is not finished"
     } else {
         "the node is not connected"
     };
+    let next = if last.want_running && starts_again(last) != Some(false) {
+        "The daemon keeps trying; run `tnet status` to see the link or the result."
+    } else {
+        "Run `tnet status` to see why, and `tnet up` to try again."
+    };
     format!(
-        "{what}: no login link came from the control server within {} seconds (state: {state}). \
-         The daemon keeps trying; run `tnet status` to see the link or the result.",
+        "{what}: no login link came from the control server within {} seconds (state: {state}). {next}",
         AUTH_URL_POLL.as_secs()
     )
 }
@@ -29569,6 +29586,35 @@ mod tests {
                      The node is down, and tailnetd starts it again by itself.\n"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn a_login_without_a_link_says_if_the_daemon_keeps_trying() {
+        use tailscaled_rs::ipn::{WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN};
+        let wrong_setting = format!("{WARN_NODE_NOT_STARTED}: a wrong setting.");
+        let planned = format!("{WARN_ENGINE_ENDED}. {WARN_STARTS_AGAIN} 2027-01-01 00:00:00 UTC.");
+        for (state, want_running, health, tries) in [
+            ("Starting", true, None, true),
+            ("NeedsLogin", true, None, true),
+            // `--force-reauth`: the node runs on its old key.
+            ("Running", true, None, true),
+            ("NeedsLogin", true, Some(planned), true),
+            ("NeedsLogin", true, Some(wrong_setting), false),
+            // A `down`, one of a node without a key, and a `logout`.
+            ("Stopped", false, None, false),
+            ("NoState", false, None, false),
+            ("NeedsLogin", false, None, false),
+        ] {
+            let text = not_connected_text(&tailscaled_rs::localapi::StatusReport {
+                state: state.to_owned(),
+                want_running,
+                health: health.into_iter().collect(),
+                ..Default::default()
+            });
+            assert!(text.contains(&format!("(state: {state})")), "{text}");
+            assert_eq!(text.contains("The daemon keeps trying"), tries, "{text}");
+            assert_eq!(text.contains("`tnet up` to try again"), !tries, "{text}");
         }
     }
 
