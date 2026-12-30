@@ -36,12 +36,12 @@ Type=notify
 EnvironmentFile=-/etc/default/tailnetd
 
 ExecStart=/usr/local/bin/tailnetd
-# Revert OS-level state when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
-# `--cleanup` removes the daemon's own stale LocalAPI socket and is structurally incapable of touching
-# the node key or prefs.json (it is handed only the socket path), so a crash/stop never destroys
-# identity — it just clears the transient socket so the next start binds cleanly. Runs with this
-# unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same <statedir>/tailnetd.sock.
-ExecStopPost=/usr/local/bin/tailnetd --cleanup
+# Put the host back when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
+# `--cleanup` never touches the node key or prefs.json, so a crash/stop never destroys identity. Runs with
+# this unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same
+# <statedir>/tailnetd.sock. It ends with 1 if something stays or if Go's tailscaled runs. The `-` keeps that
+# from marking the unit as failed after a clean stop; the log still has it.
+ExecStopPost=-/usr/local/bin/tailnetd --cleanup
 Restart=on-failure
 RestartSec=5
 

@@ -275,7 +275,7 @@ The daemon audit rated severity as blocks-parity, minor or product-decision.
 | minor | Captive-portal probes from the DERP map's CanPort80 nodes, per interface | the two fixed endpoints only (`src/ipn/captive.rs:30-38`) | Ask #33. `tsd-iqq.5` is closed although the gap is open. |
 | minor | SOCKS5 UDP ASSOCIATE (`net/socks5/socks5.go:56, 217`) | rejected (`src/socks5.rs:17-18, 225`) | The module's claim that Go is CONNECT-only is stale. |
 | minor | `tailscaled debug --derp` (`cmd/tailscaled/debug.go:69`) | refused by name (`src/debugmode.rs:396-406`) | |
-| minor | `dns.CleanUp` and `router.CleanUp` on every start and on `--cleanup` (`cmd/tailscaled/tailscaled.go:564-567`) | `--cleanup` removes the socket only (`src/bin/tailnetd.rs:425-435, 813-860`); the reaper runs at start on macOS only (`src/bin/tailnetd.rs:683`; `src/hostreap.rs:21-25`) | A stated deviation (§6). Linux TUN state goes away with the link. |
+| minor | `dns.CleanUp` and `router.CleanUp` on every start and on `--cleanup` (`cmd/tailscaled/tailscaled.go:564-567`) | Both do the DNS half and, on macOS, routes into a `utun` that is gone (`src/hostreap.rs`). The firewall rules and addresses on Linux stay until the next start in TUN mode. | A stated deviation (§6): the engine has no call for them yet. |
 | minor | peerAPI `/v0/wol`, `/v0/doctor`, `/v0/metrics`, `/v0/dnsfwd`, `/v0/drive` (`feature/wakeonlan/wakeonlan.go:32`, `feature/doctor/doctor.go:30`, `ipn/ipnlocal/peerapi.go:432-438`, `peerapi_drive.go:19`) | the engine routes Taildrop put and ingress only (engine `ts_runtime/src/peerapi.rs:213-239`) | Drive is `tsd-eka`. |
 | minor | `install-system-daemon` as a `tailscaled` subcommand (`cmd/tailscaled/tailscaled.go:156-160`) | lives at `tnet install` (`src/bin/tailnetd.rs:265-268`) | Deliberate. |
 | product-decision | Linux defaults to TUN `tailscale0` (`cmd/tailscaled/tailscaled.go:104`) | defaults to the userspace netstack (`src/bin/tailnetd.rs:135-139`) | Stated as a deliberate deviation at `src/bin/tailnetd.rs:135`. |
@@ -867,9 +867,11 @@ not silently weaker than Go. They are surfaced to the user where relevant.
 - **web UI** is **read-only** (status + a login link); the mutating `ManageServerMode` is not shipped
   (ask #29) — and adding mutation to the *loopback* server would bypass the `SO_PEERCRED` write-gate, so
   it correctly belongs behind ManageServerMode's session auth.
-- **`--cleanup`** removes only the stale LocalAPI socket — in the default netstack mode the daemon
-  programs no OS DNS/route/firewall state, so there is nothing else to undo (matching Go's
-  userspace-networking path).
+- **`--cleanup`** and the cleanup at a start leave the DNS settings alone while Go's `tailscaled` answers on
+  its default socket, and `--cleanup` then leaves the whole host alone. Go makes no such check. On Linux the
+  engine uses the same names as `tailscaled`, so a cleanup could cut the connection of a running one.
+  `--cleanup` ends with 1 if something stays; Go always ends with 0. Firewall rules and addresses on Linux
+  stay until the next start in TUN mode.
 - **`--no-logs-no-support`** is an honest no-op (this daemon never uploads logs anywhere).
 - **The SSH-server host gate** ports two of Go's five refusals and declines three on the record
   (`src/featureknob.rs`): `TS_DISABLE_SSH_SERVER` and the unsupported-OS arm ship; the Synology and

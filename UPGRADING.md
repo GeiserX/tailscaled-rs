@@ -24,6 +24,16 @@ seconds. In the rare case that a program such as `ip` hangs, a stop or a restart
 - In a container, give the stop enough time too, for example `docker stop -t 90`. Without that, Docker ends a container
   on Linux after 10 seconds.
 
+### `tailnetd --cleanup` puts more back, and can end with 1
+
+In a build with TUN and as root, `tailnetd --cleanup` now removes the DNS settings that a killed `tailnetd` left on
+the host, and on macOS also its routes into a `utun` that is gone. Before, it removed only the socket.
+
+If Go's `tailscaled` runs on the same host, `--cleanup` leaves the network settings alone and ends with 1. It also ends
+with 1 if something could not be removed. A script that checks the exit code has to expect that. The systemd units
+ignore this exit code. With an older unit, the service can show as failed after a clean stop, so install the unit
+again with `sudo tnet install`.
+
 ## 0.76.1
 
 ### The `AuthKey` of the config file logs a node in again in two more cases

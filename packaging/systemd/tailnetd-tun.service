@@ -48,12 +48,12 @@ ExecStartPre=-+/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/conf/all/src_valid_mark'
 # only this file.
 ExecStartPre=-+/bin/sh -c ': >> /run/xtables.lock'
 ExecStart=/usr/local/bin/tailnetd
-# Revert OS-level state when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
-# `--cleanup` removes the daemon's own stale LocalAPI socket and is structurally incapable of touching
-# the node key or prefs.json (it is handed only the socket path), so a crash/stop never destroys
-# identity — it just clears the transient socket so the next start binds cleanly. Runs with this
-# unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same <statedir>/tailnetd.sock.
-ExecStopPost=/usr/local/bin/tailnetd --cleanup
+# Put the host back when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
+# `--cleanup` never touches the node key or prefs.json, so a crash/stop never destroys identity. Runs with
+# this unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same
+# <statedir>/tailnetd.sock. It ends with 1 if something stays or if Go's tailscaled runs. The `-` keeps that
+# from marking the unit as failed after a clean stop; the log still has it.
+ExecStopPost=-/usr/local/bin/tailnetd --cleanup
 # A stop normally takes a few seconds. If a program of the host hangs, such as `ip`, the daemon needs up to
 # 45 seconds to take its routes, firewall rules and DNS settings off the host, and at its end it can also have
 # to wait for other work. If it is killed before, they stay. Set here because a host can have a shorter default

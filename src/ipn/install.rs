@@ -829,7 +829,7 @@ mod tests {
         assert!(
             has_directive(
                 p.unit_content,
-                "ExecStopPost=/usr/local/bin/tailnetd --cleanup"
+                "ExecStopPost=-/usr/local/bin/tailnetd --cleanup"
             ),
             "unit missing the crash/stop cleanup hook (Go: ExecStopPost=tailscaled --cleanup)"
         );

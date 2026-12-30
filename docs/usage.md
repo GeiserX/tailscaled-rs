@@ -276,10 +276,19 @@ listener on `[::]`, such as `--socks5-server=[::]:1080`, `--outbound-http-proxy-
 `tnet web --listen`, is then also reachable from the tailnet over IPv6, under the same access rules as
 over IPv4. Bind `127.0.0.1` or `[::1]` to keep it on this host. In netstack mode IPv6 is off.
 
-**Crash cleanup (macOS).** In kernel-TUN mode the daemon programs host routes, a MagicDNS resolver and
-files in `/etc/resolver`, and reverses them on a clean shutdown. A `SIGKILL`/panic skips that teardown,
-so they can outlive the daemon: DNS then points at a MagicDNS server that is no longer listening, and
-routes blackhole into a `utun` that no longer exists. `tailnetd` therefore removes that leftover state
-at every start as root, before it brings the node up and also when the node stays down. It removes the
-DNS settings of its nodes that no longer run, and any static route whose `utun` device is gone, and
-touches nothing else. Set `TAILNETD_NO_REAP=1` to skip the pass.
+**Crash cleanup.** In kernel-TUN mode the daemon changes the host, and puts it back on a clean shutdown. A
+`SIGKILL` or a panic skips that. On macOS, DNS then points at a MagicDNS server that is no longer listening,
+and routes lead into a `utun` that no longer exists. `tailnetd` removes that at every start as root, before
+it brings the node up and also when the node stays down. A build with TUN also does it with
+`sudo tailnetd --cleanup`, which does not start a node.
+
+- It removes the DNS settings of its nodes that no longer run, and any static route whose `utun` device is
+  gone. DNS settings without its mark stay, and so do those of another `tailnetd` that still runs.
+- On Linux, firewall rules, policy rules and `throw` routes can stay after a crash. `--cleanup` does not
+  remove them. The next start in TUN mode replaces them.
+- If Go's `tailscaled` runs on the same host, the DNS settings stay as they are, and `--cleanup` leaves the
+  whole host alone and ends with exit code 1. Go does not make this check. A `tailscaled` that uses another
+  socket than its default one is not seen.
+- `--cleanup` also ends with 1 if something could not be removed, or if a `tailnetd` still answers on its
+  socket. It never touches the node key or the settings of the node.
+- Set `TAILNETD_NO_REAP=1` to leave the host alone in both cases.

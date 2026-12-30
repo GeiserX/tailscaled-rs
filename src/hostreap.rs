@@ -1,26 +1,33 @@
-//! Startup reaper for **stale host network state** left behind by a hard kill (macOS).
+//! Removes **stale host network state** that a hard kill left behind, at a start and with `--cleanup`.
 //!
 //! ## Why this exists
 //!
-//! In kernel-TUN mode the engine changes the *host*: routes via the `utunN` device
-//! (`route(8) … -interface utunN`), a MagicDNS resolver in the SCDynamicStore (`scutil(8)`), and one
-//! `resolver(5)` file in `/etc/resolver` for each domain that MagicDNS answers. A **graceful**
-//! shutdown reverses all of them.
-//!
-//! A **hard** kill is the gap. After a `SIGKILL`, a panic-abort or a power loss, the resolver and the
-//! files keep pointing at a MagicDNS server that is no longer listening, and any route the kernel did
-//! not purge with the vanished `utunN` keeps **blackholing** its CIDR into a dead interface. Neither
-//! heals until a node with a TUN device starts again.
+//! In kernel-TUN mode the engine changes the *host*: routes, DNS settings and, on Linux, firewall rules.
+//! A **graceful** shutdown reverses all of them. A **hard** kill, such as a `SIGKILL`, a panic-abort or a
+//! power loss, is the gap. On macOS the resolver and the files in `/etc/resolver` keep pointing at a
+//! MagicDNS server that is no longer listening, and any route the kernel did not purge with the vanished
+//! `utunN` keeps **blackholing** its CIDR into a dead interface. Neither heals until a node with a TUN
+//! device starts again.
 //!
 //! So `tailnetd` cleans up at every start, **before the engine is brought up**, also when the node
-//! stays down. Go's `tailscaled` does this for DNS (`cmd/tailscaled/tailscaled.go:561-565`,
-//! `net/dns/manager.go:839-855`, `net/dns/manager_darwin.go:51-56`). Its `router.CleanUp` does nothing
-//! on macOS, because no `HookCleanUp` is registered for darwin, so the route half goes *beyond* Go.
+//! stays down, and with `--cleanup`. Go's `tailscaled` does the same
+//! (v1.106.8 `cmd/tailscaled/tailscaled.go:561-569`). Its `router.CleanUp` does nothing on macOS, because
+//! no `HookCleanUp` is registered for darwin, so the route half goes *beyond* Go. On Linux only the DNS
+//! half runs: the engine has no call yet for the firewall rules, the policy rules and the routes. The
+//! next start in TUN mode replaces those.
 //!
 //! ## DNS
 //!
-//! The engine does it (`tailscale::clean_up_dns`): it knows the names it wrote, and it spares the
-//! settings of another node that still runs. This module never opens or deletes those files itself.
+//! The engine does it (`tailscale::clean_up_dns`): it knows what it wrote, and it spares the settings of
+//! another node that still runs. This module never opens or deletes those files itself.
+//!
+//! ## Go's `tailscaled` on the same host
+//!
+//! On Linux the engine uses the same names as Go's `tailscaled`, so a cleanup could take the settings of a
+//! running one off the host, and with them perhaps the connection of the person at the keyboard. So
+//! nothing here touches the DNS settings while a `tailscaled` answers on its default socket, and
+//! `--cleanup` leaves the whole host alone then. Go makes no such check. One that uses another socket is
+//! not seen.
 //!
 //! ## Routes
 //!
@@ -48,7 +55,11 @@
 //! delete is logged and the daemon starts anyway. Losing the cleanup is never a reason to refuse to
 //! bring the node up. The whole pass can be skipped with `TAILNETD_NO_REAP=1`.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    io::ErrorKind,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+};
 
 use ipnet::{IpNet, Ipv4Net};
 
@@ -56,6 +67,13 @@ use ipnet::{IpNet, Ipv4Net};
 /// operator who deliberately keeps hand-made static routes on a `utun` device and wants them left
 /// strictly alone.
 pub const NO_REAP_VAR: &str = "TAILNETD_NO_REAP";
+
+/// The default socket of Go's `tailscaled` (v1.106.8 `paths/paths.go:57-88`; `/var/run` is `/run` on Linux).
+pub const GO_SOCKET: &str = if cfg!(target_os = "macos") {
+    "/var/run/tailscaled.socket"
+} else {
+    "/var/run/tailscale/tailscaled.sock"
+};
 
 /// `route(8)`. On macOS it lives in `/sbin` (`/usr/sbin/route` is the Linux path and does not exist).
 const ROUTE_BIN: &str = "/sbin/route";
@@ -102,64 +120,60 @@ struct FibEntry {
 /// the decision without inspecting kernel state.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReapReport {
-    /// The pass did not run: opted out via [`NO_REAP_VAR`], not macOS, or not root.
-    pub skipped: bool,
     /// Rendered `<cidr> via <ifname>` for each stale route successfully deleted.
     pub routes_reaped: Vec<String>,
     /// Rendered `<cidr> via <ifname>` for each stale route that could not be deleted (best-effort).
     pub routes_failed: Vec<String>,
+    /// Why the DNS settings of an earlier run could not be removed.
+    pub dns_failed: Option<String>,
 }
 
-/// Remove host network state left behind by a previous, hard-killed `tailnetd`.
+/// Whether a daemon answers on the socket `path`. If that is not certain, the answer is yes: the caller
+/// takes something away from a daemon that does not run.
+pub async fn answers(path: &Path) -> bool {
+    match tokio::net::UnixStream::connect(path).await {
+        Ok(_) => true,
+        Err(e) => {
+            let nobody = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused);
+            // What macOS says to a plain file.
+            !nobody && e.raw_os_error() != Some(libc::ENOTSOCK)
+        }
+    }
+}
+
+/// Remove host network state left behind by a previous, hard-killed `tailnetd`. With `spare_dns`, the DNS
+/// settings stay, because Go's `tailscaled` runs (see the module docs).
 ///
 /// Call this **once at daemon startup, before the engine is brought up** — after logging is
 /// initialised (so its outcome is visible) and before any `Device::new`, so the reap can never race
-/// the fresh `utun` device and its routes.
+/// the fresh `utun` device and its routes. `--cleanup` calls it too, when no daemon runs.
 ///
-/// A no-op off macOS (Go's `router.CleanUp` already covers Linux/Windows and the engine's Linux
-/// backend is not part of this bead's scope), a no-op when not root (every mutation here needs it),
-/// and a no-op under [`NO_REAP_VAR`]. Never fails: the return value is a report, not a `Result`.
+/// A no-op when not root (every mutation here needs it), and under [`NO_REAP_VAR`]. Never fails: the
+/// return value is a report, not a `Result`.
 ///
 /// It blocks: it runs other programs, and the engine can wait a few seconds for another process that
 /// changes its DNS settings.
-pub fn reap_stale_host_state() -> ReapReport {
-    if reap_disabled(std::env::var(NO_REAP_VAR).ok().as_deref()) {
-        tracing::info!(
-            "host-reap: {NO_REAP_VAR}=1; not reaping stale routes/DNS from a previous hard kill"
-        );
-        return ReapReport {
-            skipped: true,
-            ..ReapReport::default()
-        };
-    }
-
-    // Platform gate. `cfg!` (a runtime constant), NOT `#[cfg]`: the whole module — the marker
-    // matching, the argv builders, the parsers — is then compiled, linted and unit-tested
-    // on **every** target, including the Linux CI runner, instead of rotting behind a macOS-only
-    // attribute nothing in CI ever type-checks. Only a macOS host reaches the shell-outs. Off macOS
-    // there is nothing to do anyway: Go's `router.CleanUp` already covers the Linux/Windows startup
-    // cleanup, and the crash-safety gap this closes is specific to the macOS host-net path.
-    if !cfg!(target_os = "macos") {
-        tracing::debug!("host-reap: stale host-state reaping is macOS-only; nothing to do");
-        return ReapReport {
-            skipped: true,
-            ..ReapReport::default()
-        };
-    }
-
+pub fn reap_stale_host_state(spare_dns: bool) -> ReapReport {
     let mut report = ReapReport::default();
-
-    // Every mutation below requires root, and the read side is pointless without it. A non-root daemon
-    // runs in userspace-netstack mode and never programmed the host in the first place.
-    if crate::sys::euid() != 0 {
-        tracing::debug!("host-reap: not root; skipping stale route/DNS reap");
-        report.skipped = true;
+    if let Some(why) = skip_reason() {
+        tracing::debug!("host-reap: skipped: {why}");
         return report;
     }
 
-    reap_routes(Family::V4, &mut report);
-    reap_routes(Family::V6, &mut report);
-    clean_up_dns();
+    // `cfg!` (a runtime constant), NOT `#[cfg]`: the whole module — the marker matching, the argv
+    // builders, the parsers — is then compiled, linted and unit-tested on **every** target, including
+    // the Linux CI runner. Only a macOS host reaches the shell-outs.
+    if cfg!(target_os = "macos") {
+        reap_routes(Family::V4, &mut report);
+        reap_routes(Family::V6, &mut report);
+    }
+    if spare_dns {
+        tracing::info!(
+            "host-reap: a `tailscaled` answers on {GO_SOCKET}, so the DNS settings of the host stay"
+        );
+    } else {
+        clean_up_dns(&mut report);
+    }
 
     if report.routes_reaped.is_empty() {
         tracing::debug!("host-reap: no stale routes found");
@@ -180,16 +194,29 @@ pub fn reap_stale_host_state() -> ReapReport {
     report
 }
 
-/// Pure predicate for the opt-out so it is unit-testable without touching the real environment: the
-/// pass is skipped only when [`NO_REAP_VAR`] is exactly `"1"`. Unset, empty, or any other value
+/// Why [`reap_stale_host_state`] does nothing here, if it does nothing.
+pub fn skip_reason() -> Option<&'static str> {
+    let no_reap = std::env::var(NO_REAP_VAR).ok();
+    skip_reason_for(no_reap.as_deref(), crate::sys::euid() == 0)
+}
+
+/// The opt-out is exactly `"1"`: unset, empty, or any other value
 /// leaves the reaper **on** — the conservative default is to clean up after a crash.
-fn reap_disabled(value: Option<&str>) -> bool {
-    value == Some("1")
+fn skip_reason_for(no_reap: Option<&str>, root: bool) -> Option<&'static str> {
+    if no_reap == Some("1") {
+        Some("TAILNETD_NO_REAP=1 is set")
+    } else if !root {
+        // A daemon without root runs in userspace-netstack mode and never programmed the host.
+        Some("only root can change the network settings of the host")
+    } else {
+        None
+    }
 }
 
 /// Remove the engine's DNS settings of nodes that no longer run. A build without TUN never writes any,
 /// but an earlier build on this host may have; that build's next start cleans them up.
-fn clean_up_dns() {
+#[cfg_attr(not(feature = "tun"), allow(unused_variables))]
+fn clean_up_dns(report: &mut ReapReport) {
     #[cfg(feature = "tun")]
     if let Err(error) = tailscale::clean_up_dns() {
         tracing::warn!(
@@ -197,6 +224,7 @@ fn clean_up_dns() {
             "host-reap: could not remove the DNS settings of an earlier run; host DNS may still \
              point at a dead MagicDNS server"
         );
+        report.dns_failed = Some(error.to_string());
     }
 }
 
@@ -467,17 +495,39 @@ default            192.168.10.1       UGScg                 en0
         name != "utun7"
     }
 
+    /// On by default: only the exact opt-out value turns it off, and it needs root.
     #[test]
-    fn reap_disabled_only_on_exact_one() {
-        // On by default: unset and empty must NOT disable the reaper.
-        assert!(!reap_disabled(None));
-        assert!(!reap_disabled(Some("")));
-        // Only the exact opt-out value disables it; near-misses leave the reaper on.
-        assert!(!reap_disabled(Some("0")));
-        assert!(!reap_disabled(Some("true")));
-        assert!(!reap_disabled(Some("yes")));
-        assert!(!reap_disabled(Some(" 1")));
-        assert!(reap_disabled(Some("1")));
+    fn only_the_opt_out_and_a_missing_root_skip_the_pass() {
+        for on in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            assert_eq!(skip_reason_for(on, true), None, "{on:?}");
+            assert!(
+                skip_reason_for(on, false).unwrap().contains("root"),
+                "{on:?}"
+            );
+        }
+        assert!(
+            skip_reason_for(Some("1"), true)
+                .unwrap()
+                .contains(NO_REAP_VAR)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_answers_only_if_somebody_listens() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-answers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        assert!(!answers(&socket).await, "no socket");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        assert!(answers(&socket).await);
+        drop(listener);
+        assert!(!answers(&socket).await, "left by a crash");
+        let file = dir.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(!answers(&file).await, "not a socket");
+        // Not known: the name is too long for a socket.
+        assert!(answers(&dir.join("x".repeat(200))).await);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -786,17 +836,6 @@ fd7a:115c:a1e0::/48                     utun7                                   
             assert_eq!(argv.iter().filter(|a| a.as_str() == "-inet").count(), 1);
             assert!(argv.contains(&"-n".to_owned()) && argv.contains(&"-q".to_owned()));
         }
-    }
-
-    /// Off macOS the whole pass is a no-op, so calling it here is free of side effects. It is NOT
-    /// called on macOS: under `sudo cargo test` that would reap the developer's live host state.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn reap_is_a_skipped_no_op_off_macos() {
-        let report = reap_stale_host_state();
-        assert!(report.skipped);
-        assert!(report.routes_reaped.is_empty());
-        assert!(report.routes_failed.is_empty());
     }
 
     /// **Live format contract (macOS).** The parser is only as good as its assumption about what
