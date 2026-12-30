@@ -41,9 +41,9 @@ In a build with TUN and as root, `tailnetd --cleanup` now removes the DNS settin
 the host, and on macOS also its routes into a `utun` that is gone. Before, it removed only the socket.
 
 If Go's `tailscaled` runs on the same host, `--cleanup` leaves the network settings alone and ends with 1. It also ends
-with 1 if something could not be removed. A script that checks the exit code has to expect that. The systemd units
-ignore this exit code. With an older unit, the service can show as failed after a clean stop, so install the unit
-again as above. The service of Homebrew does not run `--cleanup`.
+with 1 if something could not be removed, or if the routes could not be read on macOS. A script that checks the exit
+code has to expect that. The systemd units ignore this exit code. With an older unit, the service can show as failed
+after a clean stop, so install the unit again as above. The service of Homebrew does not run `--cleanup`.
 
 ## 0.76.2
 

@@ -304,6 +304,6 @@ it brings the node up and also when the node stays down. A build with TUN also d
 - If Go's `tailscaled` runs on the same host, the DNS settings stay as they are, and `--cleanup` leaves the
   whole host alone and ends with exit code 1. Go does not make this check. A `tailscaled` that uses another
   socket than its default one is not seen.
-- `--cleanup` also ends with 1 if something could not be removed, or if a `tailnetd` still answers on its
-  socket. It never touches the node key or the settings of the node.
+- `--cleanup` also ends with 1 if something could not be removed, if the routes could not be read on macOS, or
+  if a `tailnetd` still answers on its socket. It never touches the node key or the settings of the node.
 - Set `TAILNETD_NO_REAP=1` to leave the host alone in both cases.

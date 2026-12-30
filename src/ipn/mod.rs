@@ -4659,9 +4659,14 @@ fn engine_health_texts(
 /// The TUN unit for systemd did not let the daemon write to `/etc` before 0.77.0, because no engine did that.
 /// A container or an image-based system can have read-only files too, so this does not name the unit as the
 /// cause.
+///
+/// It gives the address of the upgrade guide, because a release archive does not hold the file. The guide keeps
+/// its old sections, so `main` fits every version.
 pub const WARN_READ_ONLY_DNS_FILES: &str = "The files with the DNS settings of this host are read-only for \
     `tailnetd`, so the host does not get the DNS settings of the tailnet. If a service file from before 0.77.0 \
-    starts `tailnetd`, install the service file again: see UPGRADING.md.";
+    starts `tailnetd`, install the service file again: see \
+    https://github.com/GeiserX/tailscaled-rs/blob/main/UPGRADING.md\
+    #in-tun-mode-on-linux-the-node-also-sets-dns-without-systemd-resolved";
 
 /// Whether an engine warning says that a node in TUN mode could not set the DNS of the host because of a
 /// read-only file system. The engine has no code for that: it gives the error of Linux in its text.
@@ -24261,6 +24266,37 @@ mod tests {
             }
             assert_eq!(be.health_warnings(Some(&engine)), want);
         }
+    }
+
+    /// The address in the advice leads to a section of UPGRADING.md that says how to install the unit again.
+    #[test]
+    fn the_advice_about_read_only_dns_files_leads_to_its_section() {
+        let (_, address) = WARN_READ_ONLY_DNS_FILES.rsplit_once(' ').unwrap();
+        let (page, anchor) = address.split_once('#').unwrap();
+        assert_eq!(
+            page,
+            "https://github.com/GeiserX/tailscaled-rs/blob/main/UPGRADING.md"
+        );
+        // How GitHub makes an anchor from a heading.
+        let anchor_of = |heading: &str| -> String {
+            let kept = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_');
+            let heading = heading.trim().to_lowercase();
+            heading
+                .chars()
+                .filter(kept)
+                .collect::<String>()
+                .replace(' ', "-")
+        };
+        let sections: Vec<_> = include_str!("../../UPGRADING.md")
+            .split("\n### ")
+            .skip(1)
+            .filter(|section| anchor_of(section.lines().next().unwrap()) == anchor)
+            .collect();
+        // GitHub gives a second heading with the same text another anchor.
+        assert_eq!(sections.len(), 1, "{anchor}");
+        let section = sections[0].split("\n## ").next().unwrap();
+        assert!(section.contains("sudo tnet install"), "{section}");
+        assert!(section.contains("ReadWritePaths=/etc"), "{section}");
     }
 
     /// The engine warns when Tailscale publishes a newer client. That is not a newer version of

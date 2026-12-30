@@ -125,6 +125,8 @@ pub struct ReapReport {
     pub routes_reaped: Vec<String>,
     /// Rendered `<cidr> via <ifname>` for each stale route that could not be deleted (best-effort).
     pub routes_failed: Vec<String>,
+    /// For each address family whose routes could not be read: which command failed, and why.
+    pub scans_failed: Vec<String>,
     /// Why the DNS settings of an earlier run could not be removed.
     pub dns_failed: Option<String>,
 }
@@ -231,23 +233,13 @@ fn clean_up_dns(report: &mut ReapReport) {
 }
 
 /// Scan the FIB of one address family and delete every stale, `utun`-scoped static route (see the module docs for the
-/// five-part match). Best-effort throughout: an unavailable `netstat` just means nothing is reaped.
+/// five-part match). Best-effort throughout: without a table nothing is reaped, and the report says why.
 fn reap_routes(family: Family, report: &mut ReapReport) {
-    let family = family.name();
-    let table = match std::process::Command::new(NETSTAT_BIN)
-        .args(["-rnW", "-f", family])
-        .output()
-    {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Ok(out) => {
-            tracing::warn!(
-                status = %out.status,
-                "host-reap: {NETSTAT_BIN} -rnW -f {family} failed; not reaping routes"
-            );
-            return;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "host-reap: cannot run {NETSTAT_BIN}; not reaping routes");
+    let table = match routing_table(NETSTAT_BIN, family) {
+        Ok(table) => table,
+        Err(why) => {
+            tracing::warn!("host-reap: not reaping routes: {why}");
+            report.scans_failed.push(why);
             return;
         }
     };
@@ -259,6 +251,19 @@ fn reap_routes(family: Family, report: &mut ReapReport) {
         } else {
             report.routes_failed.push(rendered);
         }
+    }
+}
+
+/// The routing table of one address family as `netstat` prints it, or why there is none.
+fn routing_table(netstat: &str, family: Family) -> Result<String, String> {
+    let family = family.name();
+    match std::process::Command::new(netstat)
+        .args(["-rnW", "-f", family])
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(format!("{netstat} -rnW -f {family} failed: {}", out.status)),
+        Err(e) => Err(format!("cannot run {netstat} -rnW -f {family}: {e}")),
     }
 }
 
@@ -838,6 +843,23 @@ fd7a:115c:a1e0::/48                     utun7                                   
             assert_eq!(argv.iter().filter(|a| a.as_str() == "-inet").count(), 1);
             assert!(argv.contains(&"-n".to_owned()) && argv.contains(&"-q".to_owned()));
         }
+    }
+
+    /// Without a routing table there is a reason, never an empty table: that would read as "no stale routes".
+    #[test]
+    fn a_routing_table_that_cannot_be_read_is_an_error() {
+        let missing = routing_table("/nonexistent/netstat", Family::V4).unwrap_err();
+        assert!(
+            missing.starts_with("cannot run /nonexistent/netstat -rnW -f inet: "),
+            "{missing}"
+        );
+        let failed = routing_table("/usr/bin/false", Family::V6).unwrap_err();
+        assert!(
+            failed.starts_with("/usr/bin/false -rnW -f inet6 failed: "),
+            "{failed}"
+        );
+        // `echo` succeeds, whatever it is given.
+        assert!(routing_table("/bin/echo", Family::V4).is_ok());
     }
 
     /// **Live format contract (macOS).** The parser is only as good as its assumption about what

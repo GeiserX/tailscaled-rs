@@ -887,8 +887,8 @@ async fn shut_down(
 }
 
 /// `--cleanup` body: put the host back after a run that ended without doing so, then return the
-/// process exit code (`main` calls `std::process::exit` with it): 1 if something stays that a stopped
-/// daemon should not leave. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
+/// process exit code (`main` calls `std::process::exit` with it): 1 if something stays, or can stay, that a
+/// stopped daemon should not leave. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
 /// runs before logging is initialized (it precedes the experiment gate), and an operator runs it as a
 /// one-shot command expecting plain output.
 ///
@@ -967,13 +967,22 @@ async fn clean_up_host(
             "cleanup: could not remove the route {route}"
         );
     }
+    for why in &report.scans_failed {
+        let _ = writeln!(
+            std::io::stderr(),
+            "cleanup: could not read the routes of the host: {why}"
+        );
+    }
     if let Some(why) = &report.dns_failed {
         let _ = writeln!(
             std::io::stderr(),
             "cleanup: could not remove the DNS settings of an earlier run: {why}"
         );
     }
-    i32::from(!report.routes_failed.is_empty() || report.dns_failed.is_some())
+    let clean = report.routes_failed.is_empty()
+        && report.scans_failed.is_empty()
+        && report.dns_failed.is_none();
+    i32::from(!clean)
 }
 
 /// The socket half of [`run_cleanup`], after it found no daemon on it.
@@ -2769,11 +2778,16 @@ mod tests {
             dns_failed: dns_failed.map(str::to_owned),
             ..Default::default()
         };
+        let unread = hostreap::ReapReport {
+            scans_failed: vec!["why".to_owned()],
+            ..Default::default()
+        };
         let mut go_runs = None;
         for (what, stale, skip, report, code, runs) in [
             ("clean", true, None, left(&[], None), 0, true),
             ("no socket", false, None, left(&[], None), 0, true),
             ("a route stays", true, None, left(&["r"], None), 1, true),
+            ("routes not read", true, None, unread, 1, true),
             ("DNS stays", false, None, left(&[], Some("why")), 1, true),
             ("skipped", true, Some("why"), left(&["r"], None), 0, false),
             ("Go runs", true, None, left(&[], None), 1, false),
