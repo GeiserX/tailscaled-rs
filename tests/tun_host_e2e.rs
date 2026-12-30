@@ -23,7 +23,10 @@
 //! `tun_host_magicdns_answers_through_the_tun` covers 4, and also asks quad-100 directly over UDP
 //! and TCP. `tun_host_firewall_follows_the_settings` covers 5.
 //! `tun_host_node_starts_again_after_refused_routes` runs the daemon itself, with an `ip` that refuses
-//! routes at first, and checks that the node says so and comes back. CI runs all four.
+//! routes at first, and checks that the node says so and comes back.
+//! `tun_host_stop_waits_for_a_program_that_hangs` stops it while `ip` hangs, and
+//! `tun_host_start_and_stop_wait_after_a_down` does so after a `down`, once with a start in between. CI
+//! runs all six.
 //!
 //! Host commands block until they finish, and a DNS query only gets its answer if the engine's
 //! tasks keep running meanwhile. So every command runs on tokio's blocking pool, on a
@@ -657,7 +660,8 @@ async fn host_is_clean() -> Result<(), String> {
     firewall_until(|rules| !has_daemon_chain(rules)).await
 }
 
-/// A `tailnetd` of its own, whose `ip` refuses routes while the file `broken` exists.
+/// A `tailnetd` of its own, whose `ip` refuses routes while the file `broken` exists, and hangs while the
+/// file `hangs` exists.
 struct Daemon {
     child: std::process::Child,
     dir: PathBuf,
@@ -670,18 +674,17 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let (_, real) = host("sh", &["-c", "command -v ip"]);
-        let broken = dir.join("broken");
         let script = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" route add \"*|*\" route replace \"*)\n\
+            "#!/bin/sh\n[ -e '{}' ] && exec sleep 60\ncase \" $* \" in *\" route add \"*|*\" route replace \"*)\n\
              [ -e '{}' ] && {{ echo 'the test refuses this route' >&2; exit 2; }};; esac\n\
              exec {} \"$@\"\n",
-            broken.display(),
+            dir.join("hangs").display(),
+            dir.join("broken").display(),
             real.trim()
         );
         let ip = dir.join("bin/ip");
         std::fs::write(&ip, script).unwrap();
         std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(&broken, "").unwrap();
         let path = std::env::var("PATH").unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_tailnetd"))
             .arg("--statedir")
@@ -695,6 +698,24 @@ impl Daemon {
             .spawn()
             .unwrap();
         Self { child, dir }
+    }
+
+    /// Make every `ip` of the daemon do `what` (`broken` or `hangs`) from now on.
+    fn ip_is(&self, what: &str) {
+        std::fs::write(self.dir.join(what), "").unwrap();
+    }
+
+    /// Ask the daemon to end, and wait up to `limit`. How long it took, or `None` if it still runs.
+    fn stop(&mut self, limit: Duration) -> Option<Duration> {
+        let begin = std::time::Instant::now();
+        let _ = host("kill", &["-TERM", &self.child.id().to_string()]);
+        while begin.elapsed() < limit {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return Some(begin.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        None
     }
 
     fn tnet(&self, args: &[&str]) -> Command {
@@ -726,12 +747,8 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         // Not SIGKILL first: the daemon has to take its routes out.
-        let _ = host("kill", &["-TERM", &self.child.id().to_string()]);
-        for _ in 0..100 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.stop(Duration::from_secs(20));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -750,6 +767,7 @@ async fn tun_host_node_starts_again_after_refused_routes() {
         return;
     };
     let daemon = Daemon::start();
+    daemon.ip_is("broken");
     let outcome = async {
         daemon.status_until(|_, out| !out.is_empty()).await?;
         let up = daemon
@@ -787,6 +805,113 @@ async fn tun_host_node_starts_again_after_refused_routes() {
     host_is_clean()
         .await
         .unwrap_or_else(|e| panic!("something outlived the daemon: {e}"));
+}
+
+/// Bring the node of `daemon` up, and wait until its rules are on the host. Returns what `up` said.
+async fn up_in_tun_mode(daemon: &Daemon, url: &str, key: &str) -> Result<String, String> {
+    daemon.status_until(|_, out| !out.is_empty()).await?;
+    let mut up = daemon.tnet(&["up", "--tun", "--timeout=60s", "--login-server", url]);
+    up.args(["--auth-key", key]);
+    let up = tokio::task::block_in_place(|| up.output()).unwrap();
+    let said = String::from_utf8_lossy(&up.stderr).into_owned();
+    if !up.status.success() {
+        return Err(format!("`tnet up` failed: {said}"));
+    }
+    host_until("ip", &["-4", "rule"], |ok, out| ok && has_policy_rules(out)).await?;
+    firewall_until(has_daemon_chain).await?;
+    Ok(said)
+}
+
+/// Stop `daemon` while its `ip` hangs. The engine gives up on `ip` after about 15 seconds and only then
+/// removes its firewall rules, so a daemon that ends before that leaves them on the host.
+async fn stop_removes_the_firewall_rules(daemon: &mut Daemon) -> Result<(), String> {
+    let took = tokio::task::block_in_place(|| daemon.stop(Duration::from_secs(80)));
+    let took = took.ok_or("the daemon still runs after 80 seconds")?;
+    eprintln!("the daemon ended after {took:?}");
+    firewall_until(|rules| !has_daemon_chain(rules))
+        .await
+        .map_err(|e| format!("firewall chains are left after a stop of {took:?}: {e}"))
+}
+
+/// Remove what an engine could not, because its `ip` hung. Then nothing may be left.
+async fn end_after_a_hang(daemon: Daemon, outcome: Result<(), String>) {
+    drop(daemon);
+    for family in ["-4", "-6"] {
+        for (pref, _) in POLICY_RULES {
+            host("ip", &[family, "rule", "del", "pref", pref]);
+        }
+        host("ip", &[family, "route", "flush", "table", TABLE]);
+    }
+    if let Err(why) = outcome {
+        panic!("{why}");
+    }
+    host_is_clean()
+        .await
+        .unwrap_or_else(|e| panic!("something outlived the daemon: {e}"));
+}
+
+/// `ip` hangs from the stop on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and iptables, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
+async fn tun_host_stop_waits_for_a_program_that_hangs() {
+    let Some((url, key)) = live_env("tun_host_stop_waits_for_a_program_that_hangs") else {
+        return;
+    };
+    let mut daemon = Daemon::start();
+    let outcome = async {
+        up_in_tun_mode(&daemon, &url, &key).await?;
+        daemon.ip_is("hangs");
+        stop_removes_the_firewall_rules(&mut daemon).await
+    }
+    .await;
+    end_after_a_hang(daemon, outcome).await;
+}
+
+/// `ip` hangs from a `down` on, which does not wait for it. The next start waits until the old node is done,
+/// and says so. The end of the daemon waits too, also without a start in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and iptables, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
+async fn tun_host_start_and_stop_wait_after_a_down() {
+    use tailscaled_rs::ipn::WARN_HOST_CLEANUP;
+    let Some((url, key)) = live_env("tun_host_start_and_stop_wait_after_a_down") else {
+        return;
+    };
+    let mut daemon = Daemon::start();
+    let outcome = async {
+        let down = |daemon: &Daemon| {
+            daemon.ip_is("hangs");
+            let begin = std::time::Instant::now();
+            let down = tokio::task::block_in_place(|| daemon.tnet(&["down"]).output()).unwrap();
+            let took = begin.elapsed();
+            eprintln!("`tnet down` took {took:?}");
+            // Longer than its own limit would hold up every other command.
+            if down.status.success() && took < Duration::from_secs(10) {
+                Ok(())
+            } else {
+                Err(format!("`tnet down` after {took:?}: {down:?}"))
+            }
+        };
+        up_in_tun_mode(&daemon, &url, &key).await?;
+        down(&daemon)?;
+        // Only the `ip` of the old node that runs already hangs on.
+        std::fs::remove_file(daemon.dir.join("hangs")).unwrap();
+        let said = up_in_tun_mode(&daemon, &url, &key).await?;
+        if !said.contains(WARN_HOST_CLEANUP) {
+            return Err(format!("the start did not wait: {said}"));
+        }
+        daemon
+            .status_until(|ok, out| ok && !out.contains(WARN_HOST_CLEANUP))
+            .await?;
+        // The end of the old node took nothing of the new one.
+        host_until("ip", &["-4", "route", "show", "table", TABLE], |ok, out| {
+            ok && routes_into(out, QUAD_100, IF_NAME)
+        })
+        .await?;
+        down(&daemon)?;
+        stop_removes_the_firewall_rules(&mut daemon).await
+    }
+    .await;
+    end_after_a_hang(daemon, outcome).await;
 }
 
 /// Offline tests of the output parsers, so the live checks cannot pass on a misread.

@@ -54,6 +54,11 @@ ExecStart=/usr/local/bin/tailnetd
 # identity — it just clears the transient socket so the next start binds cleanly. Runs with this
 # unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same <statedir>/tailnetd.sock.
 ExecStopPost=/usr/local/bin/tailnetd --cleanup
+# A stop normally takes a few seconds. If a program of the host hangs, such as `ip`, the daemon needs up to
+# 45 seconds to take its routes, firewall rules and DNS settings off the host, and at its end it can also have
+# to wait for other work. If it is killed before, they stay. Set here because a host can have a shorter default
+# (DefaultTimeoutStopSec=).
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5
 

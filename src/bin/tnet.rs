@@ -5330,9 +5330,12 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
     let authkey = resolve_authkey(shared.authkey.take(), shared.authkey_file.take()).await?;
     let interactive_up = authkey.is_none();
     let request = shared.into_up_request(authkey, wif, reset, force_reauth);
-    let response = round_trip(socket, &request)
-        .await
-        .with_context(|| format!("talking to daemon at {}", socket.display()))?;
+    let (response, deadline) = request_up(socket, &request, up_timeout, json).await?;
+    let Some(response) = response else {
+        // The daemon goes on with the start. The deadline is over, so this gives the error for it.
+        let over = wait_for_running(socket, deadline, force_reauth).await;
+        exit_not_running(socket, json, over.err()).await
+    };
     match response {
         Response::Ok { message } => {
             // Human mode prints the `ok:` acknowledgement; JSON mode emits NO human chatter — only
@@ -5341,9 +5344,6 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
             if !json {
                 println!("ok: {message}");
             }
-            // Go v1.106.0 cmd/tailscale/cli/up.go:706-725,784-851 starts the timer after
-            // bring-up and includes the wait for interactive authorization.
-            let deadline = WaitDeadline::new(up_timeout)?;
             // Interactive login: an authkey-less `up` succeeds at the daemon, but the node now needs
             // a human to authorize it. The auth URL isn't known yet at `up`-time — it arrives once
             // the engine reaches `NeedsLogin` — so poll `status` briefly to surface it (or a
@@ -5427,22 +5427,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
             if up_timeout.is_some()
                 && let Err(e) = wait_for_running(socket, deadline, force_reauth).await
             {
-                // A timeout failing the wait is a terminal `up` failure. In JSON mode report it as
-                // `{BackendState, Error}` (Go's `printUpDoneJSON` error path) rather than the human
-                // stderr line; the daemon accepted the up but the node never reached Running.
-                if json {
-                    // The wait's deadline may already be spent. Give the best-effort lookup its
-                    // own short bound so a responsive daemon still reports its state.
-                    let lookup = WaitDeadline::new(Some(STATE_LOOKUP_NANOS))?;
-                    let state = fetch_backend_state(socket, lookup).await;
-                    println!(
-                        "{}",
-                        up_json_string(None, state.as_deref(), Some(&format!("{e:#}")))
-                    );
-                } else {
-                    eprintln!("{e:#}");
-                }
-                std::process::exit(1);
+                exit_not_running(socket, json, Some(e)).await
             }
             if json {
                 // A successful wait already confirmed Running (Go up.go:769-773). Only a
@@ -5650,13 +5635,14 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
         }
     }
     let request = shared.into_login_request(authkey, wif, expected_profile);
-    match round_trip(socket, &request)
-        .await
-        .with_context(|| format!("talking to daemon at {}", socket.display()))?
-    {
+    let (response, deadline) = request_up(socket, &request, login_timeout, false).await?;
+    let Some(response) = response else {
+        let over = wait_for_running(socket, deadline, true).await;
+        exit_not_running(socket, false, over.err()).await
+    };
+    match response {
         Response::Ok { message } => {
             println!("ok: {message}");
-            let deadline = WaitDeadline::new(login_timeout)?;
             if interactive {
                 match deadline
                     .run(poll_for_auth_url(socket, false))
@@ -17354,6 +17340,73 @@ async fn resolve_wif(
         id_token: read_secret_arg(id_token).await?,
         audience,
     })
+}
+
+/// Send an `up`, and give its response and the deadline of `--timeout`.
+///
+/// Go v1.106.0 (`cmd/tailscale/cli/up.go:706-725,784-851`) starts the time after the bring-up, and includes
+/// the wait for an interactive login. Here the daemon can hold the bring-up back until the node before it has
+/// taken its network settings off the host. That can take long, so this says so, and the time starts then. The
+/// response is `None` if the time is over before the daemon answers.
+async fn request_up(
+    socket: &std::path::Path,
+    request: &Request,
+    timeout: Option<i64>,
+    json: bool,
+) -> Result<(Option<Response>, WaitDeadline)> {
+    let failed = || format!("talking to daemon at {}", socket.display());
+    let mut up = std::pin::pin!(round_trip(socket, request));
+    let held_back = async {
+        loop {
+            tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+            if let Ok(Response::Status(s)) = round_trip(socket, &Request::status()).await
+                && let Some(why) = host_cleanup(&s)
+            {
+                return why.to_owned();
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        response = &mut up => {
+            return Ok((Some(response.with_context(failed)?), WaitDeadline::new(timeout)?));
+        }
+        why = held_back => {
+            if !json {
+                eprintln!("{}", mask_cli_output(&why));
+            }
+        }
+    }
+    let deadline = WaitDeadline::new(timeout)?;
+    let response = match deadline.run(up).await {
+        Ok(response) => Some(response.with_context(failed)?),
+        Err(_) => None,
+    };
+    Ok((response, deadline))
+}
+
+/// What the status says about a node before this one that still takes its settings off the host.
+fn host_cleanup(s: &tailscaled_rs::localapi::StatusReport) -> Option<&str> {
+    let warning = tailscaled_rs::ipn::WARN_HOST_CLEANUP;
+    s.health.iter().map(String::as_str).find(|h| *h == warning)
+}
+
+/// End an `up` or a `login` whose node did not reach `Running` in time. With `json` as `{BackendState,
+/// Error}`, as Go's `printUpDoneJSON` does it.
+async fn exit_not_running(socket: &std::path::Path, json: bool, error: Option<anyhow::Error>) -> ! {
+    let error = error.map_or_else(String::new, |e| format!("{e:#}"));
+    if json {
+        // The deadline may already be spent. Give the best-effort lookup its own short bound, so a
+        // responsive daemon still reports its state.
+        let state = match WaitDeadline::new(Some(STATE_LOOKUP_NANOS)) {
+            Ok(lookup) => fetch_backend_state(socket, lookup).await,
+            Err(_) => None,
+        };
+        println!("{}", up_json_string(None, state.as_deref(), Some(&error)));
+    } else {
+        eprintln!("{error}");
+    }
+    std::process::exit(1)
 }
 
 /// Send one request, read one newline-delimited JSON response.

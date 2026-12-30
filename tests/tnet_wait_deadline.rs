@@ -245,3 +245,66 @@ async fn up_without_a_link_is_not_a_success() {
         json!({"BackendState": "NeedsMachineAuth"})
     );
 }
+
+/// The daemon holds an `up` back while the node before it still takes its settings off the host. The command
+/// says so, and `--timeout` counts from there.
+#[tokio::test]
+async fn up_says_that_it_waits_for_the_host_and_counts_that() {
+    let warning = tailscaled_rs::ipn::WARN_HOST_CLEANUP;
+    let status = format!(r#"{{"kind":"status","state":"Starting","health":["{warning}"]}}"#);
+    for (json, answers) in [(false, false), (true, false), (false, true)] {
+        let path =
+            std::env::temp_dir().join(format!("held-{}-{json}-{answers}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut tnet = tokio::process::Command::new(env!("CARGO_BIN_EXE_tnet"));
+        tnet.arg("--socket").arg(&path);
+        tnet.args(["up", "--authkey=test", "--timeout=1s"]);
+        if json {
+            tnet.arg("--json");
+        }
+        tnet.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut out = std::pin::pin!(tnet.output());
+        let daemon = async {
+            let mut up = request(&listener, "up").await;
+            let mut told = false;
+            loop {
+                let mut stream = request(&listener, "status").await;
+                let body = if answers && told { RUNNING } else { &status };
+                let _ = stream.write_all(format!("{body}\n").as_bytes()).await;
+                if answers && !told {
+                    sleep(Duration::from_millis(300)).await;
+                    up.write_all(b"{\"kind\":\"ok\",\"message\":\"accepted\"}\n")
+                        .await
+                        .unwrap();
+                }
+                told = true;
+            }
+        };
+        let out = timeout(Duration::from_secs(20), async {
+            tokio::select! { out = &mut out => out.unwrap(), () = daemon => unreachable!() }
+        });
+        let out = out.await.expect("`up` hangs");
+        std::fs::remove_file(path).unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        if answers {
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert_eq!((&*stdout, stderr.trim()), ("ok: accepted\n", warning));
+        } else if json {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&stdout).unwrap(),
+                json!({"BackendState": "Starting", "Error": TIMEOUT})
+            );
+            assert!(stderr.is_empty(), "{stderr}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(stderr.lines().collect::<Vec<_>>(), [warning, TIMEOUT]);
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
+}
