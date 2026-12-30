@@ -66,6 +66,12 @@
         <false/>
     </dict>
 
+    <!-- Seconds from the stop to the kill. A stop normally takes a few seconds. In TUN mode it can take up
+         to 45 seconds or a little more if another process holds up the network settings. If the daemon is
+         killed before it is done, its routes and DNS settings stay on the Mac. -->
+    <key>ExitTimeOut</key>
+    <integer>90</integer>
+
     <!-- Logs under /var/log: root-writable and present on every macOS, unlike /usr/local/var/log
          which is absent on Apple-Silicon Homebrew. Created by launchd; rotate via newsyslog if
          desired. (State stays under /usr/local/var/tailnetd above — that is the daemon's

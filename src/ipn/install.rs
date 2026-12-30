@@ -34,8 +34,8 @@ use anyhow::{Context, Result, bail};
 /// One command line: the program, then its arguments.
 type Argv = Vec<String>;
 
-/// How long a service may take to stop. launchd kills it after 20 seconds.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a service may take to stop. The service files let it take 90 seconds, then it is killed.
+const STOP_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Where the commands of a plan find the programs that they start themselves.
 const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -764,6 +764,23 @@ mod tests {
         assert!(made < at("ExecStart=/usr/local/bin/tailnetd"));
         at("ReadWritePaths=-/run/xtables.lock");
         assert!(!active.iter().any(|l| l.starts_with("ProcSubset=")));
+    }
+
+    /// A daemon that is killed while it takes its settings off the host leaves them there. The time is that
+    /// for the host and the other waits at the end of `tailnetd`: 20 s for the lock and 5 s for saves.
+    /// `tnet install` waits longer than the service manager.
+    #[test]
+    fn the_services_wait_for_the_end_of_the_daemon() {
+        let need = super::super::host_cleanup::HOST_CLEANUP_TIMEOUT.as_secs() + 25;
+        let times = need + 1..STOP_TIMEOUT.as_secs();
+        let unit = include_str!("../../packaging/systemd/tailnetd-tun.service");
+        let limit = unit.lines().find_map(|l| l.strip_prefix("TimeoutStopSec="));
+        assert!(times.contains(&limit.unwrap().parse().unwrap()));
+        let plist = include_str!("../../packaging/launchd/cloud.tailscaled-rs.tailnetd.plist");
+        let (_, after) = plist.split_once("<key>ExitTimeOut</key>").unwrap();
+        let limit = after.trim_start().strip_prefix("<integer>").unwrap();
+        let (limit, _) = limit.split_once("</integer>").unwrap();
+        assert!(times.contains(&limit.parse().unwrap()));
     }
 
     #[cfg(target_os = "linux")]

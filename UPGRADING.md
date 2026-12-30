@@ -26,6 +26,23 @@ For a node that waits for the approval of an admin, they still exit with 0 and n
 A script on a slow network can use `--timeout`, for example `tnet up --timeout 2m`. The command then waits until
 the node is connected or the time is over.
 
+### In TUN mode, a stop can take longer if a program of the host hangs
+
+When `tailnetd` ends, it now waits up to 45 seconds until its routes, firewall rules and DNS settings are off the
+host. Before, it ended after about 10 seconds and could leave some of them there. Normally a stop still takes a few
+seconds. In the rare case that a program such as `ip` hangs, a stop or a restart of the service can take up to
+90 seconds.
+
+- **Install the service file again after the upgrade.** An installed file keeps its old time limit, and the service
+  manager can then kill `tailnetd` before it is done. Run `sudo tnet install`. If you copied the file yourself, copy the
+  new one from `packaging/` as [packaging/README.md](packaging/README.md) says. On Linux, run
+  `sudo systemctl daemon-reload` after that. On macOS, load the file again with `launchctl bootout` and
+  `launchctl bootstrap`.
+- `tnet down` still ends after about 5 seconds. A start after it waits until the old node is done, and `tnet up` and
+  `tnet status` say so. `tnet up --timeout` counts that wait.
+- In a container, give the stop enough time too, for example `docker stop --time 90`. Without that, Docker ends a
+  container on Linux after 10 seconds.
+
 ## 0.76.0
 
 ### A node whose login expires stays logged out
