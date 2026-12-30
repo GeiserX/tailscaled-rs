@@ -12016,10 +12016,14 @@ impl Backend {
         }
         let new_key = authkey.is_some() && !has_login;
         // Without an answer of the server nobody knows if the login has ended. The key is then still a new
-        // one for the next reload.
+        // one for the next reload. A node that waits for the approval of an admin has its answer: the
+        // server took the login.
         let settled = match new_key {
             true => self.wants_running(),
-            false => matches!(state, Some(State::Running | State::NeedsLogin)),
+            false => matches!(
+                state,
+                Some(State::Running | State::NeedsMachineAuth | State::NeedsLogin)
+            ),
         };
         if !settled {
             self.config_auth_key = key_before;
