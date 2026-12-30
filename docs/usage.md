@@ -78,7 +78,8 @@ connectivity. The value is a Go duration such as `30s` or `1m30s`; a bare number
 refused, as in Go. Omit it to return as soon as the daemon accepts the up; `0` or a negative
 duration waits forever. Without an auth key, `tnet up` and `tnet login` first wait up to 20 seconds for
 the login link. If no link comes and the node is not connected, they say so and exit non-zero, and the
-daemon keeps trying.
+daemon keeps trying. With `--timeout` they go on waiting until that time is over. A node that only
+waits for the approval of an admin is no error without `--timeout`: they say so and exit with 0.
 
 `tnet up --force-reauth` (Go `tailscale up --force-reauth`) prints a new login URL and gives this node
 a new key once you have visited it — handy to re-authenticate without changing any settings. Until

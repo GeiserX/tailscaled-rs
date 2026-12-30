@@ -5351,7 +5351,7 @@ async fn run_up(socket: &std::path::Path, up: UpArgs) -> Result<()> {
             if interactive_up {
                 // If the deadline expires here, let the shared wait below report the timeout.
                 match deadline
-                    .run(poll_for_auth_url(socket))
+                    .run(poll_for_auth_url(socket, json))
                     .await
                     .unwrap_or(AuthOutcome::None)
                 {
@@ -5659,7 +5659,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
             let deadline = WaitDeadline::new(login_timeout)?;
             if interactive {
                 match deadline
-                    .run(poll_for_auth_url(socket))
+                    .run(poll_for_auth_url(socket, false))
                     .await
                     .unwrap_or(AuthOutcome::None)
                 {
@@ -16822,10 +16822,10 @@ fn login_failure_text(reason: &str) -> String {
 /// never needs login, returns [`AuthOutcome::None`].
 ///
 /// Prints a one-time "contacting…" line on the first poll so an interactive `up` doesn't look
-/// frozen during the ~10s the engine needs.
-async fn poll_for_auth_url(socket: &std::path::Path) -> AuthOutcome {
+/// frozen during the ~10s the engine needs. With `json` it prints nothing.
+async fn poll_for_auth_url(socket: &std::path::Path, json: bool) -> AuthOutcome {
     let deadline = tokio::time::Instant::now() + AUTH_URL_POLL;
-    let mut announced = false;
+    let mut announced = json;
     let mut last = None;
     while tokio::time::Instant::now() < deadline {
         if let Ok(Response::Status(s)) = round_trip(socket, &Request::status()).await {

@@ -226,12 +226,7 @@ async fn up_without_a_link_is_not_a_success() {
     let stdout = String::from_utf8_lossy(&approval.stdout);
     assert!(stdout.contains("an admin must approve it"), "{stdout}");
 
-    let object = |out: &Output| {
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        // A plain line comes before the object.
-        let start = stdout.find('{').unwrap();
-        serde_json::from_str::<Value>(&stdout[start..]).unwrap()
-    };
+    let object = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).unwrap();
     assert_eq!(expired_json.status.code(), Some(1), "{expired_json:?}");
     let expired = object(&expired_json);
     assert_eq!(expired["BackendState"], "NeedsLogin");
