@@ -59,6 +59,7 @@ use std::{
     io::ErrorKind,
     net::{Ipv4Addr, Ipv6Addr},
     path::Path,
+    time::Duration,
 };
 
 use ipnet::{IpNet, Ipv4Net};
@@ -131,9 +132,10 @@ pub struct ReapReport {
 /// Whether a daemon answers on the socket `path`. If that is not certain, the answer is yes: the caller
 /// takes something away from a daemon that does not run.
 pub async fn answers(path: &Path) -> bool {
-    match tokio::net::UnixStream::connect(path).await {
-        Ok(_) => true,
-        Err(e) => {
+    let connect = tokio::net::UnixStream::connect(path);
+    match tokio::time::timeout(Duration::from_secs(2), connect).await {
+        Ok(Ok(_)) | Err(_) => true,
+        Ok(Err(e)) => {
             let nobody = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused);
             // What macOS says to a plain file.
             !nobody && e.raw_os_error() != Some(libc::ENOTSOCK)
