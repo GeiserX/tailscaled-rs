@@ -30,6 +30,15 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 ## [0.76.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.75.0...v0.76.0) (2026-12-30)
 
 
+### Before you upgrade
+
+These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.0/UPGRADING.md) says what to do for each one.
+
+- **[A node whose login expires stays offline](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.0/UPGRADING.md#a-node-whose-login-expires-stays-logged-out).** Before, a node that had joined with an auth key logged in again by itself. Now it is off the tailnet from its expiry date, or when an admin expires it, until somebody logs it in. A restart of `tailnetd` that has an auth key can log it in too. Check the expiry date of your servers before you upgrade. The new login keeps the node and its address.
+- **[`tnet up --force-reauth` with an auth key keeps the node](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.0/UPGRADING.md#tnet-up---force-reauth-with-an-auth-key-keeps-the-node).** Before, it made a second node with a new address. To get a new node on purpose, run `tnet logout` and then `tnet up`.
+- **[`TS_AUTH_KEY` no longer replaces a login](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.0/UPGRADING.md#ts_auth_key-is-no-longer-used-for-a-node-that-has-its-login).** `tnet set`, `tnet reload-config` and `tnet down` followed by `tnet up` keep the login of the node. To log in again with a key, run `tnet up --auth-key <key>`.
+- **[Linux: old routes after a crash](https://github.com/GeiserX/tailscaled-rs/blob/v0.76.0/UPGRADING.md#linux-a-tun-interface-of-your-own-after-a-crash).** On a TUN interface that you made yourself, the next start now takes over the routes that a crash left. After a crash of an older version, remove them once by hand.
+
 ### Features
 
 * **daemon:** log an expired node in again as the same node ([79b2612](https://github.com/GeiserX/tailscaled-rs/commit/79b2612ef2078d0a597f7c1ca48977eda50be4a2))
