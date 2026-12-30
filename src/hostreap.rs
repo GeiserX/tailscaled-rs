@@ -528,7 +528,15 @@ default            192.168.10.1       UGScg                 en0
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         assert!(answers(&socket).await);
         drop(listener);
-        assert!(!answers(&socket).await, "left by a crash");
+        // A program that another test starts at this moment holds the socket too, until it runs.
+        let gone = async {
+            while answers(&socket).await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), gone)
+            .await
+            .expect("left by a crash");
         let file = dir.join("file");
         std::fs::write(&file, "").unwrap();
         assert!(!answers(&file).await, "not a socket");
