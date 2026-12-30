@@ -63,7 +63,8 @@ node went to `NeedsLogin`.
 - **A new `AuthKey` in the file logs in a node whose login has ended on its control server**, after
   `tnet reload-config`. Before, that needed a restart. Go does not do this. With the same `AuthKey` as before, the
   node stays logged out, as in Go, and the command now says so and what to do. A node that still has its login keeps
-  it.
+  it. After `tnet down`, the first `tnet reload-config` can only start the node, because `tailnetd` does not know yet
+  that the login has ended. If `tnet status` then shows `NeedsLogin`, run `tnet reload-config` once more.
 
 ### Linux: a TUN interface of your own after a crash
 

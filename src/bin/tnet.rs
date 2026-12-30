@@ -1278,7 +1278,7 @@ enum Command {
     ///
     /// The `AuthKey` in the file is used only if the node has no login on its control server. A login
     /// on another server does not count. If the server has ended the login, only a new `AuthKey` is
-    /// used, and this command says so.
+    /// used. Without a new one, this command says that the node still needs a login.
     ///
     /// Without `--config` this prints `config mode not in use` and exits 1, as Go's does. A file with an
     /// error is refused, and nothing changes.

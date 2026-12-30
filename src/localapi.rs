@@ -1264,9 +1264,9 @@ pub enum Request {
     /// WITHOUT `--config` is NOT an error: there is nothing to reload, so it replies
     /// [`Response::ReloadConfig`] `{ reloaded: false }` — Go's `(false, nil)` — and the CLI decides
     /// what that means to an operator. So the reply is [`Response::ReloadConfig`] (Go's `ok` bool) on
-    /// both non-failing paths, and [`Response::Error`] only on a genuine failure. NOTE: a reloaded
-    /// config's `AuthKey` is deliberately ignored (a reload is not a re-registration — see the
-    /// daemon's `reload_config`).
+    /// both non-failing paths, and [`Response::Error`] only on a genuine failure. The `AuthKey` of
+    /// the file is used only for a node without a login on its control server, or if it is a new one and
+    /// the server has ended the login (see the daemon's `reload_config`).
     ReloadConfig,
     /// Stop the daemon (Go's LocalAPI `shutdown` route → `serveShutdown`, `ipn/localapi/localapi.go`
     /// @ `bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8`; the client half is

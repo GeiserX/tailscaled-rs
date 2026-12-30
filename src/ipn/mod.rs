@@ -4966,7 +4966,8 @@ pub struct Backend {
     /// `--config`-less restart has no config to reload), and it is deliberately profile-independent: a
     /// `switch` does not change which `--config` source the daemon was launched with.
     config_source: Option<crate::conffile::ConfigSource>,
-    /// The `AuthKey` of the config that was applied last. A reload compares it with the one in the file.
+    /// The `AuthKey` that a reload compares with the one in the file: the last one that was used, or that was
+    /// not needed. A reload that could not tell if it is needed leaves the one of before.
     config_auth_key: Option<secrecy::SecretString>,
     /// Whether the config file in use locks the preferences and the serve config (Go
     /// `isConfigLocked_Locked`, `ipn/ipnlocal/local.go:5403-5410`). From the config that was applied
@@ -11947,9 +11948,13 @@ impl Backend {
         // login. Whoever writes another key into the file wants a new login. The same key does not say that,
         // because a service manager can ask for a reload too. Go v1.106.8 uses neither key here (measured).
         let device_server = self.device_server.as_ref().map(login_server_name);
-        let ended = on_record
-            && server.is_some_and(|s| names_login_server(device_server.as_deref(), &s))
-            && self.engine_state().await == Some(State::NeedsLogin);
+        let state = match server {
+            Some(s) if names_login_server(device_server.as_deref(), &s) => {
+                self.engine_state().await
+            }
+            _ => None,
+        };
+        let ended = on_record && state == Some(State::NeedsLogin);
         let same_key = {
             use secrecy::ExposeSecret as _;
             let new = authkey.as_ref().map(|key| key.expose_secret());
@@ -11979,6 +11984,15 @@ impl Backend {
             );
         }
         let new_key = authkey.is_some() && !has_login;
+        // Without an answer of the server nobody knows if the login has ended. The key is then still a new
+        // one for the next reload.
+        let settled = match new_key {
+            true => self.wants_running(),
+            false => matches!(state, Some(State::Running | State::NeedsLogin)),
+        };
+        if !settled {
+            self.config_auth_key = key_before;
+        }
         let key = match authkey {
             _ if has_login => StartKey::KeepLogin,
             Some(key) if new_login => StartKey::NewLogin(key),

@@ -370,6 +370,68 @@ async fn a_reload_that_fails_leaves_its_key_for_the_next_one() {
     node.end().await;
 }
 
+/// A reload that cannot know if the login has ended does not use a new key, and the next one still does:
+/// after a `down`, after a reload that switches the node off, and while the server does not answer.
+#[tokio::test]
+async fn a_new_key_stays_new_until_the_state_of_the_login_is_known() {
+    for way in ["down", "switched off", "no answer"] {
+        let answer = watch::Sender::new(Answer::Accept);
+        let (node, server) = node_with_an_expired_login("not-known", &answer).await;
+        if way == "switched off" {
+            let file = serde_json::json!({
+                "version": "alpha0", "ServerURL": server, "AuthKey": "tskey-auth-B", "Enabled": false,
+            });
+            use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+            drive_reload_config(&node.be).await.unwrap();
+        } else {
+            node.be.lock().await.down(Actor::Daemon).await.unwrap();
+        }
+        assert!(node.be.lock().await.device.is_none(), "{way}");
+        if way == "no answer" {
+            answer.send_replace(Answer::Down);
+            node.up(None).await;
+            let state = node.be.lock().await.engine_state().await;
+            assert_eq!(state, Some(super::State::Starting));
+        }
+        let sent = reload_with(&node, &server, "tskey-auth-B").await;
+        assert_eq!(sent, None, "{way}");
+
+        answer.send_replace(Answer::Accept);
+        node.until("the login has ended", async |be| {
+            be.current_device_state() == Some(tailscale::DeviceState::Expired)
+        })
+        .await;
+        let sent = reload_with(&node, &server, "tskey-auth-B").await;
+        let key = Some(secret_marker("tskey-auth-B"));
+        assert_eq!(sent, key, "{way}");
+        node.end().await;
+    }
+}
+
+/// A key that the file got while the login was good is no new one after the login has ended: an admin who
+/// ends it wants a new login.
+#[tokio::test]
+async fn a_key_from_before_the_end_of_the_login_is_not_used() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::new(Tailnet::default());
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("not-new", server.clone(), LONG).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    node.up(Some("tskey-auth-USER")).await;
+    node.until_running(true).await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    node.until_running(true).await;
+
+    tailnet.send_modify(Tailnet::expire);
+    node.until("the login has ended", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    enrolment.abort();
+    node.end().await;
+}
+
 /// The login of a node ended on the server. A plain `up` asks for a login with a link, also if the
 /// environment has an auth key, and the node keeps its address.
 #[tokio::test]
