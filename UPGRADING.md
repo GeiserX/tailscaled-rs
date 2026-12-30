@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.76.1
 
 ### The `AuthKey` of the config file logs a node in again in two more cases
 
