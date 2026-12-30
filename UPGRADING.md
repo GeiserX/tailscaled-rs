@@ -12,11 +12,21 @@ host. Before, it ended after about 10 seconds and could leave some of them there
 seconds. In the rare case that a program such as `ip` hangs, a stop or a restart of the service can take up to
 90 seconds.
 
-- **Install the service file again after the upgrade.** An installed file keeps its old time limit, and the service
-  manager can then kill `tailnetd` before it is done. Run `sudo tnet install`. If you copied the file yourself, copy the
-  new one from `packaging/` as [packaging/README.md](packaging/README.md) says. On Linux, run
-  `sudo systemctl daemon-reload` after that. On macOS, load the file again with `launchctl bootout` and
-  `launchctl bootstrap`.
+- **Install the service file again when you upgrade.** An installed file keeps its old time limit, and the service
+  manager can then kill `tailnetd` before it is done. What to do depends on how you installed the service:
+  - With `tnet install`: run `sudo tnet install` again.
+  - On Linux, with a file that you copied yourself, in TUN mode: run
+    `sudo cp packaging/systemd/tailnetd-tun.service /etc/systemd/system/tailnetd.service` and
+    `sudo systemctl daemon-reload`. Do not copy `tailnetd.service`, because TUN mode does not work with it. Without TUN
+    mode, there is nothing to do: that file is the same as before.
+  - On macOS, with a file that you copied yourself: stop the service with
+    `sudo launchctl bootout system/cloud.tailscaled-rs.tailnetd`. Then install the new program and the new file, and
+    load the file, as [packaging/README.md](packaging/README.md) says.
+  - With Homebrew: **do not run `sudo tnet install`.** It starts a second `tailnetd` beside the one of Homebrew. Run
+    `brew upgrade tailscaled-rs` and `sudo brew services restart tailscaled-rs`. The service file of Homebrew does not
+    have the new time limit, so macOS still kills a `tailnetd` that needs more than 20 seconds to stop.
+- On macOS without Homebrew, do not replace only the program and restart the service. The new `tailnetd` then runs with
+  the old service file, and its next stop, also the one in `sudo tnet install`, still has the old limit of 20 seconds.
 - `tnet down` still ends after about 5 seconds. A start after it waits until the old node is done, and `tnet up` and
   `tnet status` say so. `tnet up --timeout` counts that wait.
 - A node that is still starting when `tailnetd` ends can still leave settings on the host, as before. The next start

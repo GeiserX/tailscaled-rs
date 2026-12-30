@@ -2,15 +2,19 @@
 
 use std::{future::pending, path::PathBuf, sync::Arc, time::Duration};
 
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    sync::Mutex,
+    time::Instant,
+};
 
 use super::{
     Backend, EngineCache, UpOptions, WARN_HOST_CLEANUP,
     alwayson::Actor,
     auto_start::Shared,
-    drive_up,
+    build_device, drive_up,
     host_cleanup::{HOST_CLEANUP_TIMEOUT, HostCleanup},
-    profile,
+    profile, shutdown_orphan,
     tests::{backend_with_work, recorded_builds, wait_for_bring_up_in_flight},
 };
 
@@ -244,4 +248,87 @@ async fn an_engine_that_hangs_brings_nothing_of_a_wiped_profile_back() {
     });
     let [a, b, c, d] = done;
     tokio::join!(a, b, c, d);
+}
+
+/// The daemon ends while a command still stops the node of its own start, which something replaced. The
+/// command is cancelled then, and the end waits for the host all the same.
+#[tokio::test]
+async fn the_end_of_the_daemon_waits_for_a_replaced_start_whose_command_is_cancelled() {
+    let (mut be, dir, control) =
+        backend_with_work("host-orphan", |work| work.want_running = false).await;
+    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
+    let built = build_device(&pending, None).await;
+    be.down(Actor::Daemon).await.unwrap();
+    let mut orphan = be.finish_up(pending, built).await.unwrap().unwrap();
+    // The test has no TUN device. This poses as one.
+    orphan.cleaning = Some(be.host_cleanup.begin());
+
+    let mut command = Box::pin(shutdown_orphan(Some(orphan)));
+    tokio::select! {
+        biased;
+        () = &mut command => panic!("the device cannot have stopped yet"),
+        () = std::future::ready(()) => {}
+    }
+    drop(command);
+    assert!(be.host_cleanup.is_running());
+    let end = tokio::time::timeout(Duration::from_secs(20), be.shutdown());
+    end.await.expect("the end of the daemon hangs");
+    assert!(!be.host_cleanup.is_running());
+    drop(control);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `tnet status --watch` hears that the host is clean, with a node and without one.
+#[tokio::test]
+async fn a_status_watch_hears_when_the_host_is_clean() {
+    for up in [false, true] {
+        let (mut be, dir, control) =
+            backend_with_work("host-watch", |work| work.want_running = false).await;
+        if up {
+            be.up(None, UpOptions::default()).await.unwrap();
+        }
+        let cleaning = be.host_cleanup.begin();
+        let be = Arc::new(Mutex::new(be));
+        let socket = dir.join("s");
+        let listening = Arc::new(tokio::sync::Notify::new());
+        let server = tokio::spawn({
+            let (be, socket, listening) = (be.clone(), socket.clone(), listening.clone());
+            async move {
+                let ready = || listening.notify_one();
+                crate::server::serve_with_ready(&socket, be, pending(), ready).await
+            }
+        });
+        listening.notified().await;
+        let (read, mut write) = tokio::net::UnixStream::connect(&socket)
+            .await
+            .unwrap()
+            .into_split();
+        write.write_all(b"{\"cmd\":\"watch\"}\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        let mut cleaning = Some(cleaning);
+        for warns in [true, false] {
+            let heard = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let crate::localapi::Response::Status(status) =
+                        serde_json::from_str(&line).unwrap()
+                    else {
+                        panic!("{line}");
+                    };
+                    if status.health.iter().any(|h| h == WARN_HOST_CLEANUP) == warns {
+                        return;
+                    }
+                }
+            });
+            heard
+                .await
+                .unwrap_or_else(|_| panic!("node up: {up}, no status with warning: {warns}"));
+            cleaning.take();
+        }
+        server.abort();
+        let _ = server.await;
+        be.lock().await.stop_device().await;
+        drop(control);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

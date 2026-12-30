@@ -85,9 +85,14 @@ impl HostCleanup {
         *self.0.borrow() > 0
     }
 
+    /// Their number, and each change of it.
+    pub(super) fn watch(&self) -> watch::Receiver<usize> {
+        self.0.subscribe()
+    }
+
     /// Wait until there is none. Each has its own limit, so this has none.
     pub(super) async fn ended(&self) {
-        let mut count = self.0.subscribe();
+        let mut count = self.watch();
         // The sender is in `self`, so this cannot fail.
         let _ = count.wait_for(|count| *count == 0).await;
     }
