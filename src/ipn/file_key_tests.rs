@@ -436,6 +436,7 @@ async fn a_login_of_the_user_ends_the_one_of_the_file() {
         "key",
         "workload identity",
         "force-reauth",
+        "force-reauth in one call",
         "logout",
         "switch",
     ] {
@@ -459,6 +460,13 @@ async fn a_login_of_the_user_ends_the_one_of_the_file() {
                 up(None, wif, false).await;
             }
             "force-reauth" => up(None, None, true).await,
+            "force-reauth in one call" => {
+                let opts = UpOptions {
+                    force_reauth: true,
+                    ..UpOptions::default()
+                };
+                node.be.lock().await.up(None, opts).await.unwrap();
+            }
             "logout" => {
                 let mut be = node.be.lock().await;
                 be.logout(Actor::Daemon).await.unwrap();

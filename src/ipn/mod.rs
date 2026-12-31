@@ -3750,9 +3750,6 @@ async fn build_until_settled(
                     next.start_with_the_login();
                 }
                 if let Err(e) = &next {
-                    // Nobody builds the reserved generation now. Left in place, it would make every
-                    // later `set` hand its change to a build that does not exist.
-                    be.building_generation = None;
                     be.wake_lifecycle_watchers();
                     record(&mut be, e, sent.as_ref());
                 }
@@ -4717,6 +4714,15 @@ fn engine_health_texts(
         })
         .map(|w| w.text.clone())
 }
+
+/// The ways out if the lock that locks this node out is the one of a tailnet that it has left. The engine's own
+/// warning only says to sign the node, and nobody in the new tailnet can do that for the old lock.
+///
+/// A new node that waits for its signature is locked out too, and a control server can cause this state. So
+/// the text names an act of the user, and does not tell everybody to turn the lock off.
+pub const WARN_OLD_LOCK: &str = "If you moved this node to another tailnet yourself, it still has the Tailnet \
+    Lock of the old one. Then run \"tnet lock local-disable\", or \"tnet logout\" and \"tnet up\". Otherwise \
+    the node only needs a signature.";
 
 /// What to do about a DNS warning of the engine that [`names_read_only_dns_files`].
 ///
@@ -5970,7 +5976,7 @@ impl Backend {
             #[cfg(test)]
             test_device_states: Default::default(),
             #[cfg(test)]
-            test_sys_policy: None,
+            test_sys_policy: tests::LOAD_POLICY.with_borrow(Clone::clone),
             #[cfg(test)]
             test_target_os: None,
             localapi_socket_path: None,
@@ -5978,6 +5984,8 @@ impl Backend {
         backend.has_node_key = backend.has_persisted_node_key().await;
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
         // boot). IN MEMORY ONLY — see `reconcile_sys_policy` for why loading must not write.
+        // An older release did not record the server of the login, so ask before the policy names another.
+        backend.prefs.login_server = backend.recorded_login_server();
         backend.reconcile_sys_policy("profile load");
         backend.adopt_profile_prefs(false);
         Ok(backend)
@@ -6982,6 +6990,8 @@ impl Backend {
         // A profile load, exactly like the one in `load`: system policy applies to the newly-active
         // profile's prefs too, so a switch cannot be used to step out from under it. In memory only
         // (the swap above already persisted everything a switch owes to disk).
+        // The server of its login first, as in `load`.
+        self.prefs.login_server = self.recorded_login_server();
         self.reconcile_sys_policy("profile switch");
         self.adopt_profile_prefs(carried_operator);
         // The device is down (we tore it down above, and a start of the target is up to the caller), so
@@ -7456,9 +7466,9 @@ impl Backend {
         authkey: Option<secrecy::SecretString>,
         opts: UpOptions,
     ) -> Result<()> {
-        let file = match authkey {
-            Some(_) => FileChange::UserLogin,
-            None => FileChange::Keep,
+        let file = match authkey.is_some() || opts.force_reauth {
+            true => FileChange::UserLogin,
+            false => FileChange::Keep,
         };
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
         let authkey = match authkey {
@@ -8688,6 +8698,7 @@ impl Backend {
         let undo = self.save_before_bring_up(&opts).await?;
         // Before the prefs name the new server.
         self.prefs.login_server = self.recorded_login_server();
+        let states = self.device.as_ref().map(|dev| dev.watch_state());
         let stopped = self
             // Recording a login saves the prefs in use, which still name the old server.
             .stop_and_clear_key(opts.force_reauth, undo.is_none(), &mut forced_login)
@@ -8704,6 +8715,16 @@ impl Backend {
             });
         }
 
+        // Nothing refuses this bring-up any more. If it fails from here on, a build that is under way must
+        // not install the settings of before.
+        self.cancel_build_in_flight();
+        // The old device can have confirmed a login while it stopped, so not before. Its state stays after
+        // the end of the engine.
+        if states.is_some_and(|states| confirms_enrolment(&states.borrow())) {
+            self.prefs.has_logged_in = true;
+            self.prefs.login_server = self.device_server.as_ref().map(login_server_name);
+        }
+        let login_server = self.prefs.login_server.clone();
         // This bring-up makes a new key, and the login belongs to the old one. The key file decides, so a
         // file that was lost counts too. Saved below, before the key is made.
         if self.prefs.has_logged_in && is_missing(&self.key_path).await {
@@ -8745,6 +8766,8 @@ impl Backend {
         // `UNRESOLVED_EXIT_NODE_ID` when `auto_exit_node` is active, and suppresses it on TUN).
         self.sync_auto_exit_node_tracker().await;
         self.save_prefs().await;
+        // Before the build makes a new key: after that, nobody could tell that the old one is gone.
+        self.clear_old_login(login_server.as_deref()).await?;
 
         let mut config = self.build_config().await?;
         // Workload-identity-federation creds (Go `--client-id/--client-secret/--id-token/--audience`)
@@ -8889,7 +8912,14 @@ impl Backend {
         match self.redo_build {
             Some((superseded, reserved)) if superseded == built => {
                 self.redo_build = None;
-                reserved == self.generation && self.prefs.want_running
+                let redo = reserved == self.generation && self.prefs.want_running;
+                if redo {
+                    // Nobody builds the reserved generation now, and the new build takes its own. Left in
+                    // place after a failure, it would make every later `set` hand its change to a build that
+                    // does not exist.
+                    self.building_generation = None;
+                }
+                redo
             }
             _ => false,
         }
@@ -9694,6 +9724,65 @@ impl Backend {
         )))
     }
 
+    /// Clear the netmap cache if it belongs to a login that this bring-up does not go on with. The engine
+    /// enforces the Tailnet-Lock chain in it from the start, and on another tailnet that locks the node out.
+    ///
+    /// - The node key is missing: somebody deleted it, or a removal of the profile stopped halfway. A key file
+    ///   that cannot be read is not lost.
+    /// - The prefs name another control server than `login_server`, the one of the recorded login. The record
+    ///   changes only once the new server has confirmed the login, so a start after a failed one looks again.
+    ///   A record that names no server says nothing.
+    ///
+    /// Another tailnet on the same server is no reason: only the control server can say that, and Tailnet Lock
+    /// is there so that the control server cannot turn it off ([`WARN_OLD_LOCK`]).
+    async fn clear_old_login(&mut self, login_server: Option<&str>) -> Result<()> {
+        let recorded = login_server.and_then(|name| name.parse::<url::Url>().ok());
+        let server = config::control_server(self.prefs.control_url.as_deref());
+        let why = if is_missing(&self.key_path).await {
+            "the node key is missing"
+        } else if recorded
+            .zip(server.ok())
+            .is_some_and(|(_, server)| !names_login_server(login_server, &server))
+        {
+            "the node goes to another control server"
+        } else {
+            return Ok(());
+        };
+        self.clear_netmap_cache().await.with_context(|| {
+            format!("up: {why}, and the node cannot start with the files of the old login")
+        })
+    }
+
+    /// Delete the netmap cache and the Tailnet-Lock chain of the current profile, whose login has ended.
+    ///
+    /// An installed device is already stopped (each caller does that first), and bumping `wipe_epoch` ensures
+    /// any superseded off-lock `build_device` still holding the directory lease removes any recreated cache
+    /// after its orphan shutdown finishes — and any new `up` waits for that shutdown before opening the cache
+    /// directory.
+    ///
+    /// The mark comes only after a complete deletion, unlike when a profile is deleted: that profile is gone
+    /// in any case, but here the caller stops, and the user can still go back to the old login. With the mark,
+    /// that start would have to delete the same files and would fail too.
+    async fn clear_netmap_cache(&mut self) -> Result<()> {
+        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
+        let profile = self.current_profile.clone();
+        let coord = self.profile_cache_coordinator(&profile);
+        let mut state = coord.inner.lock().await;
+        match tokio::fs::remove_dir_all(&cache_dir).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(temporary(format!(
+                    "could not clear the netmap cache at {}: {e}",
+                    cache_dir.display()
+                )));
+            }
+        }
+        state.wipe_epoch += 1;
+        state.dirty = true;
+        Ok(())
+    }
+
     /// The file removal behind [`discard_node_key`](Backend::discard_node_key).
     async fn discard_node_key_file(&mut self) -> Result<()> {
         // The profile's netmap cache and Tailnet-Lock chain go FIRST, and a failure is fatal. Go never
@@ -9704,28 +9793,7 @@ impl Backend {
         // next registration would start under the old login's chain (refusing every peer of another
         // tailnet) and replay its netmap. Clearing before the key wipe keeps a failure clean: the
         // caller aborts with the key still on disk and nothing persisted, and a retry starts over.
-        // An installed device is already stopped (both callers run `stop_device` first), and
-        // bumping `cache_wipe_epoch` ensures any superseded off-lock `build_device` still holding
-        // the directory lease removes any recreated cache after its orphan shutdown finishes — and
-        // any new `up` waits for that shutdown before opening the cache directory.
-        let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, &self.current_profile);
-        let profile = self.current_profile.clone();
-        let coord = self.profile_cache_coordinator(&profile);
-        {
-            let mut state = coord.inner.lock().await;
-            match tokio::fs::remove_dir_all(&cache_dir).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(anyhow!(
-                        "could not clear the netmap cache at {}: {e}",
-                        cache_dir.display()
-                    ));
-                }
-            }
-            state.wipe_epoch += 1;
-            state.dirty = true;
-        }
+        self.clear_netmap_cache().await?;
         match tokio::fs::remove_file(&self.key_path).await {
             // Key file removed, or it was already absent — either way no node key is on disk now, so
             // the cache is `false`. Set only AFTER a successful wipe (mirrors logout's wipe-before-
@@ -10258,6 +10326,12 @@ impl Backend {
         }
         if let Some(engine) = engine {
             health.extend(engine_health_texts(engine, want_running));
+            if health
+                .iter()
+                .any(|text| text == tailscale::health::LOCKED_OUT_TEXT)
+            {
+                health.push(WARN_OLD_LOCK.to_string());
+            }
             if health.iter().any(|text| names_read_only_dns_files(text)) {
                 health.push(WARN_READ_ONLY_DNS_FILES.to_string());
             }
@@ -28844,6 +28918,9 @@ mod tests {
         /// so the bring-up tasks a test spawns run here too).
         pub(super) static ENV_AUTH_KEY: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
+        /// The system policy that [`Backend::load`] finds on this thread.
+        pub(super) static LOAD_POLICY: std::cell::RefCell<Option<Vec<crate::localapi::PolicySetting>>> =
+            const { std::cell::RefCell::new(None) };
         /// Stands in for `TS_CLIENT_SECRET`, in the same way.
         pub(super) static ENV_CLIENT_SECRET: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
@@ -30311,13 +30388,7 @@ mod tests {
         let mut shown = 0;
         for turns in 0..6 {
             let (mut be, dir, control) = racing_backend(&format!("switch-fail-{turns}")).await;
-            // The build cannot clear this cache, so it fails.
-            let profile = be.current_profile.clone();
-            let cache_dir = profile::profile_netmap_cache_dir(&be.state_dir, &profile);
-            std::fs::create_dir_all(cache_dir.parent().unwrap()).unwrap();
-            std::fs::write(&cache_dir, "a file").unwrap();
-            let coordinator = be.profile_cache_coordinator(&profile);
-            coordinator.inner.lock().await.dirty = true;
+            block_builds(&mut be).await;
             be.prefs.want_running = true;
             let (prefs_path, _) = profile::profile_paths(&be.state_dir, "abcd");
             std::fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
@@ -30705,8 +30776,13 @@ mod tests {
     }
 
     /// Makes each build of the current profile fail until the returned path is removed: the build cannot
-    /// clear a cache that is a file.
+    /// clear a cache that is a file. The profile gets a node key, because without one the start ends before
+    /// the build.
     pub(super) async fn block_builds(be: &mut Backend) -> std::path::PathBuf {
+        if is_missing(&be.key_path).await {
+            let made = tailscale::config::load_key_file(&be.key_path, Default::default()).await;
+            made.unwrap();
+        }
         let profile = be.current_profile.clone();
         let cache = profile::profile_netmap_cache_dir(&be.state_dir, &profile);
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -32442,6 +32518,11 @@ mod tests {
             .await
             .expect("logout");
 
+        let first = be
+            .begin_up(UpOptions::default(), None)
+            .await
+            .expect("begin_up after logout");
+
         // Something recreated the cache path after the logout in a form the clear cannot remove
         // (a plain file makes `remove_dir_all` fail with something other than NotFound).
         let cache_dir = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
@@ -32449,11 +32530,6 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(&cache_dir, b"stale").await.unwrap();
-
-        let first = be
-            .begin_up(UpOptions::default(), None)
-            .await
-            .expect("begin_up after logout");
         let err = build_device(&first, None)
             .await
             .err()

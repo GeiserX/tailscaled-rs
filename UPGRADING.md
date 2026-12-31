@@ -5,7 +5,7 @@ What to do before or after an upgrade, newest version first. Every change is in
 
 ## 0.79.0
 
-### `tnet switch`, `tnet login` and `tnet switch remove` change nothing if they cannot save
+### `tnet switch`, `tnet login` and `tnet switch remove` save first, and then change the node
 
 On a full disk or in a read-only state directory, a failed `tnet switch` or `tnet login` used to stop the node, and a
 failed `tnet switch remove` could delete the key of the profile. Now the files are saved first. If that fails, the
@@ -18,6 +18,9 @@ keeps its login.
   settings up, restart `tailnetd` first.
 - **`tnet switch remove` and a `tnet login` on a profile that never logged in need a little free space.** On a full disk
   they used to work, because they delete files first. Now they end with 1. Free some space and run them again.
+- **One case can still stop the node:** a `tnet login` on a profile that never logged in, if the new files are written but
+  cannot replace the old ones. The command ends with 1, the node is down, and the key of its unfinished login is deleted.
+  Its settings stay, and `tnet up` starts a new login with them.
 - The errors have more text now. A script should look at the exit code. The output of a command that works is the same.
 
 ### The `AuthKey` of the config file is kept until the control server answers it
@@ -33,6 +36,20 @@ memory only.
   more.
 - **A login of your own wins.** `tnet up` with a key or with `--force-reauth`, `tnet logout` and `tnet switch` end the
   use of the key in the file until the next reload or restart.
+
+### A new login does not start with the Tailnet Lock of the old one
+
+A node that left its tailnet could keep the Tailnet Lock of the old one, which then locked it out of the new one. Now the
+next start deletes the saved network map and Tailnet Lock state of the old login in two more cases:
+
+- **The node goes to another control server**, with `tnet up --login-server`, the config file or a policy. This also
+  counts if you go back before the new login is done: the node then takes the lock from the first server again.
+- **The node key is gone**, for example because `tnet switch remove` stopped halfway or because somebody deleted the
+  file. A key file that cannot be read is not lost, and nothing is deleted.
+
+If these files cannot be deleted, `tnet up` ends with 1 and the node does not start. A node that moves to another tailnet
+on the same control server keeps the old lock. `tnet status` now names the ways out: `tnet lock local-disable`, or
+`tnet logout` and `tnet up`.
 
 ## 0.78.0
 
