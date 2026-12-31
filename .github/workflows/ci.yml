@@ -294,6 +294,21 @@ jobs:
           echo "::add-mask::$KEY"
           echo "TAILNETD_HS_AUTHKEY=$KEY" >> "$GITHUB_ENV"
 
+      # On some runners another program writes this file (actions/runner-images#15583), and a node then leaves
+      # systemd-resolved alone. The tests below need the link of Ubuntu. Nothing puts the old file back, because
+      # the machine is thrown away after the job.
+      - name: Link /etc/resolv.conf to the file of systemd-resolved
+        run: |
+          stat -c '%F: %N' /etc/resolv.conf
+          sed -n '/^[#;]/p' /etc/resolv.conf
+          sudo ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+          state=$(resolvectl status)
+          if ! grep -q 'resolv.conf mode: stub' <<<"$state"; then
+            echo "::error::/etc/resolv.conf links to the file of systemd-resolved, but systemd-resolved does not say so. The TUN tests need that."
+            printf '%s\n' "$state"
+            exit 1
+          fi
+
       - name: Run the TUN e2e as root
         env:
           TAILNETD_HS_URL: http://localhost:8080
