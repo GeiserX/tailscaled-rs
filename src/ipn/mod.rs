@@ -3679,9 +3679,11 @@ async fn drive_up_inner(
             true => LoginChange::UserLogin,
             false => LoginChange::Keep,
         };
-        // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
+        // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key, or
+        // credentials to get one.
         let mut brought = authkey.take().map(|key| (key, KeySource::User));
-        if brought.is_none() && (own_login || !be.has_open_key_for(&opts)) {
+        let has_own = brought.is_some() || wif.is_some();
+        if !has_own && (own_login || !be.has_open_key_for(&opts)) {
             brought = be.policy_offer(origin).await;
         }
         if opts.force_reauth {
@@ -3746,6 +3748,7 @@ async fn build_until_settled(
     };
     loop {
         let sent = pending.auth_key(authkey.as_ref());
+        let of_the_env = pending.config.auth_key.is_some();
         pending.has_credentials |= sent.is_some();
         let built = build_device(&pending, sent.clone()).await;
         pending.can_change_user = ask_change_user(backend, None, None, false).await;
@@ -3756,7 +3759,7 @@ async fn build_until_settled(
             let finished = be.finish_up(pending, built).await;
             let orphan = finished.inspect_err(|e| record(&mut be, e, sent.as_ref()))?;
             let redo = if be.take_redo_build(built_generation) {
-                let next = be.begin_rebuild(wif.as_ref(), origin, LoginChange::Keep);
+                let next = be.begin_rebuild(wif.as_ref(), origin, LoginChange::Keep, of_the_env);
                 let mut next = next.await;
                 if let (Ok(next), true) = (&mut next, keep_login)
                     && next.open_key.is_none()
@@ -3905,7 +3908,7 @@ async fn rebuild_running_device(
             file = change;
         }
         let saves = be.saves;
-        let pending = be.begin_rebuild(None, UpOrigin::Daemon, file).await;
+        let pending = be.begin_rebuild(None, UpOrigin::Daemon, file, false).await;
         if be.saves != saves {
             *failed = be.failed_save(saves);
         }
@@ -8241,21 +8244,30 @@ impl Backend {
     /// A rebuild from the saved prefs: the rebuild after `set` or `reload-config`, and the new build
     /// a superseded bring-up starts. Unlike a fresh bring-up it keeps the control server the
     /// registration credentials were bound to (see [`credentials_server`](Self::credentials_server)).
+    ///
+    /// `of_the_env`: this build replaces one that had the auth key of the environment and was never
+    /// installed. A rebuild of a node that is up takes no such key: if it needs one, it is in the
+    /// [`OpenLogin`].
     async fn begin_rebuild(
         &mut self,
         wif: Option<&WifCreds>,
         origin: UpOrigin,
         file: LoginChange,
+        of_the_env: bool,
     ) -> Result<PendingUp> {
-        self.begin_up_checked(
+        let begun = self.begin_up_checked(
             UpOptions::default(),
             wif,
             crate::featureknob::can_run_tailscale_ssh(),
             origin,
             true,
             file,
-        )
-        .await
+        );
+        let mut pending = begun.await?;
+        if !of_the_env && pending.config.auth_key.take().is_some() {
+            pending.has_credentials = wif.is_some() || pending.open_key.is_some();
+        }
+        Ok(pending)
     }
 
     /// [`begin_up`](Self::begin_up) with this host's SSH verdict passed IN rather than read from the
@@ -8807,15 +8819,15 @@ impl Backend {
             wif.apply_to_config(&mut config);
         }
         self.change_open_login(file);
-        self.check_policy_login().await;
+        self.check_policy_login(origin).await;
         // The config names the final server here, after the policy. The key of the login is for one server.
         let open_key = self.open_key_for(&config.control_server_url);
         if open_key.is_some() {
             self.credentials_server = Some(config.control_server_url.clone());
         }
         // Nor does the key of the environment take the place of the one that this login has, or had before the
-        // server refused it.
-        if self.open_login.is_some() {
+        // server refused it, or of the credentials that a user gives.
+        if self.open_login.is_some() || wif.is_some() {
             config.auth_key = None;
         }
         // Registration credentials belong to the control server they were given for. A fresh
@@ -12624,9 +12636,10 @@ impl Backend {
                 "reload-config: the node has a login on this control server, so the AuthKey is not used"
             );
         }
-        // The key that the file had before does not take the place of a later one, for example of the user.
+        // The key that the file had before does not take the place of a later one, for example of the user,
+        // also after the server has refused that one.
         let other = login.filter(|login| !login.is_of_the_file());
-        let goes_on = same_key && other.is_some_and(|login| !login.refused);
+        let goes_on = same_key && other.is_some();
         let new_key = authkey.is_some() && !has_login && !goes_on;
         // Without an answer of the server nobody knows if the login has ended. The key is then still a new
         // one for the next reload. A node that waits for the approval of an admin has its answer: the
@@ -12646,6 +12659,8 @@ impl Backend {
             // meant to be down: only a start tries the key again.
             (true, Some(same)) if !same.refused || !self.wants_running() => None,
             (false, Some(same)) if same.refused => None,
+            // Without a key in the file its refusal stays: the daemon takes no key of another source by itself.
+            (false, None) if authkey.is_none() && login.is_some_and(|login| login.refused) => None,
             // A node that is meant to be down goes on with an open login only. A later `up` uses its key. If
             // the login on record has ended, only the device that stops now knows that, so the new one begins
             // here.
@@ -15749,7 +15764,7 @@ mod tests {
 
         // A rebuild after a `set` is not a connect: the node keeps the exit node it was allowed.
         be.record_exit_node_edit(exitnodepolicy::ExitNodeEdit::Override, "set");
-        be.begin_rebuild(None, UpOrigin::Daemon, LoginChange::Keep)
+        be.begin_rebuild(None, UpOrigin::Daemon, LoginChange::Keep, false)
             .await
             .expect("rebuild from the saved prefs");
         assert!(
@@ -22571,7 +22586,7 @@ mod tests {
                         refused => assert_server_unknown(refused, &what),
                     }
                 }
-                let rebuild = be.begin_rebuild(None, UpOrigin::Daemon, LoginChange::Keep);
+                let rebuild = be.begin_rebuild(None, UpOrigin::Daemon, LoginChange::Keep, false);
                 assert_server_unknown(rebuild.await, &name);
                 assert!(!be.prefs.want_running, "{name}");
                 assert_eq!(

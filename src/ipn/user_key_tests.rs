@@ -20,7 +20,10 @@ use super::{
     restart_tests::{
         Daemon, LONG, SOON, down, next_build, node_with_an_expired_login, reload_with, set_shields,
     },
-    tests::{ENV_AUTH_KEY, LogLines, POLICY_AUTH_KEY, builds_of, secret_marker, use_config},
+    tests::{
+        ENV_AUTH_KEY, ENV_CLIENT_SECRET, LogLines, POLICY_AUTH_KEY, builds_of, hold_builds,
+        recorded_builds, secret_marker, use_config, wait_for_bring_up_in_flight,
+    },
 };
 
 const FILE: &str = "tskey-auth-FILE-secret";
@@ -427,7 +430,8 @@ async fn a_key_for_a_node_with_a_good_login_does_not_stay() {
 }
 
 /// The login of a running node ends. The key of the environment, with which it had logged in, is not sent
-/// again before the daemon starts again.
+/// again by a command, a reload of the config file or an engine that ends. A start of the daemon sends it, and
+/// so does a SIGHUP, which starts the node as at boot.
 #[tokio::test]
 async fn a_login_that_ends_later_does_not_bring_the_key_of_the_environment_back() {
     let answer = watch::Sender::new(Answer::Accept);
@@ -494,7 +498,8 @@ async fn only_a_refusal_ends_the_use_of_the_key() {
 }
 
 /// After a refusal another key is a new one, and the same key is not. The daemon sends a new key by itself
-/// only if it is of the same source.
+/// only if it is of the same source. For the policy that needs a store that is read again while the daemon
+/// runs; there is none yet.
 #[tokio::test]
 async fn after_a_refusal_only_another_key_is_sent() {
     // A key of the policy.
@@ -537,6 +542,16 @@ async fn after_a_refusal_only_another_key_is_sent() {
     set_policy(None);
 }
 
+async fn another_profile_logs_in(node: &Daemon) {
+    let (prefs, _) = profile::profile_paths(&node.dir, "abcd");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    let other = crate::prefs::Prefs {
+        has_logged_in: true,
+        ..Default::default()
+    };
+    other.save(&prefs).await.unwrap();
+}
+
 /// Another profile gets a login while the daemon's own start with the key of the policy is open. From then
 /// on the daemon does not enrol this profile by itself, so the next build does not get the key. A user who
 /// ran `up` has chosen this profile.
@@ -556,13 +571,7 @@ async fn the_policy_is_asked_again_before_each_build() {
         assert_eq!(first, "policy", "{what}");
         assert_eq!(build_again(&node, &server, "set").await, "policy", "{what}");
 
-        let (prefs, _) = profile::profile_paths(&node.dir, "abcd");
-        std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
-        let other = crate::prefs::Prefs {
-            has_logged_in: true,
-            ..Default::default()
-        };
-        other.save(&prefs).await.unwrap();
+        another_profile_logs_in(&node).await;
         let wanted = if by_user { "policy" } else { "none" };
         for way in ["set", "engine ends"] {
             let sent = build_again(&node, &server, way).await;
@@ -607,6 +616,244 @@ async fn a_refusal_at_the_stop_is_not_for_a_new_key_of_the_policy() {
             node.end().await;
         }
     }
+    set_policy(None);
+}
+
+/// Credentials for workload identity that a user gives, as `tnet up --client-secret` does.
+async fn up_with_credentials(node: &Daemon) -> &'static str {
+    let up = async || {
+        let wif = super::WifCreds::from_wire(None, Some("client".into()), None, None, None);
+        let opts = UpOptions::default();
+        drive_up(&node.be, None, wif, opts).await.unwrap();
+    };
+    name_of(next_build(node, up).await)
+}
+
+/// A new build for a node that is up takes no auth key from the environment by itself. The key that the
+/// first build had is in the open login.
+#[tokio::test]
+async fn a_rebuild_takes_no_key_from_the_environment() {
+    // The key of the file was refused, and an administrator removed it.
+    let (node, server, _answer) = refused_login("env-file", "file", false).await;
+    set_env(Some(ENV));
+    for way in ["reload, no key in the file", "set", "engine ends", "up"] {
+        assert_eq!(build_again(&node, &server, way).await, "none", "{way}");
+    }
+    node.end().await;
+
+    // The same while the login is open.
+    let (node, server, _answer) = open_login("env-file-open", "file", false).await;
+    set_env(Some(ENV));
+    let way = "reload, no key in the file";
+    assert_eq!(build_again(&node, &server, way).await, "none", "open");
+    node.end().await;
+
+    // The user logs in with credentials that are no auth key.
+    let answer = watch::Sender::new(Answer::Down);
+    let server = control(answer.subscribe()).await;
+    let node = Daemon::on_server("env-wif", server.clone(), LONG).await;
+    up_with_credentials(&node).await;
+    for way in ["set", "reload, no key in the file"] {
+        assert_eq!(build_again(&node, &server, way).await, "none", "{way}");
+        assert!(!node.be.lock().await.built_with_credentials, "{way}");
+    }
+    node.end().await;
+    set_env(None);
+}
+
+/// Something changes while the first build of an `up` or of a start runs. The build that replaces it is for
+/// the same login, so it has the same key, also beside workload-identity credentials of the environment.
+#[tokio::test]
+async fn a_build_that_replaces_the_first_one_keeps_the_key_of_the_environment() {
+    for (by_user, credentials) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("by a user: {by_user}, credentials: {credentials}");
+        set_env(Some(ENV));
+        ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = credentials.then(|| "client".into()));
+        let answer = watch::Sender::new(Answer::Down);
+        let server = control(answer.subscribe()).await;
+        let name = format!("env-redo-{by_user}-{credentials}");
+        let node = Daemon::on_server(&name, server, LONG).await;
+        let held = {
+            let mut be = node.be.lock().await;
+            be.prefs.want_running = !by_user;
+            be.mark_boot_attempted_up();
+            hold_builds(&mut be).await
+        };
+        let first = tokio::spawn({
+            let be = node.be.clone();
+            async move {
+                match by_user {
+                    true => drive_up(&be, None, None, UpOptions::default()).await,
+                    false => super::drive_auto_start(&be).await,
+                }
+            }
+        });
+        wait_for_bring_up_in_flight(&node.be).await;
+        let shields = super::SetOptions {
+            shields_up: Some(true),
+            ..Default::default()
+        };
+        super::drive_set(&node.be, shields).await.unwrap();
+        drop(held);
+        first.await.unwrap().unwrap();
+        let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+        let sent: Vec<_> = builds_of(&cache).iter().map(|b| name_of(b.1)).collect();
+        assert_eq!(sent, ["env", "env"], "{what}");
+        node.end().await;
+    }
+    ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
+    set_env(None);
+}
+
+/// The credentials of a `tnet up` win over an auth key that the user did not name, of the policy and of the
+/// environment, and no such key opens a login beside them.
+#[tokio::test]
+async fn the_credentials_of_a_user_win_over_the_other_keys() {
+    for (policy, env) in [(true, false), (false, true), (true, true)] {
+        let what = format!("policy: {policy}, environment: {env}");
+        let answer = watch::Sender::new(Answer::Down);
+        let server = control(answer.subscribe()).await;
+        let node = Daemon::on_server(&format!("wif-{policy}-{env}"), server, LONG).await;
+        set_policy(policy.then_some(POLICY));
+        set_env(env.then_some(ENV));
+        assert_eq!(up_with_credentials(&node).await, "none", "{what}");
+        assert!(node.be.lock().await.open_login.is_none(), "{what}");
+        let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+        let secret = recorded_builds(&cache).last().unwrap().client_secret;
+        assert_eq!(secret, Some(secret_marker("client")), "{what}");
+        node.end().await;
+    }
+    set_env(None);
+    set_policy(None);
+}
+
+/// A config file has the same key as before. After the server has refused a key that came later, that is no
+/// new key, with a login on record and without one. Another key in the file is.
+#[tokio::test]
+async fn the_old_key_of_the_file_is_not_sent_after_another_refusal() {
+    for ended in [false, true] {
+        let what = format!("ended: {ended}");
+        let (node, server, answer) = open_login(&format!("old-{ended}"), "file", ended).await;
+        let sent = next_build(&node, async || node.up(Some(USER)).await).await;
+        assert_eq!(name_of(sent), "user", "{what}");
+        let loops = tokio::spawn(super::enrolment_loop(node.be.clone()));
+        answer.send_replace(Answer::Refusal);
+        node.until("refused", async |be| refusal(be).await.is_some())
+            .await;
+        loops.abort();
+        answer.send_replace(Answer::Down);
+        for turn in 0..2 {
+            let sent = reload_with(&node, &server, FILE).await;
+            assert_eq!(name_of(sent), "none", "{what}, turn {turn}");
+            let says = refusal(&*node.be.lock().await).await;
+            assert_eq!(says.as_deref(), Some(WARN_USER_KEY_REFUSED), "{what}");
+        }
+        let sent = reload_with(&node, &server, "tskey-auth-FILE2").await;
+        assert_eq!(name_of(sent), "another", "{what}");
+        node.end().await;
+    }
+}
+
+/// The server registers the node, and before anybody has looked, the daemon starts it again. That start and
+/// the ones after it have no key. The daemon sees the answer when it stops the old device.
+#[tokio::test]
+async fn a_start_of_the_daemon_sees_that_the_key_was_taken() {
+    for source in ["env", "policy"] {
+        set_env(None);
+        set_policy(None);
+        let answer = watch::Sender::new(Answer::Down);
+        let server = control(answer.subscribe()).await;
+        let name = format!("taken-{source}");
+        let node = Daemon::on_server(&name, server, LONG).await;
+        set_env((source == "env").then_some(ENV));
+        set_policy((source == "policy").then_some(POLICY));
+        ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = Some("client".into()));
+        assert_eq!(boot(&node).await, source, "{source}");
+        answer.send_replace(Answer::Approval);
+        node.until("waits for an admin", async |be| {
+            be.current_device_state() == Some(DeviceState::NeedsMachineAuth)
+        })
+        .await;
+        assert!(
+            node.be.lock().await.has_open_key(),
+            "{source}: nobody has looked"
+        );
+        let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+        for way in ["a SIGHUP", "engine ends"] {
+            let sent = match way {
+                "a SIGHUP" => {
+                    let start = async || super::drive_auto_start(&node.be).await.unwrap();
+                    name_of(next_build(&node, start).await)
+                }
+                _ => build_again(&node, "", way).await,
+            };
+            assert_eq!(sent, "none", "{source}, {way}");
+            let secret = recorded_builds(&cache).last().unwrap().client_secret;
+            assert_eq!(secret, None, "{source}, {way}");
+        }
+        node.end().await;
+    }
+    ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
+    set_env(None);
+    set_policy(None);
+}
+
+/// The daemon began a login with the key of the policy, and then another profile logged in. The first `up` of
+/// a user goes on with it, because the user has chosen this profile. An `up` that fails is not that choice.
+#[tokio::test]
+async fn an_up_goes_on_with_the_policy_login_of_the_daemon() {
+    set_env(None);
+    set_policy(Some(POLICY));
+    let answer = watch::Sender::new(Answer::Down);
+    let server = control(answer.subscribe()).await;
+    for fails in [false, true] {
+        let name = format!("chosen-{fails}");
+        let node = Daemon::on_server(&name, server.clone(), LONG).await;
+        assert_eq!(boot(&node).await, "policy");
+        another_profile_logs_in(&node).await;
+        if fails {
+            let opts = UpOptions {
+                expected_profile: Some("another".to_owned()),
+                ..UpOptions::default()
+            };
+            drive_up(&node.be, None, None, opts).await.unwrap_err();
+            assert_eq!(build_again(&node, &server, "set").await, "none");
+        } else {
+            for way in ["up", "set", "engine ends"] {
+                assert_eq!(build_again(&node, &server, way).await, "policy", "{way}");
+            }
+        }
+        node.end().await;
+    }
+    set_policy(None);
+}
+
+/// `up --force-reauth` without a key ends the open login, and then it takes the key of the policy or of the
+/// environment, as before, also one that the server refused. A plain `up` after a refusal takes none.
+#[tokio::test]
+async fn a_forced_login_takes_the_key_of_the_policy_or_of_the_environment() {
+    for source in ["env", "policy"] {
+        for refused in [false, true] {
+            let what = format!("{source}, refused: {refused}");
+            let name = format!("forced-{source}-{refused}");
+            let (node, server, _answer) = match refused {
+                true => refused_login(&name, source, false).await,
+                false => open_login(&name, source, false).await,
+            };
+            if refused {
+                assert_eq!(build_again(&node, &server, "up").await, "none", "{what}");
+            }
+            let opts = UpOptions {
+                force_reauth: true,
+                ..UpOptions::default()
+            };
+            let up = async || drive_up(&node.be, None, None, opts).await.unwrap();
+            assert_eq!(name_of(next_build(&node, up).await), source, "{what}");
+            assert_eq!(refusal(&*node.be.lock().await).await, None, "{what}");
+            node.end().await;
+        }
+    }
+    set_env(None);
     set_policy(None);
 }
 

@@ -33,7 +33,8 @@ pub(super) const WARN_USER_KEY_REFUSED: &str = "The control server refused the a
 pub(super) const WARN_ENV_KEY_REFUSED: &str = "The control server refused the auth key in TS_AUTH_KEY. To \
      log in, set a new key there and restart tailnetd, or run \"tnet up\" for a login link.";
 pub(super) const WARN_POLICY_KEY_REFUSED: &str = "The control server refused the AuthKey in the system \
-     policy. To log in, an administrator can set a new key there, or run \"tnet up\" for a login link.";
+     policy. To log in, an administrator can set a new key there and restart tailnetd, or run \"tnet up\" \
+     for a login link.";
 
 /// What a start of the daemon's own does if no login is open ([`OpenLogin`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,8 +373,12 @@ impl Backend {
             authkey.is_some() || is_open,
             self.prefs_ephemeral(),
         );
+        // A login of before that goes on, or that the server refused.
+        let known =
+            self.open_login.is_some() && !matches!(&file, LoginChange::Read { login: Some(_), .. });
         // Policy only when nothing else supplied a key.
         let authkey = match authkey {
+            Some(_) if known => None,
             Some(key) => Some((key, KeySource::Environment)),
             None if key == StartKey::KeepLogin || is_open => None,
             None => self.policy_offer(UpOrigin::Daemon).await,
@@ -381,6 +386,11 @@ impl Backend {
         let begun = self
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None, file)
             .await;
+        // The server has taken the key, and the daemon saw that only when the old device stopped.
+        let key = match known && self.open_login.is_none() {
+            true => StartKey::KeepLogin,
+            false => key,
+        };
         // Also if it failed, and after the bring-up, which forgets the choice of the start before.
         self.remember_start(key);
         match begun {
@@ -459,20 +469,26 @@ impl Backend {
         None
     }
 
-    /// Ask the policy again before a build sends its key: the administrator can have changed or removed the
-    /// key, or another profile can have a login by now.
-    pub(super) async fn check_policy_login(&mut self) {
-        let Some(login) = &self.open_login else {
+    /// Ask the policy again before a build sends its key: another profile can have a login by now. If a user
+    /// asked for this build ([`UpOrigin::Operator`]), the login is the user's from here on.
+    ///
+    /// The administrator can also have changed or removed the key. No store of the policy can show that yet:
+    /// each is read once, when the daemon starts
+    /// ([`reload_effective_policy`](super::syspolicy::reload_effective_policy)).
+    pub(super) async fn check_policy_login(&mut self, origin: UpOrigin) {
+        let Some(login) = &mut self.open_login else {
             return;
         };
-        let KeySource::Policy { by_user } = login.from else {
+        let KeySource::Policy { by_user } = &mut login.from else {
             return;
         };
+        *by_user |= origin == UpOrigin::Operator;
+        let (by_user, renews) = (*by_user, login.renews);
         let origin = match by_user {
             true => UpOrigin::Operator,
             false => UpOrigin::Daemon,
         };
-        let now = self.policy_auth_key(origin, login.renews).await;
+        let now = self.policy_auth_key(origin, renews).await;
         let Some(login) = &mut self.open_login else {
             return;
         };

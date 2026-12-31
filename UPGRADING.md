@@ -19,12 +19,19 @@ Each start for the same server gets the key until the server takes it or refuses
   file, `TS_AUTH_KEY`, the saved login, the system policy. The order for `tnet up` has not changed either. Both are in
   [docs/usage.md](docs/usage.md).
 - **A second `tnet up` without a key goes on with the login that is open.** On a node that never logged in, Go drops the
-  key there and shows a login link. To drop the key, run `tnet up --force-reauth`. `tnet logout`, a switch to another
-  profile and another control server drop it too.
+  key there and shows a login link. `tnet logout` and a switch to another profile drop the key.
+- **Another control server does not get the key**, and it is dropped. The exception is `TS_AUTH_KEY` of `tailnetd`:
+  if you name the other server yourself, with `tnet up --login-server` or `tnet login`, it gets that key, as before.
 - **After a refusal, no later start gets the key**, and `tnet status` says which key the server refused. Give the node
   another key, or run `tnet up` for a login link. To try the same key once more, name it again with
-  `tnet up --auth-key`. A key in `TS_AUTH_KEY` is tried again when `tailnetd` starts.
+  `tnet up --auth-key`. `tailnetd` tries the keys that it has itself again when it starts. It reads the file of the system
+  policy only then, so a new `AuthKey` there needs a restart of `tailnetd`.
+- **`tnet up --force-reauth` without a key drops the key of the open login, but it does not always give a login link.** If
+  the system policy has an `AuthKey`, or `tailnetd` has `TS_AUTH_KEY`, that one is sent, also if the server refused it
+  before. That has not changed. After a refusal, a plain `tnet up` gives the link.
 - `tnet up --force-reauth` with an auth key is still for one start, if the node has a login.
+- **The credentials of `tnet up --client-id`, `--client-secret` or `--id-token` now win** over the `AuthKey` of the system
+  policy and over `TS_AUTH_KEY` of `tailnetd`. Before, one of these keys could log the node in instead.
 
 ## 0.80.0
 
