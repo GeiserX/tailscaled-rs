@@ -20,6 +20,20 @@ keeps its login.
   they used to work, because they delete files first. Now they end with 1. Free some space and run them again.
 - The errors have more text now. A script should look at the exit code. The output of a command that works is the same.
 
+### The `AuthKey` of the config file is kept until the control server answers it
+
+If the control server was away when `tailnetd` started with an `AuthKey` in its config file, a `tnet set`, a
+`tnet up` or a lost connection used to start the node again without the key, and the node then asked for a login in the
+browser. Now each start for the same server gets the key until the server takes it or refuses it. The key stays in
+memory only.
+
+- **A refused key is not sent with each start.** `tnet set`, `tnet down` and `tnet up`, and the daemon's own starts do
+  without it. `tnet status` shows a warning, without the key. Put a new `AuthKey` in the file and run
+  `tnet reload-config`. If the node has no login, `tnet reload-config` and a restart of `tailnetd` try the same key once
+  more.
+- **A login of your own wins.** `tnet up` with a key or with `--force-reauth`, `tnet logout` and `tnet switch` end the
+  use of the key in the file until the next reload or restart.
+
 ## 0.78.0
 
 ### Certificates are kept on disk
