@@ -6563,7 +6563,7 @@ impl Backend {
             let id = profile::unused_profile_id(&self.state_dir, taken, draw)
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
-            self.remove_profile_files(&id).await?;
+            self.remove_profile_files(&id, &mut false).await?;
             self.activate_profile(&id, Activate::New { list: false }, prev_operator.as_deref())
                 .await?
         };
@@ -6632,12 +6632,21 @@ impl Backend {
         };
         let prefs = next_prefs.prepare(&self.prefs_path).await;
         let prefs = prefs.with_context(saving).map_err(unchanged)?;
-        // The caller found no login on this profile. One that the control server confirms from here on
-        // ends with the reset, so the teardown must not list the profile for it.
+        // The caller found no login on this profile. Writing the files took a moment, so look once more: a
+        // login that the control server has confirmed by now is worth keeping. One that it confirms from
+        // here on ends with the reset, so the teardown must not list the profile for it.
+        if self.is_enrolled() {
+            return Err(anyhow!(
+                "the login of profile {:?} has just been confirmed, so nothing was changed. Run the \
+                 command again",
+                self.current_profile
+            ));
+        }
         let writer_done = self.tear_down_device(LoginAtStop::Ended).await;
         self.bump_generation();
         writer_done
             .context("new profile: the node is down, and the profile was not changed; retry")?;
+        let had_key = !is_missing(&self.key_path).await;
         self.discard_node_key()
             .await
             .context("new profile: the node is down, and its settings were not changed; retry")?;
@@ -6648,9 +6657,13 @@ impl Backend {
         commit_with_list(list, prefs.commit(), saving)
             .await
             .map_err(|e| {
+                let key = match had_key {
+                    true => ", and the key of its unfinished login is deleted",
+                    false => "",
+                };
                 anyhow!(
-                    "{e:#}. The node is down, and the key of its unfinished login is deleted. Its \
-                     settings were not changed. `tnet up` starts a new login with them"
+                    "{e:#}. The node is down{key}. Its settings were not changed. `tnet up` starts a \
+                     new login with them"
                 )
             })?;
         self.end_profile_foreground_serves(&self.current_profile.clone());
@@ -6745,38 +6758,51 @@ impl Backend {
     /// deleting anything if it does not end in time: its late rename would bring the key back. An
     /// accepted key left unsaved for that path is dropped with the file, so a new profile that draws
     /// the same id never loads it on a bare `up`.
-    async fn remove_profile_files(&mut self, id: &str) -> Result<()> {
+    ///
+    /// `changed` becomes `true` as soon as something of the profile is deleted, for the text of an error.
+    async fn remove_profile_files(&mut self, id: &str, changed: &mut bool) -> Result<()> {
+        async fn remove(path: &std::path::Path, changed: &mut bool) -> Result<()> {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => *changed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("removing {}: {e}", path.display())),
+            }
+            Ok(())
+        }
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, id);
         self.wait_before_removal(id, &key_path).await?;
+        let serve_path = serve::config_path(&self.state_dir, id);
+        let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
+        let engine = crate::atomicfile::is_engine_temp as fn(&str) -> bool;
+        // The key goes first, so that a removal that cannot delete it has changed nothing. A key without
+        // prefs counts as a login ([`Prefs::load_profile`]), so a removal that stopped after the prefs
+        // would bring the profile back. Go deletes both in one write (`ipn/ipnlocal/profiles.go:779`).
+        remove(&key_path, changed).await?;
+        // Now, and not at the end: if the removal stops below, a later `up` would write the key again.
+        *changed |= self.forget_unsaved_key(&key_path);
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, id);
         let coord = self.profile_cache_coordinator(id);
         {
             let mut state = coord.inner.lock().await;
-            match tokio::fs::remove_dir_all(&cache_dir).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("removing {}: {e}", cache_dir.display())),
-            }
+            // Before the directory goes, and also if it cannot go: the key is gone, so the next login of
+            // this profile must not start with the old cache and its Tailnet-Lock chain. `build_device`
+            // clears a dirty cache, or refuses to start.
             state.wipe_epoch += 1;
             state.dirty = true;
-        }
-        let serve_path = serve::config_path(&self.state_dir, id);
-        let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
-        let engine = crate::atomicfile::is_engine_temp as fn(&str) -> bool;
-        // The key goes first, as in a logout and a reset. A key without prefs counts as a login
-        // ([`Prefs::load_profile`]), so a removal that stopped after the prefs would bring the
-        // profile back. Go deletes both in one write (`ipn/ipnlocal/profiles.go:779`).
-        let files = [(&key_path, engine), (&prefs_path, own), (&serve_path, own)];
-        for (p, _) in files {
-            match tokio::fs::remove_file(p).await {
-                Ok(()) => {}
+            match tokio::fs::remove_dir_all(&cache_dir).await {
+                Ok(()) => *changed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("removing {}: {e}", p.display())),
+                Err(e) => {
+                    // Some of the files in it can be gone.
+                    *changed |= cache_dir.is_dir();
+                    return Err(anyhow!("removing {}: {e}", cache_dir.display()));
+                }
             }
         }
-        self.forget_unsaved_key(&key_path);
+        remove(&prefs_path, changed).await?;
+        remove(&serve_path, changed).await?;
         // Only now, so that a temporary file that cannot be removed leaves no half of a profile.
-        for (p, is_temp) in files {
+        for (p, is_temp) in [(&key_path, engine), (&prefs_path, own), (&serve_path, own)] {
             crate::atomicfile::remove_leftovers(p, is_temp).await?;
         }
         if let Some(dir) = prefs_path.parent() {
@@ -6929,8 +6955,10 @@ impl Backend {
     }
 
     /// The part of [`activate_profile`](Backend::activate_profile) that can fail: load the prefs of
-    /// `target` and save the switch. The node is still up and on its old profile. On an error the disk is
-    /// as before; the error names what could not be undone.
+    /// `target` and save the switch. The node is still up and on its old profile. After an error every
+    /// profile is as before, and the error names what could not be undone. What the current profile owed
+    /// the disk stays saved, and so do the first files of a `default` that had none: they say what a start
+    /// without them assumes.
     async fn save_switch(
         &mut self,
         target: &str,
@@ -7095,12 +7123,15 @@ impl Backend {
             .context("persisting profiles.json")
             .map_err(|e| anyhow!("{e:#}. Profile {target:?} was not removed"))?;
         let had_key = !is_missing(&key_path).await;
-        if let Err(e) = self.remove_profile_files(target).await {
-            // The key goes first, so with the key the profile is still whole. In both cases it is listed
-            // again, for the next try.
-            let state = match had_key && is_missing(&key_path).await {
-                true => "has lost its node key, but not all of its files. Run the command again",
-                false => "was not removed",
+        let mut changed = false;
+        if let Err(e) = self.remove_profile_files(target, &mut changed).await {
+            // In each case the profile is listed again, for the next try.
+            let state = match (changed, had_key && is_missing(&key_path).await) {
+                (false, _) => "was not removed",
+                (true, false) => "is only partly removed. Run the command again",
+                (true, true) => {
+                    "is only partly removed, and its node key is gone. Run the command again"
+                }
             };
             return Err(match before.restore().await {
                 Ok(()) => anyhow!("{e:#}. Profile {target:?} {state}"),
@@ -9514,12 +9545,14 @@ impl Backend {
         wiped
     }
 
-    /// Drop the unsaved accepted key for `path` ([`UnsavedKeys`]): its file was wiped or removed.
-    fn forget_unsaved_key(&self, path: &std::path::Path) {
+    /// Drop the unsaved accepted key for `path` ([`UnsavedKeys`]): its file was wiped or removed. Returns
+    /// whether there was one.
+    fn forget_unsaved_key(&self, path: &std::path::Path) -> bool {
         self.unsaved_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(path);
+            .remove(path)
+            .is_some()
     }
 
     /// Save the accepted key a writer gave up on for this profile ([`UnsavedKeys`]), before `up`
@@ -11733,7 +11766,15 @@ impl Backend {
                 _ => self.record_enrolment().await,
             };
             if let Err(e) = saved {
-                tracing::warn!(profile = %self.current_profile, "{e:#}");
+                let profile = &self.current_profile;
+                match login {
+                    // Nobody tries again: the node leaves this profile.
+                    LoginAtStop::LeftBehind => tracing::warn!(
+                        "the login of profile {profile:?} was confirmed during the switch to another \
+                         profile, and it is not recorded: {e:#}"
+                    ),
+                    _ => tracing::warn!(%profile, "{e:#}"),
+                }
             }
         }
         // Bounded teardown: the engine shutdown below is capped at SHUTDOWN_TIMEOUT (5s), so a caller
@@ -18084,8 +18125,13 @@ mod tests {
         assert!(listed().await, "a finished login is listed");
 
         // A second `login` finds the first one unfinished, and resets the profile. The first one is
-        // confirmed after that decision.
-        let mut be = new_login(&[DeviceState::Connecting, DeviceState::Running]).await;
+        // confirmed after the reset has looked for the last time, right before the teardown.
+        let states = [
+            DeviceState::Connecting,
+            DeviceState::Connecting,
+            DeviceState::Running,
+        ];
+        let mut be = new_login(&states).await;
         be.switch_to_empty_profile().await.unwrap();
         assert_eq!(
             be.test_device_states.lock().unwrap().front(),
@@ -28562,6 +28608,8 @@ mod tests {
         tokio::fs::write(&cache_dir, b"not a directory")
             .await
             .unwrap();
+        let key_path = be.key_path.clone();
+        std::fs::write(&key_path, "a key").unwrap();
         be.switch_profile(profile::DEFAULT_PROFILE_ID)
             .await
             .unwrap();
@@ -28570,15 +28618,23 @@ mod tests {
             .delete_profile("work")
             .await
             .expect_err("delete_profile must fail when netmap-cache removal fails");
-        assert!(
-            format!("{err:#}").contains("netmap-cache"),
-            "unexpected error: {err:#}"
-        );
+        let err = format!("{err:#}");
+        assert!(err.contains("netmap-cache"), "unexpected error: {err}");
+        // The key goes before the cache.
+        assert!(!key_path.exists());
+        let partly = "is only partly removed, and its node key is gone. Run the command again";
+        assert!(err.ends_with(partly), "{err}");
         let meta = profile::load_profiles_file(&dir).await.unwrap();
         assert!(
             meta.profiles.contains_key("work"),
             "profile metadata must remain so the operator can fix permissions and retry"
         );
+        // A login that comes before the next try must not start with the cache that is left.
+        let coord = be.profile_cache_coordinator("work");
+        assert!(coord.inner.lock().await.dirty);
+        std::fs::remove_file(&cache_dir).unwrap();
+        be.delete_profile("work").await.unwrap();
+        assert!(!key_path.parent().unwrap().exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

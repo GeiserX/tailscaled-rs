@@ -81,6 +81,11 @@ struct Node {
 impl Node {
     /// A node that is up on the default profile, with a second profile `work` that has a key.
     async fn start(name: &str) -> Self {
+        Self::start_on(name, "default").await
+    }
+
+    /// The same on the profile `on`.
+    async fn start_on(name: &str, on: &str) -> Self {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-unsaved-{name}-{}", std::process::id()));
         if dir.exists() {
@@ -93,7 +98,10 @@ impl Node {
         let mut be = backend_for(&dir);
         be.create_profile("work").await.unwrap();
         std::fs::write(&be.key_path, "a key").unwrap();
-        be.switch_profile("default").await.unwrap();
+        match on {
+            "default" => be.switch_profile(on).await.unwrap(),
+            _ => be.create_profile(on).await.unwrap(),
+        };
         be.prefs.control_url = Some(server);
         let be = Arc::new(Mutex::new(be));
         let key = Some("tskey-auth-USER".into());
@@ -131,6 +139,17 @@ impl Node {
 /// The node stays connected, with the same engine and address, on its old profile.
 #[tokio::test]
 async fn a_switch_that_cannot_be_saved_leaves_the_node_connected() {
+    failed_switches_from("default").await;
+}
+
+/// A switch from `default` writes the pointer once more at its start, and fails there. From another
+/// profile, the first save that fails is one of the new profile.
+#[tokio::test]
+async fn a_switch_from_a_named_profile_that_cannot_be_saved_leaves_the_node_connected() {
+    failed_switches_from("home").await;
+}
+
+async fn failed_switches_from(from: &str) {
     for broken in [
         Broken::ReadOnly,
         Broken::File("current-profile"),
@@ -141,7 +160,7 @@ async fn a_switch_that_cannot_be_saved_leaves_the_node_connected() {
         }
         for command in ["switch", "switch --new", "login"] {
             let what = format!("{command}, {broken:?}");
-            let node = Node::start("switch").await;
+            let node = Node::start_on(&format!("switch-{from}"), from).await;
             let (device, address) = {
                 let be = node.be.lock().await;
                 (be.device.clone().unwrap(), be.status().await.self_ipv4)
@@ -156,16 +175,16 @@ async fn a_switch_that_cannot_be_saved_leaves_the_node_connected() {
             let now = be.device.as_ref().expect(&what);
             assert!(Arc::ptr_eq(now, &device), "{what}");
             assert_eq!(be.status().await.self_ipv4, address, "{what}");
-            assert_eq!(be.current_profile, "default", "{what}");
+            assert_eq!(be.current_profile, from, "{what}");
             assert!(
-                error.ends_with("The node stays on profile \"default\"")
+                error.ends_with(&format!("The node stays on profile {from:?}"))
                     || broken == Broken::File("profiles.json"),
                 "{what}: {error}"
             );
             drop(be);
             // Nothing is in the way of the next try.
             node.run(command).await.expect(&what);
-            assert_ne!(node.be.lock().await.current_profile, "default", "{what}");
+            assert_ne!(node.be.lock().await.current_profile, from, "{what}");
             node.end().await;
         }
     }
@@ -283,7 +302,11 @@ async fn a_switch_does_not_lose_settings_that_are_not_saved() {
 /// happens. If they cannot replace the old ones at the end, only the key of the unfinished login is gone.
 #[tokio::test]
 async fn a_reset_that_cannot_be_saved_keeps_the_settings_and_the_name() {
-    for broken in [Broken::ReadOnly, Broken::File("prefs.json")] {
+    for (broken, key) in [
+        (Broken::ReadOnly, true),
+        (Broken::File("prefs.json"), true),
+        (Broken::File("prefs.json"), false),
+    ] {
         if broken == Broken::ReadOnly && is_root() {
             continue;
         }
@@ -295,7 +318,9 @@ async fn a_reset_that_cannot_be_saved_keeps_the_settings_and_the_name() {
         be.prefs.hostname = Some("un-host".into());
         be.persist_prefs().await.unwrap();
         be.rename_current_profile("un").await.unwrap();
-        std::fs::write(&be.key_path, "a key").unwrap();
+        if key {
+            std::fs::write(&be.key_path, "a key").unwrap();
+        }
         let before = saved(&dir);
         let generation = be.generation;
         let repair = broken.set(&dir);
@@ -307,11 +332,10 @@ async fn a_reset_that_cannot_be_saved_keeps_the_settings_and_the_name() {
             assert!(error.ends_with("The profile was not changed"), "{error}");
             assert_eq!(be.generation, generation, "the node was not stopped");
         } else {
-            left.remove(Path::new("node.key.json")).unwrap();
-            assert!(
-                error.contains("the key of its unfinished login is deleted"),
-                "{error}"
-            );
+            assert_eq!(left.remove(Path::new("node.key.json")).is_some(), key);
+            let deleted = error.contains("the key of its unfinished login is deleted");
+            assert_eq!(deleted, key, "{error}");
+            assert!(error.contains("Its settings were not changed"), "{error}");
         }
         assert_eq!(saved(&dir), left, "{broken:?}: {error}");
         assert_eq!(be.prefs.hostname.as_deref(), Some("un-host"));
@@ -321,10 +345,55 @@ async fn a_reset_that_cannot_be_saved_keeps_the_settings_and_the_name() {
     }
 }
 
+/// The control server can confirm the login while the reset writes its new files. The reset then leaves
+/// the node alone, and the next command makes a new profile.
+#[tokio::test]
+async fn a_reset_does_not_delete_a_login_that_was_just_confirmed() {
+    use tailscale::DeviceState;
+    let dir = std::env::temp_dir().join(format!(
+        "tailnetd-login-before-reset-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut be = backend_for(&dir);
+    be.prefs.hostname = Some("un-host".into());
+    be.persist_prefs().await.unwrap();
+    be.rename_current_profile("un").await.unwrap();
+    std::fs::write(&be.key_path, "a key").unwrap();
+    let before = files_in(&dir);
+    let generation = be.generation;
+    *be.test_device_states.lock().unwrap() = [DeviceState::Connecting, DeviceState::Running].into();
+    let error = format!("{:#}", be.switch_to_empty_profile().await.unwrap_err());
+    assert!(error.contains("has just been confirmed"), "{error}");
+    assert!(error.ends_with("Run the command again"), "{error}");
+    assert_eq!(files_in(&dir), before);
+    assert_eq!(be.generation, generation, "the node was not stopped");
+    assert_eq!(be.prefs.hostname.as_deref(), Some("un-host"));
+
+    be.switch_to_empty_profile().await.unwrap();
+    assert_ne!(be.current_profile, "default");
+    let key = std::fs::read(dir.join("node.key.json")).unwrap();
+    assert_eq!(key, b"a key");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `switch remove` saves the list first. If it then cannot delete the key, the profile is whole again.
+/// The error says how much is gone.
 #[tokio::test]
 async fn a_removal_that_cannot_be_saved_keeps_the_profile() {
-    for (case, whole) in [("list", true), ("key", true), ("prefs", false)] {
+    let partly = "is only partly removed. Run the command again";
+    let without_key = "is only partly removed, and its node key is gone. Run the command again";
+    // `waits`: the daemon has a key in memory that it could not save.
+    for (case, has_key, waits, state) in [
+        ("list", true, true, "was not removed"),
+        ("key", true, true, "was not removed"),
+        ("prefs", true, true, without_key),
+        ("prefs", false, true, partly),
+        ("prefs", false, false, "was not removed"),
+        ("serve", false, false, partly),
+    ] {
+        let whole = matches!(case, "list" | "key");
         if whole && is_root() {
             continue;
         }
@@ -334,16 +403,34 @@ async fn a_removal_that_cannot_be_saved_keeps_the_profile() {
         let mut be = backend_for(&dir);
         be.create_profile("work").await.unwrap();
         let work = dir.join("profiles/work");
-        std::fs::write(work.join("node.key.json"), "a key").unwrap();
+        let key_path = work.join("node.key.json");
+        if has_key {
+            std::fs::write(&key_path, "a key").unwrap();
+            std::fs::create_dir(work.join("netmap-cache")).unwrap();
+            std::fs::write(work.join("netmap-cache/tka-chain"), "a chain").unwrap();
+        }
         be.switch_profile("default").await.unwrap();
-        let before = saved(&dir);
-        let prefs = work.join("prefs.json");
+        // The key that a writer could not save, for the next `up`.
+        let unsaved = |be: &Backend| be.unsaved_keys.lock().unwrap().contains_key(&key_path);
+        if waits {
+            let save = Box::new(|| Box::pin(async { true }) as _);
+            be.unsaved_keys
+                .lock()
+                .unwrap()
+                .insert(key_path.clone(), save);
+        }
+        // The cache and its Tailnet-Lock chain too.
+        let before = files_in(&dir);
+        let blocked = match case {
+            "serve" => super::serve::config_path(&dir, "work"),
+            _ => work.join("prefs.json"),
+        };
         match case {
             "list" => mode(&dir, 0o500),
             "key" => mode(&work, 0o500),
             _ => {
-                std::fs::remove_file(&prefs).unwrap();
-                std::fs::create_dir(&prefs).unwrap();
+                let _ = std::fs::remove_file(&blocked);
+                std::fs::create_dir(&blocked).unwrap();
             }
         }
         let error = format!("{:#}", be.delete_profile("work").await.unwrap_err());
@@ -352,15 +439,19 @@ async fn a_removal_that_cannot_be_saved_keeps_the_profile() {
             "key" => mode(&work, 0o700),
             _ => {}
         }
+        let state = format!("Profile \"work\" {state}");
+        assert!(
+            error.ends_with(&state),
+            "{case}, {has_key}, {waits}: {error}"
+        );
+        assert_eq!(unsaved(&be), whole, "{case}");
         if whole {
-            assert_eq!(saved(&dir), before, "{case}: {error}");
-            let kept = "Profile \"work\" was not removed";
-            assert!(error.ends_with(kept), "{error}");
+            assert_eq!(files_in(&dir), before, "{case}: {error}");
         } else {
-            assert!(!work.join("node.key.json").exists());
-            assert!(error.contains("prefs.json"), "{error}");
-            assert!(error.contains("has lost its node key"), "{error}");
-            std::fs::remove_dir(&prefs).unwrap();
+            assert!(!key_path.exists());
+            let name = blocked.file_name().unwrap().to_str().unwrap();
+            assert!(error.contains(name), "{error}");
+            std::fs::remove_dir(&blocked).unwrap();
         }
         // The profile is still listed, so the removal can be repeated.
         let removed = DeleteOutcome::Removed { id: "work".into() };
