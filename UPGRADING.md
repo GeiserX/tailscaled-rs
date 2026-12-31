@@ -3,6 +3,48 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### Certificates are kept on disk
+
+The node now keeps the TLS certificates for `tnet cert` and `tnet serve --https`, and its account key for Let's Encrypt,
+in the folder `certs` of its state directory. Before, they were only in memory, and each restart ordered new ones.
+
+- **The first use after the upgrade orders one more certificate,** because the old one was only in memory. Let's Encrypt
+  gives 5 in 7 days for the same names. So do not upgrade a node with HTTPS right after many restarts: at the limit, its
+  HTTPS ports do not work for up to 34 hours. The files that `tnet cert` wrote stay valid.
+- **The state directory must be writable now.** Before, certificates also worked without that. If the node cannot use
+  the folder, it still connects but gets no certificate, and the log names the path. If only the writing fails later, for
+  example on a full disk, each restart orders one more certificate, and the log has a warning. The service files of this
+  project need no change.
+- **Private keys stay on disk after `tnet logout` and after the end of a profile,** as in Go. A backup of the state
+  directory has them too. [usage.md](docs/usage.md#certificates-for-tnet-cert-and-tnet-serve---https) says how to delete
+  them.
+
+### The node tells the control server more
+
+Go's client sends the same facts. An admin of the tailnet can see them:
+
+- whether the node refuses incoming connections (`--shields-up`), and which exit node it uses
+- that its state is not encrypted
+- on Linux, whether the host runs a desktop, and the model of the device
+- the variant of the processor that `tailnetd` was built for
+- more exact names and versions of systems such as Synology, QNAP, TrueNAS, Unraid and OpenWrt
+- whether the host refuses the routes or addresses of the node, and whether an upgrade of the distribution turned off the
+  apt source of Tailscale
+
+The node no longer says that it is a program with Go's `tsnet` library inside. In TUN mode it no longer says that it runs
+without a network device.
+
+On Linux, a login or logout now runs `loginctl` for at most 100 ms. If the firmware looks like a virtual machine of Azure
+or an old one of Google, it also asks `169.254.169.254`, for at most 2 seconds.
+
+### In TUN mode on Linux, the firewall lets `100.64.0.0/10` reach the UDP port
+
+The firewall rules of the node dropped packets from `100.64.0.0/10` that did not come through the tunnel. Now they let
+them reach the UDP port of the node, as Go does, because some providers give their customers such addresses. All other
+ports stay closed for them. With `--netfilter-mode=off` nothing changes.
+
 ## 0.77.0
 
 ### In TUN mode on Linux, the node also sets DNS without systemd-resolved

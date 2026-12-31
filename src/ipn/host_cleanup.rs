@@ -16,7 +16,7 @@ use super::EngineCache;
 ///
 /// The engine says that it can take about 41 seconds on Linux if every program of the host hangs, and that it
 /// can wait 30 seconds for another process on macOS (`Runtime::graceful_shutdown`, `ts_runtime/src/lib.rs`,
-/// 0.73.0). Check this again when the engine is raised. The service files in `packaging/` have to allow for it.
+/// 0.74.0). Check this again when the engine is raised. The service files in `packaging/` have to allow for it.
 pub(super) const HOST_CLEANUP_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The health warning while such an engine is there. `tnet up` looks for it.

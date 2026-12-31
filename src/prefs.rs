@@ -260,7 +260,8 @@ pub struct Prefs {
     /// engine `Config.auto_update_apply`.
     ///
     /// **This one crosses the control wire.** The engine sets `Hostinfo.AllowsUpdate = true` at
-    /// registration and on every map request when this is `Some(true)`, so the admin console knows
+    /// registration and on every map request when this is `Some(true)` and the daemon says that it can be
+    /// updated (`tailscale::ProgramInfo::can_update`), so the admin console knows
     /// the node accepts remote update triggers. It advertises the bool ONLY: this daemon runs no
     /// background updater — `tnet update` is a manual, operator-invoked command — so nothing here
     /// acts on a trigger. Setting it is therefore an explicit operator statement of intent, not a
@@ -286,7 +287,7 @@ pub struct Prefs {
     /// The trigger itself is a control-to-node (c2n) call — Go's `GET`/`POST /update`
     /// (`feature/clientupdate/clientupdate.go`), which reads this pref as its `Enabled` field. The
     /// engine owns the c2n session and offers no way to register a handler, so there is nothing to
-    /// receive it — which is why the promise above is an operator's to keep, not the daemon's.
+    /// receive it, and it answers with an error, never with a success — which is why the promise above is an operator's to keep, not the daemon's.
     /// Filed as ask #43 in `docs/ENGINE_ASKS.md`.
     pub auto_update_apply: Option<bool>,
     /// Whether a background updater should *check* for available updates (Go `tailscale set

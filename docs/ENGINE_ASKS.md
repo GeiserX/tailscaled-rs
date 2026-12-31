@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `ff5fc719` (tag v0.73.0, since 2026-12-30) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `f248f8f0` (tag v0.74.0, since 2026-12-31) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -26,6 +26,13 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump ff5fc719 → f248f8f0 (v0.74.0), 2026-12-31.** The engine can now keep certificates and the ACME
+> account key on disk. The daemon gives it `<state dir>/certs`. It also says what kind of program it is
+> (`Config::program`): without `can_update`, `--auto-update` would no longer reach control. The node tells control
+> more about the host, and its UDP port can be reached from `100.64.0.0/10` outside the tunnel. A `/update` request
+> of control (#43) still gets `400 unknown c2n path`, and a test checks that. Capability version stays at 152. No
+> package joins or leaves the lockfile.
 
 > **Pin bump 6d5ea43f → ff5fc719 (v0.73.0, with v0.72.1), 2026-12-30.** In TUN mode on Linux, the engine
 > now sets DNS on hosts without systemd-resolved, in Go's four other ways. The daemon opens `/etc` for it in

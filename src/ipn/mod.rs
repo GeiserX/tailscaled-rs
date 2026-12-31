@@ -2241,8 +2241,10 @@ async fn arm_web_lanes<E: WebEngine>(
                         Err(e) => {
                             tracing::warn!(
                                 error = %e,
-                                "serve: engine web serve failed (cert/serve error — needs the `acme` \
-                                 feature + a SaaS tailnet that answers set-dns); TCP-forward serve continues"
+                                "serve: the web ports are not served until the next start of the node or \
+                                 change of the Serve config; the warning before this one has the reason. \
+                                 A certificate needs the `acme` feature, a tailnet with HTTPS and a \
+                                 state directory that can be written"
                             );
                             None
                         }
@@ -9094,6 +9096,7 @@ impl Backend {
             &self.state_dir,
             &self.current_profile,
         ));
+        cfg.cert_dir = Some(profile::cert_dir(&self.state_dir));
         Ok(cfg)
     }
 
@@ -12728,7 +12731,7 @@ mod tests {
 
     /// Collects this thread's log lines, so a test can see which teardown path ran.
     #[derive(Clone, Default)]
-    struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogLines {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -12741,7 +12744,7 @@ mod tests {
     }
 
     impl LogLines {
-        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        pub(super) fn capture(&self) -> tracing::subscriber::DefaultGuard {
             // While a process has had only one subscriber, `tracing` turns a log line off for good
             // when a thread without that subscriber is the first to reach it, and tests run on many
             // threads. A second one that stays around ends that.
@@ -12756,7 +12759,7 @@ mod tests {
                     .finish(),
             )
         }
-        fn text(&self) -> String {
+        pub(super) fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
     }
@@ -32574,6 +32577,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod cert_dir_tests;
 #[cfg(test)]
 mod host_cleanup_tests;
 #[cfg(test)]
