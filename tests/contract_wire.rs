@@ -430,6 +430,8 @@ fn peer() -> PeerReport {
         }),
         active: true,
         suggest_exit_node: true,
+        protocol: some("wg-v1"),
+        last_protocol: some("wg-v1-ts-pqh-v1"),
     }
 }
 

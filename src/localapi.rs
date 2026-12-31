@@ -3766,6 +3766,14 @@ pub struct PeerReport {
     /// `PeerStatus.HasCap(nodecap.SuggestExitNode)`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suggest_exit_node: bool,
+    /// The protocol of the WireGuard session with the peer, in Go's words: `wg-v1`, or `wg-v1-ts-pqh-v1`
+    /// with post-quantum keys (Go `PeerStatus.Protocol`). `None` without a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// The protocol of the last session with the peer, also after it has ended (Go
+    /// `PeerStatus.LastProtocol`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_protocol: Option<String>,
 }
 
 /// Go `routecheck.Report` (`net/routecheck/report.go`).

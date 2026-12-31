@@ -49,7 +49,7 @@ v0.40.0 header below, each clippy+test-verified.
 > crash. Capability version stays at 152. No package joins or leaves the lockfile.
 
 > **Pin bump 6a86a09e → d71e119e (v0.71.0), 2026-12-29.** One API change reached the daemon:
-> `StatusNode` has `protocol` and `last_protocol`, which the daemon does not show yet. The rest of the
+> `StatusNode` has `protocol` and `last_protocol`, which `tnet status --json` shows now. The rest of the
 > changes are in the behaviour of the engine, and [UPGRADING.md](../UPGRADING.md) lists those that a
 > user can notice: the Linux firewall, time limits for host programs, the SSH server, certificates, DNS
 > over HTTPS, search domains, the forwarder, Taildrop, login links and packet filters. `Device::logout`
