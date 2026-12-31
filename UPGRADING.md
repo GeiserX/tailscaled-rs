@@ -3,6 +3,23 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.79.0
+
+### `tnet switch`, `tnet login` and `tnet switch remove` change nothing if they cannot save
+
+On a full disk or in a read-only state directory, a failed `tnet switch` or `tnet login` used to stop the node, and a
+failed `tnet switch remove` could delete the key of the profile. Now the files are saved first. If that fails, the
+command ends with 1 as before, but the node stays connected on its profile, and the profile that you wanted to remove
+keeps its login.
+
+- **`tnet switch` and `tnet login` can refuse where they worked before.** If `tnet set` or `tnet up` could not save the
+  settings of the current profile, a switch to another profile lost them without a word. Now the switch saves them first,
+  and is refused if that fails again. Repair the disk or the permissions and run the command again. To give those
+  settings up, restart `tailnetd` first.
+- **`tnet switch remove` and a `tnet login` on a profile that never logged in need a little free space.** On a full disk
+  they used to work, because they delete files first. Now they end with 1. Free some space and run them again.
+- The errors have more text now. A script should look at the exit code. The output of a command that works is the same.
+
 ## 0.78.0
 
 ### Certificates are kept on disk

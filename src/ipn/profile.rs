@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
+use crate::atomicfile::Prepared;
+
 /// The reserved id of the always-present default profile (lives at the legacy top-level paths).
 pub(super) const DEFAULT_PROFILE_ID: &str = "default";
 
@@ -370,8 +372,16 @@ pub(super) async fn another_has_logged_in(state_dir: &Path, current: &str) -> bo
 
 /// Persist the current profile pointer. A cut pointer would lose the active selection.
 pub(super) async fn save_current_profile(state_dir: &Path, id: &str) -> std::io::Result<()> {
+    prepare_current_profile(state_dir, id).await?.commit().await
+}
+
+/// The first step of [`save_current_profile`], which does not change the pointer yet.
+pub(super) async fn prepare_current_profile(
+    state_dir: &Path,
+    id: &str,
+) -> std::io::Result<Prepared> {
     tokio::fs::create_dir_all(state_dir).await?;
-    crate::atomicfile::write(&current_profile_path(state_dir), id.as_bytes()).await
+    crate::atomicfile::prepare(&current_profile_path(state_dir), id.as_bytes()).await
 }
 
 /// Load the `profiles.json` metadata map. Only a missing file is an empty map. A file that cannot be
@@ -396,6 +406,50 @@ pub(super) async fn save_profiles_file(state_dir: &Path, f: &ProfilesFile) -> st
     tokio::fs::create_dir_all(state_dir).await?;
     let bytes = serde_json::to_vec_pretty(f).expect("profiles file serialize");
     crate::atomicfile::write(&profiles_file_path(state_dir), &bytes).await
+}
+
+/// A new `profiles.json` that is ready to replace the old one, and the old one, ready to come back. So
+/// neither step needs space on the disk.
+pub(super) struct ListChange {
+    new: Prepared,
+    old: ListBefore,
+}
+
+/// The `profiles.json` before a [`ListChange`].
+pub(super) struct ListBefore {
+    path: PathBuf,
+    /// `None` if there was no file.
+    file: Option<Prepared>,
+}
+
+impl ListChange {
+    pub(super) async fn prepare(state_dir: &Path, list: &ProfilesFile) -> std::io::Result<Self> {
+        let path = profiles_file_path(state_dir);
+        let file = match tokio::fs::read(&path).await {
+            Ok(old) => Some(crate::atomicfile::prepare(&path, &old).await?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let bytes = serde_json::to_vec_pretty(list).expect("profiles file serialize");
+        let new = crate::atomicfile::prepare(&path, &bytes).await?;
+        let old = ListBefore { path, file };
+        Ok(Self { new, old })
+    }
+
+    /// Save the new list. Returns the way back.
+    pub(super) async fn commit(self) -> std::io::Result<ListBefore> {
+        self.new.commit().await?;
+        Ok(self.old)
+    }
+}
+
+impl ListBefore {
+    pub(super) async fn restore(self) -> std::io::Result<()> {
+        match self.file {
+            Some(file) => file.commit().await,
+            None => tokio::fs::remove_file(&self.path).await,
+        }
+    }
 }
 
 #[cfg(test)]
