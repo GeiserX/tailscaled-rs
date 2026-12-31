@@ -888,8 +888,8 @@ async fn shut_down(
 
 /// `--cleanup` body: put the host back after a run that ended without doing so, then return the
 /// process exit code (`main` calls `std::process::exit` with it): 1 if something could not be removed or read,
-/// or if a daemon still answers. A host half that is skipped gives 0, also while Go's `tailscaled` answers, so
-/// 0 does not prove that the host is clean. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
+/// or if a daemon still answers. A host half that is skipped gives 0, so 0 does not prove that the host is
+/// clean. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
 /// runs before logging is initialized (it precedes the experiment gate), and an operator runs it as a
 /// one-shot command expecting plain output.
 ///
