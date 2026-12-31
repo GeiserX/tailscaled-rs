@@ -19,9 +19,9 @@ use super::{
 };
 
 /// A daemon with its restart task.
-struct Daemon {
-    be: Shared,
-    dir: PathBuf,
+pub(super) struct Daemon {
+    pub(super) be: Shared,
+    pub(super) dir: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -37,7 +37,7 @@ impl Daemon {
         Self::on_server(name, control(answer.subscribe()).await, first_wait).await
     }
 
-    async fn on_server(name: &str, server: String, first_wait: Duration) -> Self {
+    pub(super) async fn on_server(name: &str, server: String, first_wait: Duration) -> Self {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-again-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -48,14 +48,14 @@ impl Daemon {
         Self::new(be, dir)
     }
 
-    async fn up(&self, key: Option<&str>) {
+    pub(super) async fn up(&self, key: Option<&str>) {
         let key = key.map(secrecy::SecretString::from);
         drive_up(&self.be, key, None, UpOptions::default())
             .await
             .unwrap();
     }
 
-    async fn until(&self, what: &str, is: impl AsyncFn(&Backend) -> bool) {
+    pub(super) async fn until(&self, what: &str, is: impl AsyncFn(&Backend) -> bool) {
         let seen = async {
             while !is(&*self.be.lock().await).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -73,7 +73,7 @@ impl Daemon {
     }
 
     /// The engine ends, and nobody asked the daemon for it. Returns when the daemon has seen it.
-    async fn end_engine(&self) {
+    pub(super) async fn end_engine(&self) {
         let dev = self.be.lock().await.device.clone().unwrap();
         dev.stop();
         self.until("the daemon takes the ended engine down", async |be| {
@@ -91,16 +91,16 @@ impl Daemon {
         .len()
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         self.task.abort();
         self.be.lock().await.stop_device().await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-const SOON: Duration = Duration::from_millis(50);
+pub(super) const SOON: Duration = Duration::from_millis(50);
 /// Long enough that it does not end during a test.
-const LONG: Duration = Duration::from_secs(3600);
+pub(super) const LONG: Duration = Duration::from_secs(3600);
 
 /// The new start uses the login of a node that has one. A node that had not logged in yet makes the
 /// choice of the start before it again, and one that a user started the choice of a start at boot.
@@ -268,7 +268,7 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
 }
 
 /// The next build after a reload of the config file with this server and key: which key it got.
-async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
+pub(super) async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
     // Not locked: the user can still use `set`, `down` and `up`.
     let file = serde_json::json!({
         "version": "alpha0", "ServerURL": server, "AuthKey": key, "Locked": false,
@@ -285,7 +285,7 @@ async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
 }
 
 /// A node on a server that ends each login at once.
-async fn node_with_an_expired_login(
+pub(super) async fn node_with_an_expired_login(
     name: &str,
     answer: &watch::Sender<Answer>,
 ) -> (Daemon, String) {
@@ -313,10 +313,12 @@ async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
         let sent = reload_with(&node, &server, key).await;
         assert_eq!(sent, Some(secret_marker(key)), "{key}");
         let be = node.be.lock().await;
-        let Some(super::StartKey::NewLogin(kept)) = &be.retry_key else {
-            panic!("{key}: forgotten");
-        };
-        assert_eq!(secrecy::ExposeSecret::expose_secret(kept), key);
+        assert!(be.file_login_is_open(), "{key}");
+        let kept = be
+            .file_login
+            .as_ref()
+            .is_some_and(|login| login.has(&key.into()));
+        assert!(kept, "{key}");
     }
 
     // The server takes the login and ends it at once. The same key does not start another one.
@@ -330,7 +332,7 @@ async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
 }
 
 /// Which key the next build after `change` got.
-async fn next_build(node: &Daemon, change: impl AsyncFnOnce()) -> Option<u64> {
+pub(super) async fn next_build(node: &Daemon, change: impl AsyncFnOnce()) -> Option<u64> {
     let before = node.builds().await;
     change().await;
     let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
@@ -342,7 +344,7 @@ async fn next_build(node: &Daemon, change: impl AsyncFnOnce()) -> Option<u64> {
 }
 
 /// A `set` that builds the engine again.
-async fn set_shields(node: &Daemon, shields_up: bool) -> Option<u64> {
+pub(super) async fn set_shields(node: &Daemon, shields_up: bool) -> Option<u64> {
     let opts = SetOptions {
         shields_up: Some(shields_up),
         ..Default::default()
@@ -350,7 +352,7 @@ async fn set_shields(node: &Daemon, shields_up: bool) -> Option<u64> {
     next_build(node, async || drive_set(&node.be, opts).await.unwrap()).await
 }
 
-async fn down(node: &Daemon) {
+pub(super) async fn down(node: &Daemon) {
     let be = &node.be;
     be.lock().await.down(Actor::Daemon).await.unwrap();
 }
@@ -689,8 +691,8 @@ async fn a_key_from_the_wait_for_approval_is_not_used_if_the_login_ends_during_t
         be.engine_state().await == Some(super::State::NeedsLogin)
     })
     .await;
-    let (_, key, note) = node.be.lock().await.reload().await.unwrap().unwrap();
-    assert!(matches!(key, super::StartKey::KeepLogin));
+    let super::Reload { key, note, .. } = node.be.lock().await.reload().await.unwrap().unwrap();
+    assert_eq!(key, super::StartKey::KeepLogin);
     let note = note.unwrap();
     assert!(
         note.contains("put a new AuthKey in the file and run \"tnet reload-config\""),

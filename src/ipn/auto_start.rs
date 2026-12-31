@@ -5,10 +5,11 @@
 
 use anyhow::Result;
 use secrecy::{ExposeSecret, SecretString};
+use tailscale::{DeviceState, RegistrationError};
 
 use super::{
     Backend, PendingUp, SwitchOutcome, UpOptions, UpOrigin, build_device, build_until_settled,
-    config, shutdown_orphan,
+    config, confirms_enrolment, login_server_name, names_login_server, shutdown_orphan,
 };
 
 /// The start of the health warning about a start of the daemon's own that failed. `tnet status` looks
@@ -20,27 +21,118 @@ pub const WARN_ENGINE_ENDED: &str = "The node is down, because its engine stoppe
 pub const WARN_FILE_KEY_REFUSED: &str = "The control server refused the AuthKey in the config \
      file. To log in with a key, put a new AuthKey in the file and run \"tnet reload-config\".";
 
-/// Which auth key a start of the daemon's own may use.
-#[derive(Clone)]
+/// What a start of the daemon's own does without the key of the config file ([`FileLogin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StartKey {
-    /// The key from the config file, or else the choice of [`Backend::begin_auto_start`].
-    AsAtBoot(Option<SecretString>),
-    /// A new key from the config file, because the server had ended the login. The login on record does
-    /// not count until this one has worked.
-    NewLogin(SecretString),
-    /// None at all: the node starts with the login that it has.
+    /// The choice of [`Backend::begin_auto_start`].
+    AsAtBoot,
+    /// No auth key: the node starts with the login that it has.
     KeepLogin,
 }
 
-impl StartKey {
-    /// The key from the config file, if this choice has one.
-    pub(super) fn of_the_file(&self) -> Option<&SecretString> {
-        match self {
-            Self::AsAtBoot(key) => key.as_ref(),
-            Self::NewLogin(key) => Some(key),
-            Self::KeepLogin => None,
+/// The login that the auth key of the config file is for, until the control server takes the key. Every
+/// build for that server gets the key, whichever command asked for the build, because a server that does not
+/// answer, or answers with an error of its own, leaves the login open. Go keeps the key in its control
+/// client in the same way. In memory only: the key must not reach a file or the log.
+///
+/// `None` in [`Backend::file_login`] means that no build needs a key of the file. That is so once the server
+/// has registered a device that got the key. If the node still had a good login, the server can have
+/// registered it for that one: the key may be unused then, but nobody needs it. When that login ends, a
+/// reload decides again, as for each key that a node with a good login did not need.
+#[derive(Clone, Debug)]
+pub(super) struct FileLogin {
+    key: SecretString,
+    /// The server that the file named, without credentials.
+    server: String,
+    /// The login on record does not count until this one has worked: the server had ended it.
+    renews: bool,
+    /// The server gave a clear no to the key. It is not sent again, and `tnet status` says so.
+    pub(super) refused: bool,
+    /// The device that was built for this login and is installed now. Another device says nothing about
+    /// it.
+    pub(super) device: Option<FileDevice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileDevice {
+    /// The [`generation`](Backend::generation) at which the device was installed.
+    pub(super) installed: u64,
+    /// Whether it got the key. It does not after a refusal.
+    has_key: bool,
+}
+
+/// What a control server says about the key of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileAnswer {
+    /// The node is registered.
+    Taken,
+    Refused,
+}
+
+impl FileDevice {
+    /// The answer in `state`, if there is one. A key is only for the first registration of a device, so each
+    /// state that comes after the registration is an answer to it. Without the key, an ended login can be
+    /// the one of before.
+    pub(super) fn answer(self, state: &DeviceState) -> Option<FileAnswer> {
+        match state {
+            DeviceState::Failed(RegistrationError::AuthRejected(_)) if self.has_key => {
+                Some(FileAnswer::Refused)
+            }
+            DeviceState::Running | DeviceState::NeedsMachineAuth => Some(FileAnswer::Taken),
+            state => (self.has_key && confirms_enrolment(state)).then_some(FileAnswer::Taken),
         }
     }
+}
+
+impl FileLogin {
+    pub(super) fn new(key: SecretString, server: &url::Url, renews: bool) -> Self {
+        Self {
+            key,
+            server: login_server_name(server),
+            renews,
+            refused: false,
+            device: None,
+        }
+    }
+
+    pub(super) fn is_at(&self, server: &url::Url) -> bool {
+        names_login_server(Some(&self.server), server)
+    }
+
+    pub(super) fn has(&self, key: &SecretString) -> bool {
+        self.key.expose_secret() == key.expose_secret()
+    }
+
+    /// Whether a reload that finds `key` in the file goes on with this login or begins a new one, although
+    /// the node has a login on record. While the login is open, another key waits for the answer, unless
+    /// the login on record has ended.
+    pub(super) fn wants(&self, key: &SecretString) -> bool {
+        match self.refused {
+            true => !self.has(key),
+            false => self.renews || self.has(key),
+        }
+    }
+}
+
+/// What a bring-up does with [`Backend::file_login`], in the step after the old device has stopped. Until
+/// then nothing changes, because the bring-up can fail and leave that device as it is.
+#[derive(Debug, Default)]
+pub(super) enum FileChange {
+    /// The key is for this bring-up too, if the server is the same.
+    #[default]
+    Keep,
+    /// The user logs in, so the key of the file is not needed any more. Only once the bring-up has its
+    /// config: a command that fails before that changes nothing.
+    UserLogin,
+    /// A start at boot or a reload has read the file.
+    Read {
+        /// `None`: the login that is there goes on.
+        login: Option<Option<FileLogin>>,
+        /// The login that goes on takes the place of the one on record ([`FileLogin::renews`]).
+        renews: bool,
+        /// For [`Backend::config_auth_key`].
+        seen: Option<SecretString>,
+    },
 }
 
 pub(super) type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
@@ -49,7 +141,7 @@ pub(super) type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
 /// [`restart_loop`](super::restart_loop). No operator asked for
 /// it: it resumes the saved prefs, so a combination that only an operator's `up` is refused for does
 /// not keep the node down. It uses the auth key of the start that failed, or none if that one used none
-/// ([`Backend::retry_key`]).
+/// ([`Backend::start_key`] and [`Backend::file_login`]).
 ///
 /// The locked step that begins the bring-up decides, because a `down`, a `logout` or a `switch` can get
 /// in before it. Nothing starts if the node is meant to be down, or if the daemon has not tried to start
@@ -78,19 +170,20 @@ pub(super) async fn start_again(backend: &Shared, planned: Option<u64>) -> Resul
             tracing::info!("auto-start retry: the daemon has not tried to start this profile");
             return Ok(());
         }
-        // A key that the server has refused is not sent again.
-        be.open_login();
-        let key = be.retry_key.clone().unwrap_or(StartKey::AsAtBoot(None));
+        let key = be.start_key.unwrap_or(StartKey::AsAtBoot);
         // Without its node key the start would make a new one and stop at a login link. A key file that
         // cannot be read is not lost: the start repairs its mode, or fails and says why.
-        if matches!(key, StartKey::KeepLogin) && super::is_missing(&be.key_path).await {
+        if key == StartKey::KeepLogin
+            && !be.file_login_is_open()
+            && super::is_missing(&be.key_path).await
+        {
             tracing::warn!(
                 "auto-start retry: the node key is gone, so the node has no login to start with; \
                  run `tnet reload-config` or `tnet up`"
             );
             return Ok(());
         }
-        be.begin_auto_start(key).await?
+        be.begin_auto_start(key, FileChange::Keep).await?
     };
     let Some((pending, authkey)) = begun else {
         tracing::info!("auto-start retry: the node is meant to be down by now");
@@ -119,7 +212,10 @@ pub async fn drive_switch_profile(backend: &Shared, target: &str) -> Result<Swit
     let failed = |e: &anyhow::Error| {
         tracing::warn!(error = %format!("{e:#}"), "switch: the node did not start");
     };
-    match be.begin_auto_start(StartKey::KeepLogin).await {
+    match be
+        .begin_auto_start(StartKey::KeepLogin, FileChange::Keep)
+        .await
+    {
         Ok(Some((pending, authkey))) => {
             let backend = backend.clone();
             tokio::spawn(async move {
@@ -153,13 +249,20 @@ impl Backend {
     /// `config_authkey` is the key from the `--config` file. For a caller that is the only owner of
     /// the backend; [`drive_auto_start`] is the same for a shared one.
     pub async fn auto_start(&mut self, config_authkey: Option<SecretString>) -> Result<bool> {
-        let Some((pending, authkey)) = self
-            .begin_auto_start(StartKey::AsAtBoot(config_authkey))
-            .await?
+        let server = config::control_server(self.prefs.control_url.as_deref()).ok();
+        let login = config_authkey
+            .zip(server)
+            .map(|(key, server)| FileLogin::new(key, &server, false));
+        let file = FileChange::Read {
+            login: Some(login),
+            renews: false,
+            seen: self.config_auth_key.clone(),
+        };
+        let Some((pending, authkey)) = self.begin_auto_start(StartKey::AsAtBoot, file).await?
         else {
             return Ok(false);
         };
-        let sent = authkey.clone();
+        let sent = pending.auth_key(authkey.as_ref());
         let built = self.build_and_install(pending, authkey).await;
         if let Err(e) = &built {
             self.record_failed_start(e, sent.as_ref());
@@ -173,6 +276,7 @@ impl Backend {
         mut pending: PendingUp,
         authkey: Option<SecretString>,
     ) -> Result<()> {
+        let authkey = pending.auth_key(authkey.as_ref());
         pending.has_credentials |= authkey.is_some();
         let built = build_device(&pending, authkey).await;
         // In practice nothing supersedes this build, so there is no orphan.
@@ -183,47 +287,52 @@ impl Backend {
 
     /// Begin the daemon's own start, or `None` if the node is meant to be down.
     ///
-    /// The key for the registration, first match wins: the key from the config file,
-    /// `TS_AUTH_KEY`, the node key that is saved, the `AuthKey` of the system policy. With
-    /// [`StartKey::KeepLogin`] it is always the node key.
+    /// The key for the registration, first match wins: the key from the config file ([`FileLogin`], which
+    /// the returned [`PendingUp`] has), `TS_AUTH_KEY`, the node key that is saved, the `AuthKey` of the
+    /// system policy. With [`StartKey::KeepLogin`] it is the node key, if the file has no key for it.
     pub(super) async fn begin_auto_start(
         &mut self,
         key: StartKey,
+        file: FileChange,
     ) -> Result<Option<(PendingUp, Option<SecretString>)>> {
         if !self.wants_running() {
             return Ok(None);
         }
         // A SIGHUP only tries a start again that this process has tried before.
         self.mark_boot_attempted_up();
-        let env_authkey = || {
-            config::env_auth_key()
+        let env_authkey = match key {
+            StartKey::AsAtBoot => config::env_auth_key()
                 .filter(|k| !k.is_empty())
-                .map(SecretString::from)
-        };
-        let keep_login = matches!(key, StartKey::KeepLogin);
-        let retry_key = key.clone();
-        let explicit = match key {
-            StartKey::AsAtBoot(config_authkey) => config_authkey.or_else(env_authkey),
-            StartKey::NewLogin(config_authkey) => Some(config_authkey),
+                .map(SecretString::from),
             StartKey::KeepLogin => None,
         };
+        let of_the_file = match &file {
+            FileChange::Read {
+                login: Some(login), ..
+            } => login.is_some(),
+            _ => self.file_login_is_open(),
+        };
         let has_key = self.has_persisted_node_key().await;
-        let (authkey, resuming) = resume_decision(has_key, explicit);
-        log_resume_decision(resuming, authkey.is_some(), self.prefs_ephemeral());
+        let (authkey, resuming) = resume_decision(has_key, env_authkey);
+        log_resume_decision(
+            resuming && !of_the_file,
+            authkey.is_some() || of_the_file,
+            self.prefs_ephemeral(),
+        );
         // Policy only when nothing else supplied a key.
         let authkey = match authkey {
             Some(key) => Some(key),
-            None if keep_login => None,
+            None if key == StartKey::KeepLogin || of_the_file => None,
             None => self.policy_auth_key(UpOrigin::Daemon).await,
         };
         let begun = self
-            .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None)
+            .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None, file)
             .await;
         // Also if it failed, and after the bring-up, which forgets the choice of the start before.
-        self.remember_start(retry_key);
+        self.remember_start(key);
         match begun {
             Ok(mut pending) => {
-                if keep_login {
+                if key == StartKey::KeepLogin && pending.file_key.is_none() {
                     pending.start_with_the_login();
                 } else {
                     // As for the auth key, a start at boot uses them also with a login.
@@ -238,43 +347,83 @@ impl Backend {
         }
     }
 
-    /// Remember the auth key of a start for its retry. In the locked step that replaces the device, or
+    /// Remember the choice of a start for its retry. In the locked step that replaces the device, or
     /// that finds that it stays: [`enrolment_loop`](super::enrolment_loop) looks again then, and forgets
     /// the choice if the node is `Running`.
     pub(super) fn remember_start(&mut self, key: StartKey) {
-        self.retry_key = Some(key);
+        self.start_key = Some(key);
         let _ = self.lifecycle_tx.send(self.generation);
     }
 
-    /// The choice of the last start, if that has the auth key of the config file and the login with that
-    /// key is open: the control server has neither taken nor refused it. A server that does not answer, or
-    /// answers with an error of its own, leaves the login open. Every build until then needs the key,
-    /// whichever command asked for it. Go keeps the key in its control client in the same way.
-    ///
-    /// Ask before the device of that login is stopped, because the device has the answer. An answer is
-    /// kept: after it, the key is forgotten.
-    pub(super) fn open_login(&mut self) -> Option<StartKey> {
-        let key = self.retry_key.clone();
-        let key = key.filter(|key| key.of_the_file().is_some())?;
-        let state = self.current_device_state();
-        if state.as_ref().is_some_and(refuses_the_key) {
-            self.forget_refused_key();
-            return None;
-        }
-        if self.confirmed_server().is_some() {
-            self.remember_start(StartKey::KeepLogin);
-            return None;
-        }
-        Some(key)
+    /// Whether the next build for the same server needs the key of the config file.
+    pub(super) fn file_login_is_open(&self) -> bool {
+        self.file_login.as_ref().is_some_and(|login| !login.refused)
     }
 
-    /// The control server has refused the key of the config file. Later starts do without it, until the
-    /// file has another one.
-    pub(super) fn forget_refused_key(&mut self) {
-        self.file_key_refused = true;
-        self.remember_start(match self.is_enrolled() {
+    /// Do `change`, once no device is installed any more.
+    pub(super) fn change_file_login(&mut self, change: FileChange) {
+        match change {
+            FileChange::Keep => {}
+            FileChange::UserLogin => self.file_login = None,
+            FileChange::Read {
+                login,
+                renews,
+                seen,
+            } => {
+                match (login, &mut self.file_login) {
+                    (Some(login), old) => *old = login,
+                    (None, Some(login)) => login.renews |= renews,
+                    // The server took the key when the old device stopped.
+                    (None, None) => {}
+                }
+                self.config_auth_key = seen;
+            }
+        }
+    }
+
+    /// The key of the config file for a build that talks to `server`. A login for another server ends here:
+    /// its key must not go there, and the user has left the server that it is for.
+    pub(super) fn file_key_for(&mut self, server: &url::Url) -> Option<SecretString> {
+        self.file_login = self.file_login.take().filter(|login| login.is_at(server));
+        let login = self.file_login.as_ref()?;
+        (!login.refused).then(|| login.key.clone())
+    }
+
+    /// The device that was built with `key` of the file is installed.
+    pub(super) fn file_login_has_device(&mut self, key: Option<&SecretString>) {
+        let installed = self.generation;
+        if let Some(login) = &mut self.file_login {
+            let has_key = key.is_some_and(|key| login.has(key));
+            login.device = Some(FileDevice { installed, has_key });
+        }
+    }
+
+    /// Look at the state of the installed device for an answer to the key of the file.
+    pub(super) fn look_for_file_answer(&mut self) {
+        let device = self.file_login.as_ref().and_then(|login| login.device);
+        if let (Some(device), Some(state)) = (device, self.current_device_state()) {
+            self.file_answer(device, &state);
+        }
+    }
+
+    /// The control server has answered `device`, which was then in `state`. An answer to a device that is
+    /// not the one of the login any more does not count: whoever saw it can be late.
+    pub(super) fn file_answer(&mut self, device: FileDevice, state: &DeviceState) {
+        let Some(login) = &mut self.file_login else {
+            return;
+        };
+        if login.device != Some(device) {
+            return;
+        }
+        match device.answer(state) {
+            None => return,
+            Some(FileAnswer::Taken) => self.file_login = None,
+            Some(FileAnswer::Refused) => login.refused = true,
+        }
+        // Later starts do without the key.
+        self.remember_start(match self.is_enrolled() || confirms_enrolment(state) {
             true => StartKey::KeepLogin,
-            false => StartKey::AsAtBoot(None),
+            false => StartKey::AsAtBoot,
         });
     }
 
@@ -295,7 +444,8 @@ impl Backend {
         }
         // The cause alone, because the whole error can name files.
         let env_authkey = config::env_auth_key().map(SecretString::from);
-        let keys = [authkey, env_authkey.as_ref()];
+        let file_key = self.file_login.as_ref().map(|login| &login.key);
+        let keys = [authkey, env_authkey.as_ref(), file_key];
         let cause = without_secrets(&error.root_cause().to_string(), &keys);
         let cause = cause.trim_end_matches('.');
         self.failed_start = Some(format!("{WARN_NODE_NOT_STARTED}: {cause}"));
@@ -328,15 +478,6 @@ impl Backend {
         let next = next.unwrap_or_default();
         Some(format!("{why}.{next} The log of tailnetd has the details."))
     }
-}
-
-/// Whether the control server has given a clear no to the auth key of this device.
-pub(super) fn refuses_the_key(state: &tailscale::DeviceState) -> bool {
-    use tailscale::{DeviceState, RegistrationError};
-    matches!(
-        state,
-        DeviceState::Failed(RegistrationError::AuthRejected(_))
-    )
 }
 
 /// `text` without the given auth keys, without anything that looks like one, and without the credentials

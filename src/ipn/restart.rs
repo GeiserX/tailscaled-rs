@@ -213,13 +213,11 @@ impl Backend {
             .get(router)
             .map(|w| w.text.clone());
         tracing::error!(cause, "the engine of the node has ended by itself");
-        // A key that the server has refused is not sent again.
-        self.open_login();
-        // A node that has logged in starts with that login. Another one still needs the auth key of the
-        // start before, or the choice of a start at boot.
-        let key = match self.retry_key.take() {
+        // A node that has logged in starts with that login. Another one still needs the choice of the start
+        // before, or the choice of a start at boot. The key of the config file has its own rule.
+        let key = match self.start_key.take() {
             Some(key) if !ran => key,
-            None if !ran && !self.is_enrolled() => StartKey::AsAtBoot(None),
+            None if !ran && !self.is_enrolled() => StartKey::AsAtBoot,
             _ => StartKey::KeepLogin,
         };
         // Wait until the engine has taken its routes, DNS settings and firewall rules out.
