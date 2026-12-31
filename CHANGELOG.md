@@ -27,6 +27,13 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.78.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.77.0...v0.78.0) (2026-12-31)
+
+
+### Features
+
+* **deps:** keep certificates across restarts with engine 0.74.0 ([d7a31e3](https://github.com/GeiserX/tailscaled-rs/commit/d7a31e34437988e78acaaec64ffc673542c8e15e))
+
 ## [0.77.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.2...v0.77.0) (2026-12-31)
 
 
