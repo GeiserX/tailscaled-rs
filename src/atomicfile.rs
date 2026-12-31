@@ -2,7 +2,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Write `bytes` to `path` so that a crash, a power loss or a full disk never leaves a cut or empty
 /// file there (Go `atomicfile.WriteFile`).
@@ -12,8 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// the bytes, and a power loss would leave an empty file. On an error the new file is removed and the
 /// old one stays.
 ///
-/// As in Go, the directory is not synced, so a power loss can undo renames that have returned. `path`
-/// then holds the bytes of an earlier write, or is missing.
+/// The directory is synced after the rename, so that a power loss does not undo this write and keep a
+/// later one. Go does not do that (`atomicfile/atomicfile.go`): its prefs and its node key are one file.
+/// Here they are two, and the new key beside the old prefs would go to the wrong control server. The
+/// disk and the file system must keep to the sync. If it fails, the write still counts: the new file is
+/// in place, and only a power loss could undo it.
 ///
 /// The mode comes from the umask, and a symlink at `path` is replaced and not followed. Go takes a
 /// mode from the caller; here the state directory (`0700`) keeps other users out.
@@ -40,9 +43,106 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
-    /// Put the new file in place of the old one.
+    /// Put the new file in place of the old one, and sync the directory.
     pub(crate) async fn commit(self) -> std::io::Result<()> {
-        tokio::fs::rename(&self.staged.0, &self.path).await
+        // One step: a caller that gives up cannot stop it between the rename and the sync.
+        let done = tokio::task::spawn_blocking(move || {
+            std::fs::rename(&self.staged.0, &self.path)?;
+            sync_dir_of(&self.path);
+            Ok(())
+        });
+        done.await.map_err(std::io::Error::other)?
+    }
+}
+
+/// Remove the file at `path` and sync its directory, like [`write()`]: a power loss does not bring the
+/// file back and keep a later write.
+pub(crate) async fn remove(path: &Path) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || {
+        std::fs::remove_file(&path)?;
+        sync_dir_of(&path);
+        Ok(())
+    });
+    done.await.map_err(std::io::Error::other)?
+}
+
+/// Sync the directory of `path`. A failure is only logged, because the change itself is done.
+fn sync_dir_of(path: &Path) {
+    static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    if let Err(e) = sync_dir(dir, path)
+        && is_news(&e, &UNSUPPORTED)
+    {
+        tracing::warn!(
+            dir = %dir.display(),
+            error = %e,
+            "cannot sync the state directory; a power loss can undo the last change in it"
+        );
+    }
+}
+
+/// `changed` is only for the tests.
+#[cfg_attr(not(test), expect(unused_variables))]
+fn sync_dir(dir: &Path, changed: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(result) = on_sync::run(dir, changed) {
+        return result;
+    }
+    // Windows cannot open a directory as a file.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Whether to log `e`, the error of a directory sync. That a file system cannot do it is news only once.
+fn is_news(e: &std::io::Error, unsupported: &AtomicBool) -> bool {
+    let cannot = e.kind() == std::io::ErrorKind::Unsupported;
+    #[cfg(unix)]
+    let cannot = cannot
+        || matches!(
+            e.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY | libc::ENOSYS)
+        );
+    !(cannot && unsupported.swap(true, Ordering::Relaxed))
+}
+
+/// Lets a test see each sync of a directory, and make it fail.
+#[cfg(test)]
+pub(crate) mod on_sync {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    type Hook = Box<dyn FnMut(&Path) -> std::io::Result<()> + Send>;
+    static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// The hook of a directory, until this value goes away.
+    pub(crate) struct OnSync(PathBuf);
+
+    impl Drop for OnSync {
+        fn drop(&mut self) {
+            let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+            hooks.retain(|(dir, _)| *dir != self.0);
+        }
+    }
+
+    /// Call `hook` in place of each sync of `dir`, with the file that was replaced or removed.
+    pub(crate) fn set(
+        dir: &Path,
+        hook: impl FnMut(&Path) -> std::io::Result<()> + Send + 'static,
+    ) -> OnSync {
+        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        hooks.push((dir.to_path_buf(), Box::new(hook)));
+        OnSync(dir.to_path_buf())
+    }
+
+    pub(super) fn run(dir: &Path, changed: &Path) -> Option<std::io::Result<()>> {
+        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, hook) = hooks.iter_mut().find(|(of, _)| of == dir)?;
+        Some(hook(changed))
     }
 }
 
@@ -217,6 +317,90 @@ mod tests {
         std::fs::create_dir(&taken).unwrap();
         write(&taken, b"new").await.unwrap_err();
         assert_eq!(names(&dir), ["state.json", "taken"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_directory_is_synced_after_the_rename_and_after_a_removal() {
+        let dir = temp_dir("dir-sync");
+        let path = dir.join("state.json");
+        std::fs::write(&path, b"old").unwrap();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let _hook = on_sync::set(&dir, move |changed| {
+            seen_tx.send(std::fs::read(changed).ok()).unwrap();
+            Ok(())
+        });
+        write(&path, b"new").await.unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [Some(b"new".to_vec())]);
+        remove(&path).await.unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [None]);
+        // Nothing was removed, so there is nothing to sync.
+        let missing = remove(&path).await.unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(seen.try_iter().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_directory_sync_does_not_fail_the_write() {
+        let dir = temp_dir("dir-sync-fails");
+        let path = dir.join("state.json");
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let _hook = on_sync::set(&dir, move |_| {
+            seen_tx.send(()).unwrap();
+            Err(std::io::Error::other("the disk is broken"))
+        });
+        write(&path, b"new").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(names(&dir), ["state.json"]);
+        remove(&path).await.unwrap();
+        assert!(names(&dir).is_empty());
+        assert_eq!(seen.try_iter().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The caller goes away as soon as the rename has begun. The sync comes all the same.
+    #[tokio::test]
+    async fn a_caller_that_gives_up_does_not_stop_the_directory_sync() {
+        let dir = temp_dir("dir-sync-cancel");
+        let path = dir.join("state.json");
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let _hook = on_sync::set(&dir, move |changed| {
+            seen_tx.send(std::fs::read(changed).unwrap()).unwrap();
+            Ok(())
+        });
+        let mut commit = Box::pin(prepare(&path, b"new").await.unwrap().commit());
+        std::future::poll_fn(|cx| {
+            let _ = commit.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(commit);
+        let synced = tokio::time::timeout(std::time::Duration::from_secs(10), seen.recv()).await;
+        assert_eq!(synced.expect("the sync must run"), Some(b"new".to_vec()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_system_that_cannot_sync_a_directory_is_news_once() {
+        let said = AtomicBool::new(false);
+        let cannot = || std::io::Error::from(std::io::ErrorKind::Unsupported);
+        let broken = std::io::Error::other("the disk is broken");
+        assert!(is_news(&broken, &said));
+        assert!(is_news(&cannot(), &said));
+        assert!(!is_news(&cannot(), &said));
+        #[cfg(unix)]
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::ENOTTY, libc::ENOSYS] {
+            assert!(!is_news(&std::io::Error::from_raw_os_error(code), &said));
+        }
+        assert!(is_news(&broken, &said));
+    }
+
+    /// The real sync, on the file system of the test.
+    #[test]
+    fn a_directory_can_be_synced() {
+        let dir = temp_dir("dir-sync-real");
+        sync_dir(&dir, &dir.join("state.json")).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

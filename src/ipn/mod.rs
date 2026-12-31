@@ -5799,7 +5799,7 @@ async fn commit_with_list(
 
 /// Undo the save of the prefs of a new profile, and remove its directory if nothing else is in it.
 async fn remove_new_prefs(prefs_path: &std::path::Path) -> Result<()> {
-    match tokio::fs::remove_file(prefs_path).await {
+    match crate::atomicfile::remove(prefs_path).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(e).with_context(|| format!("{} is left", prefs_path.display()));
         }
@@ -6836,7 +6836,7 @@ impl Backend {
     /// `changed` becomes `true` as soon as something of the profile is deleted, for the text of an error.
     async fn remove_profile_files(&mut self, id: &str, changed: &mut bool) -> Result<()> {
         async fn remove(path: &std::path::Path, changed: &mut bool) -> Result<()> {
-            match tokio::fs::remove_file(path).await {
+            match crate::atomicfile::remove(path).await {
                 Ok(()) => *changed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(anyhow!("removing {}: {e}", path.display())),
@@ -9794,7 +9794,8 @@ impl Backend {
         // tailnet) and replay its netmap. Clearing before the key wipe keeps a failure clean: the
         // caller aborts with the key still on disk and nothing persisted, and a retry starts over.
         self.clear_netmap_cache().await?;
-        match tokio::fs::remove_file(&self.key_path).await {
+        // Synced, so that a power loss does not bring the old key back beside the prefs saved next.
+        match crate::atomicfile::remove(&self.key_path).await {
             // Key file removed, or it was already absent — either way no node key is on disk now, so
             // the cache is `false`. Set only AFTER a successful wipe (mirrors logout's wipe-before-
             // persist crash-safety: never record "no key" while the file might still be there). A
@@ -12272,7 +12273,7 @@ impl Backend {
     async fn undo_save(&mut self, undo: UndoSave, error: anyhow::Error) -> anyhow::Error {
         let restored = match &undo.old {
             Some(old) => crate::atomicfile::write(&self.prefs_path, old).await,
-            None => tokio::fs::remove_file(&self.prefs_path).await,
+            None => crate::atomicfile::remove(&self.prefs_path).await,
         };
         match restored {
             Ok(()) => {
@@ -29579,6 +29580,140 @@ mod tests {
         assert!(dir.join("node.key.json").exists());
         assert_eq!(std::fs::read(dir.join("prefs.json")).unwrap(), old);
         drop(be);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What was on the disk at one sync of the directory of a profile.
+    #[derive(Debug, PartialEq)]
+    struct Synced {
+        /// The name of the file that was replaced or removed.
+        changed: String,
+        prefs: Option<Vec<u8>>,
+        key: bool,
+    }
+
+    /// Record each sync of `dir`, the directory of a profile. Each one fails, which must not matter.
+    fn record_syncs(
+        dir: &std::path::Path,
+    ) -> (
+        crate::atomicfile::on_sync::OnSync,
+        std::sync::mpsc::Receiver<Synced>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let of = dir.to_path_buf();
+        let hook = crate::atomicfile::on_sync::set(dir, move |changed| {
+            let _ = tx.send(Synced {
+                changed: changed.file_name().unwrap().to_str().unwrap().into(),
+                prefs: std::fs::read(of.join("prefs.json")).ok(),
+                key: of.join("node.key.json").exists(),
+            });
+            Err(std::io::Error::other("the disk is broken"))
+        });
+        (hook, rx)
+    }
+
+    /// A power loss can undo what is not synced. So the prefs with the new server must be synced before
+    /// the new key is made, and the removal of the old key before the prefs are saved again.
+    #[tokio::test]
+    async fn the_prefs_and_the_key_reach_the_disk_in_order() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = backend_for(&dir);
+        let (_hook, syncs) = record_syncs(&dir);
+        let names = |synced: &Synced, server: &str| {
+            let prefs = synced.prefs.as_ref().expect("the prefs are there");
+            String::from_utf8_lossy(prefs).contains(server)
+        };
+
+        be.begin_up(up_to("https://a.example.com"), None)
+            .await
+            .unwrap();
+        assert!(dir.join("node.key.json").exists());
+        let first = syncs.try_recv().expect("the first save is synced");
+        assert!(first.changed == "prefs.json" && !first.key, "{first:?}");
+        assert!(names(&first, "a.example.com"));
+        assert!(syncs.try_iter().all(|s| !s.key), "the key is made last");
+
+        let opts = UpOptions {
+            force_reauth: true,
+            ..up_to("https://b.example.com")
+        };
+        be.begin_up(opts, None).await.unwrap();
+        assert!(dir.join("node.key.json").exists());
+        let steps: Vec<_> = syncs.try_iter().collect();
+        let old_key = steps.iter().take_while(|s| s.key).count();
+        assert!(old_key > 0 && steps[..old_key].iter().all(|s| s.changed == "prefs.json"));
+        let (saved, removed) = (&steps[old_key - 1], &steps[old_key]);
+        assert!(names(saved, "b.example.com"));
+        assert_eq!(removed.changed, "node.key.json", "{steps:?}");
+        assert_eq!(removed.prefs, saved.prefs, "no save before the sync");
+        let rest = &steps[old_key + 1..];
+        assert!(!rest.is_empty() && rest.iter().all(|s| s.changed == "prefs.json" && !s.key));
+
+        let before = std::fs::read(dir.join("prefs.json")).unwrap();
+        be.logout(alwayson::Actor::Operator { reason: None })
+            .await
+            .unwrap();
+        let steps: Vec<_> = syncs.try_iter().collect();
+        assert_eq!(steps[0].changed, "node.key.json", "{steps:?}");
+        assert!(!steps[0].key && steps[0].prefs == Some(before));
+        assert_eq!(steps[1].changed, "prefs.json", "{steps:?}");
+
+        // A failed sync is no failed save.
+        assert!(be.unsaved_prefs.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A bring-up that fails before there were prefs removes the ones that it saved.
+    #[tokio::test]
+    async fn the_removal_of_prefs_that_were_not_there_before_is_synced() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-order-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = backend_for(&dir);
+        std::fs::write(&be.key_path, "a key").unwrap();
+        // A file where the netmap cache should be: the wipe stops there, before the key.
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        std::fs::write(&cache, "").unwrap();
+        let (_hook, syncs) = record_syncs(&dir);
+        let opts = UpOptions {
+            force_reauth: true,
+            ..up_to("https://new.example.com")
+        };
+        be.begin_up(opts, None).await.err().expect("the key stays");
+        let last = syncs.try_iter().last().expect("a sync");
+        let undone = Synced {
+            changed: "prefs.json".into(),
+            prefs: None,
+            key: true,
+        };
+        assert_eq!(last, undone);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A key without prefs counts as a login, so the removal of the key must reach the disk first.
+    #[tokio::test]
+    async fn a_removed_profile_loses_its_key_on_the_disk_before_its_prefs() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-order-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        let (prefs_path, key_path) = profile::profile_paths(&dir, "work");
+        std::fs::write(&key_path, "a key").unwrap();
+        be.switch_profile(profile::DEFAULT_PROFILE_ID)
+            .await
+            .unwrap();
+        let (_hook, syncs) = record_syncs(prefs_path.parent().unwrap());
+        be.delete_profile("work").await.unwrap();
+        let steps: Vec<_> = syncs.try_iter().collect();
+        let [key, prefs] = &steps[..] else {
+            panic!("{steps:?}");
+        };
+        assert!(key.changed == "node.key.json" && !key.key && key.prefs.is_some());
+        assert!(prefs.changed == "prefs.json" && prefs.prefs.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
