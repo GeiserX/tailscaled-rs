@@ -44,6 +44,7 @@ next start deletes the saved network map and Tailnet Lock state of the old login
 
 - **The node goes to another control server**, with `tnet up --login-server`, the config file or a policy. This also
   counts if you go back before the new login is done: the node then takes the lock from the first server again.
+  If the settings of the profile were lost, the node does not know the old server and deletes nothing.
 - **The node key is gone**, for example because `tnet switch remove` stopped halfway or because somebody deleted the
   file. A key file that cannot be read is not lost, and nothing is deleted.
 
