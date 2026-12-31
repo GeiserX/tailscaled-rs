@@ -793,11 +793,19 @@ impl Prefs {
     /// A crash or a power loss never leaves a cut `prefs.json`, which [`Prefs::load`] would discard. A
     /// power loss can still undo a save that has returned (see `atomicfile::write`).
     pub async fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.prepare(path).await?.commit().await
+    }
+
+    /// The first step of [`save`](Self::save), which does not change the file yet.
+    pub(crate) async fn prepare(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<crate::atomicfile::Prepared> {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
         let bytes = serde_json::to_vec_pretty(self).expect("prefs serialize");
-        crate::atomicfile::write(path, &bytes).await
+        crate::atomicfile::prepare(path, &bytes).await
     }
 }
 
