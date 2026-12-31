@@ -42,6 +42,12 @@ fn sh_within(limit: u32, command: &str) -> String {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // So `timeout` says that it ended the command. What that has printed says nothing then.
+    assert_ne!(
+        out.status.code(),
+        Some(124),
+        "`{command}`: not done after {limit} s"
+    );
     assert!(out.status.success(), "`{command}`: {text}{stderr}");
     text
 }
@@ -85,10 +91,13 @@ fn files_in_etc() -> String {
 }
 
 /// Every file where the daemon can have DNS settings, with a sum of what is in it, or where a link leads.
+/// Without `/etc/skel`, the files of a new user: on a CI runner that is a whole toolchain, and reading it can
+/// take longer than a command may.
 fn contents() -> BTreeSet<String> {
     let listed = sh(
         "dirs=/etc; [ ! -d /run/resolvconf ] || dirs='/etc /run/resolvconf'
-        find $dirs -type f -exec sha256sum '{}' +; find $dirs ! -type f -printf '%y %p %l\\n'",
+        find $dirs -path /etc/skel -prune -o -type f -exec sha256sum '{}' +
+        find $dirs -path /etc/skel -prune -o ! -type f -printf '%y %p %l\\n'",
     );
     listed.lines().map(str::to_owned).collect()
 }
