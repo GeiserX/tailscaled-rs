@@ -5,7 +5,7 @@ What to do before or after an upgrade, newest version first. Every change is in
 
 ## 0.79.0
 
-### `tnet switch`, `tnet login` and `tnet switch remove` change nothing if they cannot save
+### `tnet switch`, `tnet login` and `tnet switch remove` save first, and then change the node
 
 On a full disk or in a read-only state directory, a failed `tnet switch` or `tnet login` used to stop the node, and a
 failed `tnet switch remove` could delete the key of the profile. Now the files are saved first. If that fails, the
@@ -18,6 +18,9 @@ keeps its login.
   settings up, restart `tailnetd` first.
 - **`tnet switch remove` and a `tnet login` on a profile that never logged in need a little free space.** On a full disk
   they used to work, because they delete files first. Now they end with 1. Free some space and run them again.
+- **One case can still stop the node:** a `tnet login` on a profile that never logged in, if the new files are written but
+  cannot replace the old ones. The command ends with 1, the node is down, and the key of its unfinished login is deleted.
+  Its settings stay, and `tnet up` starts a new login with them.
 - The errors have more text now. A script should look at the exit code. The output of a command that works is the same.
 
 ### The `AuthKey` of the config file is kept until the control server answers it
