@@ -102,18 +102,18 @@ pub(super) const SOON: Duration = Duration::from_millis(50);
 /// Long enough that it does not end during a test.
 pub(super) const LONG: Duration = Duration::from_secs(3600);
 
-/// The new start uses the login of a node that has one. A node that had not logged in yet makes the
-/// choice of the start before it again, and one that a user started the choice of a start at boot.
+/// The new start uses the login of a node that has one. A node that had not logged in yet goes on with the
+/// key of its open login, also if a user gave it and the environment has another one.
 #[tokio::test]
 async fn a_node_starts_again_when_its_engine_ends() {
     ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-ENV".into()));
-    let (file, env) = ("tskey-auth-FILE", "tskey-auth-ENV");
+    let (file, user) = ("tskey-auth-FILE", "tskey-auth-USER");
     // Without the loop that records a login, the daemon still has the auth key of a node that is up.
     for (by_user, accepted, recorded, again) in [
         (true, true, true, None),
         (false, true, true, None),
         (false, true, false, None),
-        (true, false, true, Some(env)),
+        (true, false, true, Some(user)),
         (false, false, true, Some(file)),
     ] {
         let name = format!("by a user: {by_user}, accepted: {accepted}, recorded: {recorded}");
@@ -126,7 +126,7 @@ async fn a_node_starts_again_when_its_engine_ends() {
         let node = Daemon::on("ends", &answer, SOON).await;
         let enrolment = recorded.then(|| tokio::spawn(super::enrolment_loop(node.be.clone())));
         if by_user {
-            node.up(Some("tskey-auth-USER")).await;
+            node.up(Some(user)).await;
         } else {
             let mut be = node.be.lock().await;
             be.prefs.want_running = true;
@@ -153,12 +153,12 @@ async fn a_node_starts_again_when_its_engine_ends() {
 
 /// The auth key of the environment is for the first login. A node that has logged in never gets it for a
 /// new device, also if the login has expired on the server: then an admin wants a new login. Before the
-/// first login, each start needs the key. After the end of a login, a reload uses a new key of the config
-/// file.
+/// first login, each start needs the key that the user gave, and neither the environment nor a key that the
+/// file had before takes its place. A new key of the config file does, also after the end of a login.
 #[tokio::test]
 async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
     let (key, secret) = ("tskey-auth-ENV", "tskey-client-ENV");
-    let of_the_file = "tskey-auth-FILE";
+    let (of_the_file, user) = ("tskey-auth-FILE", "tskey-auth-USER");
     ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some(key.into()));
     for (login, expired) in [(false, false), (true, false), (true, true)] {
         for way in [
@@ -239,10 +239,8 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
             let builds = &recorded_builds(&cache)[before..];
             assert_eq!(builds.len(), 1, "{name}");
             let sent = match (way, login, expired) {
-                ("reload" | "reload with the same key", false, _) | ("reload", _, true) => {
-                    Some(of_the_file)
-                }
-                (_, false, _) => Some(key),
+                ("reload", false, _) | ("reload", _, true) => Some(of_the_file),
+                (_, false, _) => Some(user),
                 _ => None,
             };
             assert_eq!(builds[0].authkey, sent.map(secret_marker), "{name}");

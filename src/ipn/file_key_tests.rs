@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use super::{
     Backend, UpOptions, UpOrigin,
     alwayson::Actor,
-    auto_start::{LoginChange, OpenLogin, WARN_FILE_KEY_REFUSED},
+    auto_start::{KeySource, LoginChange, OpenLogin, WARN_FILE_KEY_REFUSED},
     drive_reload_config, drive_up,
     late_start_tests::{Answer, Tailnet, control, control_for},
     profile, reconnect_now,
@@ -128,7 +128,7 @@ async fn an_answer_to_the_old_key_does_not_count_for_the_new_one() {
     {
         let mut be = node.be.lock().await;
         let old = be.device.clone().unwrap();
-        let login = OpenLogin::new(C.into(), &server.parse().unwrap(), true);
+        let login = OpenLogin::new(C.into(), KeySource::File, &server.parse().unwrap(), true);
         let file = LoginChange::Read {
             login: Some(Some(login)),
             renews: true,
@@ -606,7 +606,7 @@ async fn a_late_answer_of_an_old_device_does_not_count() {
 #[test]
 fn a_debug_text_has_no_key() {
     let server = "https://user:password@hs.example.com".parse().unwrap();
-    let login = OpenLogin::new(B.into(), &server, true);
+    let login = OpenLogin::new(B.into(), KeySource::File, &server, true);
     let change = LoginChange::Read {
         login: Some(Some(login.clone())),
         renews: false,

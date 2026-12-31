@@ -72,6 +72,13 @@ export TS_RS_EXPERIMENT=this_is_unstable_software
 ./target/release/tnet set --hostname my-node --accept-routes
 ```
 
+An auth key is kept in memory until the login is done, so a control server that is away for a while is no problem: each
+start of the engine for the same server gets the key, also after `tnet set`, `tnet down` or a lost engine. A second
+`tnet up` without a key goes on with that login. This differs from Go, which drops the key there if the node never logged
+in. To drop the key, run `tnet up --force-reauth`. If the server refuses the key, later starts do without it, and
+`tnet status` says which key it was. If there is more than one key when `tailnetd` starts, it uses the first of these: the
+`AuthKey` of the config file, `TS_AUTH_KEY`, the login that the node has, the `AuthKey` of the system policy.
+
 `tnet up --timeout <DURATION>` (Go `tailscale up --timeout`) waits for the node to reach the Running
 state after bringing it up, exiting non-zero on timeout — useful to gate a follow-up step on
 connectivity. The value is a Go duration such as `30s` or `1m30s`; a bare number other than `0` is

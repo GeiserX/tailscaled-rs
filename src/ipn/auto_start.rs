@@ -17,11 +17,25 @@ use super::{
 pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
 /// The same for an engine that ended by itself.
 pub const WARN_ENGINE_ENDED: &str = "The node is down, because its engine stopped";
-/// Why a node that has an auth key in its config file is still not logged in. `tnet status` looks for it.
-pub const WARN_FILE_KEY_REFUSED: &str = "The control server refused the AuthKey in the config \
+/// Why a node that got an auth key is still not logged in, one text for each source of a key. `tnet status`
+/// looks for them. The engine that sent the key can try it again by itself, as Go does, so they do not say
+/// that the key is not sent any more.
+pub const WARN_KEY_REFUSED: [&str; 4] = [
+    WARN_FILE_KEY_REFUSED,
+    WARN_USER_KEY_REFUSED,
+    WARN_ENV_KEY_REFUSED,
+    WARN_POLICY_KEY_REFUSED,
+];
+pub(super) const WARN_FILE_KEY_REFUSED: &str = "The control server refused the AuthKey in the config \
      file. To log in with a key, put a new AuthKey in the file and run \"tnet reload-config\".";
+pub(super) const WARN_USER_KEY_REFUSED: &str = "The control server refused the auth key of the last \
+     \"tnet up\". To log in, run \"tnet up --auth-key\" with a new key, or \"tnet up\" for a login link.";
+pub(super) const WARN_ENV_KEY_REFUSED: &str = "The control server refused the auth key in TS_AUTH_KEY. To \
+     log in, set a new key there and restart tailnetd, or run \"tnet up\" for a login link.";
+pub(super) const WARN_POLICY_KEY_REFUSED: &str = "The control server refused the AuthKey in the system \
+     policy. To log in, an administrator can set a new key there, or run \"tnet up\" for a login link.";
 
-/// What a start of the daemon's own does without the key of the config file ([`OpenLogin`]).
+/// What a start of the daemon's own does if no login is open ([`OpenLogin`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StartKey {
     /// The choice of [`Backend::begin_auto_start`].
@@ -30,23 +44,46 @@ pub(super) enum StartKey {
     KeepLogin,
 }
 
-/// The login that the auth key of the config file is for, until the control server takes the key. Every
-/// build for that server gets the key, whichever command asked for the build, because a server that does not
-/// answer, or answers with an error of its own, leaves the login open. Go keeps the key in its control
-/// client in the same way. In memory only: the key must not reach a file or the log.
+/// Who gave the auth key of an [`OpenLogin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeySource {
+    /// The config file.
+    File,
+    /// `tnet up`.
+    User,
+    /// `TS_AUTH_KEY`.
+    Environment,
+    /// The system policy. `by_user`: for a `tnet up`, which may also log in a profile beside another one
+    /// that has a login. A start of the daemon's own may not ([`Backend::policy_auth_key`]).
+    Policy { by_user: bool },
+}
+
+/// A login with an auth key, until the control server has answered. Every build for that server gets the
+/// key, whichever command asked for the build, because a server that does not answer, or answers with an
+/// error of its own, leaves the login open. Go keeps the key in its control client in the same way. In
+/// memory only: the key must not reach a file or the log.
 ///
-/// `None` in [`Backend::open_login`] means that no build needs a key of the file. That is so once the server
-/// has registered a device that got the key. If the node still had a good login, the server can have
-/// registered it for that one: the key may be unused then, but nobody needs it. When that login ends, a
-/// reload decides again, as for each key that a node with a good login did not need.
+/// While the login is open, no other source replaces its key by itself: only a key that a user gives, or a
+/// new one in the config file, does. After a refusal too, the daemon takes no key of another source by
+/// itself ([`Backend::takes_key`]).
+///
+/// `None` in [`Backend::open_login`] means that no build needs a key. That is so once the server has
+/// registered a device, also if a user approved it at a login link. If the node still had a good login, the
+/// server can have registered it for that one: the key may be unused then, but nobody needs it. When that
+/// login ends, a reload decides again, as for each key that a node with a good login did not need.
+///
+/// `up --force-reauth` with a key for a node that has a login is for one start, so it opens none
+/// ([`ForcedLogin::AtStart`](super::ForcedLogin::AtStart)). Nor do workload-identity credentials.
 #[derive(Clone, Debug)]
 pub(super) struct OpenLogin {
     key: SecretString,
-    /// The server that the file named, without credentials.
+    from: KeySource,
+    /// The server that the key is for, without credentials.
     server: String,
     /// The login on record does not count until this one has worked: the server had ended it.
     renews: bool,
-    /// The server gave a clear no to the key. It is not sent again, and `tnet status` says so.
+    /// The server gave a clear no to the key. No later build gets it, and `tnet status` says that the
+    /// server refused it.
     pub(super) refused: bool,
     /// The device that was built for this login and is installed now. Another device says nothing about
     /// it.
@@ -57,11 +94,11 @@ pub(super) struct OpenLogin {
 pub(super) struct LoginDevice {
     /// The [`generation`](Backend::generation) at which the device was installed.
     pub(super) installed: u64,
-    /// Whether it got the key. It does not after a refusal.
+    /// Whether it got the key. It does not after a refusal, or if the policy does not allow it any more.
     has_key: bool,
 }
 
-/// What a control server says about the key of the file.
+/// What a control server says about the key of an [`OpenLogin`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyAnswer {
     /// The node is registered.
@@ -85,9 +122,10 @@ impl LoginDevice {
 }
 
 impl OpenLogin {
-    pub(super) fn new(key: SecretString, server: &url::Url, renews: bool) -> Self {
+    pub(super) fn new(key: SecretString, from: KeySource, server: &url::Url, renews: bool) -> Self {
         Self {
             key,
+            from,
             server: login_server_name(server),
             renews,
             refused: false,
@@ -103,11 +141,31 @@ impl OpenLogin {
         self.key.expose_secret() == key.expose_secret()
     }
 
+    pub(super) fn is_of_the_file(&self) -> bool {
+        self.from == KeySource::File
+    }
+
+    /// The text for `tnet status` after a refusal.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        self.refused.then_some(match self.from {
+            KeySource::File => WARN_FILE_KEY_REFUSED,
+            KeySource::User => WARN_USER_KEY_REFUSED,
+            KeySource::Environment => WARN_ENV_KEY_REFUSED,
+            KeySource::Policy { .. } => WARN_POLICY_KEY_REFUSED,
+        })
+    }
+
     /// Whether a reload that finds `key` in the file goes on with this login or begins a new one, although
     /// the node has a login on record. While a start at boot is open, nobody knows if the login on record
     /// has ended. Another key then ends this login, and is used by the next reload that finds the login on
     /// record ended.
-    pub(super) fn wants(&self, key: &SecretString) -> bool {
+    ///
+    /// `is_new`: the file did not have `key` before. Only such a key takes the place of one that is not of
+    /// the file.
+    pub(super) fn wants(&self, key: &SecretString, is_new: bool) -> bool {
+        if !self.is_of_the_file() && !is_new {
+            return false;
+        }
         match self.refused {
             true => !self.has(key),
             false => self.renews || self.has(key),
@@ -122,8 +180,8 @@ pub(super) enum LoginChange {
     /// The key is for this bring-up too, if the server is the same.
     #[default]
     Keep,
-    /// The user logs in, so the key of the file is not needed any more. Only once the bring-up has its
-    /// config: a command that fails before that changes nothing.
+    /// The user logs in, so the login that was open ends. Only once the bring-up has its config: a command
+    /// that fails before that changes nothing.
     UserLogin,
     /// A start at boot or a reload has read the file.
     Read {
@@ -184,11 +242,11 @@ pub(super) async fn start_again(backend: &Shared, planned: Option<u64>) -> Resul
         }
         be.begin_auto_start(key, LoginChange::Keep).await?
     };
-    let Some((pending, authkey)) = begun else {
+    let Some(pending) = begun else {
         tracing::info!("auto-start retry: the node is meant to be down by now");
         return Ok(());
     };
-    finish_auto_start(backend, pending, authkey).await
+    finish_auto_start(backend, pending).await
 }
 
 /// `switch`: [`Backend::switch_profile`], and then the start of the target, if that profile is meant to
@@ -215,10 +273,10 @@ pub async fn drive_switch_profile(backend: &Shared, target: &str) -> Result<Swit
         .begin_auto_start(StartKey::KeepLogin, LoginChange::Keep)
         .await
     {
-        Ok(Some((pending, authkey))) => {
+        Ok(Some(pending)) => {
             let backend = backend.clone();
             tokio::spawn(async move {
-                let done = finish_auto_start(&backend, pending, authkey).await;
+                let done = finish_auto_start(&backend, pending).await;
                 done.unwrap_or_else(|e| failed(&e));
             });
             Ok(SwitchOutcome::Started { id, failed: None })
@@ -234,12 +292,8 @@ pub async fn drive_switch_profile(backend: &Shared, target: &str) -> Result<Swit
 }
 
 /// Build and install what [`Backend::begin_auto_start`] began, without the lock during the build.
-pub(super) async fn finish_auto_start(
-    backend: &Shared,
-    pending: PendingUp,
-    authkey: Option<SecretString>,
-) -> Result<()> {
-    build_until_settled(backend, pending, authkey, None, UpOrigin::Daemon, true).await
+pub(super) async fn finish_auto_start(backend: &Shared, pending: PendingUp) -> Result<()> {
+    build_until_settled(backend, pending, None, None, UpOrigin::Daemon, true).await
 }
 
 impl Backend {
@@ -251,18 +305,17 @@ impl Backend {
         let server = config::control_server(self.prefs.control_url.as_deref()).ok();
         let login = config_authkey
             .zip(server)
-            .map(|(key, server)| OpenLogin::new(key, &server, false));
+            .map(|(key, server)| OpenLogin::new(key, KeySource::File, &server, false));
         let file = LoginChange::Read {
             login: Some(login),
             renews: false,
             seen: self.config_auth_key.clone(),
         };
-        let Some((pending, authkey)) = self.begin_auto_start(StartKey::AsAtBoot, file).await?
-        else {
+        let Some(pending) = self.begin_auto_start(StartKey::AsAtBoot, file).await? else {
             return Ok(false);
         };
-        let sent = pending.auth_key(authkey.as_ref());
-        let built = self.build_and_install(pending, authkey).await;
+        let sent = pending.auth_key(None);
+        let built = self.build_and_install(pending, None).await;
         if let Err(e) = &built {
             self.record_failed_start(e, sent.as_ref());
         }
@@ -286,14 +339,15 @@ impl Backend {
 
     /// Begin the daemon's own start, or `None` if the node is meant to be down.
     ///
-    /// The key for the registration, first match wins: the key from the config file ([`OpenLogin`], which
-    /// the returned [`PendingUp`] has), `TS_AUTH_KEY`, the node key that is saved, the `AuthKey` of the
-    /// system policy. With [`StartKey::KeepLogin`] it is the node key, if the file has no key for it.
+    /// The key for the registration, first match wins: the key of the login that is open ([`OpenLogin`]; at
+    /// boot that is the one from the config file), `TS_AUTH_KEY`, the node key that is saved, the `AuthKey`
+    /// of the system policy. With [`StartKey::KeepLogin`] it is the node key, if no login is open. The
+    /// returned [`PendingUp`] has the auth key.
     pub(super) async fn begin_auto_start(
         &mut self,
         key: StartKey,
         file: LoginChange,
-    ) -> Result<Option<(PendingUp, Option<SecretString>)>> {
+    ) -> Result<Option<PendingUp>> {
         if !self.wants_running() {
             return Ok(None);
         }
@@ -305,7 +359,7 @@ impl Backend {
                 .map(SecretString::from),
             StartKey::KeepLogin => None,
         };
-        let of_the_file = match &file {
+        let is_open = match &file {
             LoginChange::Read {
                 login: Some(login), ..
             } => login.is_some(),
@@ -314,15 +368,15 @@ impl Backend {
         let has_key = self.has_persisted_node_key().await;
         let (authkey, resuming) = resume_decision(has_key, env_authkey);
         log_resume_decision(
-            resuming && !of_the_file,
-            authkey.is_some() || of_the_file,
+            resuming && !is_open,
+            authkey.is_some() || is_open,
             self.prefs_ephemeral(),
         );
         // Policy only when nothing else supplied a key.
         let authkey = match authkey {
-            Some(key) => Some(key),
-            None if key == StartKey::KeepLogin || of_the_file => None,
-            None => self.policy_auth_key(UpOrigin::Daemon).await,
+            Some(key) => Some((key, KeySource::Environment)),
+            None if key == StartKey::KeepLogin || is_open => None,
+            None => self.policy_offer(UpOrigin::Daemon).await,
         };
         let begun = self
             .begin_up_from(UpOptions::default(), None, UpOrigin::Daemon, None, file)
@@ -337,10 +391,11 @@ impl Backend {
                     // As for the auth key, a start at boot uses them also with a login.
                     config::use_env_workload_identity(&mut pending.config);
                 }
-                Ok(Some((pending, authkey)))
+                self.open_login_with(&mut pending, authkey, false);
+                Ok(Some(pending))
             }
             Err(e) => {
-                self.record_failed_start(&e, authkey.as_ref());
+                self.record_failed_start(&e, authkey.as_ref().map(|(key, _)| key));
                 Err(e)
             }
         }
@@ -354,7 +409,86 @@ impl Backend {
         let _ = self.lifecycle_tx.send(self.generation);
     }
 
-    /// Whether the next build for the same server needs the key of the config file.
+    /// The auth key of the system policy for a bring-up of this `origin` ([`Backend::policy_auth_key`]).
+    pub(super) async fn policy_offer(&self, origin: UpOrigin) -> Option<(SecretString, KeySource)> {
+        let by_user = origin == UpOrigin::Operator;
+        let key = self.policy_auth_key(origin, false).await?;
+        Some((key, KeySource::Policy { by_user }))
+    }
+
+    /// Whether a bring-up that brings `key` uses it. After a refusal the daemon takes no key of another
+    /// source by itself, and a new key of the policy only for a `tnet up` or in place of an old one. The
+    /// environment has the same key for as long as the daemon runs.
+    fn takes_key(&self, key: &SecretString, from: KeySource) -> bool {
+        let Some(login) = &self.open_login else {
+            return true;
+        };
+        match from {
+            KeySource::User | KeySource::File => true,
+            KeySource::Environment => false,
+            KeySource::Policy { by_user } => {
+                let of_the_policy = matches!(login.from, KeySource::Policy { .. });
+                login.refused && !login.has(key) && (by_user || of_the_policy)
+            }
+        }
+    }
+
+    /// Open a login with the auth key that a bring-up brings, in the locked step that began it. `ended`: the
+    /// server had ended the login on record.
+    ///
+    /// Gives the key back if this bring-up alone may send it: a forced login is for one start.
+    pub(super) fn open_login_with(
+        &mut self,
+        pending: &mut PendingUp,
+        brought: Option<(SecretString, KeySource)>,
+        ended: bool,
+    ) -> Option<SecretString> {
+        let (key, from) = brought?;
+        if !self.takes_key(&key, from) {
+            return None;
+        }
+        if pending.new_node_key {
+            return Some(key);
+        }
+        let server = &pending.config.control_server_url;
+        let renews = ended && self.prefs.has_logged_in && self.login_is_for(server);
+        self.open_login = Some(OpenLogin::new(key.clone(), from, server, renews));
+        pending.config.auth_key = None;
+        pending.has_credentials = true;
+        pending.open_key = Some(key);
+        None
+    }
+
+    /// Ask the policy again before a build sends its key: the administrator can have changed or removed the
+    /// key, or another profile can have a login by now.
+    pub(super) async fn check_policy_login(&mut self) {
+        let Some(login) = &self.open_login else {
+            return;
+        };
+        let KeySource::Policy { by_user } = login.from else {
+            return;
+        };
+        let origin = match by_user {
+            true => UpOrigin::Operator,
+            false => UpOrigin::Daemon,
+        };
+        let now = self.policy_auth_key(origin, login.renews).await;
+        let Some(login) = &mut self.open_login else {
+            return;
+        };
+        match now {
+            Some(key) if login.has(&key) => {}
+            Some(key) => {
+                login.key = key;
+                login.refused = false;
+            }
+            // The refusal of a key that is there no more is still a refusal of that key.
+            None if login.refused => {}
+            None => self.open_login = None,
+        }
+    }
+
+    /// Whether the next build for the same server needs the key of an [`OpenLogin`].
     pub(super) fn has_open_key(&self) -> bool {
         self.open_login.as_ref().is_some_and(|login| !login.refused)
     }
@@ -380,7 +514,7 @@ impl Backend {
         }
     }
 
-    /// The key of the config file for a build that talks to `server`. A login for another server ends here:
+    /// The key of the open login for a build that talks to `server`. A login for another server ends here:
     /// its key must not go there, and the user has left the server that it is for.
     pub(super) fn open_key_for(&mut self, server: &url::Url) -> Option<SecretString> {
         self.open_login = self.open_login.take().filter(|login| login.is_at(server));
@@ -388,16 +522,30 @@ impl Backend {
         (!login.refused).then(|| login.key.clone())
     }
 
-    /// The device that was built with `key` of the file is installed.
-    pub(super) fn login_has_device(&mut self, key: Option<&SecretString>) {
+    /// The device that was built with `key` is installed. `env`: the key of the environment that it got
+    /// because no login was open. That opens one now.
+    pub(super) fn login_has_device(
+        &mut self,
+        key: Option<&SecretString>,
+        env: Option<(SecretString, &url::Url)>,
+    ) {
         let installed = self.generation;
+        if let (None, Some((key, server))) = (&self.open_login, env) {
+            let mut login = OpenLogin::new(key, KeySource::Environment, server, false);
+            login.device = Some(LoginDevice {
+                installed,
+                has_key: true,
+            });
+            self.open_login = Some(login);
+            return;
+        }
         if let Some(login) = &mut self.open_login {
             let has_key = key.is_some_and(|key| login.has(key));
             login.device = Some(LoginDevice { installed, has_key });
         }
     }
 
-    /// Look at the state of the installed device for an answer to the key of the file.
+    /// Look at the state of the installed device for an answer to the key of the open login.
     pub(super) fn look_for_key_answer(&mut self) {
         let device = self.open_login.as_ref().and_then(|login| login.device);
         if let (Some(device), Some(state)) = (device, self.current_device_state()) {
@@ -531,7 +679,7 @@ fn log_resume_decision(resuming: bool, have_authkey: bool, ephemeral: bool) {
         }
     } else if have_authkey {
         tracing::info!(
-            "persisted intent is up; auto-starting with the auth key from the config file or TS_AUTH_KEY"
+            "persisted intent is up; auto-starting with the auth key of the login that is open, or with TS_AUTH_KEY"
         );
     } else {
         // No key to resume from and none provided — surface why so the operator can act.
