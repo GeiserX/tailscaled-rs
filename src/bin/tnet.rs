@@ -7121,6 +7121,9 @@ fn exit_with_daemon_error(message: &str) -> ! {
 
 /// The JSON of `debug hostinfo` (Go `runHostinfo`, `cmd/tailscale/cli/debug.go:818-823`): the fields
 /// of `tailcfg.Hostinfo` that the engine detects, in Go's order, each left out when it is empty.
+///
+/// `Desktop` never shows here, unlike in Go: the engine looks for a desktop only when a node registers, and
+/// that happens in the daemon.
 fn debug_hostinfo_json(host: &tailscale::HostInfoData, hostname: &str) -> Result<String> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "PascalCase")]
@@ -7141,12 +7144,18 @@ fn debug_hostinfo_json(host: &tailscale::HostInfoData, hostname: &str) -> Result
         distro_version: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
         distro_code_name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        desktop: Option<bool>,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        device_model: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
         hostname: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
         machine: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
         go_arch: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        go_arch_var: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
         go_version: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
@@ -7164,10 +7173,13 @@ fn debug_hostinfo_json(host: &tailscale::HostInfoData, hostname: &str) -> Result
         distro: &host.distro,
         distro_version: &host.distro_version,
         distro_code_name: &host.distro_code_name,
+        desktop: host.desktop,
+        device_model: &host.device_model,
         // Go `dnsname.FirstLabel`.
         hostname: hostname.split('.').next().unwrap_or_default(),
         machine: &host.machine,
         go_arch: &host.go_arch,
+        go_arch_var: &host.go_arch_var,
         go_version: &host.go_version,
         cloud: &host.cloud,
     })?;
@@ -25261,11 +25273,14 @@ mod tests {
             os: "linux".into(),
             os_version: "6.1".into(),
             go_arch: "amd64".into(),
+            go_arch_var: "v1".into(),
             go_version: "go1.27".into(),
             machine: "x86_64".into(),
             distro: "debian".into(),
             distro_version: String::new(),
             distro_code_name: String::new(),
+            desktop: Some(false),
+            device_model: "Raspberry Pi 4".into(),
             container: Some(false),
             env: tailscale::EnvType::Unknown,
             cloud: String::new(),
@@ -25278,9 +25293,12 @@ mod tests {
   "OSVersion": "6.1",
   "Container": false,
   "Distro": "debian",
+  "Desktop": false,
+  "DeviceModel": "Raspberry Pi 4",
   "Hostname": "box",
   "Machine": "x86_64",
   "GoArch": "amd64",
+  "GoArchVar": "v1",
   "GoVersion": "go1.27"
 }"#
         );

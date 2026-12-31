@@ -22,6 +22,7 @@ What is worth protecting, roughly in descending order of damage if disclosed:
 | Asset | Where it lives | Why it matters |
 |---|---|---|
 | **Node / machine / WireGuard private keys** | Held by the **engine**; persisted unencrypted under the state dir (`node.key.json`) | Disclosure lets an attacker impersonate this node on the tailnet and decrypt its traffic. |
+| **Private keys of TLS certificates, and the ACME account key** | Made by the **engine**; unencrypted in `certs` in the state dir, each file `0600` | Disclosure lets an attacker pose as this node's HTTPS name until the certificate expires, and order or revoke certificates with the account. |
 | **Pre-auth keys** (`tskey-auth-…`) | Transit only — CLI → LocalAPI → engine registration call. Never stored by the daemon. | A leaked auth key lets an attacker enroll a rogue node into the tailnet. |
 | **Tailnet membership / identity** | Defined by the keys above + the control plane's netmap | The node's place in the mesh: which peers it trusts, which routes it accepts. |
 | **Traffic confidentiality** | The engine's WireGuard data plane (direct UDP or DERP relay) | The actual application data flowing over the overlay. |
@@ -46,7 +47,7 @@ flowchart TB
             DAEMON["tailnetd<br/>(IPN state machine + engine)"]
         end
         OTHERUSER["Other unprivileged users<br/>(untrusted)"]
-        DISK[("State dir 0700<br/>node.key.json · prefs.json<br/>unencrypted at rest")]
+        DISK[("State dir 0700<br/>node.key.json · prefs.json · certs/<br/>unencrypted at rest")]
     end
     CONTROL["Control plane<br/>(Headscale / Tailscale)"]
     PEERS["Tailnet peers"]
@@ -467,12 +468,18 @@ already hold.
 
 ### 5.8 State at rest is UNENCRYPTED — a recorded decision, adversaries (b) and raw-disk access
 
-The node key, the WireGuard key material the engine persists, and `prefs.json` are written as
+The node key, the WireGuard key material the engine persists, `prefs.json`, and the keys of TLS certificates in
+`certs` are written as
 **plain files** under a `0700` state dir (§2, boundary ④). Filesystem permissions and the §4.7
 process hardening are the whole of the protection: nothing on disk is sealed to a key. Anyone who
 can read the raw disk — root, an offline attacker with the drive, a backup, a snapshotted VM image,
 a container layer pushed to a registry — reads the node's identity and can impersonate it on the
 tailnet until the key is revoked.
+
+The node tells the control server that its state is not encrypted (`Hostinfo.StateEncrypted`), as Go does.
+
+Nothing deletes the files in `certs`: not a logout, not the end of a profile, and not a new name of the node. Go
+keeps them too. [usage.md](usage.md#certificates-for-tnet-cert-and-tnet-serve---https) says how to delete an old key.
 
 Go `tailscaled` has two flags for exactly this, and **this fork implements neither**:
 

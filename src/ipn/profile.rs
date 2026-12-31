@@ -247,6 +247,13 @@ pub(super) fn profile_netmap_cache_dir(state_dir: &Path, id: &str) -> PathBuf {
     }
 }
 
+/// The folder for TLS certificates and the ACME account key, which the engine makes at the first order
+/// (`tailscale::Config.cert_dir`). All profiles share it, and a logout or the end of a profile leaves it, as
+/// in Go: each file is for one name (v1.106.8 `feature/acme/certstore.go:68-86`).
+pub(super) fn cert_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("certs")
+}
+
 /// Path of the `current-profile` pointer file.
 pub(super) fn current_profile_path(state_dir: &Path) -> PathBuf {
     state_dir.join("current-profile")

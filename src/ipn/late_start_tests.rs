@@ -838,3 +838,44 @@ async fn control_can_read_only_what_the_documents_say() {
     be.lock().await.stop_device().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Nothing here can update the daemon when control asks. The node must say so, and not report a success, also
+/// with `--auto-update`. It tells control that it allows updates only where `tnet update` works.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_hears_that_the_node_did_not_update() {
+    let dir = std::env::temp_dir().join(format!("tailnetd-c2n-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::new(Tailnet::default());
+    let mut be = Backend::load(&dir).await.unwrap();
+    be.prefs.auto_update_apply = Some(true);
+    let config = tailscale::Config {
+        control_server_url: control_for(answer.subscribe(), tailnet.clone())
+            .await
+            .parse()
+            .unwrap(),
+        allow_http_key_fetch: true,
+        ..be.build_config().await.unwrap()
+    };
+    let device = tailscale::Device::new(&config, None).await.unwrap();
+    device.self_node().await.unwrap();
+    for (n, method) in ["GET", "POST"].into_iter().enumerate() {
+        let answer = c2n(&tailnet, n, &format!("{method} /update")).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{method}: {answer}");
+        assert!(answer.contains("unknown c2n path"), "{method}: {answer}");
+    }
+
+    let host = tailnet.borrow().nodes[0]["Hostinfo"].clone();
+    let can_update = super::selfupdate::auto_update_refusal().is_none();
+    assert_eq!(host["AllowsUpdate"] == true, can_update, "{host}");
+    let package = if cfg!(target_os = "macos") {
+        "tailnetd"
+    } else {
+        ""
+    };
+    assert_eq!(host["Package"].as_str().unwrap_or(""), package, "{host}");
+    assert_eq!(host["StateEncrypted"], false, "{host}");
+    device.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}

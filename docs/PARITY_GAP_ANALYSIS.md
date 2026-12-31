@@ -696,7 +696,7 @@ would violate the honest-omission rule). Each rides the next pin bump once its a
 | Incremental peer deltas on the notify bus (`PeerChangedPatch`/`PeersChanged`/`PeersRemoved`) | `tsd-iqq.11` (Phase 3) | **#28** (shipped) | **Shipped**: a watch that sets `peer_changes` or `peer_patches` gets the changes instead of the full peer set. |
 | Mutating web UI (Go `ManageServerMode`) | `tsd-bvc` (in progress since 2026-06-15) | **#29** | Needs a control-backed web-client session-auth flow + owner identity on whois. The read-only loopback UI ships; mutation would *exceed* Go without this. |
 | `tnet drive` (Taildrive) | `tsd-eka` | — | Needs a whole engine WebDAV / virtual-disk subsystem; none exists. |
-| `debug hostinfo` (the local `Hostinfo` this node advertises to control) | `tsd-b15` | **#32** (shipped) | **Shipped**: `tnet` prints what the engine's `HostInfoData::detect()` finds, without the daemon, as Go does. |
+| `debug hostinfo` (the local `Hostinfo` this node advertises to control) | `tsd-b15` | **#32** (shipped) | **Shipped**: `tnet` prints what the engine's `HostInfoData::detect()` finds, without the daemon, as Go does. `Desktop` is missing: the engine looks for it only when a node registers. |
 | The magicsock knobs of `debug` (`rotate-disco-key`, `derp-set-on-demand`, `derp-unset-on-demand`, `pick-new-derp`, `force-prefer-derp`, `break-*-conns`, `force-netmap-update`, `peer-endpoint-changes`, `set-expire`, `ts2021`, `dial-types`, `peer-relay-servers`) + the event-bus reads (`daemon-bus-events`/`-graph`/`-queues`) | `tsd-b15` | — | Each needs an engine accessor, a magicsock knob or an event bus. The list was read at pin `9d847a6e`. `debug netmap`, `debug derp-map` and `debug control-knobs` shipped. `debug portmap` left this row when the port mapper shipped; every other pure-local cherry-pick is already shipped. |
 | The port mapper's mapping reaching the data plane | `tsd-vxb` (residual) | *(no ask filed)* | `src/portmap.rs` acquires a real NAT-PMP/PCP mapping and reports it, but Go hands the resulting `external` address to magicsock as an advertised endpoint. The engine owns magicsock and exposes no way to inject an externally-learned endpoint, so the mapping is diagnostic only. Filing this ask is what turns the port mapper from an answer to "would my router help?" into a NAT-traversal win. |
 | `serve_path` segment-boundary match (`/apifoo` must not match a `/api` mount) | `tsd-k4q` | **#30** (fixed) | Engine bug (the request-time mux is engine-owned); the fix is transparent to the daemon. Fixed in engine v0.44.0 (`e41d208`, engine #307), which the pin carries. `tsd-k4q` can close once a daemon test confirms it. |
@@ -870,8 +870,8 @@ not silently weaker than Go. They are surfaced to the user where relevant.
   engine uses the same names as `tailscaled`, so a cleanup could cut the connection of a running one.
   `--cleanup` ends with 1 if something could not be removed or read, or if a daemon still answers; Go always
   ends with 0. An exit code of 0 does not prove that the host is clean: without root, in a build without TUN or
-  with `TAILNETD_NO_REAP=1` it does not look at the network settings, and firewall rules and addresses on Linux
-  stay until the next start in TUN mode.
+  with `TAILNETD_NO_REAP=1` it does not look at the network settings, nor for Go's `tailscaled`, and firewall
+  rules and addresses on Linux stay until the next start in TUN mode.
 - **`--no-logs-no-support`** is an honest no-op (this daemon never uploads logs anywhere).
 - **The SSH-server host gate** ports two of Go's five refusals and declines three on the record
   (`src/featureknob.rs`): `TS_DISABLE_SSH_SERVER` and the unsupported-OS arm ship; the Synology and

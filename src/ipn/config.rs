@@ -910,6 +910,22 @@ pub(super) fn names_control_server(control_url: Option<&str>) -> bool {
         || std::env::var("TS_CONTROL_URL").is_ok_and(|url| url::Url::parse(&url).is_ok())
 }
 
+/// What the daemon tells control about itself (Go v1.106.8 `hostinfo/hostinfo.go:55-75`).
+///
+/// - The package is empty on Linux, as in Go outside a snap or a container build. On macOS Go sends the
+///   name of its daemon, so this sends `tailnetd`.
+/// - `can_update` says whether an operator can update this installation with `tnet update`. Only then does
+///   `--auto-update` reach control. The daemon does not update itself when control asks: the engine answers
+///   that request with an error (`docs/ENGINE_ASKS.md`, ask #43).
+/// - The state is in plain files (`docs/THREAT_MODEL.md` §5.8).
+fn program_info(os: &str, can_update: bool) -> tailscale::ProgramInfo {
+    tailscale::ProgramInfo {
+        package: if os == "macos" { "tailnetd" } else { "" }.to_owned(),
+        can_update,
+        state_encrypted: Some(false),
+    }
+}
+
 /// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
 /// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
 /// legacy one with a rename, and that rename could land over a key the node-key writer has just
@@ -994,8 +1010,8 @@ pub(super) fn build_config_with_key(
     // difference decides how `set` reconciles a RUNNING node (see `SetOptions::needs_rebuild`):
     //
     // (a) ADVERTISED — these cross the control wire. The engine folds `advertise_app_connector` into
-    //     `Hostinfo.AppConnector` and `auto_update_apply == Some(true)` into `Hostinfo.AllowsUpdate`,
-    //     at registration AND on every map request. They are construction-time `Config` fields with
+    //     `Hostinfo.AppConnector` and `auto_update_apply == Some(true)` into `Hostinfo.AllowsUpdate`
+    //     (only if `program.can_update` is set too), at registration AND on every map request. They are construction-time `Config` fields with
     //     no runtime setter, so changing one on a live node requires rebuilding the device.
     // (b) CARRIED — the engine stores them (threading each to `ts_control::Config`) but never acts on
     //     them and never sends them; its own field docs say so. The daemon is the layer that would
@@ -1011,6 +1027,10 @@ pub(super) fn build_config_with_key(
     super::check_app_connector(prefs.advertise_app_connector)?;
     config.advertise_app_connector = prefs.advertise_app_connector;
     config.auto_update_apply = prefs.auto_update_apply;
+    config.program = program_info(
+        std::env::consts::OS,
+        super::selfupdate::auto_update_refusal().is_none(),
+    );
     config.auto_update_check = prefs.auto_update_check;
     config.operator_user = prefs.operator_user.clone();
     config.node_nickname = prefs.node_nickname.clone();
@@ -1247,6 +1267,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_program_says_what_it_is() {
+        for (os, package) in [("linux", ""), ("macos", "tailnetd")] {
+            for can_update in [false, true] {
+                let program = program_info(os, can_update);
+                assert_eq!(program.package, package, "{os}");
+                assert_eq!(program.can_update, can_update);
+                assert_eq!(program.state_encrypted, Some(false));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn update_check_reaches_the_engine_config_and_defaults_on() {
         // Go `tailscale set --update-check` → `ipn.Prefs.AutoUpdate.Check`, default TRUE
@@ -1409,8 +1441,7 @@ mod tests {
     async fn wire_advertised_prefs_reach_the_control_config_register_and_map_requests_read() {
         // The pref that genuinely crosses the control wire must survive the LAST seam the daemon
         // can observe: `tailscale::Config` → `ts_control::Config`. That struct is exactly what the
-        // engine's registration (`ts_control/src/tokio/register.rs`, `allows_update:
-        // config.auto_update_apply == Some(true)`) and every streaming map request
+        // engine's registration (`ts_control/src/tokio/register.rs`, `allows_update`) and every streaming map request
         // (`ts_control/src/tokio/client.rs`, `.allows_update(...)`) read when they build `HostInfo`.
         // The MapRequest builder itself is private to the engine, so this is the furthest the daemon
         // can assert — and it is the point where a dropped daemon→engine mapping would actually show
@@ -1426,6 +1457,12 @@ mod tests {
             control.auto_update_apply,
             Some(true),
             "--auto-update must reach the control config that fills HostInfo.AllowsUpdate"
+        );
+        let can_update = super::super::selfupdate::auto_update_refusal().is_none();
+        assert_eq!(
+            control.program,
+            program_info(std::env::consts::OS, can_update),
+            "without `can_update` the engine keeps --auto-update off the wire"
         );
 
         // A default node advertises neither (`AppConnector:false`, `AllowsUpdate` omitted), so the

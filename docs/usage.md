@@ -153,18 +153,23 @@ against. `set` never re-authenticates and never changes whether the node is up o
 
 ### Certificates for `tnet cert` and `tnet serve --https`
 
-The node gets these certificates from Let's Encrypt and keeps them only in memory. A new node inside `tailnetd` starts
-without them, and orders a new certificate as soon as it needs one. These are examples of what makes a new node:
+The node gets these certificates from Let's Encrypt and keeps them in the folder `certs` of its state directory, so a
+restart orders no new one. All profiles share this folder. The files that `tnet cert` writes for you are copies.
 
-- a start of `tailnetd`
-- `tnet up` after `tnet down`
-- a switch to another profile
-- `tnet set` with `--shields-up`, `--ssh`, `--advertise-tags`, `--advertise-connector` or `--auto-update`
-- `tnet reload-config`
+- `<name>.pem` has the private key and the certificate of a name.
+- `acme-account.key.pem` is the key of the account at Let's Encrypt. If you move from Go's `tailscaled`, you can copy its
+  file of this name there. Its `.crt` and `.key` files are not read, so the node orders new certificates.
+
+The files are private to the user of `tailnetd`, and they are not encrypted. Nothing deletes them, as in Go: not
+`tnet logout`, not the end of a profile, and not a new name of the node. To delete an old key, stop `tailnetd` and remove
+its file. If you remove the file of a name that you still use, the node orders a new certificate.
+
+**The state directory must be writable for this.** If the node cannot use the folder, it still connects, but it orders no
+certificate. `tnet cert` then names the path, and HTTPS ports of `tnet serve` are not served. The log says why in a line
+with `no certificate`. Repair the folder and restart `tailnetd`.
 
 Let's Encrypt gives [at most 5 certificates in 7 days for the same names](https://letsencrypt.org/docs/rate-limits/).
-After that, the node can get no new one for up to 34 hours, and HTTPS connections to its served ports fail. So do not
-restart a node with HTTPS again and again. The files that `tnet cert` wrote stay valid until they expire.
+After that, the node can get no new one for up to 34 hours.
 
 ### The Linux firewall
 
@@ -308,4 +313,5 @@ it brings the node up and also when the node stays down. A build with TUN also d
   if a `tailnetd` still answers on its socket. It never touches the node key or the settings of the node.
 - Set `TAILNETD_NO_REAP=1` to leave the host alone in both cases.
 - Without root, in a build without TUN or with `TAILNETD_NO_REAP=1`, `--cleanup` does not look at the network
-  settings. It says so and ends with 0.
+  settings. It says so and ends with 0, unless a `tailnetd` still answers on its socket or the old socket cannot be
+  removed.

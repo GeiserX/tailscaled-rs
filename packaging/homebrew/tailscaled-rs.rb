@@ -13,8 +13,8 @@
 class TailscaledRs < Formula
   desc "Rust system daemon that joins a WireGuard-based mesh overlay network"
   homepage "https://github.com/GeiserX/tailscaled-rs"
-  url "https://github.com/GeiserX/tailscaled-rs/archive/refs/tags/v0.76.2.tar.gz"
-  sha256 "5aadb80d47863a93a4a60459f8c5cd07b2afd54ac610674760324763612cc371"
+  url "https://github.com/GeiserX/tailscaled-rs/archive/refs/tags/v0.77.0.tar.gz"
+  sha256 "fde6534887d3e93af4371800b134fb4da9e362548a9fc251bbf747c8025552f9"
   license "BSD-3-Clause"
   head "https://github.com/GeiserX/tailscaled-rs.git", branch: "main"
 
