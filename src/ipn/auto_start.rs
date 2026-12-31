@@ -16,8 +16,8 @@ use super::{
 pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
 /// The same for an engine that ended by itself.
 pub const WARN_ENGINE_ENDED: &str = "The node is down, because its engine stopped";
-/// Why a node that has an auth key in its config file is still not logged in.
-pub(super) const WARN_FILE_KEY_REFUSED: &str = "The control server refused the AuthKey in the config \
+/// Why a node that has an auth key in its config file is still not logged in. `tnet status` looks for it.
+pub const WARN_FILE_KEY_REFUSED: &str = "The control server refused the AuthKey in the config \
      file. To log in with a key, put a new AuthKey in the file and run \"tnet reload-config\".";
 
 /// Which auth key a start of the daemon's own may use.

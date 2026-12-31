@@ -85,7 +85,8 @@ mod lock;
 mod netmap_view;
 use auto_start::StartKey;
 pub use auto_start::{
-    WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, drive_auto_start, drive_switch_profile,
+    WARN_ENGINE_ENDED, WARN_FILE_KEY_REFUSED, WARN_NODE_NOT_STARTED, drive_auto_start,
+    drive_switch_profile,
 };
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
 pub(crate) use diag::{check_host_setting_caller, check_path_caller};

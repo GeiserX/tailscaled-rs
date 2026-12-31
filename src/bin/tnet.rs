@@ -5857,11 +5857,14 @@ async fn run_status(
 /// first, but only in `NoState`, where it may explain the state. Go also names `Starting` in that
 /// condition, which its own check above has already let through. The block also comes when the node
 /// tried to start by itself and could not: nothing else shows that, and "Logged out." is not why.
+/// The same is true for a refused auth key of the config file.
 fn not_running_status(s: &tailscaled_rs::localapi::StatusReport) -> Option<String> {
     let description = is_running_or_starting(&s.state, s.auth_url.as_deref())?;
     let mut out = String::new();
     let again = starts_again(s);
-    let explains = s.state == tailscaled_rs::ipn::State::NoState.as_str();
+    let refused = |h: &String| h == tailscaled_rs::ipn::WARN_FILE_KEY_REFUSED;
+    let explains =
+        s.state == tailscaled_rs::ipn::State::NoState.as_str() || s.health.iter().any(refused);
     if !s.health.is_empty() && (explains || again.is_some()) {
         out.push_str(&health_block(&s.health));
         out.push('\n');
@@ -29641,6 +29644,11 @@ mod tests {
         assert_eq!(
             status(&why),
             format!("# Health check:\n#     - {why}\n\nLogged out.\n")
+        );
+        let refused = tailscaled_rs::ipn::WARN_FILE_KEY_REFUSED;
+        assert_eq!(
+            status(refused),
+            format!("# Health check:\n#     - {refused}\n\nLogged out.\n")
         );
         // Go shows no health in this state.
         assert_eq!(status("another problem"), "Logged out.\n");
