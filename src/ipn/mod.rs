@@ -3750,9 +3750,6 @@ async fn build_until_settled(
                     next.start_with_the_login();
                 }
                 if let Err(e) = &next {
-                    // Nobody builds the reserved generation now. Left in place, it would make every
-                    // later `set` hand its change to a build that does not exist.
-                    be.building_generation = None;
                     be.wake_lifecycle_watchers();
                     record(&mut be, e, sent.as_ref());
                 }
@@ -5979,7 +5976,7 @@ impl Backend {
             #[cfg(test)]
             test_device_states: Default::default(),
             #[cfg(test)]
-            test_sys_policy: None,
+            test_sys_policy: tests::LOAD_POLICY.with_borrow(Clone::clone),
             #[cfg(test)]
             test_target_os: None,
             localapi_socket_path: None,
@@ -5987,6 +5984,8 @@ impl Backend {
         backend.has_node_key = backend.has_persisted_node_key().await;
         // Go reconciles system policy on every profile load, and this is one (the daemon's own, at
         // boot). IN MEMORY ONLY — see `reconcile_sys_policy` for why loading must not write.
+        // An older release did not record the server of the login, so ask before the policy names another.
+        backend.prefs.login_server = backend.recorded_login_server();
         backend.reconcile_sys_policy("profile load");
         backend.adopt_profile_prefs(false);
         Ok(backend)
@@ -6991,6 +6990,8 @@ impl Backend {
         // A profile load, exactly like the one in `load`: system policy applies to the newly-active
         // profile's prefs too, so a switch cannot be used to step out from under it. In memory only
         // (the swap above already persisted everything a switch owes to disk).
+        // The server of its login first, as in `load`.
+        self.prefs.login_server = self.recorded_login_server();
         self.reconcile_sys_policy("profile switch");
         self.adopt_profile_prefs(carried_operator);
         // The device is down (we tore it down above, and a start of the target is up to the caller), so
@@ -8697,6 +8698,7 @@ impl Backend {
         let undo = self.save_before_bring_up(&opts).await?;
         // Before the prefs name the new server.
         self.prefs.login_server = self.recorded_login_server();
+        let states = self.device.as_ref().map(|dev| dev.watch_state());
         let stopped = self
             // Recording a login saves the prefs in use, which still name the old server.
             .stop_and_clear_key(opts.force_reauth, undo.is_none(), &mut forced_login)
@@ -8713,7 +8715,15 @@ impl Backend {
             });
         }
 
-        // The old device can have confirmed a login while it stopped, so not before.
+        // Nothing refuses this bring-up any more. If it fails from here on, a build that is under way must
+        // not install the settings of before.
+        self.cancel_build_in_flight();
+        // The old device can have confirmed a login while it stopped, so not before. Its state stays after
+        // the end of the engine.
+        if states.is_some_and(|states| confirms_enrolment(&states.borrow())) {
+            self.prefs.has_logged_in = true;
+            self.prefs.login_server = self.device_server.as_ref().map(login_server_name);
+        }
         let login_server = self.prefs.login_server.clone();
         // This bring-up makes a new key, and the login belongs to the old one. The key file decides, so a
         // file that was lost counts too. Saved below, before the key is made.
@@ -8902,7 +8912,14 @@ impl Backend {
         match self.redo_build {
             Some((superseded, reserved)) if superseded == built => {
                 self.redo_build = None;
-                reserved == self.generation && self.prefs.want_running
+                let redo = reserved == self.generation && self.prefs.want_running;
+                if redo {
+                    // Nobody builds the reserved generation now, and the new build takes its own. Left in
+                    // place after a failure, it would make every later `set` hand its change to a build that
+                    // does not exist.
+                    self.building_generation = None;
+                }
+                redo
             }
             _ => false,
         }
@@ -28900,6 +28917,9 @@ mod tests {
         /// `default_from_env`, for the tests on this thread only (the runtime is current-thread,
         /// so the bring-up tasks a test spawns run here too).
         pub(super) static ENV_AUTH_KEY: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+        /// The system policy that [`Backend::load`] finds on this thread.
+        pub(super) static LOAD_POLICY: std::cell::RefCell<Option<Vec<crate::localapi::PolicySetting>>> =
             const { std::cell::RefCell::new(None) };
         /// Stands in for `TS_CLIENT_SECRET`, in the same way.
         pub(super) static ENV_CLIENT_SECRET: std::cell::RefCell<Option<String>> =

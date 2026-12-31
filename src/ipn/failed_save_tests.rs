@@ -15,7 +15,7 @@ use super::{
     drive_switch_profile, drive_up,
     late_start_tests::{Answer, control},
     profile,
-    tests::{Files, backend_for, files_in},
+    tests::{Files, LOAD_POLICY, backend_for, files_in, hold_builds, wait_for_bring_up_in_flight},
 };
 
 /// A way to make saves fail.
@@ -684,4 +684,132 @@ async fn a_move_to_another_server_that_fails_keeps_the_files_or_tries_again() {
     drop(be.begin_up(UpOptions::default(), None).await.unwrap());
     assert!(!old.exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An older release did not record the server of a login. The policy can name another server as soon as the
+/// daemon or a switch loads the profile, and the login still belongs to the server of the saved settings.
+#[tokio::test]
+async fn the_policy_does_not_hide_the_server_of_an_older_login() {
+    const A: &str = "https://hs.example.com/";
+    const B: &str = "https://other.example.com/";
+    let policy = |server: &str| {
+        let policy = serde_json::json!({ "LoginURL": server }).to_string();
+        super::syspolicy::resolve_json_for_test(&policy).unwrap()
+    };
+    for by_switch in [false, true] {
+        for set_first in [false, true] {
+            for (server, cleared) in [(B, true), (A, false)] {
+                let name = format!("switch: {by_switch}, set: {set_first}, to {server}");
+                let (mut be, cache) = with_a_login("older", A, None).await;
+                let dir = be.state_dir.clone();
+                let mut be = if by_switch {
+                    be.switch_to_empty_profile().await.unwrap();
+                    be.test_sys_policy = Some(policy(server));
+                    be.switch_profile(profile::DEFAULT_PROFILE_ID)
+                        .await
+                        .unwrap();
+                    be
+                } else {
+                    LOAD_POLICY.set(Some(policy(server)));
+                    let be = Backend::load(&dir).await.unwrap();
+                    LOAD_POLICY.set(None);
+                    be
+                };
+                assert_eq!(be.prefs.control_url.as_deref(), Some(server), "{name}");
+                if set_first {
+                    let set = super::SetOptions {
+                        hostname: Some("a-name".to_owned()),
+                        ..Default::default()
+                    };
+                    be.begin_set(set).await.unwrap();
+                    let saved = std::fs::read(dir.join("prefs.json")).unwrap();
+                    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+                    assert_eq!(saved["login_server"], A, "{name}");
+                    let policy = be.test_sys_policy.take();
+                    be = Backend::load(&dir).await.unwrap();
+                    be.test_sys_policy = policy;
+                }
+                drop(be.begin_up(UpOptions::default(), None).await.unwrap());
+                assert_eq!(!cache.join("old").exists(), cleared, "{name}");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+}
+
+/// A move to another server that fails after its settings are saved ends the build that is under way for the
+/// old server. The command that started that build returns.
+#[tokio::test]
+async fn a_failed_move_ends_the_build_for_the_old_server() {
+    if is_root() {
+        return;
+    }
+    const A: &str = "http://127.0.0.1:1/";
+    const B: &str = "http://127.0.0.1:2/";
+    for (broken, why) in [
+        ("cache", "another control server"),
+        ("key", "node.key.json"),
+    ] {
+        let (mut be, cache) = with_a_login("in-flight", A, Some(A)).await;
+        let (dir, key) = (be.state_dir.clone(), be.key_path.clone());
+        let hold = hold_builds(&mut be).await;
+        let be = Arc::new(Mutex::new(be));
+        let first = tokio::spawn({
+            let be = be.clone();
+            async move { drive_up(&be, None, None, UpOptions::default()).await }
+        });
+        wait_for_bring_up_in_flight(&be).await;
+        match broken {
+            "cache" => mode(&cache, 0o500),
+            _ => std::fs::write(&key, "no key").unwrap(),
+        }
+        let moved = drive_up(&be, None, None, to(B)).await.unwrap_err();
+        let moved = format!("{moved:#}");
+        assert!(moved.contains(why), "{moved}");
+        assert!(!be.lock().await.bring_up_in_flight(), "{broken}");
+        drop(hold);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(60), first).await;
+        let first = first.expect("the first command returns").unwrap();
+        let be = be.lock().await;
+        assert!(be.device.is_none(), "{broken}: a node on the old server");
+        assert_eq!(be.prefs.control_url.as_deref(), Some(B));
+        let first = first.unwrap_err().to_string();
+        assert!(first.contains("a newer start replaced"), "{first}");
+        assert_eq!(cache.join("old").exists(), broken == "cache");
+        mode(if broken == "cache" { &cache } else { &dir }, 0o700);
+        drop(be);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The server can confirm the login after the daemon asked for the last time, while the old device stops.
+/// The files of the node then belong to that server.
+#[tokio::test]
+async fn a_login_that_is_confirmed_at_the_stop_counts_for_a_move() {
+    use tailscale::DeviceState;
+    const A: &str = "https://hs.example.com/";
+    for (then, cleared) in [(Some(A), true), (None, false)] {
+        let node = Node::start("confirmed-at-the-stop").await;
+        let mut be = node.be.lock().await;
+        let mut states = be.device.as_ref().unwrap().watch_state();
+        let runs = states.wait_for(|state| matches!(state, DeviceState::Running));
+        let runs = tokio::time::timeout(std::time::Duration::from_secs(60), runs).await;
+        drop(runs.expect("the node runs").unwrap());
+        // The login on record is an older one, on another server, and the daemon has not seen the new one.
+        be.prefs.has_logged_in = true;
+        be.prefs.login_server = Some(A.to_owned());
+        *be.test_device_states.lock().unwrap() = [DeviceState::Connecting].into();
+        let cache = profile::profile_netmap_cache_dir(&be.state_dir, &be.current_profile);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("new"), "a chain").unwrap();
+        drop(
+            be.begin_up(then.map(to).unwrap_or_default(), None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(!cache.join("new").exists(), cleared, "{then:?}");
+        be.test_device_states.lock().unwrap().clear();
+        drop(be);
+        node.end().await;
+    }
 }
