@@ -34,6 +34,20 @@ memory only.
 - **A login of your own wins.** `tnet up` with a key or with `--force-reauth`, `tnet logout` and `tnet switch` end the
   use of the key in the file until the next reload or restart.
 
+### A new login does not start with the Tailnet Lock of the old one
+
+A node that left its tailnet could keep the Tailnet Lock of the old one, which then locked it out of the new one. Now the
+next start deletes the saved network map and Tailnet Lock state of the old login in two more cases:
+
+- **The node goes to another control server**, with `tnet up --login-server`, the config file or a policy. This also
+  counts if you go back before the new login is done: the node then takes the lock from the first server again.
+- **The node key is gone**, for example because `tnet switch remove` stopped halfway or because somebody deleted the
+  file. A key file that cannot be read is not lost, and nothing is deleted.
+
+If these files cannot be deleted, `tnet up` ends with 1 and the node does not start. A node that moves to another tailnet
+on the same control server keeps the old lock. `tnet status` now names the ways out: `tnet lock local-disable`, or
+`tnet logout` and `tnet up`.
+
 ## 0.78.0
 
 ### Certificates are kept on disk

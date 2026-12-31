@@ -485,3 +485,203 @@ async fn a_file_that_was_only_prepared_is_no_profile() {
     assert_eq!(be.current_profile, "abcd");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A removal that stops halfway leaves the netmap cache with its Tailnet-Lock chain, but no key. A new login
+/// of that profile starts only without them, also after a restart.
+#[tokio::test]
+async fn a_new_login_waits_until_the_files_of_a_lost_one_are_gone() {
+    if is_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("tailnetd-old-chain-{}", std::process::id()));
+    let work = dir.join("profiles/work");
+    let cache = work.join("netmap-cache");
+    if cache.exists() {
+        mode(&cache, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut be = backend_for(&dir);
+    be.create_profile("work").await.unwrap();
+    std::fs::write(work.join("node.key.json"), "a key").unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    let old = cache.join("old");
+    std::fs::write(&old, "a chain").unwrap();
+    be.switch_profile("default").await.unwrap();
+    mode(&cache, 0o500);
+    be.delete_profile("work").await.unwrap_err();
+    assert!(old.exists() && !work.join("node.key.json").exists());
+
+    let answer = watch::Sender::new(Answer::Accept);
+    let server = control(answer.subscribe()).await;
+    // Each start is a new daemon.
+    let up = async || {
+        let mut be = Backend::load(&dir).await.unwrap();
+        be.switch_profile("work").await.unwrap();
+        be.prefs.control_url = Some(server.clone());
+        let be = Arc::new(Mutex::new(be));
+        let done = drive_up(&be, None, None, UpOptions::default()).await;
+        be.lock().await.stop_device().await;
+        done
+    };
+    for _ in 0..2 {
+        let error = format!("{:#}", up().await.unwrap_err());
+        assert!(error.contains("netmap-cache"), "{error}");
+        // With a new key, the next start could not tell that the files are old.
+        assert!(old.exists() && !work.join("node.key.json").exists());
+    }
+    mode(&cache, 0o700);
+    up().await.unwrap();
+    assert!(!old.exists() && work.join("node.key.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A key that is there, or that waits for its save, still has its login: the cache stays.
+#[tokio::test]
+async fn a_key_that_is_not_lost_keeps_the_files_of_its_login() {
+    let node = Node::start("kept-cache").await;
+    let mut be = node.be.lock().await;
+    be.stop_device().await;
+    let key_path = be.key_path.clone();
+    let key = std::fs::read(&key_path).unwrap();
+    let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+    std::fs::create_dir_all(&cache).unwrap();
+    let old = cache.join("old");
+    std::fs::write(&old, "a chain").unwrap();
+
+    std::fs::write(&key_path, "not a key").unwrap();
+    be.begin_up(UpOptions::default(), None).await.err().unwrap();
+    assert!(old.exists(), "damaged");
+
+    std::fs::remove_file(&key_path).unwrap();
+    std::fs::create_dir(&key_path).unwrap();
+    be.begin_up(UpOptions::default(), None).await.err().unwrap();
+    assert!(old.exists(), "unreadable");
+    std::fs::remove_dir(&key_path).unwrap();
+
+    let path = key_path.clone();
+    let save = Box::new(move || {
+        std::fs::write(&path, &key).unwrap();
+        Box::pin(async { true }) as _
+    });
+    be.unsaved_keys.lock().unwrap().insert(key_path, save);
+    drop(be);
+    let up = drive_up(&node.be, None, None, UpOptions::default()).await;
+    up.unwrap();
+    assert!(old.exists(), "waits for its save");
+    node.end().await;
+}
+
+/// A profile with a key and the login `login_server`, and a file in its netmap cache.
+async fn with_a_login(
+    name: &str,
+    control_url: &str,
+    login_server: Option<&str>,
+) -> (Backend, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("tailnetd-moves-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut be = backend_for(&dir);
+    let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("old"), "a chain").unwrap();
+    let key = tailscale::config::load_key_file(&be.key_path, Default::default()).await;
+    key.unwrap();
+    be.has_node_key = true;
+    be.prefs.control_url = Some(control_url.to_owned());
+    be.prefs.has_logged_in = login_server != Some("");
+    be.prefs.login_server = login_server.map(str::to_owned);
+    be.persist_prefs().await.unwrap();
+    (be, cache)
+}
+
+fn to(server: &str) -> UpOptions {
+    UpOptions {
+        control_url: Some(server.to_owned()),
+        ..UpOptions::default()
+    }
+}
+
+/// Only a server that is known, and another one, ends the login of the old server.
+#[tokio::test]
+async fn only_another_server_clears_the_files_of_a_login() {
+    const A: &str = "https://hs.example.com/";
+    const B: &str = "https://other.example.com/";
+    for (now, login, then, cleared) in [
+        (A, Some(A), B, true),
+        // An older release did not record the server.
+        (A, None, B, true),
+        (A, Some(A), "https://hs.example.com:8443", true),
+        (A, Some(A), "https://hs.example.com", false),
+        (A, Some(A), "https://HS.example.com:443", false),
+        (A, Some(A), "https://user:password@hs.example.com", false),
+        (
+            "https://login.tailscale.com",
+            Some("https://login.tailscale.com/"),
+            "https://controlplane.tailscale.com",
+            false,
+        ),
+        // Back to the first server, before the login on the other one is done.
+        (B, Some(A), A, false),
+        // No server has confirmed the key.
+        (A, Some(""), B, false),
+        (A, Some("no url"), B, false),
+    ] {
+        let (mut be, cache) = with_a_login("servers", now, login).await;
+        drop(be.begin_up(to(then), None).await.unwrap());
+        let gone = !cache.join("old").exists();
+        assert_eq!(gone, cleared, "{login:?} at {now}, then {then}");
+        std::fs::remove_dir_all(&be.state_dir).unwrap();
+    }
+    // The settings were lost, so the server of the login is not known.
+    let (mut be, cache) = with_a_login("lost", A, None).await;
+    be.prefs.control_server_lost = true;
+    drop(be.begin_up(to(B), None).await.unwrap());
+    assert!(cache.join("old").exists());
+    std::fs::remove_dir_all(&be.state_dir).unwrap();
+}
+
+/// A move that is refused or cannot be saved changes nothing. A move whose old files cannot be deleted does
+/// not start, also after a restart, until they are gone.
+#[tokio::test]
+async fn a_move_to_another_server_that_fails_keeps_the_files_or_tries_again() {
+    if is_root() {
+        return;
+    }
+    const A: &str = "http://127.0.0.1:1/";
+    const B: &str = "http://127.0.0.1:2/";
+    let (mut be, cache) = with_a_login("fails", A, Some(A)).await;
+    let dir = be.state_dir.clone();
+    let old = cache.join("old");
+    let refused = UpOptions {
+        expected_profile: Some("another".to_owned()),
+        ..to(B)
+    };
+    be.begin_up(refused, None).await.err().unwrap();
+    assert!(old.exists(), "refused");
+    mode(&dir, 0o500);
+    be.begin_up(to(B), None).await.err().unwrap();
+    mode(&dir, 0o700);
+    assert!(old.exists(), "not saved");
+    assert_eq!(be.prefs.control_url.as_deref(), Some(A));
+
+    mode(&cache, 0o500);
+    let error = be.begin_up(to(B), None).await.err().unwrap();
+    let error = format!("{error:#}");
+    assert!(error.contains("another control server"), "{error}");
+    // The way back is open, with the files of that login.
+    let back = be.begin_up(to(A), None).await.unwrap();
+    let device = super::build_device(&back, None).await.unwrap();
+    device
+        .shutdown(Some(std::time::Duration::from_secs(5)))
+        .await;
+    drop(back);
+    assert!(old.exists(), "back");
+    be.begin_up(to(B), None).await.err().unwrap();
+    let mut be = Backend::load(&dir).await.unwrap();
+    be.begin_up(UpOptions::default(), None).await.err().unwrap();
+    assert!(old.exists());
+    mode(&cache, 0o700);
+    drop(be.begin_up(UpOptions::default(), None).await.unwrap());
+    assert!(!old.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
