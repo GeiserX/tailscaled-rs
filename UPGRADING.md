@@ -16,7 +16,8 @@ Each start for the same server gets the key until the server takes it or refuses
 - **Any login that is done drops the key**, also one at the login link.
 - **If there are two keys, the one of the open login stays.** Only a new `tnet up --auth-key`, or a new `AuthKey` in the
   config file after `tnet reload-config`, takes its place. When `tailnetd` starts, the order is as before: the config
-  file, `TS_AUTH_KEY`, the saved login, the system policy.
+  file, `TS_AUTH_KEY`, the saved login, the system policy. The order for `tnet up` has not changed either. Both are in
+  [docs/usage.md](docs/usage.md).
 - **A second `tnet up` without a key goes on with the login that is open.** On a node that never logged in, Go drops the
   key there and shows a login link. To drop the key, run `tnet up --force-reauth`. `tnet logout`, a switch to another
   profile and another control server drop it too.

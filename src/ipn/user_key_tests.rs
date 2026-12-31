@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use tailscale::DeviceState;
+use tailscale::{DeviceState, RegistrationError};
 use tokio::sync::watch;
 
 use super::{
@@ -576,6 +576,38 @@ async fn the_policy_is_asked_again_before_each_build() {
     set_policy(None);
     assert_eq!(build_again(&node, &server, "set").await, "none");
     node.end().await;
+}
+
+/// The server refuses the key of the policy, and the daemon sees that only when it stops the device for the next
+/// build. The refusal is for that key: a new one in the policy is sent, and it does not count as refused.
+#[tokio::test]
+async fn a_refusal_at_the_stop_is_not_for_a_new_key_of_the_policy() {
+    for way in ["set", "up", "always-on reconnect"] {
+        for (policy, wanted) in [("tskey-auth-POLICY2", "another"), (POLICY, "none")] {
+            let what = format!("{way}, {wanted}");
+            // No loop runs here that could see the refusal earlier.
+            let (node, server, answer) = open_login("at-the-stop", "policy", false).await;
+            answer.send_replace(Answer::Refusal);
+            node.until("refused", async |be| {
+                let state = be.current_device_state();
+                matches!(
+                    state,
+                    Some(DeviceState::Failed(RegistrationError::AuthRejected(_)))
+                )
+            })
+            .await;
+            assert!(node.be.lock().await.has_open_key(), "{what}: seen before");
+            set_policy(Some(policy));
+            let sent = build_again(&node, &server, way).await;
+            assert_eq!(sent, wanted, "{what}");
+            let be = node.be.lock().await;
+            assert_eq!(be.has_open_key(), wanted == "another", "{what}");
+            assert_eq!(refusal(&be).await.is_some(), wanted == "none", "{what}");
+            drop(be);
+            node.end().await;
+        }
+    }
+    set_policy(None);
 }
 
 /// A switch that fails leaves the node and its key on the old profile. One that works drops the key, and the

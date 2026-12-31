@@ -76,8 +76,22 @@ An auth key is kept in memory until the login is done, so a control server that 
 start of the engine for the same server gets the key, also after `tnet set`, `tnet down` or a lost engine. A second
 `tnet up` without a key goes on with that login. This differs from Go, which drops the key there if the node never logged
 in. To drop the key, run `tnet up --force-reauth`. If the server refuses the key, later starts do without it, and
-`tnet status` says which key it was. If there is more than one key when `tailnetd` starts, it uses the first of these: the
-`AuthKey` of the config file, `TS_AUTH_KEY`, the login that the node has, the `AuthKey` of the system policy.
+`tnet status` says which key it was.
+
+If there is more than one key, the first of these is used:
+
+| What happens | Order |
+|---|---|
+| `tailnetd` starts | the `AuthKey` of the config file, `TS_AUTH_KEY` of `tailnetd`, the login that the node has, the `AuthKey` of the system policy |
+| `tnet up` while a login with a key is open | the key of the command, the key of the open login |
+| `tnet up`, and the node has a login | the key of the command, the login |
+| `tnet up`, and the server has ended the login | the key of the command, the `AuthKey` of the system policy, a login link |
+| `tnet up`, and the node has no login | the key of the command, the `AuthKey` of the system policy, `TS_AUTH_KEY` of `tailnetd`, a login link |
+
+The key of the command is `--authkey-file`, `--auth-key` or `TS_AUTH_KEY` in the environment of `tnet`, in this order. That
+is not the same as `TS_AUTH_KEY` in the environment of `tailnetd`. The `AuthKey` of the system policy is not used if
+`tailnetd` runs with a config file. After the server has refused a key, `TS_AUTH_KEY` of `tailnetd` is not tried before
+`tailnetd` starts again.
 
 `tnet up --timeout <DURATION>` (Go `tailscale up --timeout`) waits for the node to reach the Running
 state after bringing it up, exiting non-zero on timeout — useful to gate a follow-up step on
