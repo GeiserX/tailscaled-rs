@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, watch};
 use super::{
     Backend, SetOptions, UpOptions, WARN_ENGINE_ENDED, WARN_NODE_NOT_STARTED, WARN_STARTS_AGAIN,
     alwayson::Actor,
-    auto_start::{Shared, start_again},
+    auto_start::{Shared, WARN_FILE_KEY_REFUSED, start_again},
     drive_auto_start, drive_reload_config, drive_set, drive_switch_profile, drive_up,
     late_start_tests::{Answer, Tailnet, control, control_for, control_with_map, login_url},
     profile, restart_loop,
@@ -19,9 +19,9 @@ use super::{
 };
 
 /// A daemon with its restart task.
-struct Daemon {
-    be: Shared,
-    dir: PathBuf,
+pub(super) struct Daemon {
+    pub(super) be: Shared,
+    pub(super) dir: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -37,7 +37,7 @@ impl Daemon {
         Self::on_server(name, control(answer.subscribe()).await, first_wait).await
     }
 
-    async fn on_server(name: &str, server: String, first_wait: Duration) -> Self {
+    pub(super) async fn on_server(name: &str, server: String, first_wait: Duration) -> Self {
         let dir =
             std::env::temp_dir().join(format!("tailnetd-again-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -48,14 +48,14 @@ impl Daemon {
         Self::new(be, dir)
     }
 
-    async fn up(&self, key: Option<&str>) {
+    pub(super) async fn up(&self, key: Option<&str>) {
         let key = key.map(secrecy::SecretString::from);
         drive_up(&self.be, key, None, UpOptions::default())
             .await
             .unwrap();
     }
 
-    async fn until(&self, what: &str, is: impl AsyncFn(&Backend) -> bool) {
+    pub(super) async fn until(&self, what: &str, is: impl AsyncFn(&Backend) -> bool) {
         let seen = async {
             while !is(&*self.be.lock().await).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -73,7 +73,7 @@ impl Daemon {
     }
 
     /// The engine ends, and nobody asked the daemon for it. Returns when the daemon has seen it.
-    async fn end_engine(&self) {
+    pub(super) async fn end_engine(&self) {
         let dev = self.be.lock().await.device.clone().unwrap();
         dev.stop();
         self.until("the daemon takes the ended engine down", async |be| {
@@ -91,16 +91,16 @@ impl Daemon {
         .len()
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         self.task.abort();
         self.be.lock().await.stop_device().await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-const SOON: Duration = Duration::from_millis(50);
+pub(super) const SOON: Duration = Duration::from_millis(50);
 /// Long enough that it does not end during a test.
-const LONG: Duration = Duration::from_secs(3600);
+pub(super) const LONG: Duration = Duration::from_secs(3600);
 
 /// The new start uses the login of a node that has one. A node that had not logged in yet makes the
 /// choice of the start before it again, and one that a user started the choice of a start at boot.
@@ -268,8 +268,11 @@ async fn only_a_node_without_a_login_uses_the_key_of_the_environment() {
 }
 
 /// The next build after a reload of the config file with this server and key: which key it got.
-async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
-    let file = serde_json::json!({ "version": "alpha0", "ServerURL": server, "AuthKey": key });
+pub(super) async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
+    // Not locked: the user can still use `set`, `down` and `up`.
+    let file = serde_json::json!({
+        "version": "alpha0", "ServerURL": server, "AuthKey": key, "Locked": false,
+    });
     use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
     let before = node.builds().await;
     drive_reload_config(&node.be).await.unwrap();
@@ -282,7 +285,7 @@ async fn reload_with(node: &Daemon, server: &str, key: &str) -> Option<u64> {
 }
 
 /// A node on a server that ends each login at once.
-async fn node_with_an_expired_login(
+pub(super) async fn node_with_an_expired_login(
     name: &str,
     answer: &watch::Sender<Answer>,
 ) -> (Daemon, String) {
@@ -310,10 +313,12 @@ async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
         let sent = reload_with(&node, &server, key).await;
         assert_eq!(sent, Some(secret_marker(key)), "{key}");
         let be = node.be.lock().await;
-        let Some(super::StartKey::NewLogin(kept)) = &be.retry_key else {
-            panic!("{key}: forgotten");
-        };
-        assert_eq!(secrecy::ExposeSecret::expose_secret(kept), key);
+        assert!(be.file_login_is_open(), "{key}");
+        let kept = be
+            .file_login
+            .as_ref()
+            .is_some_and(|login| login.has(&key.into()));
+        assert!(kept, "{key}");
     }
 
     // The server takes the login and ends it at once. The same key does not start another one.
@@ -326,9 +331,200 @@ async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
     node.end().await;
 }
 
-/// A refusal of another server says nothing about the login on the server of before.
+/// Which key the next build after `change` got.
+pub(super) async fn next_build(node: &Daemon, change: impl AsyncFnOnce()) -> Option<u64> {
+    let before = node.builds().await;
+    change().await;
+    let cache = profile::profile_netmap_cache_dir(&node.dir, profile::DEFAULT_PROFILE_ID);
+    node.until("one more device", async |be| {
+        builds_of(&cache).len() > before && be.device.is_some()
+    })
+    .await;
+    builds_of(&cache).last().unwrap().1
+}
+
+/// A `set` that builds the engine again.
+pub(super) async fn set_shields(node: &Daemon, shields_up: bool) -> Option<u64> {
+    let opts = SetOptions {
+        shields_up: Some(shields_up),
+        ..Default::default()
+    };
+    next_build(node, async || drive_set(&node.be, opts).await.unwrap()).await
+}
+
+pub(super) async fn down(node: &Daemon) {
+    let be = &node.be;
+    be.lock().await.down(Actor::Daemon).await.unwrap();
+}
+
+/// While the server has not answered the login with the key of the file, no other command loses that key.
+/// Go's control client keeps its key for as long as it lives, and each start reads the file again.
+#[tokio::test]
+async fn a_login_that_is_not_done_keeps_the_key_of_the_file() {
+    let key = "tskey-auth-B";
+    let sent = Some(secret_marker(key));
+    for way in [
+        "set",
+        "down and up",
+        "down and reload",
+        "restart and reload",
+    ] {
+        let answer = watch::Sender::new(Answer::Accept);
+        let (mut node, server) = node_with_an_expired_login("open", &answer).await;
+        answer.send_replace(Answer::Down);
+        assert_eq!(reload_with(&node, &server, key).await, sent, "{way}");
+        // Twice: the first time must not use it up.
+        for turn in [true, false] {
+            let got = match way {
+                "set" => set_shields(&node, turn).await,
+                "down and up" => {
+                    down(&node).await;
+                    next_build(&node, async || node.up(None).await).await
+                }
+                "down and reload" => {
+                    down(&node).await;
+                    reload_with(&node, &server, key).await
+                }
+                _ => {
+                    let dir = node.dir.clone();
+                    node.task.abort();
+                    node.be.lock().await.stop_device().await;
+                    let mut be = backend_for(&dir);
+                    be.prefs = crate::prefs::Prefs::load(&be.prefs_path).await.unwrap();
+                    // As the daemon does at boot.
+                    let source = crate::conffile::ConfigSource::File(dir.join("config.json"));
+                    be.set_config_source(source.clone());
+                    let config = crate::conffile::load(&source).unwrap();
+                    let of_the_file = be.apply_config(&config).await.unwrap();
+                    assert!(be.auto_start(of_the_file).await.unwrap());
+                    node = Daemon::new(be, dir);
+                    reload_with(&node, &server, key).await
+                }
+            };
+            assert_eq!(got, sent, "{way}, first: {turn}");
+        }
+        node.end().await;
+    }
+}
+
+/// After a clear no of the server, the key is not sent again until the file has another one.
+#[tokio::test]
+async fn a_key_of_the_file_that_was_refused_is_not_used_again() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("refused", &answer).await;
+    answer.send_replace(Answer::Refusal);
+    let sent = reload_with(&node, &server, "tskey-auth-B").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+    node.until("refused", async |be| {
+        be.engine_state().await == Some(super::State::NeedsLogin)
+    })
+    .await;
+    assert_eq!(set_shields(&node, true).await, None);
+    answer.send_replace(Answer::Down);
+    assert_eq!(set_shields(&node, false).await, None);
+    down(&node).await;
+    let sent = next_build(&node, async || node.up(None).await).await;
+    assert_eq!(sent, None);
+    assert_eq!(reload_with(&node, &server, "tskey-auth-B").await, None);
+    let another = reload_with(&node, &server, "tskey-auth-C").await;
+    assert_eq!(another, Some(secret_marker("tskey-auth-C")));
+    node.end().await;
+}
+
+/// The server took the key and ended the login at once. A key can be good for one login only, so it is
+/// not sent again.
+#[tokio::test]
+async fn a_key_of_the_file_that_was_accepted_is_not_used_again() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("accepted", &answer).await;
+    let sent = reload_with(&node, &server, "tskey-auth-B").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+    node.until("the new login has ended too", async |be| {
+        be.current_device_state() == Some(tailscale::DeviceState::Expired)
+    })
+    .await;
+    answer.send_replace(Answer::Down);
+    for shields_up in [true, false] {
+        assert_eq!(set_shields(&node, shields_up).await, None);
+    }
+    node.end().await;
+}
+
+/// The key of the file goes only to the server that the file names.
+#[tokio::test]
+async fn another_server_does_not_get_the_key_of_the_file() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("elsewhere", &answer).await;
+    let other = control(answer.subscribe()).await;
+    answer.send_replace(Answer::Down);
+    let key = "tskey-auth-B";
+    let sent = reload_with(&node, &server, key).await;
+    assert_eq!(sent, Some(secret_marker(key)));
+    for server in [other, server] {
+        let opts = UpOptions {
+            control_url: Some(server),
+            ..Default::default()
+        };
+        let up = async || drive_up(&node.be, None, None, opts).await.unwrap();
+        assert_eq!(next_build(&node, up).await, None);
+    }
+    node.end().await;
+}
+
+/// The engine tries a refused key again by itself, so its state can change after the answer. The daemon
+/// keeps the answer, and `tnet status` shows it without the key.
+#[tokio::test]
+async fn the_status_says_that_the_key_of_the_file_was_refused() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("says", &answer).await;
+    let enrolment = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    answer.send_replace(Answer::Refusal);
+    let key = "tskey-auth-B";
+    reload_with(&node, &server, key).await;
+    let says = async |be: &Backend| {
+        let health = be.status().await.health;
+        assert!(!health.iter().any(|text| text.contains(key)));
+        health.iter().any(|text| text == WARN_FILE_KEY_REFUSED)
+    };
+    node.until("the status says it", says).await;
+    answer.send_replace(Answer::Down);
+    assert_eq!(set_shields(&node, true).await, None);
+    assert!(says(&*node.be.lock().await).await, "after a rebuild");
+    let sent = reload_with(&node, &server, "tskey-auth-C").await;
+    assert_eq!(sent, Some(secret_marker("tskey-auth-C")));
+    assert!(!says(&*node.be.lock().await).await, "with another key");
+    enrolment.abort();
+    node.end().await;
+}
+
+/// A key that the user gives wins, and the one of the file does not come back after it.
+#[tokio::test]
+async fn a_key_of_the_user_ends_the_login_with_the_key_of_the_file() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let (node, server) = node_with_an_expired_login("by-hand", &answer).await;
+    answer.send_replace(Answer::Down);
+    reload_with(&node, &server, "tskey-auth-B").await;
+    let user = "tskey-auth-USER";
+    let sent = next_build(&node, async || node.up(Some(user)).await).await;
+    assert_eq!(sent, Some(secret_marker(user)));
+    assert_ne!(
+        set_shields(&node, true).await,
+        Some(secret_marker("tskey-auth-B"))
+    );
+    node.end().await;
+}
+
+/// A refusal of another server says nothing about the login on the server of before, and a login that is
+/// still open there does not either.
 #[tokio::test]
 async fn a_refusal_of_another_server_does_not_end_the_login() {
+    for second in [Answer::Refusal, Answer::Down] {
+        back_from_another_server(second).await;
+    }
+}
+
+async fn back_from_another_server(second: Answer) {
+    let refused = matches!(second, Answer::Refusal);
     let answer = watch::Sender::new(Answer::Accept);
     let first = control(answer.subscribe()).await;
     let node = Daemon::on_server("moved-back", first.clone(), LONG).await;
@@ -336,15 +532,25 @@ async fn a_refusal_of_another_server_does_not_end_the_login() {
     node.until_running(false).await;
     node.be.lock().await.record_enrolment().await.unwrap();
 
-    let refusal = watch::Sender::new(Answer::Refusal);
-    let second = control(refusal.subscribe()).await;
+    let second = watch::Sender::new(second);
+    let second = control(second.subscribe()).await;
     let sent = reload_with(&node, &second, "tskey-auth-B").await;
     assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
-    node.until("refused", async |be| {
-        be.engine_state().await == Some(super::State::NeedsLogin)
+    let state = match refused {
+        true => super::State::NeedsLogin,
+        false => super::State::Starting,
+    };
+    node.until("the answer", async |be| {
+        be.engine_state().await == Some(state)
     })
     .await;
-    assert_eq!(reload_with(&node, &first, "tskey-auth-C").await, None);
+    // With another key after the refusal, and with the same key while the login is open.
+    let key = if refused {
+        "tskey-auth-C"
+    } else {
+        "tskey-auth-B"
+    };
+    assert_eq!(reload_with(&node, &first, key).await, None);
     node.end().await;
 }
 
@@ -371,7 +577,7 @@ async fn a_reload_that_fails_leaves_its_key_for_the_next_one() {
 }
 
 /// A reload that cannot know if the login has ended does not use a new key, and the next one still does:
-/// after a `down`, after a reload that switches the node off, and while the server does not answer.
+/// after a `down`, and while the server does not answer. The reload that switches the node off does know it.
 #[tokio::test]
 async fn a_new_key_stays_new_until_the_state_of_the_login_is_known() {
     for way in ["down", "switched off", "no answer"] {
@@ -394,6 +600,11 @@ async fn a_new_key_stays_new_until_the_state_of_the_login_is_known() {
             assert_eq!(state, Some(super::State::Starting));
         }
         let sent = reload_with(&node, &server, "tskey-auth-B").await;
+        if way == "switched off" {
+            assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+            node.end().await;
+            continue;
+        }
         assert_eq!(sent, None, "{way}");
 
         answer.send_replace(Answer::Accept);
@@ -485,8 +696,8 @@ async fn a_key_from_the_wait_for_approval_is_not_used_if_the_login_ends_during_t
         be.engine_state().await == Some(super::State::NeedsLogin)
     })
     .await;
-    let (_, key, note) = node.be.lock().await.reload().await.unwrap().unwrap();
-    assert!(matches!(key, super::StartKey::KeepLogin));
+    let super::Reload { key, note, .. } = node.be.lock().await.reload().await.unwrap().unwrap();
+    assert_eq!(key, super::StartKey::KeepLogin);
     let note = note.unwrap();
     assert!(
         note.contains("put a new AuthKey in the file and run \"tnet reload-config\""),

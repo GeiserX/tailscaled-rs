@@ -36,6 +36,8 @@ use super::{Backend, UpOptions, build_device, serve};
 pub(crate) enum Answer {
     /// Control drops every connection.
     Down,
+    /// Control takes the connection, and answers no registration until there is another answer.
+    Hold,
     /// A login URL with this number for a node key that was not accepted before. The follow-up
     /// request then waits for another answer.
     LoginUrl(u8),
@@ -314,7 +316,7 @@ async fn respond(
         let expired = tailnet.borrow().expired.contains(&key);
         let known = !expired && tailnet.borrow().accepted.contains_key(&key);
         let ready = |answer: &Answer| match answer {
-            Answer::Down => false,
+            Answer::Down | Answer::Hold => false,
             _ if expired => true,
             Answer::LoginUrl(_) if known => true,
             Answer::LoginUrl(n) => offered != login_url(*n),
