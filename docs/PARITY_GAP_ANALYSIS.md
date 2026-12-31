@@ -868,7 +868,9 @@ not silently weaker than Go. They are surfaced to the user where relevant.
 - **`--cleanup`** and the cleanup at a start leave the DNS settings alone while Go's `tailscaled` answers on
   its default socket, and `--cleanup` then leaves the whole host alone. Go makes no such check. On Linux the
   engine uses the same names as `tailscaled`, so a cleanup could cut the connection of a running one.
-  `--cleanup` ends with 1 if something stays; Go always ends with 0. Firewall rules and addresses on Linux
+  `--cleanup` ends with 1 if something could not be removed or read, or if a daemon still answers; Go always
+  ends with 0. An exit code of 0 does not prove that the host is clean: without root, in a build without TUN or
+  with `TAILNETD_NO_REAP=1` it does not look at the network settings, and firewall rules and addresses on Linux
   stay until the next start in TUN mode.
 - **`--no-logs-no-support`** is an honest no-op (this daemon never uploads logs anywhere).
 - **The SSH-server host gate** ports two of Go's five refusals and declines three on the record
