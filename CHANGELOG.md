@@ -27,6 +27,19 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.80.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.79.0...v0.80.0) (2026-12-31)
+
+
+### Features
+
+* **deps:** renew certificates when the CA says so, with engine 0.75.0 ([#899](https://github.com/GeiserX/tailscaled-rs/issues/899)) ([73b0711](https://github.com/GeiserX/tailscaled-rs/commit/73b07115317725f6a3a2aa9d768547cc153695ff))
+* **status:** show the WireGuard protocol of a peer in status --json ([#892](https://github.com/GeiserX/tailscaled-rs/issues/892)) ([2555ece](https://github.com/GeiserX/tailscaled-rs/commit/2555ecead2bca1dedf3e6021c1a58a07b4a1ee83))
+
+
+### Bug Fixes
+
+* **daemon:** keep settings and node key in order on the disk ([#898](https://github.com/GeiserX/tailscaled-rs/issues/898)) ([ae13a44](https://github.com/GeiserX/tailscaled-rs/commit/ae13a4430a53c69c38615332cf851c2ae147d622))
+
 ## [0.79.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.78.0...v0.79.0) (2026-12-31)
 
 
