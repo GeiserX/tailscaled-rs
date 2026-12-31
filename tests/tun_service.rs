@@ -28,8 +28,8 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// The file of the host, while ours is in its place.
 const BACKUP: &str = "/etc/resolv.pre-tailscale-backup.conf";
 const QUAD_100: &str = "100.100.100.100";
-const RESOLVCONF_DEB: &str =
-    "https://deb.debian.org/debian/pool/main/r/resolvconf/resolvconf_1.94_all.deb";
+/// From the archive that keeps every version: the normal one drops a version when a newer one is there.
+const RESOLVCONF_DEB: &str = "https://snapshot.debian.org/archive/debian/20250423T144753Z/pool/main/r/resolvconf/resolvconf_1.94_all.deb";
 const RESOLVCONF_SHA256: &str = "dfcc4c792e59c2b3fe6d2ae01dd7ff64f1e39d1c261a79d5a42c321f2aadc110";
 /// The engine tries again after 1, 2, 4 seconds and so on, up to 60.
 const STAYS_UP: Duration = Duration::from_secs(100);

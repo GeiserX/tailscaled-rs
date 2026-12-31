@@ -7,12 +7,14 @@ on:
     branches: [main]
   # Lets this workflow be run against a ref on demand.
   #
-  # It does NOT unblock a release pull request. release-please opens that PR with the workflow's own
-  # GITHUB_TOKEN, so `pull_request` never fires for it (the recursion guard). A run dispatched on the release
-  # branch puts its check runs on the head commit, but GitHub leaves dispatched runs out of the pull request,
-  # so the required checks still read as missing and the PR stays blocked (tested on #677). The last step of
-  # release-please.yml fixes this with a PAT: it updates a release branch that is behind, or closes and
-  # reopens the PR, and both start a real `pull_request` run.
+  # It does NOT unblock a release pull request. release-please opens and updates that PR with the
+  # workflow's own GITHUB_TOKEN. GitHub then starts no `pull_request` run, or one by github-actions[bot]
+  # that fails at once and has no jobs (the recursion guard). A run dispatched on the release branch
+  # puts its check runs on the head commit, but GitHub leaves dispatched runs out of the pull request,
+  # so the required checks still read as missing and the PR stays blocked (tested on #677). The last
+  # step of release-please.yml fixes this with a PAT: it updates a release branch that is behind, or
+  # closes and reopens the PR, and both start a real `pull_request` run. So a release PR often has two
+  # runs on the same head, seconds apart. Only the one with jobs counts, and it must be complete.
   workflow_dispatch:
 
 # Collapse superseded runs of the same pull request. Pushes to main and dispatches are never

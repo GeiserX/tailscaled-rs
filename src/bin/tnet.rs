@@ -16327,6 +16327,13 @@ fn format_status_json(
         if let Some(path) = &p.peer_relay {
             pm.insert("PeerRelay".into(), json!(path));
         }
+        // As in Go, a peer without a session has no such field.
+        if let Some(protocol) = &p.protocol {
+            pm.insert("Protocol".into(), json!(protocol));
+        }
+        if let Some(protocol) = &p.last_protocol {
+            pm.insert("LastProtocol".into(), json!(protocol));
+        }
         pm.insert("Active".into(), json!(p.active));
         if let Some(location) = &p.location {
             pm.insert("Location".into(), json!(location));
@@ -29502,12 +29509,14 @@ mod tests {
                     ipv6: Some("fd7a:115c:a1e0::2".to_string()),
                     allowed_routes: vec!["100.64.0.2/32".to_string(), "0.0.0.0/0".to_string()],
                     cur_addr: Some("192.0.2.5:41641".to_string()),
+                    last_protocol: Some("wg-v1-ts-pqh-v1".to_string()),
                     ..Default::default()
                 },
                 PeerReport {
                     name: "peer-c".to_string(),
                     ipv4: "100.64.0.3".to_string(),
                     is_exit_node: false,
+                    protocol: Some("wg-v1".to_string()),
                     stable_id: String::new(), // missing id → keyed by name (fallback)
                     online: Some(false),
                     relay: Some("nyc".to_string()),
@@ -29585,6 +29594,11 @@ mod tests {
             v["Peer"]["nABC123"]["CurAddr"],
             serde_json::json!("192.0.2.5:41641")
         );
+        // Go leaves out an empty protocol (`ipn/ipnstate/ipnstate.go:294-304`).
+        let (b, c) = (&v["Peer"]["nABC123"], &v["Peer"]["peer-c"]);
+        assert_eq!(b["LastProtocol"], serde_json::json!("wg-v1-ts-pqh-v1"));
+        assert_eq!(c["Protocol"], serde_json::json!("wg-v1"));
+        assert!(b.get("Protocol").is_none() && c.get("LastProtocol").is_none());
         assert_eq!(v["Peer"]["peer-c"]["HostName"], serde_json::json!("peer-c"));
         assert_eq!(v["Peer"]["peer-c"]["Online"], serde_json::json!(false));
         assert_eq!(v["Peer"]["peer-c"]["Relay"], serde_json::json!("nyc"));

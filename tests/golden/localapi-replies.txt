@@ -25,6 +25,7 @@ status .peers[0].cur_addr = "192.0.2.1:41641"  optional
 status .peers[0].ipv4 = "100.64.0.9"  required
 status .peers[0].ipv6 = "fd7a::9"  optional
 status .peers[0].is_exit_node = true  required
+status .peers[0].last_protocol = "wg-v1-ts-pqh-v1"  optional
 status .peers[0].last_seen = "2026-01-02T03:04:05Z"  optional
 status .peers[0].location  optional
 status .peers[0].location.City = "Frankfurt"  optional
@@ -37,6 +38,7 @@ status .peers[0].location.Priority = 1  optional
 status .peers[0].name = "peer"  required
 status .peers[0].online = true  optional
 status .peers[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+status .peers[0].protocol = "wg-v1"  optional
 status .peers[0].relay = "fra"  optional
 status .peers[0].ssh_host_keys  optional
 status .peers[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
@@ -136,6 +138,7 @@ notify .initial_status.peers[0].cur_addr = "192.0.2.1:41641"  optional
 notify .initial_status.peers[0].ipv4 = "100.64.0.9"  required
 notify .initial_status.peers[0].ipv6 = "fd7a::9"  optional
 notify .initial_status.peers[0].is_exit_node = true  required
+notify .initial_status.peers[0].last_protocol = "wg-v1-ts-pqh-v1"  optional
 notify .initial_status.peers[0].last_seen = "2026-01-02T03:04:05Z"  optional
 notify .initial_status.peers[0].location  optional
 notify .initial_status.peers[0].location.City = "Frankfurt"  optional
@@ -148,6 +151,7 @@ notify .initial_status.peers[0].location.Priority = 1  optional
 notify .initial_status.peers[0].name = "peer"  required
 notify .initial_status.peers[0].online = true  optional
 notify .initial_status.peers[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+notify .initial_status.peers[0].protocol = "wg-v1"  optional
 notify .initial_status.peers[0].relay = "fra"  optional
 notify .initial_status.peers[0].ssh_host_keys  optional
 notify .initial_status.peers[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
@@ -194,6 +198,7 @@ notify .net_map[0].cur_addr = "192.0.2.1:41641"  optional
 notify .net_map[0].ipv4 = "100.64.0.9"  required
 notify .net_map[0].ipv6 = "fd7a::9"  optional
 notify .net_map[0].is_exit_node = true  required
+notify .net_map[0].last_protocol = "wg-v1-ts-pqh-v1"  optional
 notify .net_map[0].last_seen = "2026-01-02T03:04:05Z"  optional
 notify .net_map[0].location  optional
 notify .net_map[0].location.City = "Frankfurt"  optional
@@ -206,6 +211,7 @@ notify .net_map[0].location.Priority = 1  optional
 notify .net_map[0].name = "peer"  required
 notify .net_map[0].online = true  optional
 notify .net_map[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+notify .net_map[0].protocol = "wg-v1"  optional
 notify .net_map[0].relay = "fra"  optional
 notify .net_map[0].ssh_host_keys  optional
 notify .net_map[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"
@@ -239,6 +245,7 @@ notify .peers_changed[0].cur_addr = "192.0.2.1:41641"  optional
 notify .peers_changed[0].ipv4 = "100.64.0.9"  required
 notify .peers_changed[0].ipv6 = "fd7a::9"  optional
 notify .peers_changed[0].is_exit_node = true  required
+notify .peers_changed[0].last_protocol = "wg-v1-ts-pqh-v1"  optional
 notify .peers_changed[0].last_seen = "2026-01-02T03:04:05Z"  optional
 notify .peers_changed[0].location  optional
 notify .peers_changed[0].location.City = "Frankfurt"  optional
@@ -251,6 +258,7 @@ notify .peers_changed[0].location.Priority = 1  optional
 notify .peers_changed[0].name = "peer"  required
 notify .peers_changed[0].online = true  optional
 notify .peers_changed[0].peer_relay = "192.0.2.2:4000:vni:1"  optional
+notify .peers_changed[0].protocol = "wg-v1"  optional
 notify .peers_changed[0].relay = "fra"  optional
 notify .peers_changed[0].ssh_host_keys  optional
 notify .peers_changed[0].ssh_host_keys[0] = "ssh-ed25519 AAAA"

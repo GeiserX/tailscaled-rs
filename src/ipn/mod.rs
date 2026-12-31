@@ -3323,6 +3323,8 @@ pub(crate) fn peer_report_from_status_node(p: tailscale::StatusNode) -> PeerRepo
         active: p.active,
         // Go `nodecap.SuggestExitNode`.
         suggest_exit_node: p.capabilities.iter().any(|cap| cap == "suggest-exit-node"),
+        protocol: p.protocol.map(|p| p.to_string()),
+        last_protocol: p.last_protocol.map(|p| p.to_string()),
     }
 }
 
@@ -12603,6 +12605,31 @@ mod tests {
         assert!(report.active && report.suggest_exit_node);
         let bare = peer_report_from_status_node(crate::ipn::test_status_node());
         assert!(bare.location.is_none() && !bare.active && !bare.suggest_exit_node);
+    }
+
+    /// Go's names (`ipn/ipnstate/ipnstate.go:233-240`). The last protocol stays when the session has ended.
+    #[test]
+    fn peer_report_carries_the_session_protocols() {
+        use tailscale::SessionProtocol::{WireGuardV1, WireGuardV1PqHybridV1};
+        let (plain, hybrid) = ("wg-v1", "wg-v1-ts-pqh-v1");
+        for (now, last, shown_now, shown_last) in [
+            (None, None, None, None),
+            (
+                Some(WireGuardV1),
+                Some(WireGuardV1),
+                Some(plain),
+                Some(plain),
+            ),
+            (None, Some(WireGuardV1PqHybridV1), None, Some(hybrid)),
+        ] {
+            let report = peer_report_from_status_node(tailscale::StatusNode {
+                protocol: now,
+                last_protocol: last,
+                ..crate::ipn::test_status_node()
+            });
+            assert_eq!(report.protocol.as_deref(), shown_now);
+            assert_eq!(report.last_protocol.as_deref(), shown_last);
+        }
     }
 
     #[test]
