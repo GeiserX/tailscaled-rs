@@ -16,6 +16,9 @@ use super::{
 pub const WARN_NODE_NOT_STARTED: &str = "The node could not start";
 /// The same for an engine that ended by itself.
 pub const WARN_ENGINE_ENDED: &str = "The node is down, because its engine stopped";
+/// Why a node that has an auth key in its config file is still not logged in.
+pub(super) const WARN_FILE_KEY_REFUSED: &str = "The control server refused the AuthKey in the config \
+     file. To log in with a key, put a new AuthKey in the file and run \"tnet reload-config\".";
 
 /// Which auth key a start of the daemon's own may use.
 #[derive(Clone)]
@@ -27,6 +30,17 @@ pub(super) enum StartKey {
     NewLogin(SecretString),
     /// None at all: the node starts with the login that it has.
     KeepLogin,
+}
+
+impl StartKey {
+    /// The key from the config file, if this choice has one.
+    pub(super) fn of_the_file(&self) -> Option<&SecretString> {
+        match self {
+            Self::AsAtBoot(key) => key.as_ref(),
+            Self::NewLogin(key) => Some(key),
+            Self::KeepLogin => None,
+        }
+    }
 }
 
 pub(super) type Shared = std::sync::Arc<tokio::sync::Mutex<Backend>>;
@@ -64,6 +78,8 @@ pub(super) async fn start_again(backend: &Shared, planned: Option<u64>) -> Resul
             tracing::info!("auto-start retry: the daemon has not tried to start this profile");
             return Ok(());
         }
+        // A key that the server has refused is not sent again.
+        be.open_login();
         let key = be.retry_key.clone().unwrap_or(StartKey::AsAtBoot(None));
         // Without its node key the start would make a new one and stop at a login link. A key file that
         // cannot be read is not lost: the start repairs its mode, or fails and says why.
@@ -230,6 +246,38 @@ impl Backend {
         let _ = self.lifecycle_tx.send(self.generation);
     }
 
+    /// The choice of the last start, if that has the auth key of the config file and the login with that
+    /// key is open: the control server has neither taken nor refused it. A server that does not answer, or
+    /// answers with an error of its own, leaves the login open. Every build until then needs the key,
+    /// whichever command asked for it. Go keeps the key in its control client in the same way.
+    ///
+    /// Ask before the device of that login is stopped, because the device has the answer. An answer is
+    /// kept: after it, the key is forgotten.
+    pub(super) fn open_login(&mut self) -> Option<StartKey> {
+        let key = self.retry_key.clone();
+        let key = key.filter(|key| key.of_the_file().is_some())?;
+        let state = self.current_device_state();
+        if state.as_ref().is_some_and(refuses_the_key) {
+            self.forget_refused_key();
+            return None;
+        }
+        if self.confirmed_server().is_some() {
+            self.remember_start(StartKey::KeepLogin);
+            return None;
+        }
+        Some(key)
+    }
+
+    /// The control server has refused the key of the config file. Later starts do without it, until the
+    /// file has another one.
+    pub(super) fn forget_refused_key(&mut self) {
+        self.file_key_refused = true;
+        self.remember_start(match self.is_enrolled() {
+            true => StartKey::KeepLogin,
+            false => StartKey::AsAtBoot(None),
+        });
+    }
+
     /// Keep why the daemon's own start failed, for `tnet status`: nobody waits for that start, so it
     /// has no command that could show the error. The next bring-up clears it. A failure that a newer
     /// bring-up or a `down` has overtaken does not count. Call it in the locked step that found the
@@ -280,6 +328,15 @@ impl Backend {
         let next = next.unwrap_or_default();
         Some(format!("{why}.{next} The log of tailnetd has the details."))
     }
+}
+
+/// Whether the control server has given a clear no to the auth key of this device.
+pub(super) fn refuses_the_key(state: &tailscale::DeviceState) -> bool {
+    use tailscale::{DeviceState, RegistrationError};
+    matches!(
+        state,
+        DeviceState::Failed(RegistrationError::AuthRejected(_))
+    )
 }
 
 /// `text` without the given auth keys, without anything that looks like one, and without the credentials
