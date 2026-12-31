@@ -313,9 +313,9 @@ async fn a_second_reload_keeps_the_new_key_of_a_login_that_is_not_done() {
         let sent = reload_with(&node, &server, key).await;
         assert_eq!(sent, Some(secret_marker(key)), "{key}");
         let be = node.be.lock().await;
-        assert!(be.file_login_is_open(), "{key}");
+        assert!(be.has_open_key(), "{key}");
         let kept = be
-            .file_login
+            .open_login
             .as_ref()
             .is_some_and(|login| login.has(&key.into()));
         assert!(kept, "{key}");

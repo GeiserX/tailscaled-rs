@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use super::{
     Backend, UpOptions, UpOrigin,
     alwayson::Actor,
-    auto_start::{FileChange, FileLogin, WARN_FILE_KEY_REFUSED},
+    auto_start::{LoginChange, OpenLogin, WARN_FILE_KEY_REFUSED},
     drive_reload_config, drive_up,
     late_start_tests::{Answer, Tailnet, control, control_for},
     profile, reconnect_now,
@@ -128,8 +128,8 @@ async fn an_answer_to_the_old_key_does_not_count_for_the_new_one() {
     {
         let mut be = node.be.lock().await;
         let old = be.device.clone().unwrap();
-        let login = FileLogin::new(C.into(), &server.parse().unwrap(), true);
-        let file = FileChange::Read {
+        let login = OpenLogin::new(C.into(), &server.parse().unwrap(), true);
+        let file = LoginChange::Read {
             login: Some(Some(login)),
             renews: true,
             seen: Some(C.into()),
@@ -167,7 +167,7 @@ async fn a_node_that_waits_for_approval_has_used_its_key() {
         let be = node.be.lock().await;
         *be.test_device_states.lock().unwrap() = states;
         // From the loop, and not only from the last look at the stop.
-        assert!(be.file_login.is_none());
+        assert!(be.open_login.is_none());
     }
     assert_eq!(set_shields(&node, true).await, None);
     loops.abort();
@@ -310,8 +310,8 @@ async fn a_full_disk_does_not_hide_the_answer() {
         let loops = tokio::spawn(super::enrolment_loop(node.be.clone()));
         answer.send_replace(then);
         let answered = async |be: &Backend| match then {
-            Answer::Refusal => be.file_login.as_ref().is_some_and(|login| login.refused),
-            _ => be.file_login.is_none(),
+            Answer::Refusal => be.open_login.as_ref().is_some_and(|login| login.refused),
+            _ => be.open_login.is_none(),
         };
         node.until("the answer", answered).await;
         // The save goes on failing, and the loop waits between two tries.
@@ -349,7 +349,7 @@ async fn a_forced_login_in_place_ends_the_warning() {
     {
         let be = node.be.lock().await;
         assert!(std::sync::Arc::ptr_eq(&device, be.device.as_ref().unwrap()));
-        assert!(be.file_login.is_none());
+        assert!(be.open_login.is_none());
         assert!(!says_refused(&be).await);
     }
     drop(device);
@@ -584,20 +584,20 @@ async fn the_key_of_a_start_with_a_good_login_is_not_needed_later() {
 #[tokio::test]
 async fn a_late_answer_of_an_old_device_does_not_count() {
     let (node, _server, _answer) = node_with_an_open_login("late").await;
-    let device = async || node.be.lock().await.file_login.as_ref().unwrap().device;
+    let device = async || node.be.lock().await.open_login.as_ref().unwrap().device;
     let old = device().await.unwrap();
     assert_eq!(set_shields(&node, true).await, Some(secret_marker(B)));
     let now = device().await.unwrap();
     let refused = RegistrationError::AuthRejected("no such key".into());
     let mut be = node.be.lock().await;
     for state in [DeviceState::Running, DeviceState::Failed(refused.clone())] {
-        be.file_answer(old, &state);
-        assert!(be.file_login_is_open(), "{state:?}");
+        be.key_answer(old, &state);
+        assert!(be.has_open_key(), "{state:?}");
     }
-    be.file_answer(now, &DeviceState::Failed(refused));
-    assert!(!be.file_login_is_open());
-    be.file_answer(now, &DeviceState::Running);
-    assert!(be.file_login.is_none());
+    be.key_answer(now, &DeviceState::Failed(refused));
+    assert!(!be.has_open_key());
+    be.key_answer(now, &DeviceState::Running);
+    assert!(be.open_login.is_none());
     drop(be);
     node.end().await;
 }
@@ -606,8 +606,8 @@ async fn a_late_answer_of_an_old_device_does_not_count() {
 #[test]
 fn a_debug_text_has_no_key() {
     let server = "https://user:password@hs.example.com".parse().unwrap();
-    let login = FileLogin::new(B.into(), &server, true);
-    let change = FileChange::Read {
+    let login = OpenLogin::new(B.into(), &server, true);
+    let change = LoginChange::Read {
         login: Some(Some(login.clone())),
         renews: false,
         seen: Some(C.into()),
