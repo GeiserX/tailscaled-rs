@@ -27,6 +27,18 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.77.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.2...v0.77.0) (2026-12-31)
+
+
+### Features
+
+* **tun:** set the DNS of Linux hosts without systemd-resolved ([#887](https://github.com/GeiserX/tailscaled-rs/issues/887)) ([78e9b03](https://github.com/GeiserX/tailscaled-rs/commit/78e9b036d290d6ee3cbf236d9ac6c516d35bfa41))
+
+
+### Bug Fixes
+
+* **daemon:** end in order on a stop signal during the start at boot ([#885](https://github.com/GeiserX/tailscaled-rs/issues/885)) ([3dc292a](https://github.com/GeiserX/tailscaled-rs/commit/3dc292a0252eb86aba6c9158016eb6a8b28ceda5))
+
 ## [0.76.2](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.1...v0.76.2) (2026-12-30)
 
 
