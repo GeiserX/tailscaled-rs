@@ -669,3 +669,223 @@ async fn a_local_disable_lets_an_expired_node_log_in() {
     be.lock().await.stop_device().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A node with a login on `net` and its lock on disk. The node is down.
+struct LockedNode {
+    be: Arc<Mutex<Backend>>,
+    dir: std::path::PathBuf,
+    /// The netmap cache with the lock.
+    cache: std::path::PathBuf,
+}
+
+fn runs(status: &StatusReport) -> bool {
+    status.state == "Running" && status.self_ipv4.is_some()
+}
+
+impl LockedNode {
+    async fn on(net: &Net, name: &str) -> Self {
+        let name = format!("tailnetd-lock-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut be = backend_for(&dir);
+        be.prefs.control_url = Some(net.url.clone());
+        let locked = Self {
+            be: Arc::new(Mutex::new(be)),
+            cache: profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID),
+            dir,
+        };
+        let node = locked.up(UpOptions::default()).await;
+        let key = report(&node).await.public_key;
+        ok(&node, init(&key)).await;
+        until(&node, "locked", |s| s.enabled && s.node_key_signed).await;
+        drop(node);
+        let chain = locked.cache.join(ts_control::TKA_CHAIN_CACHE_FILE);
+        let saved = async {
+            while !chain.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
+        saved.expect("the lock is on disk");
+        locked.be.lock().await.stop_device().await;
+        locked
+    }
+
+    async fn up(&self, opts: UpOptions) -> Arc<Device> {
+        drive_up(&self.be, None, None, opts).await.unwrap();
+        self.running().await
+    }
+
+    async fn running(&self) -> Arc<Device> {
+        status(&self.be, "up", runs).await;
+        let mut be = self.be.lock().await;
+        be.record_enrolment().await.unwrap();
+        be.device_handle().unwrap()
+    }
+
+    /// A new daemon with the files of this one.
+    async fn restart(&mut self) {
+        self.be.lock().await.stop_device().await;
+        let be = Backend::load(&self.dir).await.unwrap();
+        self.be = Arc::new(Mutex::new(be));
+    }
+
+    async fn sees_a_peer(&self, what: &str) {
+        status(&self.be, what, |s| !s.peers.is_empty()).await;
+    }
+
+    async fn end(self) {
+        self.be.lock().await.stop_device().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn init(key: &str) -> Request {
+    Request::LockInit {
+        trusted_keys: vec![trusted(key)],
+        disablement_values: vec![encode_hex(&ts_tka::disablement_value(&[7; 32]))],
+        support_disablement: None,
+    }
+}
+
+/// The key of a login is gone, and the next login is on a tailnet without a lock. The lock of the old login
+/// does not lock the node out there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lock_ends_with_a_login_whose_key_is_gone() {
+    for restart in [false, true] {
+        let net = Net::new().await;
+        let mut node = LockedNode::on(&net, "gone").await;
+        std::fs::remove_file(node.dir.join("node.key.json")).unwrap();
+        net.tailnet.send_replace(Tailnet::default());
+        let peer = net.node().await;
+        if restart {
+            node.restart().await;
+        }
+        let device = node.up(UpOptions::default()).await;
+        assert!(!report(&device).await.enabled, "restart: {restart}");
+        node.sees_a_peer("no lock").await;
+        drop(device);
+        node.end().await;
+        peer.shutdown(Some(Duration::from_secs(5))).await;
+    }
+}
+
+/// The lock of a control server does not go with the node to another one, whoever names the new server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lock_stays_with_its_control_server() {
+    for way in ["up", "config file", "policy"] {
+        let (net, other) = (Net::new().await, Net::new().await);
+        let node = LockedNode::on(&net, "server").await;
+        let peer = other.node().await;
+        let device = match way {
+            "up" => {
+                let opts = UpOptions {
+                    control_url: Some(other.url.clone()),
+                    ..UpOptions::default()
+                };
+                node.up(opts).await
+            }
+            "policy" => {
+                let policy = json!({ "LoginURL": other.url }).to_string();
+                let policy = super::syspolicy::resolve_json_for_test(&policy).unwrap();
+                node.be.lock().await.test_sys_policy = Some(policy);
+                node.up(UpOptions::default()).await
+            }
+            _ => {
+                let file = json!({ "version": "alpha0", "ServerURL": other.url, "Locked": false });
+                let mut be = node.be.lock().await;
+                super::tests::use_config(&mut be, &node.dir, &file.to_string());
+                be.prefs.want_running = true;
+                drop(be);
+                super::drive_reload_config(&node.be).await.unwrap();
+                node.running().await
+            }
+        };
+        assert!(!report(&device).await.enabled, "{way}");
+        node.sees_a_peer(way).await;
+        drop(device);
+        node.end().await;
+        peer.shutdown(Some(Duration::from_secs(5))).await;
+    }
+}
+
+/// The new tailnet has a lock of its own. The node takes that one, and keeps it from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lock_of_the_new_control_server_stays() {
+    let (net, other) = (Net::new().await, Net::new().await);
+    let mut node = LockedNode::on(&net, "new-lock").await;
+    let peer = other.node().await;
+    let peer_key = report(&peer).await.public_key;
+    ok(&peer, init(&peer_key)).await;
+    until(&peer, "locked", |s| s.enabled).await;
+    let opts = UpOptions {
+        control_url: Some(other.url.clone()),
+        ..UpOptions::default()
+    };
+    let device = node.up(opts).await;
+    let locked = until(&device, "the new lock", trusts(&[&peer_key])).await;
+    ok(&peer, sign(&locked)).await;
+    until(&device, "signed", |s| s.node_key_signed).await;
+    node.sees_a_peer("signed").await;
+    drop(device);
+
+    let kept = node.cache.join("kept");
+    std::fs::write(&kept, "").unwrap();
+    for step in ["set", "down and up", "restart"] {
+        let device = match step {
+            "set" => {
+                let set = super::SetOptions {
+                    shields_up: Some(true),
+                    ..Default::default()
+                };
+                super::drive_set(&node.be, set).await.unwrap();
+                node.running().await
+            }
+            _ => {
+                match step {
+                    "restart" => node.restart().await,
+                    _ => {
+                        let mut be = node.be.lock().await;
+                        be.down(super::alwayson::Actor::Daemon).await.unwrap();
+                    }
+                }
+                node.up(UpOptions::default()).await
+            }
+        };
+        assert!(kept.exists(), "{step}");
+        until(&device, step, trusts(&[&peer_key])).await;
+        node.sees_a_peer(step).await;
+    }
+    node.end().await;
+    peer.shutdown(Some(Duration::from_secs(5))).await;
+}
+
+/// On the same control server, only that server can say that the tailnet is another one. So the lock stays,
+/// and the status names the ways out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_server_cannot_end_the_lock_with_another_tailnet() {
+    for way_out in ["local-disable", "logout"] {
+        let net = Net::new().await;
+        let node = LockedNode::on(&net, "same-server").await;
+        net.tailnet.send_replace(Tailnet::default());
+        let peer = net.node().await;
+        let device = node.up(UpOptions::default()).await;
+        let warned = |s: &StatusReport| s.health.iter().any(|text| text == super::WARN_OLD_LOCK);
+        let out = status(&node.be, "locked out", warned).await;
+        assert!(out.peers.is_empty() && report(&device).await.enabled);
+        if way_out == "logout" {
+            drop(device);
+            let mut be = node.be.lock().await;
+            be.logout(super::alwayson::Actor::Daemon).await.unwrap();
+            drop(be);
+            node.up(UpOptions::default()).await;
+        } else {
+            ok(&device, Request::LockLocalDisable).await;
+        }
+        node.sees_a_peer(way_out).await;
+        status(&node.be, "no warning", |s| !warned(s)).await;
+        node.end().await;
+        peer.shutdown(Some(Duration::from_secs(5))).await;
+    }
+}
