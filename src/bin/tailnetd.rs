@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use tailscaled_rs::conffile;
+use tailscaled_rs::hostreap;
 use tailscaled_rs::ipn::{self, Backend};
 use tailscaled_rs::prefs::Prefs;
 use tokio::sync::Mutex;
@@ -207,15 +208,13 @@ struct Args {
     /// bind address is the security boundary. Off unless given.
     #[arg(long, value_name = "[HOST:]PORT")]
     outbound_http_proxy_listen: Option<String>,
-    /// Clean up any OS-level network state left by a previous run, then exit (Go `tailscaled
-    /// --cleanup`). Go uses this to undo DNS config, firewall/netfilter rules, and routes after a
-    /// crash or reboot. This fork runs in userspace/netstack mode by default and programs **no** OS
-    /// DNS/firewall/route/TUN state, so — exactly like Go's `userspace-networking` path, which skips
-    /// the teardown entirely — there is almost nothing to undo. The one piece of system state the
-    /// daemon owns is the LocalAPI socket, so cleanup removes a *stale* socket (one with no live
-    /// daemon listening) and exits 0. It NEVER deletes the node key or prefs — that is `logout`/state
-    /// reset, a different operation Go's `--cleanup` likewise never performs. Refuses (exit 1) if a
-    /// daemon is currently listening on the socket, rather than yanking it from under a live process.
+    /// Put the host back after a run that ended without doing so, for example after a crash, then exit
+    /// (Go `tailscaled --cleanup`). Removes a *stale* LocalAPI socket (one with no live daemon
+    /// listening). In a build with TUN and as root, it also removes the DNS settings that a killed
+    /// daemon left, and on macOS its routes into a `utun` that is gone. It NEVER deletes the node key
+    /// or prefs — that is `logout`/state reset, a different operation Go's `--cleanup` likewise never
+    /// performs. Refuses (exit 1) if a daemon is currently listening on the socket. Leaves the network
+    /// settings alone and exits 1 if Go's `tailscaled` answers on its default socket.
     #[arg(long)]
     cleanup: bool,
     /// Accept `--no-logs-no-support` for `tailscaled` CLI compatibility (Go disables log uploads and
@@ -443,10 +442,8 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
 
     // `--cleanup` (Go `tailscaled --cleanup`): reclaim OS-level network state from a previous run,
     // then exit — WITHOUT running the engine, so it deliberately runs BEFORE the experiment gate
-    // below (Go likewise drops cleanup's normal prerequisites, e.g. the macOS root check). In
-    // userspace/netstack mode this fork programs no OS DNS/firewall/route/TUN state, so the only
-    // system state to reclaim is the LocalAPI socket (Go skips its DNS/router teardown entirely on
-    // the `userspace-networking` path for the same reason). It never touches the node key or prefs.
+    // below (Go likewise drops cleanup's normal prerequisites, e.g. the macOS root check). It
+    // never touches the node key or prefs.
     if args.cleanup {
         let state_dir = args
             .statedir
@@ -456,7 +453,14 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
             .socket
             .clone()
             .unwrap_or_else(|| tailscaled_rs::socket_path_in(&state_dir));
-        std::process::exit(run_cleanup(&socket_path).await);
+        let go = Path::new(hostreap::GO_SOCKET);
+        let skip = if cfg!(feature = "tun") {
+            hostreap::skip_reason()
+        } else {
+            Some("this build never changes them")
+        };
+        let clean_host = || hostreap::reap_stale_host_state(false);
+        std::process::exit(run_cleanup(&socket_path, skip, go, clean_host).await);
     }
 
     // Gate, before any logging is set up: the engine refuses to run unless
@@ -710,22 +714,26 @@ async fn run(applied_env: tailscaled_rs::envknob::Applied) -> Result<()> {
         "tailnetd posture"
     );
 
-    // Reap host network state a previous, HARD-KILLED run left behind (macOS): a SIGKILL/abort skips
-    // the engine's graceful route/DNS teardown, so stale `utun` routes and stale resolver settings
+    // Reap host network state a previous, HARD-KILLED run left behind: a SIGKILL/abort skips
+    // the engine's graceful route/DNS teardown, so stale `utun` routes (macOS) and stale DNS settings
     // can outlive the daemon and keep blackholing traffic and DNS. Done here — after the
     // posture log, and crucially BEFORE `auto_start` brings the engine up — so the cleanup can never
     // race the fresh TUN device or its routes. Best-effort and non-fatal (a failure is logged; it is
-    // never a reason to refuse to bring the node up), a no-op off macOS / when not root, and
+    // never a reason to refuse to bring the node up), a no-op when not root, and
     // skippable with `TAILNETD_NO_REAP=1`.
     //
     // From here on the daemon changes the host, so a signal to stop no longer ends the process at once.
     // Before this, nothing has to be put back.
     let stop = StopSignal::install();
+    let clean_up = async {
+        let go_runs = hostreap::answers(Path::new(hostreap::GO_SOCKET)).await;
+        tokio::task::spawn_blocking(move || hostreap::reap_stale_host_state(go_runs)).await
+    };
     tokio::select! {
         biased;
         () = stop.received() => return Ok(()),
-        reaped = tokio::task::spawn_blocking(tailscaled_rs::hostreap::reap_stale_host_state) => {
-            if let Err(e) = reaped {
+        cleaned = clean_up => {
+            if let Err(e) = cleaned {
                 tracing::warn!(error = %e, "host-reap: the cleanup failed");
             }
         }
@@ -878,50 +886,35 @@ async fn shut_down(
     backend.shutdown().await;
 }
 
-/// `--cleanup` body: reclaim the OS-level state a previous run may have left, then return the
-/// process exit code (`main` calls `std::process::exit` with it). Prints to stderr/stdout directly
-/// rather than via `tracing` — `--cleanup` runs before logging is initialized (it precedes the
-/// experiment gate), and an operator runs it as a one-shot command expecting plain output.
+/// `--cleanup` body: put the host back after a run that ended without doing so, then return the
+/// process exit code (`main` calls `std::process::exit` with it): 1 if something stays, or can stay, that a
+/// stopped daemon should not leave. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
+/// runs before logging is initialized (it precedes the experiment gate), and an operator runs it as a
+/// one-shot command expecting plain output.
 ///
-/// In userspace/netstack mode the only system state the daemon owns is the LocalAPI socket, so this
-/// is the whole teardown. The node key and `prefs.json` are NEVER touched (that is `logout`/state
-/// reset — a separate operation; Go's `--cleanup` likewise never deletes identity). This is enforced
-/// structurally: the function is handed only `socket_path` and never the key/prefs paths, so it
-/// *cannot* reach them. If a daemon is currently listening on the socket, refuse (exit 1) rather than
-/// yanking the socket from under a live process; a stale socket (path exists but nothing accepts) is
-/// removed; an absent socket is a no-op success.
+/// `clean_host` removes what a killed daemon left on the host. Not if there is a reason to `skip` it, and
+/// not while Go's `tailscaled` answers on `go_socket`: see [`hostreap`].
+///
+/// The node key and `prefs.json` are NEVER touched (that is `logout`/state reset — a separate
+/// operation; Go's `--cleanup` likewise never deletes identity). This is enforced structurally: the
+/// function is handed only the sockets and never the key/prefs paths, so it *cannot* reach them. If a
+/// daemon is currently listening on the socket, refuse (exit 1) and change nothing; a stale socket
+/// (path exists but nothing accepts) is removed; an absent socket is a no-op success.
 ///
 /// There is a benign probe→unlink TOCTOU: a daemon that races startup in the window between the
 /// liveness probe and the `remove_file` could have its just-bound socket removed. This is acceptable
 /// — `--cleanup`'s contract is "the daemon is stopped," racing it against a starting daemon is
-/// operator error, and the blast radius is only the socket inode (the running daemon keeps its open
-/// fd and existing connections; only *new* LocalAPI clients fail to connect until the socket is
-/// re-created by a restart/SIGHUP). No key/pref/data loss is possible. Go is stricter-than-us nowhere
-/// here: it does not probe at all and operates unconditionally, so this probe is a safety addition.
-async fn run_cleanup(socket_path: &Path) -> i32 {
-    // `writeln!`, because `println!` panics if nobody reads the output.
-    if !socket_path.exists() {
-        let _ = writeln!(
-            std::io::stdout(),
-            "cleanup: nothing to do (no socket at {})",
-            socket_path.display()
-        );
-        return 0;
-    }
-
-    // Probe liveness: a successful connect means a daemon is accepting on the socket. Bound by a
-    // short timeout so a wedged peer that accepts-but-never-responds (the connect still completes at
-    // the OS level) doesn't matter — we only need the connect itself. A connect error (ECONNREFUSED
-    // / ENOENT) means the socket file is stale (no listener), so it is safe to remove.
-    let live = matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::UnixStream::connect(socket_path),
-        )
-        .await,
-        Ok(Ok(_))
-    );
-    if live {
+/// operator error, and the running daemon keeps its open fd and existing connections; only *new*
+/// LocalAPI clients fail to connect until the socket is re-created by a restart/SIGHUP. The engine
+/// itself spares the settings of a node that runs. Go does not probe at all and operates
+/// unconditionally, so this probe is a safety addition.
+async fn run_cleanup(
+    socket_path: &Path,
+    skip: Option<&str>,
+    go_socket: &Path,
+    clean_host: impl FnOnce() -> hostreap::ReapReport + Send + 'static,
+) -> i32 {
+    if hostreap::answers(socket_path).await {
         let _ = writeln!(
             std::io::stderr(),
             "cleanup: a tailnetd appears to be running on {} — refusing to remove a live socket; \
@@ -931,6 +924,69 @@ async fn run_cleanup(socket_path: &Path) -> i32 {
         return 1;
     }
 
+    // `writeln!`, because `println!` panics if nobody reads the output.
+    let host = if let Some(why) = skip {
+        let _ = writeln!(
+            std::io::stdout(),
+            "cleanup: not looking at the network settings of the host: {why}"
+        );
+        0
+    } else {
+        clean_up_host(go_socket, clean_host).await
+    };
+    host.max(remove_stale_socket(socket_path).await)
+}
+
+/// The host half of [`run_cleanup`].
+async fn clean_up_host(
+    go_socket: &Path,
+    clean_host: impl FnOnce() -> hostreap::ReapReport + Send + 'static,
+) -> i32 {
+    if hostreap::answers(go_socket).await {
+        let _ = writeln!(
+            std::io::stderr(),
+            "cleanup: a tailscaled answers on {}, and it can use the same network settings; leaving \
+             the host as it is. To clean up, stop it and run this again",
+            go_socket.display()
+        );
+        return 1;
+    }
+    let report = match tokio::task::spawn_blocking(clean_host).await {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "cleanup: the host part failed: {e}");
+            return 1;
+        }
+    };
+    for route in &report.routes_reaped {
+        let _ = writeln!(std::io::stdout(), "cleanup: removed the route {route}");
+    }
+    for route in &report.routes_failed {
+        let _ = writeln!(
+            std::io::stderr(),
+            "cleanup: could not remove the route {route}"
+        );
+    }
+    for why in &report.scans_failed {
+        let _ = writeln!(
+            std::io::stderr(),
+            "cleanup: could not read the routes of the host: {why}"
+        );
+    }
+    if let Some(why) = &report.dns_failed {
+        let _ = writeln!(
+            std::io::stderr(),
+            "cleanup: could not remove the DNS settings of an earlier run: {why}"
+        );
+    }
+    let clean = report.routes_failed.is_empty()
+        && report.scans_failed.is_empty()
+        && report.dns_failed.is_none();
+    i32::from(!clean)
+}
+
+/// The socket half of [`run_cleanup`], after it found no daemon on it.
+async fn remove_stale_socket(socket_path: &Path) -> i32 {
     // NB: this is the deliberately conservative sibling of `server::serve`'s socket removal, which
     // unlinks any pre-existing socket UNCONDITIONALLY (it is about to `bind`, so a leftover is
     // stale-to-it by definition). `--cleanup` must NOT yank a *different* live daemon's socket, hence
@@ -2665,7 +2721,7 @@ mod tests {
         // socket / nothing accepting), so cleanup treats it as stale and unlinks it.
         tokio::fs::write(&sock, b"stale").await.unwrap();
 
-        let rc = run_cleanup(&sock).await;
+        let rc = run_cleanup(&sock, None, &dir.join("go"), Default::default).await;
         assert_eq!(rc, 0, "stale socket cleanup must succeed");
         assert!(
             !tokio::fs::try_exists(&sock).await.unwrap(),
@@ -2681,7 +2737,10 @@ mod tests {
             std::env::temp_dir().join(format!("tailnetd-cleanup-absent-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         let sock = dir.join("tailnetd.sock");
-        assert_eq!(run_cleanup(&sock).await, 0);
+        assert_eq!(
+            run_cleanup(&sock, None, &dir.join("go"), Default::default).await,
+            0
+        );
     }
 
     #[tokio::test]
@@ -2695,7 +2754,8 @@ mod tests {
         // Bind a real listener so connect() succeeds → cleanup sees it as live and refuses.
         let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
 
-        let rc = run_cleanup(&sock).await;
+        let host = || panic!("the host of a live daemon");
+        let rc = run_cleanup(&sock, None, &dir.join("go"), host).await;
         assert_eq!(rc, 1, "cleanup must refuse a live socket");
         assert!(
             tokio::fs::try_exists(&sock).await.unwrap(),
@@ -2703,6 +2763,62 @@ mod tests {
         );
         drop(_listener);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The host half runs with a stale socket and without one, and its failures give exit code 1. It does
+    /// not run if there is a reason to skip it, or while Go's `tailscaled` runs. The socket goes each time.
+    #[tokio::test]
+    async fn cleanup_puts_the_host_back_unless_go_runs() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-cleanup-host-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sock, go) = (dir.join("tailnetd.sock"), dir.join("go"));
+        let left = |routes_failed: &[&str], dns_failed: Option<&str>| hostreap::ReapReport {
+            routes_failed: routes_failed.iter().map(|r| r.to_string()).collect(),
+            dns_failed: dns_failed.map(str::to_owned),
+            ..Default::default()
+        };
+        let unread = hostreap::ReapReport {
+            scans_failed: vec!["why".to_owned()],
+            ..Default::default()
+        };
+        let mut go_runs = None;
+        for (what, stale, skip, report, code, runs) in [
+            ("clean", true, None, left(&[], None), 0, true),
+            ("no socket", false, None, left(&[], None), 0, true),
+            ("a route stays", true, None, left(&["r"], None), 1, true),
+            ("routes not read", true, None, unread, 1, true),
+            ("DNS stays", false, None, left(&[], Some("why")), 1, true),
+            ("skipped", true, Some("why"), left(&["r"], None), 0, false),
+            ("Go runs", true, None, left(&[], None), 1, false),
+            (
+                "Go runs, skipped",
+                true,
+                Some("why"),
+                left(&[], None),
+                0,
+                false,
+            ),
+        ] {
+            if what.starts_with("Go") && go_runs.is_none() {
+                go_runs = Some(tokio::net::UnixListener::bind(&go).unwrap());
+            }
+            if stale {
+                std::fs::write(&sock, "stale").unwrap();
+            }
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let host = {
+                let ran = ran.clone();
+                move || {
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    report
+                }
+            };
+            assert_eq!(run_cleanup(&sock, skip, &go, host).await, code, "{what}");
+            let ran = ran.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!((ran, sock.exists()), (runs, false), "{what}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2723,7 +2839,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(run_cleanup(&sock).await, 0);
+        assert_eq!(
+            run_cleanup(&sock, None, &dir.join("go"), Default::default).await,
+            0
+        );
         assert!(
             !tokio::fs::try_exists(&sock).await.unwrap(),
             "the stale socket must be removed"

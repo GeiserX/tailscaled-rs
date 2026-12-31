@@ -48,12 +48,12 @@ ExecStartPre=-+/bin/sh -c 'echo 1 > /proc/sys/net/ipv4/conf/all/src_valid_mark'
 # only this file.
 ExecStartPre=-+/bin/sh -c ': >> /run/xtables.lock'
 ExecStart=/usr/local/bin/tailnetd
-# Revert OS-level state when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
-# `--cleanup` removes the daemon's own stale LocalAPI socket and is structurally incapable of touching
-# the node key or prefs.json (it is handed only the socket path), so a crash/stop never destroys
-# identity — it just clears the transient socket so the next start binds cleanly. Runs with this
-# unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same <statedir>/tailnetd.sock.
-ExecStopPost=/usr/local/bin/tailnetd --cleanup
+# Put the host back when the service stops OR crashes (Go: ExecStopPost=tailscaled --cleanup).
+# `--cleanup` never touches the node key or prefs.json, so a crash/stop never destroys identity. Runs with
+# this unit's environment, so it inherits TAILNETD_STATE_DIR and resolves the same
+# <statedir>/tailnetd.sock. It ends with 1 if something stays or if Go's tailscaled runs. The `-` keeps that
+# from marking the unit as failed after a clean stop; the log still has it.
+ExecStopPost=-/usr/local/bin/tailnetd --cleanup
 # A stop normally takes a few seconds. If a program of the host hangs, such as `ip`, the daemon needs up to
 # 45 seconds to take its routes, firewall rules and DNS settings off the host, and at its end it can also have
 # to wait for other work. If it is killed before, they stay. Set here because a host can have a shorter default
@@ -111,15 +111,22 @@ AmbientCapabilities=CAP_NET_ADMIN
 PrivateDevices=false
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
-# ProtectSystem: KEEP `strict` (whole FS read-only) — same as the userspace unit. TUN mode writes only
-# one file outside the state dir, the lock of legacy `iptables` (see ExecStartPre above): the tun device is
-# governed by DeviceAllow above (not ProtectSystem), and route (`ip route …`) + DNS (`resolvectl …`)
-# programming are kernel/IPC operations that write nothing to disk (the engine deliberately never edits
-# /etc/resolv.conf). `strict` keeps /usr+/etc readable so the `ip`/`resolvectl`/`iptables` binaries still
-# execute. The leading `-` skips the lock file where it could not be made.
+# ProtectSystem: KEEP `strict` (whole FS read-only) — same as the userspace unit — and open only what TUN
+# mode writes outside the state dir. The tun device is governed by DeviceAllow above (not ProtectSystem), and
+# routes are kernel operations that write nothing to disk. `strict` keeps /usr readable so the
+# `ip`/`resolvectl`/`iptables` binaries still execute. The leading `-` skips a path that is not there.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/tailnetd
+# The lock of legacy `iptables` (see ExecStartPre above).
 ReadWritePaths=-/run/xtables.lock
+# DNS. On a host without systemd-resolved, the daemon writes /etc/resolv.conf, as Go's tailscaled does. It
+# replaces the file and keeps the one of the host beside it, so it needs the folder and not only the file. If
+# `resolvconf` manages that file, the daemon calls it instead, and it writes to /run/resolvconf too.
+# The cost: a daemon that is taken over can change every file of root in /etc, so it can become root without a
+# sandbox. If the host uses systemd-resolved, the daemon does not write to /etc, and a drop-in can close it
+# again: an empty `ReadWritePaths=`, and then the two `ReadWritePaths=` lines above.
+ReadWritePaths=/etc
+ReadWritePaths=-/run/resolvconf
 # Address families: IDENTICAL to the userspace set. The kernel TUN data path opens no AF_PACKET
 # socket — it is L3 (the tun device delivers IP packets; WireGuard is L3), interface config uses
 # AF_INET/AF_INET6 SOCK_DGRAM ioctls + TUNSETIFF, and interface enumeration uses AF_NETLINK. Keep

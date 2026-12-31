@@ -55,8 +55,8 @@ accepted the service, so look at `tnet status` there.
 > `/dev/net/tun`). A build with the `tun` feature (`--features tun`, kernel-TUN data path) installs a
 > unit relaxed *only* as much as a kernel `tun` interface needs — `CAP_NET_ADMIN` (to create/configure
 > the interface and program routes), `/dev/net/tun` (allowlisted read-write, device cgroup otherwise
-> closed), and the syscall surface for the `ip`/`resolvectl` helpers it execs — while keeping every
-> key-protection directive intact. The
+> closed), the syscall surface for the `ip`/`resolvectl` helpers it execs, and write access to `/etc`, where
+> it sets the DNS of a host without systemd-resolved — while keeping every key-protection directive intact. The
 > installed binary and its unit therefore always agree, so a TUN build is never silently broken by a
 > sandbox that hides its device, and a userspace build is never needlessly granted `CAP_NET_ADMIN`.
 

@@ -4654,6 +4654,28 @@ fn engine_health_texts(
         .map(|w| w.text.clone())
 }
 
+/// What to do about a DNS warning of the engine that [`names_read_only_dns_files`].
+///
+/// The TUN unit for systemd did not let the daemon write to `/etc` before 0.77.0, because no engine did that.
+/// A container or an image-based system can have read-only files too, so this does not name the unit as the
+/// cause.
+///
+/// It gives the address of the upgrade guide, because a release archive does not hold the file. The guide keeps
+/// its old sections, so `main` fits every version.
+pub const WARN_READ_ONLY_DNS_FILES: &str = "The files with the DNS settings of this host are read-only for \
+    `tailnetd`, so the host does not get the DNS settings of the tailnet. If a service file from before 0.77.0 \
+    starts `tailnetd`, install the service file again: see \
+    https://github.com/GeiserX/tailscaled-rs/blob/main/UPGRADING.md\
+    #in-tun-mode-on-linux-the-node-also-sets-dns-without-systemd-resolved";
+
+/// Whether an engine warning says that a node in TUN mode could not set the DNS of the host because of a
+/// read-only file system. The engine has no code for that: it gives the error of Linux in its text.
+fn names_read_only_dns_files(warning: &str) -> bool {
+    cfg!(target_os = "linux")
+        && warning.starts_with("Tailscale failed to set the DNS configuration of your device: ")
+        && warning.contains("Read-only file system")
+}
+
 /// Whether an engine warning is about this daemon. Every reader of the engine's warnings asks this:
 /// `status` ([`engine_health_texts`]) and the health frames of a watch.
 ///
@@ -9901,6 +9923,9 @@ impl Backend {
         }
         if let Some(engine) = engine {
             health.extend(engine_health_texts(engine, want_running));
+            if health.iter().any(|text| names_read_only_dns_files(text)) {
+                health.push(WARN_READ_ONLY_DNS_FILES.to_string());
+            }
         }
         if self.device.is_some()
             && let Some(why) = &self.ssh_refused
@@ -24208,6 +24233,70 @@ mod tests {
             be.health_warnings(Some(&tailscale::HealthState::default()))
                 .is_empty()
         );
+    }
+
+    /// Only a read-only file system under the DNS files of a Linux host gets the advice about the service file.
+    #[test]
+    fn status_says_what_to_do_about_read_only_dns_files() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-ro-dns-{}", std::process::id()));
+        let mut be = backend_for(&dir);
+        be.prefs.want_running = true;
+        let failed = "Tailscale failed to set the DNS configuration of your device: ";
+        let read_only = "Read-only file system (os error 30)";
+        for (text, advice) in [
+            (
+                format!("{failed}writing /etc/resolv.conf: {read_only}"),
+                true,
+            ),
+            (
+                format!("{failed}writing /etc/resolv.conf: Permission denied (os error 13)"),
+                false,
+            ),
+            (format!("{failed}skipped invalid domains [\"a b\"]"), false),
+            (format!("route program command failed: {read_only}"), false),
+        ] {
+            let warning = serde_json::json!({
+                "WarnableCode": "w", "Severity": "medium", "Title": "", "Text": text,
+            });
+            let engine = serde_json::json!({ "Warnings": { "w": warning } });
+            let engine = serde_json::from_value(engine).unwrap();
+            let mut want = vec![text];
+            if advice && cfg!(target_os = "linux") {
+                want.push(WARN_READ_ONLY_DNS_FILES.to_string());
+            }
+            assert_eq!(be.health_warnings(Some(&engine)), want);
+        }
+    }
+
+    /// The address in the advice leads to a section of UPGRADING.md that says how to install the unit again.
+    #[test]
+    fn the_advice_about_read_only_dns_files_leads_to_its_section() {
+        let (_, address) = WARN_READ_ONLY_DNS_FILES.rsplit_once(' ').unwrap();
+        let (page, anchor) = address.split_once('#').unwrap();
+        assert_eq!(
+            page,
+            "https://github.com/GeiserX/tailscaled-rs/blob/main/UPGRADING.md"
+        );
+        // How GitHub makes an anchor from a heading.
+        let anchor_of = |heading: &str| -> String {
+            let kept = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_');
+            let heading = heading.trim().to_lowercase();
+            heading
+                .chars()
+                .filter(kept)
+                .collect::<String>()
+                .replace(' ', "-")
+        };
+        let sections: Vec<_> = include_str!("../../UPGRADING.md")
+            .split("\n### ")
+            .skip(1)
+            .filter(|section| anchor_of(section.lines().next().unwrap()) == anchor)
+            .collect();
+        // GitHub gives a second heading with the same text another anchor.
+        assert_eq!(sections.len(), 1, "{anchor}");
+        let section = sections[0].split("\n## ").next().unwrap();
+        assert!(section.contains("sudo tnet install"), "{section}");
+        assert!(section.contains("ReadWritePaths=/etc"), "{section}");
     }
 
     /// The engine warns when Tailscale publishes a newer client. That is not a newer version of

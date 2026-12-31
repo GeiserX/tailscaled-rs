@@ -339,6 +339,21 @@ jobs:
           sudo "$(cat ssh-test-bin)" --ignored --nocapture --test-threads=1 2>&1 | tee ssh-service.log
           grep -q 'test result: ok. 2 passed; 0 failed' ssh-service.log
 
+      # `tailnetd` as the service of a host without systemd-resolved. It stops systemd-resolved and changes
+      # `/etc` and the packages of the machine, so no other test may come after it.
+      - name: Run the service without systemd-resolved as root
+        env:
+          TAILNETD_HS_URL: http://localhost:8080
+          TAILNETD_TEST_OWNS_HOST: "1"
+        run: |
+          cargo test --features tun --test tun_service --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "tun_service" and .executable != null) | .executable' \
+            > service-test-bin
+          test -x "$(cat service-test-bin)" || { echo "no tun_service test binary was built"; exit 1; }
+          sudo --preserve-env=TS_RS_EXPERIMENT,TAILNETD_HS_URL,TAILNETD_HS_AUTHKEY,TAILNETD_TEST_OWNS_HOST \
+            "$(cat service-test-bin)" --ignored --nocapture --test-threads=1 2>&1 | tee tun-service.log
+          grep -q 'test result: ok. 3 passed; 0 failed' tun-service.log
+
       - name: Host and Headscale state
         if: failure()
         run: |

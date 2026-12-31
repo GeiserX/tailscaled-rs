@@ -766,6 +766,23 @@ mod tests {
         assert!(!active.iter().any(|l| l.starts_with("ProcSubset=")));
     }
 
+    /// Only a node in TUN mode sets the DNS of the host, so only its unit opens `/etc`.
+    #[test]
+    fn only_the_tun_unit_lets_the_daemon_write_the_dns_files() {
+        let tun = include_str!("../../packaging/systemd/tailnetd-tun.service");
+        let user = include_str!("../../packaging/systemd/tailnetd.service");
+        let opens = |unit: &'static str| -> Vec<&str> {
+            let paths = unit
+                .lines()
+                .filter_map(|l| l.strip_prefix("ReadWritePaths="));
+            paths.collect()
+        };
+        assert_eq!(opens(user), ["/var/lib/tailnetd"]);
+        let state_and_lock = ["/var/lib/tailnetd", "-/run/xtables.lock"];
+        assert_eq!(opens(tun)[..2], state_and_lock);
+        assert_eq!(opens(tun)[2..], ["/etc", "-/run/resolvconf"]);
+    }
+
     /// A daemon that is killed while it takes its settings off the host leaves them there. The time is that
     /// for the host and the other waits at the end of `tailnetd`: 20 s for the lock and 5 s for saves.
     /// `tnet install` waits longer than the service manager.
@@ -829,7 +846,7 @@ mod tests {
         assert!(
             has_directive(
                 p.unit_content,
-                "ExecStopPost=/usr/local/bin/tailnetd --cleanup"
+                "ExecStopPost=-/usr/local/bin/tailnetd --cleanup"
             ),
             "unit missing the crash/stop cleanup hook (Go: ExecStopPost=tailscaled --cleanup)"
         );

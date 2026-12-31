@@ -91,7 +91,7 @@ ReadWritePaths=-/home
 - `CAP_KILL` lets the daemon end a session, for example at the time limit that the tailnet sets.
 - `CAP_DAC_READ_SEARCH` lets the daemon enter a home directory that only its user can read.
 - A session has the other limits of the unit too. `sudo` does not work in it, the system directories are
-  read-only, and `/tmp` is not the `/tmp` of the host. For a session without these limits, run the daemon
+  read-only (in TUN mode, not `/etc`), and `/tmp` is not the `/tmp` of the host. For a session without these limits, run the daemon
   from a unit of your own.
 
 ## 2b. macOS (launchd)
