@@ -27,6 +27,15 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.79.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.78.0...v0.79.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **config:** keep the AuthKey of the config file until the control server answers ([#895](https://github.com/GeiserX/tailscaled-rs/issues/895)) ([2cf8b03](https://github.com/GeiserX/tailscaled-rs/commit/2cf8b03e103b015506f817d84f108136f5fe616f))
+* **profiles:** do not disconnect the node when a switch or login cannot save ([#893](https://github.com/GeiserX/tailscaled-rs/issues/893)) ([0d35c32](https://github.com/GeiserX/tailscaled-rs/commit/0d35c321330a2ea3034d029af44a8c07b05210d2))
+* **up:** do not lock a node out of its new tailnet with the lock of the old one ([#896](https://github.com/GeiserX/tailscaled-rs/issues/896)) ([f24b0be](https://github.com/GeiserX/tailscaled-rs/commit/f24b0be8853d5b0371f7190aa61cd74d61533bda))
+
 ## [0.78.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.77.0...v0.78.0) (2026-12-31)
 
 
