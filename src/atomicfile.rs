@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// The directory is synced after the rename, so that a power loss does not undo this write and keep a
 /// later one. Go does not do that (`atomicfile/atomicfile.go`): its prefs and its node key are one file.
 /// Here they are two, and the new key beside the old prefs would go to the wrong control server. The
-/// disk and the file system must keep to the sync. If it fails, the write still counts: the new file is
-/// in place, and only a power loss could undo it.
+/// disk and the file system must keep to the sync, and on Windows there is none. If it fails, the write
+/// still counts: the new file is in place, and only a power loss could undo it.
 ///
 /// The mode comes from the umask, and a symlink at `path` is replaced and not followed. Go takes a
 /// mode from the caller; here the state directory (`0700`) keeps other users out.
@@ -58,9 +58,21 @@ impl Prepared {
 /// Remove the file at `path` and sync its directory, like [`write()`]: a power loss does not bring the
 /// file back and keep a later write.
 pub(crate) async fn remove(path: &Path) -> std::io::Result<()> {
+    remove_with(path, std::fs::remove_file).await
+}
+
+/// [`remove()`] for a directory with all that is in it. The directory above it is synced.
+pub(crate) async fn remove_dir_all(path: &Path) -> std::io::Result<()> {
+    remove_with(path, std::fs::remove_dir_all).await
+}
+
+async fn remove_with(
+    path: &Path,
+    remove: fn(PathBuf) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let path = path.to_path_buf();
     let done = tokio::task::spawn_blocking(move || {
-        std::fs::remove_file(&path)?;
+        remove(path.clone())?;
         sync_dir_of(&path);
         Ok(())
     });
@@ -334,9 +346,15 @@ mod tests {
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), [Some(b"new".to_vec())]);
         remove(&path).await.unwrap();
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), [None]);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"").unwrap();
+        remove_dir_all(&path).await.unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [None]);
+        assert!(names(&dir).is_empty());
         // Nothing was removed, so there is nothing to sync.
-        let missing = remove(&path).await.unwrap_err();
-        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        for missing in [remove(&path).await, remove_dir_all(&path).await] {
+            assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
         assert_eq!(seen.try_iter().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }

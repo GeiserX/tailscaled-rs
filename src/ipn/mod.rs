@@ -3046,7 +3046,7 @@ impl EngineCache {
             if state.installed_epoch != Some(state.wipe_epoch) {
                 state.dirty = true;
             }
-        } else if let Err(e) = tokio::fs::remove_dir_all(&self.dir).await
+        } else if let Err(e) = crate::atomicfile::remove_dir_all(&self.dir).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
             state.dirty = true;
@@ -3504,7 +3504,7 @@ async fn build_device_with_wait_timeout(
             if !state.has_owner_at_current_epoch()
                 && (state.dirty || !pending.wait_before_build.is_empty())
             {
-                match tokio::fs::remove_dir_all(&pending.cache_dir).await {
+                match crate::atomicfile::remove_dir_all(&pending.cache_dir).await {
                     Ok(()) => state.dirty = false,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.dirty = false,
                     // The previous registration's netmap cache and Tailnet-Lock chain must never
@@ -6863,7 +6863,7 @@ impl Backend {
             // clears a dirty cache, or refuses to start.
             state.wipe_epoch += 1;
             state.dirty = true;
-            match tokio::fs::remove_dir_all(&cache_dir).await {
+            match crate::atomicfile::remove_dir_all(&cache_dir).await {
                 Ok(()) => *changed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -9768,7 +9768,7 @@ impl Backend {
         let profile = self.current_profile.clone();
         let coord = self.profile_cache_coordinator(&profile);
         let mut state = coord.inner.lock().await;
-        match tokio::fs::remove_dir_all(&cache_dir).await {
+        match crate::atomicfile::remove_dir_all(&cache_dir).await {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -29590,6 +29590,7 @@ mod tests {
         changed: String,
         prefs: Option<Vec<u8>>,
         key: bool,
+        netmap_cache: bool,
     }
 
     /// Record each sync of `dir`, the directory of a profile. Each one fails, which must not matter.
@@ -29606,6 +29607,7 @@ mod tests {
                 changed: changed.file_name().unwrap().to_str().unwrap().into(),
                 prefs: std::fs::read(of.join("prefs.json")).ok(),
                 key: of.join("node.key.json").exists(),
+                netmap_cache: of.join("netmap-cache").exists(),
             });
             Err(std::io::Error::other("the disk is broken"))
         });
@@ -29687,8 +29689,60 @@ mod tests {
             changed: "prefs.json".into(),
             prefs: None,
             key: true,
+            netmap_cache: true,
         };
         assert_eq!(last, undone);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The netmap cache has the Tailnet-Lock chain of the old login. Beside a new key, nothing would say
+    /// that it is an old one. So its removal is synced before the key is made, and also when an old
+    /// engine wrote it again after that.
+    #[tokio::test]
+    async fn the_old_tailnet_lock_is_off_the_disk_before_the_new_key_is_on_it() {
+        let dir = writer_dir("order-cache").await;
+        // It accepts and never answers, so the engine stays up.
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", control.local_addr().unwrap());
+        let cache = profile::profile_netmap_cache_dir(&dir, profile::DEFAULT_PROFILE_ID);
+        let write_chain = || {
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("tka-chain"), "old").unwrap();
+        };
+        let mut be = backend_for(&dir);
+        be.prefs.has_logged_in = true;
+        write_chain();
+        let (_hook, syncs) = record_syncs(&dir);
+        let removals = || -> Vec<_> {
+            let of_cache = syncs.try_iter().filter(|s| s.changed == "netmap-cache");
+            of_cache.map(|s| (s.netmap_cache, s.key)).collect()
+        };
+
+        // Somebody deleted the key (`clear_old_login`).
+        let pending = be.begin_up(up_to(&server), None).await.unwrap();
+        assert!(dir.join("node.key.json").exists());
+        assert_eq!(removals(), [(false, false)], "before the key is made");
+
+        // An engine of before writes late, and the build deletes that.
+        write_chain();
+        let built = build_device(&pending, None).await;
+        assert_eq!(removals(), [(false, true)], "before the engine starts");
+        assert!(be.finish_up(pending, built).await.unwrap().is_none());
+        be.stop_device().await;
+
+        // The same without a build after it: the end of the old engine deletes it.
+        let coord = be.profile_cache_coordinator(profile::DEFAULT_PROFILE_ID);
+        let wipe_epoch = coord.inner.lock().await.wipe_epoch;
+        be.clear_netmap_cache().await.unwrap();
+        while syncs.try_recv().is_ok() {}
+        write_chain();
+        let old = EngineCache {
+            dir: cache.clone(),
+            wipe_epoch,
+            coord,
+        };
+        old.remove_late_writes().await;
+        assert_eq!(removals(), [(false, true)], "at the end of the old engine");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -29703,16 +29757,18 @@ mod tests {
         be.create_profile("work").await.unwrap();
         let (prefs_path, key_path) = profile::profile_paths(&dir, "work");
         std::fs::write(&key_path, "a key").unwrap();
+        std::fs::create_dir(profile::profile_netmap_cache_dir(&dir, "work")).unwrap();
         be.switch_profile(profile::DEFAULT_PROFILE_ID)
             .await
             .unwrap();
         let (_hook, syncs) = record_syncs(prefs_path.parent().unwrap());
         be.delete_profile("work").await.unwrap();
         let steps: Vec<_> = syncs.try_iter().collect();
-        let [key, prefs] = &steps[..] else {
+        let [key, cache, prefs] = &steps[..] else {
             panic!("{steps:?}");
         };
-        assert!(key.changed == "node.key.json" && !key.key && key.prefs.is_some());
+        assert!(key.changed == "node.key.json" && !key.key && key.netmap_cache);
+        assert!(cache.changed == "netmap-cache" && !cache.netmap_cache && cache.prefs.is_some());
         assert!(prefs.changed == "prefs.json" && prefs.prefs.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
