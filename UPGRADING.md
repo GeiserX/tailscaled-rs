@@ -14,8 +14,9 @@ in the folder `certs` of its state directory. Before, they were only in memory, 
   gives 5 in 7 days for the same names. So do not upgrade a node with HTTPS right after many restarts: at the limit, its
   HTTPS ports do not work for up to 34 hours. The files that `tnet cert` wrote stay valid.
 - **The state directory must be writable now.** Before, certificates also worked without that. If the node cannot use
-  the folder, it still connects but gets no certificate, and the log names the path. The service files of this project
-  need no change.
+  the folder, it still connects but gets no certificate, and the log names the path. If only the writing fails later, for
+  example on a full disk, each restart orders one more certificate, and the log has a warning. The service files of this
+  project need no change.
 - **Private keys stay on disk after `tnet logout` and after the end of a profile,** as in Go. A backup of the state
   directory has them too. [usage.md](docs/usage.md#certificates-for-tnet-cert-and-tnet-serve---https) says how to delete
   them.

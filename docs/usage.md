@@ -164,9 +164,13 @@ The files are private to the user of `tailnetd`, and they are not encrypted. Not
 `tnet logout`, not the end of a profile, and not a new name of the node. To delete an old key, stop `tailnetd` and remove
 its file. If you remove the file of a name that you still use, the node orders a new certificate.
 
-**The state directory must be writable for this.** If the node cannot use the folder, it still connects, but it orders no
-certificate. `tnet cert` then names the path, and HTTPS ports of `tnet serve` are not served. The log says why in a line
-with `no certificate`. Repair the folder and restart `tailnetd`.
+**The state directory must be writable for this.** If the node cannot read the folder or make its first file there, it
+still connects, but it orders no certificate. `tnet cert` then names the path, and HTTPS ports of `tnet serve` are not
+served. The log says why in a line with `no certificate`. Repair the folder and restart `tailnetd`.
+
+If the folder has the account key but can no longer be written, for example on a full disk, the node does order. It uses
+the certificate until it stops, the log says `cannot store the new TLS certificate`, and each restart orders one more.
+Repair the folder before the next restart.
 
 Let's Encrypt gives [at most 5 certificates in 7 days for the same names](https://letsencrypt.org/docs/rate-limits/).
 After that, the node can get no new one for up to 34 hours.

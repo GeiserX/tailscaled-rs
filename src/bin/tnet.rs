@@ -7122,8 +7122,8 @@ fn exit_with_daemon_error(message: &str) -> ! {
 /// The JSON of `debug hostinfo` (Go `runHostinfo`, `cmd/tailscale/cli/debug.go:818-823`): the fields
 /// of `tailcfg.Hostinfo` that the engine detects, in Go's order, each left out when it is empty.
 ///
-/// `Desktop` never shows here, unlike in Go: the engine looks for a desktop only when a node registers, and
-/// that happens in the daemon.
+/// Unlike in Go, `Desktop` never shows here, and `Cloud` not on Azure and on old machines of Google: the engine
+/// asks for them only when a node registers, and that happens in the daemon.
 fn debug_hostinfo_json(host: &tailscale::HostInfoData, hostname: &str) -> Result<String> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "PascalCase")]

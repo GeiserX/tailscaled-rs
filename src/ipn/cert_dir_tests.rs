@@ -138,18 +138,23 @@ mod node {
         let refused = certificate(&be).await.unwrap_err();
         assert!(refused.contains("has not sent a network map"), "{refused}");
         assert!(!certs.exists(), "there was no order");
+        be.stop_device().await;
+        drop(be);
 
         let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
         let (chain, key) = (made.cert.pem(), made.key_pair.serialize_pem());
         std::fs::create_dir(&certs).unwrap();
         std::fs::write(certs.join(format!("{NAME}.pem")), format!("{key}{chain}")).unwrap();
+        let mut be = Backend::load(&dir).await.unwrap();
+        orders_are_blocked(&be).await;
+        assert!(be.auto_start(None).await.unwrap());
         assert_eq!(certificate(&be).await, Ok((chain, key)));
 
         be.stop_device().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// If the folder cannot be used, the node still comes up, but it gets no certificate and orders none, as
+    /// If the folder cannot be made, the node still comes up, but it gets no certificate and orders none, as
     /// in Go. `tnet cert` names the path. So does the log once, for whoever only uses HTTPS with `serve`.
     #[tokio::test]
     async fn an_unusable_folder_is_named_and_the_node_still_starts() {
