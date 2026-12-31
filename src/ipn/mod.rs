@@ -5684,6 +5684,63 @@ async fn is_missing(path: &std::path::Path) -> bool {
     matches!(tokio::fs::try_exists(path).await, Ok(false))
 }
 
+/// What becomes of the login of the current profile when its device stops
+/// ([`Backend::tear_down_device`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginAtStop {
+    /// The profile stays current and keeps its login.
+    Kept,
+    /// The login ends: a logout, or a reset to an empty profile.
+    Ended,
+    /// The profile keeps its login, but `current-profile` already names another profile.
+    LeftBehind,
+}
+
+/// The profile that a switch goes to, after [`Backend::save_switch`].
+struct NextProfile {
+    prefs: Prefs,
+    prefs_path: PathBuf,
+    key_path: PathBuf,
+    ever_configured: bool,
+    /// Whether `prefs` has the operator grant of the outgoing profile.
+    carried_operator: bool,
+}
+
+/// Save `list`, and then the file behind `other`. If the second one fails, the old list comes back.
+async fn commit_with_list(
+    list: Option<profile::ListChange>,
+    other: impl Future<Output = std::io::Result<()>>,
+    saving_other: impl FnOnce() -> String,
+) -> Result<()> {
+    let before = match list {
+        Some(list) => Some(list.commit().await.context("persisting profiles.json")?),
+        None => None,
+    };
+    let saved = other.await.with_context(saving_other);
+    if let (Err(e), Some(before)) = (&saved, before)
+        && let Err(kept) = before.restore().await
+    {
+        return Err(anyhow!(
+            "{e:#}. The change in profiles.json could not be undone: {kept}"
+        ));
+    }
+    saved
+}
+
+/// Undo the save of the prefs of a new profile, and remove its directory if nothing else is in it.
+async fn remove_new_prefs(prefs_path: &std::path::Path) -> Result<()> {
+    match tokio::fs::remove_file(prefs_path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("{} is left", prefs_path.display()));
+        }
+        _ => {}
+    }
+    if let Some(dir) = prefs_path.parent() {
+        let _ = tokio::fs::remove_dir(dir).await;
+    }
+    Ok(())
+}
+
 impl Backend {
     /// The id of a new, empty profile for a daemon whose `current-profile` is lost. The pointer gets it,
     /// so a login on this profile is still there after a restart. Like every new profile, it is listed
@@ -6506,7 +6563,7 @@ impl Backend {
             let id = profile::unused_profile_id(&self.state_dir, taken, draw)
                 .map_err(|e| anyhow!("reading OS randomness for a new profile id: {e}"))?
                 .ok_or_else(|| anyhow!("could not find an unused profile id"))?;
-            self.remove_profile_files(&id).await?;
+            self.remove_profile_files(&id, &mut false).await?;
             self.activate_profile(&id, Activate::New { list: false }, prev_operator.as_deref())
                 .await?
         };
@@ -6543,26 +6600,6 @@ impl Backend {
                 id: self.current_profile.clone(),
             });
         }
-        // The caller found no login on this profile. One that the control server confirms from here on
-        // ends with the reset, so the teardown must not list the profile for it.
-        let writer_done = self.tear_down_device(false).await;
-        self.bump_generation();
-        writer_done
-            .context("new profile: the node is down, and the profile was not changed; retry")?;
-        self.discard_node_key()
-            .await
-            .context("new profile: the node is down, and its settings were not changed; retry")?;
-        // A profile reset drops the netmap (Go `resetForProfileChangeLocked`). The foreground serves
-        // end once the reset's disk writes succeeded, below, as in `activate_profile`.
-        self.netmap_name = None;
-        if named {
-            if let Some(m) = meta.profiles.get_mut(&self.current_profile) {
-                m.name.clear();
-            }
-            profile::save_profiles_file(&self.state_dir, &meta)
-                .await
-                .with_context(|| "persisting profiles.json")?;
-        }
         // A `tnet login` does not say which control server it means any more than an `up`.
         let mut next_prefs = Prefs {
             started_after_loss: self.prefs.started_after_loss,
@@ -6576,10 +6613,59 @@ impl Backend {
         if let Some(op) = keep_operator {
             next_prefs.operator_user = Some(op.to_string());
         }
-        next_prefs
-            .save(&self.prefs_path)
+        // The new files are written before the node stops, and they replace the old ones at the end. They
+        // cannot replace them now: until the engine has stopped it can still write its key, and new
+        // prefs beside the old key would be a mix of two profiles.
+        let saving = || format!("saving prefs to {}", self.prefs_path.display());
+        let unchanged = |e: anyhow::Error| anyhow!("{e:#}. The profile was not changed");
+        let list = if named {
+            if let Some(m) = meta.profiles.get_mut(&self.current_profile) {
+                m.name.clear();
+            }
+            let list = profile::ListChange::prepare(&self.state_dir, &meta).await;
+            Some(
+                list.context("persisting profiles.json")
+                    .map_err(unchanged)?,
+            )
+        } else {
+            None
+        };
+        let prefs = next_prefs.prepare(&self.prefs_path).await;
+        let prefs = prefs.with_context(saving).map_err(unchanged)?;
+        // The caller found no login on this profile. Writing the files took a moment, so look once more: a
+        // login that the control server has confirmed by now is worth keeping. One that it confirms from
+        // here on ends with the reset, so the teardown must not list the profile for it.
+        if self.is_enrolled() {
+            return Err(anyhow!(
+                "the login of profile {:?} has just been confirmed, so nothing was changed. Run the \
+                 command again",
+                self.current_profile
+            ));
+        }
+        let writer_done = self.tear_down_device(LoginAtStop::Ended).await;
+        self.bump_generation();
+        writer_done
+            .context("new profile: the node is down, and the profile was not changed; retry")?;
+        let had_key = !is_missing(&self.key_path).await;
+        self.discard_node_key()
             .await
-            .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+            .context("new profile: the node is down, and its settings were not changed; retry")?;
+        // A profile reset drops the netmap (Go `resetForProfileChangeLocked`). The foreground serves
+        // end once the reset's disk writes succeeded, below, as in `activate_profile`.
+        self.netmap_name = None;
+        let saving = || format!("saving prefs to {}", self.prefs_path.display());
+        commit_with_list(list, prefs.commit(), saving)
+            .await
+            .map_err(|e| {
+                let key = match had_key {
+                    true => ", and the key of its unfinished login is deleted",
+                    false => "",
+                };
+                anyhow!(
+                    "{e:#}. The node is down{key}. Its settings were not changed. `tnet up` starts a \
+                     new login with them"
+                )
+            })?;
         self.end_profile_foreground_serves(&self.current_profile.clone());
         self.saved_control_url = next_prefs.control_url.clone();
         self.unsaved_prefs = None;
@@ -6651,6 +6737,19 @@ impl Backend {
             })
     }
 
+    /// Wait for a node-key writer that may still write `key_path`, the key file of profile `id`.
+    async fn wait_before_removal(&mut self, id: &str, key_path: &std::path::Path) -> Result<()> {
+        self.wait_key_writer_for_path(key_path)
+            .await
+            .map(drop)
+            .with_context(|| {
+                format!(
+                    "removing profile {id:?}: aborted before deleting files; retry once the \
+                     node-key save finishes"
+                )
+            })
+    }
+
     /// Remove profile `id`'s prefs, key, serve-config, and netmap-cache files, the temporary files
     /// that a crash left of them and, best effort, its then-empty directory (Go
     /// `ipn/ipnlocal/local.go:8912-8916`). Already-absent files are fine. `id` must be a validated profile id other than `default`.
@@ -6659,45 +6758,51 @@ impl Backend {
     /// deleting anything if it does not end in time: its late rename would bring the key back. An
     /// accepted key left unsaved for that path is dropped with the file, so a new profile that draws
     /// the same id never loads it on a bare `up`.
-    async fn remove_profile_files(&mut self, id: &str) -> Result<()> {
+    ///
+    /// `changed` becomes `true` as soon as something of the profile is deleted, for the text of an error.
+    async fn remove_profile_files(&mut self, id: &str, changed: &mut bool) -> Result<()> {
+        async fn remove(path: &std::path::Path, changed: &mut bool) -> Result<()> {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => *changed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("removing {}: {e}", path.display())),
+            }
+            Ok(())
+        }
         let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, id);
-        self.wait_key_writer_for_path(&key_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "removing profile {id:?}: aborted before deleting files; retry once the \
-                     node-key save finishes"
-                )
-            })?;
+        self.wait_before_removal(id, &key_path).await?;
+        let serve_path = serve::config_path(&self.state_dir, id);
+        let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
+        let engine = crate::atomicfile::is_engine_temp as fn(&str) -> bool;
+        // The key goes first, so that a removal that cannot delete it has changed nothing. A key without
+        // prefs counts as a login ([`Prefs::load_profile`]), so a removal that stopped after the prefs
+        // would bring the profile back. Go deletes both in one write (`ipn/ipnlocal/profiles.go:779`).
+        remove(&key_path, changed).await?;
+        // Now, and not at the end: if the removal stops below, a later `up` would write the key again.
+        *changed |= self.forget_unsaved_key(&key_path);
         let cache_dir = profile::profile_netmap_cache_dir(&self.state_dir, id);
         let coord = self.profile_cache_coordinator(id);
         {
             let mut state = coord.inner.lock().await;
-            match tokio::fs::remove_dir_all(&cache_dir).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("removing {}: {e}", cache_dir.display())),
-            }
+            // Before the directory goes, and also if it cannot go: the key is gone, so the next login of
+            // this profile must not start with the old cache and its Tailnet-Lock chain. `build_device`
+            // clears a dirty cache, or refuses to start.
             state.wipe_epoch += 1;
             state.dirty = true;
-        }
-        let serve_path = serve::config_path(&self.state_dir, id);
-        let own = crate::atomicfile::is_own_temp as fn(&str) -> bool;
-        let engine = crate::atomicfile::is_engine_temp as fn(&str) -> bool;
-        // The key goes first, as in a logout and a reset. A key without prefs counts as a login
-        // ([`Prefs::load_profile`]), so a removal that stopped after the prefs would bring the
-        // profile back. Go deletes both in one write (`ipn/ipnlocal/profiles.go:779`).
-        let files = [(&key_path, engine), (&prefs_path, own), (&serve_path, own)];
-        for (p, _) in files {
-            match tokio::fs::remove_file(p).await {
-                Ok(()) => {}
+            match tokio::fs::remove_dir_all(&cache_dir).await {
+                Ok(()) => *changed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("removing {}: {e}", p.display())),
+                Err(e) => {
+                    // Some of the files in it can be gone.
+                    *changed |= cache_dir.is_dir();
+                    return Err(anyhow!("removing {}: {e}", cache_dir.display()));
+                }
             }
         }
-        self.forget_unsaved_key(&key_path);
+        remove(&prefs_path, changed).await?;
+        remove(&serve_path, changed).await?;
         // Only now, so that a temporary file that cannot be removed leaves no half of a profile.
-        for (p, is_temp) in files {
+        for (p, is_temp) in [(&key_path, engine), (&prefs_path, own), (&serve_path, own)] {
             crate::atomicfile::remove_leftovers(p, is_temp).await?;
         }
         if let Some(dir) = prefs_path.parent() {
@@ -6706,11 +6811,13 @@ impl Backend {
         Ok(())
     }
 
-    /// Make profile `target` the active one: tear the current device down, repoint
-    /// `prefs`/`prefs_path`/`key_path` at the target, reload its persisted prefs, persist the
-    /// `current-profile` pointer, register it in `profiles.json` if new, and bump the generation (so
-    /// any in-flight `up` is superseded). It does **not** start the target. Go does, if the new prefs
-    /// want it up, and here [`drive_switch_profile`] does it. `switch --new` and `login` do not.
+    /// Make profile `target` the active one: load its persisted prefs, register it in `profiles.json` if
+    /// new, persist the `current-profile` pointer, and only then tear the current device down, repoint
+    /// `prefs`/`prefs_path`/`key_path` at the target and bump the generation (so any in-flight `up` is
+    /// superseded). If a save fails, the node stays connected on the old profile.
+    ///
+    /// It does **not** start the target. Go does, if the new prefs want it up, and here
+    /// [`drive_switch_profile`] does it. `switch --new` and `login` do not.
     ///
     /// `target` MUST already be a valid profile id ([`profile::is_valid_profile_id`]) — it is joined
     /// as a single path component. Both callers guarantee that: [`switch_profile`](Backend::switch_profile)
@@ -6741,103 +6848,40 @@ impl Backend {
                 id: self.current_profile.clone(),
             });
         }
+        // Everything that can fail comes first. So a switch that fails leaves the node connected, and on
+        // its old profile on the disk and in memory. Go switches all the same, and is back on the old
+        // profile after a restart (`ipn/ipnlocal/profiles.go:187-191`).
+        let next = self
+            .save_switch(target, how, carry_operator)
+            .await
+            .map_err(|e| {
+                let current = &self.current_profile;
+                anyhow!("{e:#}. The node stays on profile {current:?}")
+            })?;
+        let NextProfile {
+            prefs,
+            prefs_path,
+            key_path,
+            ever_configured,
+            carried_operator,
+        } = next;
         // Tear down the live device + supersede any in-flight up before swapping the active files.
         // (The device is down either way after this — a switch always disconnects; the engine is
-        // rebuilt from the new profile on the next `up`.)
-        self.stop_device().await;
+        // rebuilt from the new profile on the next `up`.) A login that the control server confirms only
+        // now still goes to the files of the outgoing profile.
+        if let Err(e) = self.tear_down_device(LoginAtStop::LeftBehind).await {
+            tracing::warn!(error = %e, "node-key writer not finished at teardown");
+        }
         self.bump_generation();
-        // The outgoing profile must not stay on the disk as one that never logged in: a later `login`
-        // would discard its key.
-        if self.login_unsaved {
-            self.record_enrolment().await?;
-        }
-        // Nor may it be missing from the list, or `switch` could not go back to it. Go lists a profile
-        // each time it saves its prefs, and before them (`ipn/ipnlocal/profiles.go:481-487`), so its
-        // `SwitchToProfile` has nothing to add. Here the list is a file of its own, which can be lost.
-        self.register_current_profile().await?;
-        // A profile switch drops the netmap (Go `resetForProfileChangeLocked`). The outgoing
-        // profile's foreground serves end only once the switch is certain, below.
+        // A profile switch drops the netmap (Go `resetForProfileChangeLocked`).
         self.netmap_name = None;
-
-        // Compute the target's state into LOCALS first, and do every fallible disk write BEFORE
-        // committing anything to `self`. This is the D1 fix: the in-memory active-profile identity
-        // (`current_profile`/`prefs`/paths) is mutated only after every persisted write succeeds, so a
-        // failed prefs/`profiles.json`/pointer write leaves the live backend coherently on the OLD
-        // profile (matching the unchanged on-disk pointer) rather than diverging — in-memory ahead
-        // of disk.
-        let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, target);
-        // Re-derive the node-key cache for the TARGET profile (we are about to repoint `key_path` at
-        // its key file). Computed here, into a local, alongside the other target state so it is only
-        // committed to `self` after every fallible write succeeds (the D1 ordering above).
         let has_node_key = key_file_has_node_key(&key_path).await;
-        let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
-            .await
-            .with_context(|| format!("loading prefs for profile {target:?}"))?;
-        // Files that an earlier profile with this id left are not new: damaged prefs, or a key.
-        let is_new =
-            how != Activate::Known && is_missing(&prefs_path).await && is_missing(&key_path).await;
-        if is_new {
-            prefs.started_after_loss = false;
-        }
-        let ever_configured = prefs != Prefs::new_profile();
 
-        // Before the first named profile exists, `current-profile` can be missing. Write it now: a daemon
-        // that is killed before step (2) would otherwise find a named profile and no pointer, and start
-        // an empty profile. A default profile that was never used gets its prefs first.
-        if self.current_profile == profile::DEFAULT_PROFILE_ID {
-            if is_missing(&self.prefs_path).await && is_missing(&self.key_path).await {
-                let unused = Prefs {
-                    started_after_loss: self.prefs.started_after_loss,
-                    ..Prefs::new_profile()
-                };
-                unused
-                    .save(&self.prefs_path)
-                    .await
-                    .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
-            }
-            profile::save_current_profile(&self.state_dir, profile::DEFAULT_PROFILE_ID)
-                .await
-                .with_context(|| "persisting current-profile pointer")?;
-        }
-
-        // (0) Save the prefs of a new profile, with the operator grant of the outgoing one, before the
-        // list and the pointer name it, and before `reconcile_sys_policy` changes the copy in memory: a
-        // value of the policy must not get into `prefs.json`. If this fails, the old profile stays
-        // current, on the disk and in memory.
-        let mut carried_operator = false;
-        if is_new {
-            if let Some(op) = carry_operator {
-                prefs.operator_user = Some(op.to_string());
-                carried_operator = true;
-            }
-            prefs
-                .save(&prefs_path)
-                .await
-                .with_context(|| format!("saving prefs to {}", prefs_path.display()))?;
-        }
-
-        // (1) Register the target in profiles.json (so `--list` shows it) if it is a new named
-        // profile — before the pointer, so a crash between them only leaves a harmless extra entry.
-        if register && target != profile::DEFAULT_PROFILE_ID {
-            let mut meta = profile::load_profiles_file(&self.state_dir).await?;
-            meta.profiles
-                .entry(target.to_string())
-                .or_insert_with(profile::ProfileMeta::default);
-            profile::save_profiles_file(&self.state_dir, &meta)
-                .await
-                .with_context(|| "persisting profiles.json")?;
-        }
-        // (2) Persist the pointer. On failure, `self` is still on the old profile (we have not
-        // touched it yet) and so is the on-disk pointer — coherent, recoverable by retry.
-        profile::save_current_profile(&self.state_dir, target)
-            .await
-            .with_context(|| "persisting current-profile pointer")?;
-
-        // (3) Only now — every persisted write succeeded — commit the in-memory swap.
+        // Commit the in-memory swap.
         // The switch is certain, so the outgoing profile's foreground serves end here and not
         // earlier: Go resets them only after `SwitchToProfileByID` succeeded
-        // (`ipn/ipnlocal/local.go:8810-8819`). A failed prefs load or pointer write above keeps the
-        // node on the old profile, so its foreground serves and their watches stay intact.
+        // (`ipn/ipnlocal/local.go:8810-8819`). A failed save above keeps the node on the old profile,
+        // so its foreground serves and their watches stay intact.
         self.end_profile_foreground_serves(&self.current_profile.clone());
         self.saved_control_url = prefs.control_url.clone();
         self.unsaved_prefs = None;
@@ -6847,6 +6891,7 @@ impl Backend {
         self.key_path = key_path;
         self.ever_configured = ever_configured;
         self.current_profile = target.to_string();
+        self.login_unsaved = false;
         // This process has not attempted a boot-up for the newly-active profile.
         self.boot_attempted_up = false;
         self.retry_key = None;
@@ -6879,6 +6924,142 @@ impl Backend {
             id: self.current_profile.clone(),
             state: self.derive_state(false),
         })
+    }
+
+    /// Save what the current profile still owes the disk, before the node leaves it.
+    async fn save_before_leaving(&mut self) -> Result<()> {
+        // The outgoing profile must not stay on the disk as one that never logged in: a later `login`
+        // would discard its key.
+        if self.is_enrolled() {
+            self.record_enrolment().await?;
+        }
+        let unsaved = |be: &Self| be.unsaved_prefs.as_ref().is_some_and(|u| !u.only_list);
+        // An earlier command could not save them, and they are only in memory.
+        if unsaved(self)
+            && let Err(e) = self.persist_prefs().await
+        {
+            if !unsaved(self) {
+                return Err(e);
+            }
+            return Err(anyhow!(
+                "{e:#}. Profile {:?} has settings that an earlier command could not save, and they \
+                 would be lost. Repair this and run the command again. To give those settings up, \
+                 restart tailnetd first",
+                self.current_profile
+            ));
+        }
+        // Nor may it be missing from the list, or `switch` could not go back to it. Go lists a profile
+        // each time it saves its prefs, and before them (`ipn/ipnlocal/profiles.go:481-487`), so its
+        // `SwitchToProfile` has nothing to add. Here the list is a file of its own, which can be lost.
+        self.register_current_profile().await
+    }
+
+    /// The part of [`activate_profile`](Backend::activate_profile) that can fail: load the prefs of
+    /// `target` and save the switch. The node is still up and on its old profile. After an error every
+    /// profile is as before, and the error names what could not be undone. What the current profile owed
+    /// the disk stays saved, and so do the first files of a `default` that had none: they say what a start
+    /// without them assumes.
+    async fn save_switch(
+        &mut self,
+        target: &str,
+        how: Activate,
+        carry_operator: Option<&str>,
+    ) -> Result<NextProfile> {
+        self.save_before_leaving().await?;
+        let (prefs_path, key_path) = profile::profile_paths(&self.state_dir, target);
+        let mut prefs = Prefs::load_profile(&prefs_path, &key_path)
+            .await
+            .with_context(|| format!("loading prefs for profile {target:?}"))?;
+        // Files that an earlier profile with this id left are not new: damaged prefs, or a key.
+        let is_new =
+            how != Activate::Known && is_missing(&prefs_path).await && is_missing(&key_path).await;
+        if is_new {
+            prefs.started_after_loss = false;
+        }
+        let ever_configured = prefs != Prefs::new_profile();
+
+        // Before the first named profile exists, `current-profile` can be missing. Write it now: a daemon
+        // that is killed before the pointer names the target would otherwise find a named profile and no
+        // pointer, and start an empty profile. A default profile that was never used gets its prefs first.
+        if self.current_profile == profile::DEFAULT_PROFILE_ID {
+            if is_missing(&self.prefs_path).await && is_missing(&self.key_path).await {
+                let unused = Prefs {
+                    started_after_loss: self.prefs.started_after_loss,
+                    ..Prefs::new_profile()
+                };
+                unused
+                    .save(&self.prefs_path)
+                    .await
+                    .with_context(|| format!("saving prefs to {}", self.prefs_path.display()))?;
+            }
+            profile::save_current_profile(&self.state_dir, profile::DEFAULT_PROFILE_ID)
+                .await
+                .with_context(|| "persisting current-profile pointer")?;
+        }
+
+        // The prefs of a new profile are saved with the operator grant of the outgoing one, and before
+        // `reconcile_sys_policy` changes the copy in memory: a value of the policy must not get into
+        // `prefs.json`.
+        let mut carried_operator = false;
+        if is_new && let Some(op) = carry_operator {
+            prefs.operator_user = Some(op.to_string());
+            carried_operator = true;
+        }
+        let new_prefs = is_new.then_some((&prefs, prefs_path.as_path()));
+        let register = how != Activate::New { list: false };
+        if let Err(e) = self.write_switch(target, register, new_prefs).await {
+            // `is_new`: there were no prefs before.
+            if is_new && let Err(left) = remove_new_prefs(&prefs_path).await {
+                return Err(anyhow!("{e:#}. {left:#}"));
+            }
+            return Err(e);
+        }
+        Ok(NextProfile {
+            prefs,
+            prefs_path,
+            key_path,
+            ever_configured,
+            carried_operator,
+        })
+    }
+
+    /// Write the files of a switch to `target`: `new_prefs`, the list if `register`, and the pointer. All
+    /// of them are ready beside the old ones before the first one changes. The caller removes the new
+    /// prefs after an error.
+    ///
+    /// The order is for a crash in between. A pointer to a profile with no prefs and no key means that
+    /// they were lost, so the prefs go first. The list goes before the pointer: a crash then only leaves
+    /// a harmless extra entry.
+    async fn write_switch(
+        &self,
+        target: &str,
+        register: bool,
+        new_prefs: Option<(&Prefs, &std::path::Path)>,
+    ) -> Result<()> {
+        let saving = |path: &std::path::Path| format!("saving prefs to {}", path.display());
+        let prefs = match new_prefs {
+            Some((prefs, path)) => {
+                let ready = prefs.prepare(path).await;
+                Some((ready.with_context(|| saving(path))?, path))
+            }
+            None => None,
+        };
+        let mut list = None;
+        if register && target != profile::DEFAULT_PROFILE_ID {
+            let mut meta = profile::load_profiles_file(&self.state_dir).await?;
+            if !meta.profiles.contains_key(target) {
+                meta.profiles.entry(target.to_string()).or_default();
+                let ready = profile::ListChange::prepare(&self.state_dir, &meta).await;
+                list = Some(ready.context("persisting profiles.json")?);
+            }
+        }
+        let naming = || "persisting current-profile pointer".to_string();
+        let pointer = profile::prepare_current_profile(&self.state_dir, target).await;
+        let pointer = pointer.with_context(naming)?;
+        if let Some((prefs, path)) = prefs {
+            prefs.commit().await.with_context(|| saving(path))?;
+        }
+        commit_with_list(list, pointer.commit(), naming).await
     }
 
     /// Delete profile `target` (the analogue of Go `tailscale switch remove`), reporting what it did
@@ -6923,21 +7104,46 @@ impl Backend {
         if target == profile::DEFAULT_PROFILE_ID {
             return Err(anyhow!("the default profile cannot be removed"));
         }
-        // Remove the profile's files (tolerate already-absent — idempotent). This waits first for
-        // any outgoing node-key writer for the key file: if a previous switch timed out leaving a
-        // save running, unlinking now would let its late rename recreate the file after removal
-        // reported success.
-        self.remove_profile_files(target).await?;
+        // Wait first for any outgoing node-key writer for the key file: if a previous switch timed out
+        // leaving a save running, unlinking now would let its late rename recreate the file after
+        // removal reported success.
+        let (_, key_path) = profile::profile_paths(&self.state_dir, target);
+        self.wait_before_removal(target, &key_path).await?;
+        // The list goes first. If it cannot be saved, the profile still has its key. Go also deletes the
+        // profile only if it can write, because all of it is one file. A crash after the list leaves the
+        // files of a profile that is not listed. They stay: a list that was lost looks the same.
+        let mut meta = profile::load_profiles_file(&self.state_dir).await?;
+        meta.profiles.remove(target);
+        let list = async {
+            let list = profile::ListChange::prepare(&self.state_dir, &meta).await?;
+            list.commit().await
+        };
+        let before = list
+            .await
+            .context("persisting profiles.json")
+            .map_err(|e| anyhow!("{e:#}. Profile {target:?} was not removed"))?;
+        let had_key = !is_missing(&key_path).await;
+        let mut changed = false;
+        if let Err(e) = self.remove_profile_files(target, &mut changed).await {
+            // In each case the profile is listed again, for the next try.
+            let state = match (changed, had_key && is_missing(&key_path).await) {
+                (false, _) => "was not removed",
+                (true, false) => "is only partly removed. Run the command again",
+                (true, true) => {
+                    "is only partly removed, and its node key is gone. Run the command again"
+                }
+            };
+            return Err(match before.restore().await {
+                Ok(()) => anyhow!("{e:#}. Profile {target:?} {state}"),
+                Err(list) => anyhow!(
+                    "{e:#}. Profile {target:?} is no longer in the list, and the old list could not \
+                     be put back: {list}. Delete what is left of the profile yourself: {}",
+                    key_path.parent().unwrap_or(&key_path).display()
+                ),
+            });
+        }
         // A deleted profile keeps no foreground serve (a switch away already ended them).
         self.end_profile_foreground_serves(target);
-        // Drop it from profiles.json. Re-read rather than reusing the map loaded for resolution: the
-        // file removals above are `await` points, so the map may be stale by now.
-        let mut meta = profile::load_profiles_file(&self.state_dir).await?;
-        if meta.profiles.remove(target).is_some() {
-            profile::save_profiles_file(&self.state_dir, &meta)
-                .await
-                .with_context(|| "persisting profiles.json after delete")?;
-        }
         Ok(DeleteOutcome::Removed {
             id: target.to_string(),
         })
@@ -8124,8 +8330,7 @@ impl Backend {
     }
 
     /// The part of a bring-up that ends the old device and, with `--force-reauth`, its key. The prefs
-    /// have not changed yet if it fails. `keep_login` as for
-    /// [`tear_down_device`](Backend::tear_down_device).
+    /// have not changed yet if it fails. `keep_login`: the profile keeps its login ([`LoginAtStop`]).
     async fn stop_and_clear_key(
         &mut self,
         force_reauth: bool,
@@ -8136,7 +8341,11 @@ impl Backend {
         // Never read the key file (plain `up`) or delete it (`--force-reauth`) while a node-key
         // writer for this path is still pending or panicked: plain `up` could otherwise build a
         // config from the replaced key before the accepted key finishes landing on disk.
-        let writer_done = self.tear_down_device(keep_login).await;
+        let login = match keep_login {
+            true => LoginAtStop::Kept,
+            false => LoginAtStop::Ended,
+        };
+        let writer_done = self.tear_down_device(login).await;
         // The device is gone now, and every refusal below returns before the generation bump that
         // wakes status watchers. Wake them here, so a live `status --watch` re-reads the node as
         // down instead of keeping the old device's snapshot. The lock is held until this `up`
@@ -9336,12 +9545,14 @@ impl Backend {
         wiped
     }
 
-    /// Drop the unsaved accepted key for `path` ([`UnsavedKeys`]): its file was wiped or removed.
-    fn forget_unsaved_key(&self, path: &std::path::Path) {
+    /// Drop the unsaved accepted key for `path` ([`UnsavedKeys`]): its file was wiped or removed. Returns
+    /// whether there was one.
+    fn forget_unsaved_key(&self, path: &std::path::Path) -> bool {
         self.unsaved_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(path);
+            .remove(path)
+            .is_some()
     }
 
     /// Save the accepted key a writer gave up on for this profile ([`UnsavedKeys`]), before `up`
@@ -9492,7 +9703,7 @@ impl Backend {
         }
         // 2. Tear down the datapath. The registration ends here, so a login that is confirmed but not
         // recorded yet is not recorded now: that would list the profile for a login that is over.
-        let writer_done = self.tear_down_device(false).await;
+        let writer_done = self.tear_down_device(LoginAtStop::Ended).await;
         self.bump_generation();
 
         // 3. Discard the persisted node key BEFORE flipping intent to logged-out — ordering is
@@ -9637,12 +9848,27 @@ impl Backend {
     /// [`enrolment_loop`] tries again: until the file says it, the next daemon takes the profile for
     /// one that never logged in, and its `login` would discard the key.
     async fn record_enrolment(&mut self) -> Result<()> {
+        if !self.save_enrolment().await? {
+            return Ok(());
+        }
+        // As in Go (`SetPrefs`, `ipn/ipnlocal/profiles.go:404`). The start may have failed to save it, and
+        // the next one would not find this login.
+        profile::save_current_profile(&self.state_dir, &self.current_profile)
+            .await
+            .context("persisting current-profile pointer")?;
+        self.login_unsaved = false;
+        Ok(())
+    }
+
+    /// [`record_enrolment`](Backend::record_enrolment) without the `current-profile` pointer, which a
+    /// switch has already moved to another profile. Returns whether there was a login to record.
+    async fn save_enrolment(&mut self) -> Result<bool> {
         // The device's own server: a reload can have changed the prefs under it. A login that was
         // recorded before says nothing about a device that still registers.
         let server = self.confirmed_server().map(login_server_name);
         let moved = server.is_some() && server != self.prefs.login_server;
         if self.prefs.has_logged_in && !self.login_unsaved && !moved {
-            return Ok(());
+            return Ok(false);
         }
         if moved {
             self.prefs.login_server = server;
@@ -9653,13 +9879,7 @@ impl Backend {
         self.persist_prefs()
             .await
             .context("saving that the profile has logged in")?;
-        // As in Go (`SetPrefs`, `ipn/ipnlocal/profiles.go:404`). The start may have failed to save it, and
-        // the next one would not find this login.
-        profile::save_current_profile(&self.state_dir, &self.current_profile)
-            .await
-            .context("persisting current-profile pointer")?;
-        self.login_unsaved = false;
-        Ok(())
+        Ok(true)
     }
 
     /// Clone out the live engine handle (the [`Arc<Device>`](std::sync::Arc)) if the node is up, or
@@ -11528,12 +11748,11 @@ impl Backend {
     /// A login that the device confirms and [`enrolment_loop`] has not recorded yet is recorded
     /// first. A caller that ends the login uses [`tear_down_device`](Backend::tear_down_device).
     async fn stop_device_checked(&mut self) -> Result<KeyWriterStop> {
-        self.tear_down_device(true).await
+        self.tear_down_device(LoginAtStop::Kept).await
     }
 
-    /// [`stop_device_checked`](Backend::stop_device_checked). `keep_login` is false for a teardown
-    /// that ends the login of the profile (a logout, a reset to an empty profile).
-    async fn tear_down_device(&mut self, keep_login: bool) -> Result<KeyWriterStop> {
+    /// [`stop_device_checked`](Backend::stop_device_checked), with what becomes of the login.
+    async fn tear_down_device(&mut self, login: LoginAtStop) -> Result<KeyWriterStop> {
         // Step 0: keep the node's name from its netmap before the device goes. Go keeps its netmap
         // across a stop, so a serve write made while the node is down is still accepted and checked
         // against it (see `netmap_name`). The query is bounded like `status`'s.
@@ -11541,11 +11760,22 @@ impl Backend {
             self.current_netmap_name().await;
         }
         // The same for its login. Checked after the query above, during which it can be confirmed.
-        if keep_login
-            && self.is_enrolled()
-            && let Err(e) = self.record_enrolment().await
-        {
-            tracing::warn!("{e:#}");
+        if login != LoginAtStop::Ended && self.is_enrolled() {
+            let saved = match login {
+                LoginAtStop::LeftBehind => self.save_enrolment().await.map(drop),
+                _ => self.record_enrolment().await,
+            };
+            if let Err(e) = saved {
+                let profile = &self.current_profile;
+                match login {
+                    // Nobody tries again: the node leaves this profile.
+                    LoginAtStop::LeftBehind => tracing::warn!(
+                        "the login of profile {profile:?} was confirmed during the switch to another \
+                         profile, and it is not recorded: {e:#}"
+                    ),
+                    _ => tracing::warn!(%profile, "{e:#}"),
+                }
+            }
         }
         // Bounded teardown: the engine shutdown below is capped at SHUTDOWN_TIMEOUT (5s), so a caller
         // holding the backend lock across this (e.g. the Down/Logout dispatch arms) blocks at most that.
@@ -17895,8 +18125,13 @@ mod tests {
         assert!(listed().await, "a finished login is listed");
 
         // A second `login` finds the first one unfinished, and resets the profile. The first one is
-        // confirmed after that decision.
-        let mut be = new_login(&[DeviceState::Connecting, DeviceState::Running]).await;
+        // confirmed after the reset has looked for the last time, right before the teardown.
+        let states = [
+            DeviceState::Connecting,
+            DeviceState::Connecting,
+            DeviceState::Running,
+        ];
+        let mut be = new_login(&states).await;
         be.switch_to_empty_profile().await.unwrap();
         assert_eq!(
             be.test_device_states.lock().unwrap().front(),
@@ -22571,13 +22806,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_reset_that_stops_halfway_leaves_no_key_without_prefs() {
-        use std::os::unix::fs::PermissionsExt;
-        if crate::auth::current_euid() == 0 {
-            return; // Root can write to a read-only directory.
-        }
         let dir = std::env::temp_dir().join(format!("tailnetd-half-reset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -22591,12 +22821,13 @@ mod tests {
         let before = std::fs::read(&prefs).unwrap();
         assert!(key.exists());
 
-        // The list of profiles cannot be saved. That is after the key and before the prefs.
-        let mode = |mode| std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
-        mode(0o500);
+        // The new prefs cannot replace the old ones: no file can replace a directory. That is after the key.
+        std::fs::remove_file(&prefs).unwrap();
+        std::fs::create_dir(&prefs).unwrap();
         let reset = be.switch_to_empty_profile().await;
-        mode(0o700);
-        reset.expect_err("the list cannot be saved");
+        std::fs::remove_dir(&prefs).unwrap();
+        std::fs::write(&prefs, &before).unwrap();
+        reset.expect_err("the prefs cannot be saved");
         assert!(!key.exists());
         assert_eq!(std::fs::read(&prefs).unwrap(), before);
         assert!(!Backend::load(&dir).await.unwrap().prefs.has_logged_in);
@@ -22981,10 +23212,10 @@ mod tests {
         ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
     }
 
-    type Files = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+    pub(super) type Files = std::collections::BTreeMap<PathBuf, Vec<u8>>;
 
     /// Every file below `dir`, by its path there.
-    fn files_in(dir: &std::path::Path) -> Files {
+    pub(super) fn files_in(dir: &std::path::Path) -> Files {
         let (mut files, mut dirs) = (Files::new(), vec![dir.to_path_buf()]);
         while let Some(next) = dirs.pop() {
             for entry in std::fs::read_dir(next).unwrap() {
@@ -28377,6 +28608,8 @@ mod tests {
         tokio::fs::write(&cache_dir, b"not a directory")
             .await
             .unwrap();
+        let key_path = be.key_path.clone();
+        std::fs::write(&key_path, "a key").unwrap();
         be.switch_profile(profile::DEFAULT_PROFILE_ID)
             .await
             .unwrap();
@@ -28385,15 +28618,23 @@ mod tests {
             .delete_profile("work")
             .await
             .expect_err("delete_profile must fail when netmap-cache removal fails");
-        assert!(
-            format!("{err:#}").contains("netmap-cache"),
-            "unexpected error: {err:#}"
-        );
+        let err = format!("{err:#}");
+        assert!(err.contains("netmap-cache"), "unexpected error: {err}");
+        // The key goes before the cache.
+        assert!(!key_path.exists());
+        let partly = "is only partly removed, and its node key is gone. Run the command again";
+        assert!(err.ends_with(partly), "{err}");
         let meta = profile::load_profiles_file(&dir).await.unwrap();
         assert!(
             meta.profiles.contains_key("work"),
             "profile metadata must remain so the operator can fix permissions and retry"
         );
+        // A login that comes before the next try must not start with the cache that is left.
+        let coord = be.profile_cache_coordinator("work");
+        assert!(coord.inner.lock().await.dirty);
+        std::fs::remove_file(&cache_dir).unwrap();
+        be.delete_profile("work").await.unwrap();
+        assert!(!key_path.parent().unwrap().exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -29261,10 +29502,26 @@ mod tests {
         assert!(set(Some("100.64.0.9")).await.is_none());
         assert_eq!(report(second).await, "");
 
-        // A switch drops the settings, and saves nothing.
+        // A switch does not drop the settings. It saves them first, or it is refused.
+        let blocked = BlockedPrefs::new(&dir);
+        let kept = set(None).await;
+        be.lock().await.create_profile("work").await.unwrap_err();
+        assert!(
+            report(kept.clone())
+                .await
+                .contains("lost when tailnetd restarts")
+        );
+        blocked.unblock();
+        be.lock().await.create_profile("work").await.unwrap();
+        assert_eq!(report(kept).await, "");
+
+        // A `login` empties a profile that has not logged in, and its settings go.
+        be.lock().await.switch_profile("default").await.unwrap();
         let blocked = BlockedPrefs::new(&dir);
         let lost = set(None).await;
-        be.lock().await.create_profile("work").await.unwrap();
+        blocked.unblock();
+        be.lock().await.prefs.has_logged_in = false;
+        be.lock().await.switch_to_empty_profile().await.unwrap();
         assert!(unsaved_warnings(&be).await.is_empty());
         for other_profile_saves in [false, true] {
             if other_profile_saves {
@@ -29277,7 +29534,6 @@ mod tests {
             );
             assert!(!lost.contains("in use"), "{lost}");
         }
-        blocked.unblock();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -32579,6 +32835,9 @@ mod tests {
 
 #[cfg(test)]
 mod cert_dir_tests;
+#[cfg(test)]
+#[cfg(unix)]
+mod failed_save_tests;
 #[cfg(test)]
 mod host_cleanup_tests;
 #[cfg(test)]

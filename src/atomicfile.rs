@@ -27,6 +27,35 @@ async fn write_with(
     bytes: &[u8],
     sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
 ) -> std::io::Result<()> {
+    // Two steps: a caller that gave up during the sync must not replace the file later on.
+    prepare_with(path, bytes, sync).await?.commit().await
+}
+
+/// A write that is ready: the bytes are on the disk beside `path`, and only the rename is left. For
+/// several files that belong together, because a full disk or a directory without write permission
+/// fails here, before the first file has changed. Without [`commit`](Self::commit) nothing changes.
+pub(crate) struct Prepared {
+    staged: Staged,
+    path: PathBuf,
+}
+
+impl Prepared {
+    /// Put the new file in place of the old one.
+    pub(crate) async fn commit(self) -> std::io::Result<()> {
+        tokio::fs::rename(&self.staged.0, &self.path).await
+    }
+}
+
+/// The first step of [`write()`].
+pub(crate) async fn prepare(path: &Path, bytes: &[u8]) -> std::io::Result<Prepared> {
+    prepare_with(path, bytes, std::fs::File::sync_all).await
+}
+
+async fn prepare_with(
+    path: &Path,
+    bytes: &[u8],
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<Prepared> {
     let target = path.to_path_buf();
     let bytes = bytes.to_vec();
     let staged = tokio::task::spawn_blocking(move || {
@@ -36,8 +65,8 @@ async fn write_with(
         Ok::<_, std::io::Error>(staged)
     });
     let staged = staged.await.map_err(std::io::Error::other)??;
-    // Its own step: a caller that gave up during the sync must not replace the file later on.
-    tokio::fs::rename(&staged.0, path).await
+    let path = path.to_path_buf();
+    Ok(Prepared { staged, path })
 }
 
 /// A new file that is removed when this value goes away. After the rename its name is free and there
