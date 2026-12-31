@@ -3,6 +3,34 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.80.0
+
+### The CA says when a certificate is renewed
+
+The node now asks Let's Encrypt when to renew a certificate, and renews it at a random time in the window that the
+answer names. That can be earlier than before, for example if a certificate must be revoked. Without an answer, it
+renews after two thirds of the lifetime, as before.
+
+### An exit node and a DNS server on the local network
+
+This is for a node that uses an exit node with `--exit-node-allow-lan-access`. It now asks a DNS server on the local
+network only through the interface, and from the address, that the host uses for that network. If the routes of the
+host lead to the server through another interface, the node does not ask it. Names that only this server knows then
+do not resolve on the node.
+
+### Linux without policy routing: old routes after a crash
+
+This is only for a node in TUN mode, on a kernel without policy routing, and on an interface that you made yourself.
+The next start after a crash now takes over the routes that the node left in the table `main`. It cannot do that for
+routes of an older version.
+
+- If an older version crashed there, look at the log of the first start. A warning names each old route and, where it
+  is safe, a command that removes only that route.
+- If the crashed node used an exit node, the host can be without a network until you remove its routes. The log then has
+  an error that names them.
+- Use such a command only while `tailnetd` is stopped. Later it can remove a route of the running node.
+- The `ip` program of BusyBox does not show who made a route. Remove old routes by hand there.
+
 ## 0.79.0
 
 ### `tnet switch`, `tnet login` and `tnet switch remove` save first, and then change the node

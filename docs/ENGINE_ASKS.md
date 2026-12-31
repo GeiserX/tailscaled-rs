@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `f248f8f0` (tag v0.74.0, since 2026-12-31) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `e130c07c` (tag v0.75.0, since 2026-12-31) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -26,6 +26,13 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump f248f8f0 → e130c07c (v0.75.0), 2026-12-31.** No code of the daemon changes. The engine asks the
+> CA when to renew a certificate. With an exit node and LAN access, it asks a DNS server on the local network only
+> through the interface that the host uses for it. On Linux without policy routing, it marks its routes in the
+> table `main` with the protocol number 82 and takes them over after a crash. The runtime calls the new
+> `ts_host_net::check_old_exit_routes` itself. Capability version stays at 152. No package joins or leaves the
+> lockfile.
 
 > **Pin bump ff5fc719 → f248f8f0 (v0.74.0), 2026-12-31.** The engine can now keep certificates and the ACME
 > account key on disk. The daemon gives it `<state dir>/certs`. It also says what kind of program it is

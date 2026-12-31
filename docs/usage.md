@@ -310,6 +310,9 @@ it brings the node up and also when the node stays down. A build with TUN also d
   gone. DNS settings without its mark stay, and so do those of another `tailnetd` that still runs.
 - On Linux, firewall rules, policy rules and `throw` routes can stay after a crash. `--cleanup` does not
   remove them. The next start in TUN mode replaces them.
+- On a Linux kernel without policy routing, routes in the table `main` can stay if the TUN interface is one that
+  you made yourself. The next start takes them over. It cannot do that for routes of version 0.79.0 or older. The
+  log names those, with a command to remove them where that is safe.
 - If Go's `tailscaled` runs on the same host, the DNS settings stay as they are, and `--cleanup` leaves the
   whole host alone and ends with exit code 1. Go does not make this check. A `tailscaled` that uses another
   socket than its default one is not seen.
