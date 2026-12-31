@@ -887,8 +887,9 @@ async fn shut_down(
 }
 
 /// `--cleanup` body: put the host back after a run that ended without doing so, then return the
-/// process exit code (`main` calls `std::process::exit` with it): 1 if something stays, or can stay, that a
-/// stopped daemon should not leave. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
+/// process exit code (`main` calls `std::process::exit` with it): 1 if something could not be removed or read,
+/// or if a daemon still answers. A host half that is skipped gives 0, so 0 does not prove that the host is
+/// clean. Prints to stderr/stdout directly rather than via `tracing` — `--cleanup`
 /// runs before logging is initialized (it precedes the experiment gate), and an operator runs it as a
 /// one-shot command expecting plain output.
 ///
@@ -2765,14 +2766,31 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// A new folder for one test, removed at its end, also if an assertion fails.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            // Left by a killed run that had the same process number.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// The host half runs with a stale socket and without one, and its failures give exit code 1. It does
     /// not run if there is a reason to skip it, or while Go's `tailscaled` runs. The socket goes each time.
     #[tokio::test]
     async fn cleanup_puts_the_host_back_unless_go_runs() {
-        let dir =
-            std::env::temp_dir().join(format!("tailnetd-cleanup-host-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (sock, go) = (dir.join("tailnetd.sock"), dir.join("go"));
+        let dir = TestDir::new("tailnetd-cleanup-host");
+        let (sock, go) = (dir.0.join("tailnetd.sock"), dir.0.join("go"));
         let left = |routes_failed: &[&str], dns_failed: Option<&str>| hostreap::ReapReport {
             routes_failed: routes_failed.iter().map(|r| r.to_string()).collect(),
             dns_failed: dns_failed.map(str::to_owned),
@@ -2818,7 +2836,6 @@ mod tests {
             let ran = ran.load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!((ran, sock.exists()), (runs, false), "{what}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

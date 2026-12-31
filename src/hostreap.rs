@@ -519,11 +519,29 @@ default            192.168.10.1       UGScg                 en0
         );
     }
 
+    /// A new folder for one test, removed at its end, also if an assertion fails.
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            // Left by a killed run that had the same process number.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn a_daemon_answers_only_if_somebody_listens() {
-        let dir = std::env::temp_dir().join(format!("tailnetd-answers-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("s");
+        let dir = TestDir::new("tailnetd-answers");
+        let socket = dir.0.join("s");
         assert!(!answers(&socket).await, "no socket");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         assert!(answers(&socket).await);
@@ -537,12 +555,11 @@ default            192.168.10.1       UGScg                 en0
         tokio::time::timeout(Duration::from_secs(5), gone)
             .await
             .expect("left by a crash");
-        let file = dir.join("file");
+        let file = dir.0.join("file");
         std::fs::write(&file, "").unwrap();
         assert!(!answers(&file).await, "not a socket");
         // Not known: the name is too long for a socket.
-        assert!(answers(&dir.join("x".repeat(200))).await);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(answers(&dir.0.join("x".repeat(200))).await);
     }
 
     #[test]

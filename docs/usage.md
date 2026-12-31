@@ -307,3 +307,5 @@ it brings the node up and also when the node stays down. A build with TUN also d
 - `--cleanup` also ends with 1 if something could not be removed, if the routes could not be read on macOS, or
   if a `tailnetd` still answers on its socket. It never touches the node key or the settings of the node.
 - Set `TAILNETD_NO_REAP=1` to leave the host alone in both cases.
+- Without root, in a build without TUN or with `TAILNETD_NO_REAP=1`, `--cleanup` does not look at the network
+  settings. It says so and ends with 0.
