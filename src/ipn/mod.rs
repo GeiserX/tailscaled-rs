@@ -7466,9 +7466,9 @@ impl Backend {
         authkey: Option<secrecy::SecretString>,
         opts: UpOptions,
     ) -> Result<()> {
-        let file = match authkey {
-            Some(_) => FileChange::UserLogin,
-            None => FileChange::Keep,
+        let file = match authkey.is_some() || opts.force_reauth {
+            true => FileChange::UserLogin,
+            false => FileChange::Keep,
         };
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
         let authkey = match authkey {
