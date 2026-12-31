@@ -447,7 +447,7 @@ impl ListBefore {
     pub(super) async fn restore(self) -> std::io::Result<()> {
         match self.file {
             Some(file) => file.commit().await,
-            None => tokio::fs::remove_file(&self.path).await,
+            None => crate::atomicfile::remove(&self.path).await,
         }
     }
 }
@@ -455,6 +455,23 @@ impl ListBefore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_removal_of_a_list_that_was_not_there_before_is_synced() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-list-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = ListChange::prepare(&dir, &ProfilesFile::default()).await;
+        let before = list.unwrap().commit().await.unwrap();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let _hook = crate::atomicfile::on_sync::set(&dir, move |changed| {
+            seen_tx.send(changed.exists()).unwrap();
+            Ok(())
+        });
+        before.restore().await.unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Two ids get one key exactly when they name the same files, on the file system the test runs
     /// on: ids that differ only in case are one profile on macOS and two on Linux.

@@ -790,8 +790,8 @@ impl Prefs {
 
     /// Atomically persist prefs to `path`, creating parent directories as needed.
     ///
-    /// A crash or a power loss never leaves a cut `prefs.json`, which [`Prefs::load`] would discard. A
-    /// power loss can still undo a save that has returned (see `atomicfile::write`).
+    /// A crash or a power loss never leaves a cut `prefs.json`, which [`Prefs::load`] would discard. The
+    /// save is on the disk before a later one, if the disk keeps to a sync (see `atomicfile::write`).
     pub async fn save(&self, path: &Path) -> std::io::Result<()> {
         self.prepare(path).await?.commit().await
     }
