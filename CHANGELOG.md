@@ -30,9 +30,20 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 ## [0.78.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.77.0...v0.78.0) (2026-12-31)
 
 
+### Before you upgrade
+
+These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md) says what to do.
+
+- **[The first use after the upgrade orders one more certificate](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md#certificates-are-kept-on-disk).** The node now keeps its TLS certificates for `tnet cert` and `tnet serve --https` on disk, but the old one was only in memory. Let's Encrypt gives 5 in 7 days for the same names. So do not upgrade a node with HTTPS right after many restarts: at the limit, its HTTPS ports do not work for up to 34 hours. The files that `tnet cert` wrote stay valid.
+- **[The state directory must be writable for certificates](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md#certificates-are-kept-on-disk).** If the node cannot use the folder `certs` in it, the node still connects but gets no certificate, and the log names the path. The service files of this project need no change.
+- **[On a full disk, a new certificate is only in memory](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md#certificates-are-kept-on-disk).** HTTPS works until the node stops, and the log has a warning. Each restart then orders one more certificate, so free the disk before you restart the node.
+- **[Private keys stay on disk](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md#certificates-are-kept-on-disk)** after `tnet logout` and after the end of a profile, as in Go. A backup of the state directory has them too.
+- **[The node tells the control server more](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md#the-node-tells-the-control-server-more).** Go's client sends the same facts, and an admin of the tailnet can see them. Examples are the exit node in use, `--shields-up`, that the state is not encrypted, and the model of the device.
+- **[In TUN mode on Linux, the firewall lets `100.64.0.0/10` reach the UDP port of the node](https://github.com/GeiserX/tailscaled-rs/blob/v0.78.0/UPGRADING.md#in-tun-mode-on-linux-the-firewall-lets-100640010-reach-the-udp-port),** as Go does, because some providers give their customers such addresses. All other ports stay closed for them. With `--netfilter-mode=off` nothing changes.
+
 ### Features
 
-* **deps:** keep certificates across restarts with engine 0.74.0 ([d7a31e3](https://github.com/GeiserX/tailscaled-rs/commit/d7a31e34437988e78acaaec64ffc673542c8e15e))
+* **deps:** keep certificates across restarts with engine 0.74.0 ([#889](https://github.com/GeiserX/tailscaled-rs/issues/889)) ([d7a31e3](https://github.com/GeiserX/tailscaled-rs/commit/d7a31e34437988e78acaaec64ffc673542c8e15e))
 
 ## [0.77.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.2...v0.77.0) (2026-12-31)
 
