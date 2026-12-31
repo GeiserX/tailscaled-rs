@@ -104,8 +104,9 @@ impl FileLogin {
     }
 
     /// Whether a reload that finds `key` in the file goes on with this login or begins a new one, although
-    /// the node has a login on record. While the login is open, another key waits for the answer, unless
-    /// the login on record has ended.
+    /// the node has a login on record. While a start at boot is open, nobody knows if the login on record
+    /// has ended. Another key then ends this login, and is used by the next reload that finds the login on
+    /// record ended.
     pub(super) fn wants(&self, key: &SecretString) -> bool {
         match self.refused {
             true => !self.has(key),

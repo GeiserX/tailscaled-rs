@@ -577,7 +577,7 @@ async fn a_reload_that_fails_leaves_its_key_for_the_next_one() {
 }
 
 /// A reload that cannot know if the login has ended does not use a new key, and the next one still does:
-/// after a `down`, after a reload that switches the node off, and while the server does not answer.
+/// after a `down`, and while the server does not answer. The reload that switches the node off does know it.
 #[tokio::test]
 async fn a_new_key_stays_new_until_the_state_of_the_login_is_known() {
     for way in ["down", "switched off", "no answer"] {
@@ -600,6 +600,11 @@ async fn a_new_key_stays_new_until_the_state_of_the_login_is_known() {
             assert_eq!(state, Some(super::State::Starting));
         }
         let sent = reload_with(&node, &server, "tskey-auth-B").await;
+        if way == "switched off" {
+            assert_eq!(sent, Some(secret_marker("tskey-auth-B")));
+            node.end().await;
+            continue;
+        }
         assert_eq!(sent, None, "{way}");
 
         answer.send_replace(Answer::Accept);

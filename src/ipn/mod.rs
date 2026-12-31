@@ -1715,8 +1715,17 @@ async fn run_enrolment_loop(
         };
         let confirmed = async {
             if unsaved {
-                tokio::time::sleep(ENROLMENT_SAVE_RETRY).await;
-                return None;
+                // The next look at the state may be too late for an answer to the key of the file.
+                let answered = async {
+                    if let Some(mut state) = state
+                        && let Ok(state) = state.wait_for(answers).await
+                    {
+                        return state.clone();
+                    }
+                    std::future::pending().await
+                };
+                let seen = tokio::time::timeout(ENROLMENT_SAVE_RETRY, answered).await;
+                return seen.ok();
             }
             let is_running = |state: &_| matches!(state, tailscale::DeviceState::Running);
             if let Some(mut state) = state
@@ -12516,11 +12525,14 @@ impl Backend {
         };
         let same = login.filter(|login| authkey.as_ref().is_some_and(|key| login.has(key)));
         let login = match (new_key, same) {
-            // The login goes on, also if the server answers it only now.
-            (true, Some(same)) if !same.refused => None,
+            // The login goes on, also if the server answers it only now. A refusal stays while the node is
+            // meant to be down: only a start tries the key again.
+            (true, Some(same)) if !same.refused || !self.wants_running() => None,
             (false, Some(same)) if same.refused => None,
-            // A node that is meant to be down goes on with an open login only. A later `up` uses its key.
-            (true, _) if self.wants_running() || self.file_login.is_some() => Some(
+            // A node that is meant to be down goes on with an open login only. A later `up` uses its key. If
+            // the login on record has ended, only the device that stops now knows that, so the new one begins
+            // here.
+            (true, _) if self.wants_running() || self.file_login.is_some() || new_login => Some(
                 authkey
                     .clone()
                     .zip(server.as_ref())

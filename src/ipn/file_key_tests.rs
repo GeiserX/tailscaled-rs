@@ -163,7 +163,12 @@ async fn a_node_that_waits_for_approval_has_used_its_key() {
     answer.send_replace(Answer::Down);
     let lost = DeviceState::Connecting;
     let states = [lost].into();
-    *node.be.lock().await.test_device_states.lock().unwrap() = states;
+    {
+        let be = node.be.lock().await;
+        *be.test_device_states.lock().unwrap() = states;
+        // From the loop, and not only from the last look at the stop.
+        assert!(be.file_login.is_none());
+    }
     assert_eq!(set_shields(&node, true).await, None);
     loops.abort();
     node.end().await;
@@ -238,6 +243,117 @@ async fn the_warning_ends_with_its_login() {
         }
         node.end().await;
     }
+}
+
+/// The file switches off a node whose key was refused. The next `up` does not send that key, and a reload
+/// that switches the node on tries it once more.
+#[tokio::test]
+async fn a_file_that_switches_the_node_off_keeps_the_refusal() {
+    let answer = watch::Sender::new(Answer::Refusal);
+    let (node, server) = new_node("off-refused", &answer).await;
+    let loops = tokio::spawn(super::enrolment_loop(node.be.clone()));
+    node.until("refused", says_refused).await;
+    loops.abort();
+    answer.send_replace(Answer::Down);
+    let file = serde_json::json!({
+        "version": "alpha0", "ServerURL": server, "AuthKey": B, "Locked": false, "Enabled": false,
+    });
+    write_file(&node, file).await;
+    for _ in 0..2 {
+        drive_reload_config(&node.be).await.unwrap();
+        assert!(node.be.lock().await.device.is_none());
+    }
+    let sent = next_build(&node, async || node.up(None).await).await;
+    assert_eq!(sent, None);
+    assert!(says_refused(&*node.be.lock().await).await);
+    let sent = reload_with(&node, &server, B).await;
+    assert_eq!(sent, Some(secret_marker(B)));
+    node.end().await;
+}
+
+/// The same for a new key, on a node whose login has ended and that had no key of the file before.
+#[tokio::test]
+async fn a_new_key_that_comes_when_the_file_switches_the_node_off_is_not_lost() {
+    for by_reload in [true, false] {
+        let answer = watch::Sender::new(Answer::Accept);
+        let (node, server) = node_with_an_expired_login("off-new", &answer).await;
+        answer.send_replace(Answer::Down);
+        let file = serde_json::json!({
+            "version": "alpha0", "ServerURL": server, "AuthKey": C, "Locked": false, "Enabled": false,
+        });
+        write_file(&node, file).await;
+        drive_reload_config(&node.be).await.unwrap();
+        assert!(node.be.lock().await.device.is_none());
+        let sent = match by_reload {
+            true => reload_with(&node, &server, C).await,
+            false => next_build(&node, async || node.up(None).await).await,
+        };
+        assert_eq!(sent, Some(secret_marker(C)), "by a reload: {by_reload}");
+        node.end().await;
+    }
+}
+
+/// While the login cannot be saved, the daemon still sees the answer to the key of the file.
+#[tokio::test]
+async fn a_full_disk_does_not_hide_the_answer() {
+    for then in [Answer::Refusal, Answer::Approval] {
+        let answer = watch::Sender::new(Answer::Down);
+        let (node, _) = new_node("full-disk", &answer).await;
+        let prefs_path = {
+            let mut be = node.be.lock().await;
+            be.login_unsaved = true;
+            be.prefs_path.clone()
+        };
+        // No file can replace a directory.
+        std::fs::remove_file(&prefs_path).ok();
+        std::fs::create_dir(&prefs_path).unwrap();
+        let loops = tokio::spawn(super::enrolment_loop(node.be.clone()));
+        answer.send_replace(then);
+        let answered = async |be: &Backend| match then {
+            Answer::Refusal => be.file_login.as_ref().is_some_and(|login| login.refused),
+            _ => be.file_login.is_none(),
+        };
+        node.until("the answer", answered).await;
+        // The save goes on failing, and the loop waits between two tries.
+        let saves = node.be.lock().await.saves;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let more = node.be.lock().await.saves - saves;
+        assert!(more <= 1, "{then:?}: {more} saves");
+        assert!(node.be.lock().await.login_unsaved);
+        loops.abort();
+        std::fs::remove_dir(&prefs_path).unwrap();
+        node.end().await;
+    }
+}
+
+/// `up --force-reauth` on a node that is up starts the login on the same device. That is a login of the
+/// user too, so the warning about the key of the file ends.
+#[tokio::test]
+async fn a_forced_login_in_place_ends_the_warning() {
+    let (node, _server, answer) = node_with_a_refused_key("in-place").await;
+    answer.send_replace(Answer::Down);
+    assert_eq!(set_shields(&node, true).await, None);
+    answer.send_replace(Answer::Accept);
+    node.until("the old login has ended", async |be| {
+        be.current_device_state() == Some(DeviceState::Expired)
+    })
+    .await;
+    assert!(says_refused(&*node.be.lock().await).await);
+    let device = node.be.lock().await.device.clone().unwrap();
+    answer.send_replace(Answer::LoginUrl(1));
+    let opts = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    drive_up(&node.be, None, None, opts).await.unwrap();
+    {
+        let be = node.be.lock().await;
+        assert!(std::sync::Arc::ptr_eq(&device, be.device.as_ref().unwrap()));
+        assert!(be.file_login.is_none());
+        assert!(!says_refused(&be).await);
+    }
+    drop(device);
+    node.end().await;
 }
 
 /// `up --reset` drops the server that the user chose, and the policy names it again. So the server stays

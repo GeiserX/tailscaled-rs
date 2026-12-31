@@ -27,8 +27,10 @@ If the control server was away when `tailnetd` started with an `AuthKey` in its 
 browser. Now each start for the same server gets the key until the server takes it or refuses it. The key stays in
 memory only.
 
-- **A refused key is not sent again.** `tnet status` shows a warning, without the key. Put a new `AuthKey` in the file
-  and run `tnet reload-config`.
+- **A refused key is not sent with each start.** `tnet set`, `tnet down` and `tnet up`, and the daemon's own starts do
+  without it. `tnet status` shows a warning, without the key. Put a new `AuthKey` in the file and run
+  `tnet reload-config`. If the node has no login, `tnet reload-config` and a restart of `tailnetd` try the same key once
+  more.
 - **A login of your own wins.** `tnet up` with a key or with `--force-reauth`, `tnet logout` and `tnet switch` end the
   use of the key in the file until the next reload or restart.
 
