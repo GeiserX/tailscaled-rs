@@ -3,7 +3,7 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.77.0
 
 ### In TUN mode on Linux, the node also sets DNS without systemd-resolved
 

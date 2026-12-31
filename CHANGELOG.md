@@ -30,6 +30,14 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
 ## [0.77.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.76.2...v0.77.0) (2026-12-31)
 
 
+### Before you upgrade
+
+These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscaled-rs/blob/v0.77.0/UPGRADING.md) says what to do.
+
+- **[In TUN mode on Linux, install the service file again](https://github.com/GeiserX/tailscaled-rs/blob/v0.77.0/UPGRADING.md#in-tun-mode-on-linux-the-node-also-sets-dns-without-systemd-resolved).** On a host without systemd-resolved, the node now uses the DNS settings of the tailnet, as Go does. The systemd unit that you installed before does not allow that: the node still works with it, but the host does not get the DNS settings. Run `sudo tnet install`, or copy the new unit. To keep your unit, open the folders for it with `sudo systemctl edit tailnetd`, as UPGRADING.md shows. **With Homebrew, do not run `sudo tnet install`:** it starts a second `tailnetd`. Upgrade with `brew` as before. To keep the DNS settings of the host as they are, run `sudo tnet set --accept-dns=false`. If `tailnetd` crashes on such a host, names do not resolve until the old settings are back. The systemd unit sees to that by itself. Without the unit, start `tailnetd` again as root or run `sudo tailnetd --cleanup`.
+- **[The new unit opens `/etc`](https://github.com/GeiserX/tailscaled-rs/blob/v0.77.0/UPGRADING.md#in-tun-mode-on-linux-the-node-also-sets-dns-without-systemd-resolved).** This has a cost: a `tailnetd` that somebody takes over can change the files in `/etc`, and so take over the host. If your host uses systemd-resolved, you can close `/etc` again: a comment in the unit says how. The unit for a node without TUN mode stays closed.
+- **[`tailnetd --cleanup` can end with 1](https://github.com/GeiserX/tailscaled-rs/blob/v0.77.0/UPGRADING.md#tailnetd---cleanup-puts-more-back-and-can-end-with-1).** In a build with TUN and as root, it now also removes the DNS settings that a killed `tailnetd` left on the host, and on macOS its routes into a `utun` that is gone. It ends with 1 if it could not remove something, if it could not read the routes on macOS, or if Go's `tailscaled` runs on the same host. A script that checks the exit code has to expect that. With an older unit, the service can show as failed after a clean stop, so install the unit again.
+
 ### Features
 
 * **tun:** set the DNS of Linux hosts without systemd-resolved ([#887](https://github.com/GeiserX/tailscaled-rs/issues/887)) ([78e9b03](https://github.com/GeiserX/tailscaled-rs/commit/78e9b036d290d6ee3cbf236d9ac6c516d35bfa41))
