@@ -27,6 +27,14 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.82.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.81.0...v0.82.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **logout:** do not reconnect a node by the policy after a logout ([#903](https://github.com/GeiserX/tailscaled-rs/issues/903)) ([bdfee4d](https://github.com/GeiserX/tailscaled-rs/commit/bdfee4d28137821b7e4cec790f8c2f0bf6f4478c))
+* **up:** begin a login with TS_AUTH_KEY only at the start of tailnetd or for a tnet up ([#905](https://github.com/GeiserX/tailscaled-rs/issues/905)) ([a5489de](https://github.com/GeiserX/tailscaled-rs/commit/a5489de6c5d21a99514d5a977ce14f1ef1dcc249))
+
 ## [0.81.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.80.0...v0.81.0) (2027-01-01)
 
 
