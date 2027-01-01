@@ -27,6 +27,13 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.83.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.82.1...v0.83.0) (2027-01-01)
+
+
+### Features
+
+* **proxy:** let the proxies and nc reach IP addresses, accepted routes and the exit node ([#908](https://github.com/GeiserX/tailscaled-rs/issues/908)) ([c3335f2](https://github.com/GeiserX/tailscaled-rs/commit/c3335f2f2e2588103ed6498223dd03272b2a8fb7))
+
 ## [0.82.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.82.0...v0.82.1) (2027-01-01)
 
 
