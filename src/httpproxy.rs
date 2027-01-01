@@ -25,8 +25,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use hyper::body::{Body as _, Incoming};
 use hyper::header::{self, HeaderValue};
-use hyper::{Method, Request, Uri, Version, body::Incoming};
+use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -141,6 +142,10 @@ where
         let why = "bogus CONNECT target (want host:port)";
         return (serve::reply(400, why.into()), None);
     };
+    // hyper would take the first bytes of the tunnel for the body.
+    if !req.body().is_end_stream() {
+        return (serve::reply(400, "a CONNECT has no body".into()), None);
+    }
     let overlay = match dial(host, port).await {
         Ok(overlay) => overlay,
         Err(e) => {
@@ -437,6 +442,27 @@ mod tests {
         assert_eq!(dialed, ["fd7a::1:443"]);
         assert_eq!(sent, "early");
         assert_eq!(got, "HTTP/1.1 200 OK\r\n\r\nfrom the server");
+    }
+
+    /// The bytes of a body would be missing in the tunnel.
+    #[tokio::test]
+    async fn connect_with_a_body_is_refused_without_a_dial() {
+        for body in [
+            "Content-Length: 5\r\n\r\nearly",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nearly\r\n0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            let request = format!("CONNECT web:443 HTTP/1.1\r\nHost: x\r\n{body}");
+            let (_, got, dialed) = exchange(&request, None).await;
+            assert!(got.starts_with("HTTP/1.1 400 "), "{body:?}: {got}");
+            assert!(dialed.is_empty(), "{body:?}");
+        }
+        let request = "CONNECT web:443 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\nearly";
+        let (sent, got, _) = exchange(request, Some("late")).await;
+        assert_eq!(
+            (sent.as_str(), got.as_str()),
+            ("early", "HTTP/1.1 200 OK\r\n\r\nlate")
+        );
     }
 
     #[tokio::test]

@@ -93,7 +93,11 @@ fn is_open_to_others(bound: &str) -> bool {
 /// Connect to `host`, a name or an IP address, through the tailnet.
 pub(crate) async fn dial(dev: &Arc<Device>, host: &str, port: u16) -> Result<TcpStream, DialError> {
     let connect = connect_checked(
-        || resolve(dev, host, port),
+        || {
+            resolve(host, port, |to| async move {
+                Ok(connect_udp(dev, to).await?.peer())
+            })
+        },
         |ip| check(dev, ip),
         |to| async move { Ok(dev.tcp_connect(to).await?) },
     );
@@ -139,7 +143,16 @@ fn say_why(reason: &DialError) {
 
 /// The address of `host`. A name is looked up as MagicDNS does it: the nodes of the tailnet, then its
 /// DNS. With an exit node set, that question goes to the exit node, or it fails.
-async fn resolve(dev: &Arc<Device>, host: &str, port: u16) -> Result<SocketAddr, DialError> {
+async fn resolve<L>(
+    host: &str,
+    port: u16,
+    lookup: impl FnOnce(String) -> L,
+) -> Result<SocketAddr, DialError>
+where
+    L: Future<Output = Result<SocketAddr, DialError>>,
+{
+    // The engine does the same with a name.
+    let host = host.trim();
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok((ip.to_canonical(), port).into());
     }
@@ -148,7 +161,7 @@ async fn resolve(dev: &Arc<Device>, host: &str, port: u16) -> Result<SocketAddr,
     }
     // The engine has no public lookup that follows all its rules for a dial. A connected UDP socket
     // does the same lookup, and sends nothing.
-    let to = connect_udp(dev, format!("{host}:{port}")).await?.peer();
+    let to = lookup(format!("{host}:{port}")).await?;
     Ok((to.ip().to_canonical(), to.port()).into())
 }
 
@@ -380,6 +393,27 @@ mod tests {
         for name in ["localhost.example.com", "mylocalhost", "", "."] {
             assert!(!is_localhost(name), "{name}");
         }
+    }
+
+    /// The engine takes the space around a name away, so it must not hide a name from the check here.
+    #[tokio::test]
+    async fn space_around_a_name_changes_nothing() {
+        for host in [
+            " localhost ",
+            "\tdb.localhost.",
+            "127.0.0.1 ",
+            " 100.64.0.9",
+        ] {
+            let answer = resolve(host, 80, |to| async move { panic!("asked for {to}") }).await;
+            let is_ip = host.trim().parse::<IpAddr>().ok();
+            assert_eq!(answer.ok().map(|to| to.ip()), is_ip, "{host:?}");
+        }
+        let to: SocketAddr = "100.64.0.9:80".parse().unwrap();
+        let answer = resolve(" web ", 80, |name| async move {
+            assert_eq!(name, "web:80");
+            Ok(to)
+        });
+        assert_eq!(answer.await.unwrap(), to);
     }
 
     #[test]
