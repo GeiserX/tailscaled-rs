@@ -74,14 +74,14 @@ impl From<tailscale::Error> for DialError {
 
 /// Connect to `host`, a name or an IP address, through the tailnet.
 pub(crate) async fn dial(dev: &Arc<Device>, host: &str, port: u16) -> Result<TcpStream, DialError> {
-    let result = tokio::time::timeout(DIAL_TIMEOUT, async {
-        let to = resolve(dev, host, port).await?;
-        check(dev, to.ip()).await?;
-        // By address: a second lookup could give another one than the one that was checked.
-        Ok(dev.tcp_connect(to).await?)
-    })
-    .await
-    .unwrap_or(Err(DialError::Timeout));
+    let connect = connect_checked(
+        || resolve(dev, host, port),
+        |ip| check(dev, ip),
+        |to| async move { Ok(dev.tcp_connect(to).await?) },
+    );
+    let result = tokio::time::timeout(DIAL_TIMEOUT, connect)
+        .await
+        .unwrap_or(Err(DialError::Timeout));
     if let Err(
         reason @ (DialError::NoRoute | DialError::NoAddress { .. } | DialError::ExitNodeGone),
     ) = &result
@@ -89,6 +89,23 @@ pub(crate) async fn dial(dev: &Arc<Device>, host: &str, port: u16) -> Result<Tcp
         say_why(reason);
     }
     result
+}
+
+/// Look up once, check that address and connect to it. Not to the name: a second lookup could give
+/// another address than the one that was checked.
+async fn connect_checked<S, L, C, D>(
+    mut lookup: impl FnMut() -> L,
+    check: impl FnOnce(IpAddr) -> C,
+    connect: impl FnOnce(SocketAddr) -> D,
+) -> Result<S, DialError>
+where
+    L: Future<Output = Result<SocketAddr, DialError>>,
+    C: Future<Output = Result<(), DialError>>,
+    D: Future<Output = Result<S, DialError>>,
+{
+    let to = lookup().await?;
+    check(to.ip()).await?;
+    connect(to).await
 }
 
 /// SOCKS5 has no field for a text, so the log of the daemon says why. Without the target, which is the
@@ -304,6 +321,36 @@ mod tests {
         for exit in [&expired, &plain] {
             let exit = ExitNode::Peer(exit);
             assert_eq!(ask("1.1.1.1", &peers, true, exit), "exit node gone");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_connection_goes_to_the_address_that_was_checked() {
+        let allowed: SocketAddr = "192.168.1.5:80".parse().unwrap();
+        let refused: SocketAddr = "1.1.1.1:80".parse().unwrap();
+        let peers = [peer("100.64.0.2", &["192.168.1.0/24"])];
+        // Each lookup of the name gives the next address.
+        for (answers, want) in [
+            ([allowed, refused], Some(allowed)),
+            ([refused, allowed], None),
+        ] {
+            let mut answers = answers.into_iter();
+            let mut connected = Vec::new();
+            let result = connect_checked(
+                || std::future::ready(Ok(answers.next().unwrap())),
+                |ip| {
+                    let why = refusal(ip, &peers, true, ExitNode::NotSet);
+                    std::future::ready(why.map_or(Ok(()), Err))
+                },
+                |to| {
+                    connected.push(to);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), want.is_some());
+            assert_eq!(connected, Vec::from_iter(want));
+            assert_eq!(answers.len(), 1, "looked up more than once");
         }
     }
 

@@ -241,8 +241,9 @@ IP address, and connect only through the tailnet:
 With an exit node set, the proxies connect only through it, and fail if it is gone. Names are then asked there too. They
 never connect from the host's own network.
 
-Without an exit node, a name goes to the DNS servers of the tailnet. In TUN mode, if the tailnet has none, it goes to the
-DNS server of the host, as every other name on that host does.
+Without an exit node, a name goes to the DNS servers of the tailnet. On Linux in TUN mode, if the node can reach none of
+them, the name can go to the DNS servers of the host, as every other name on that host does. The connection is still
+refused if the address is not in the tailnet.
 
 The HTTP proxy takes `CONNECT`, which programs use for `https://`, and plain `http://` requests. It adds the address of
 the client to `X-Forwarded-For`, as Go's does.
