@@ -472,11 +472,7 @@ pub(super) async fn a_reload_choice_outlives_the_old_device(be: Backend) {
         super::tests::use_config(&mut be, &dir, &file.to_string());
         let reload = be.reload().await.unwrap().unwrap();
         assert_eq!(reload.action, super::ReloadAction::Rebuild);
-        (
-            (reload.key, reload.file),
-            be.generation,
-            be.lifecycle_tx.clone(),
-        )
+        (reload.file, be.generation, be.lifecycle_tx.clone())
     };
     for _ in 0..3 {
         looks.send_replace(generation);

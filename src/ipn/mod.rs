@@ -3880,7 +3880,7 @@ async fn rebuild_running_device(
     cause: &'static str,
     decided_at: u64,
     failed: &mut Option<UnsavedPrefs>,
-    reload: Option<(StartKey, LoginChange)>,
+    reload: Option<LoginChange>,
 ) -> Result<()> {
     // Phases 1 and 2 under ONE brief lock: confirm nothing changed the lifecycle since the caller
     // decided to rebuild, PREFLIGHT the rebuilt config before anything is torn down (see the doc
@@ -3900,7 +3900,9 @@ async fn rebuild_running_device(
         // Not before: until this step the device of before is up, and `enrolment_loop` would take the
         // choice for the one of that device.
         let mut file = LoginChange::Keep;
-        if let Some((key, change)) = reload {
+        if let Some(change) = reload {
+            // This is no start, so the choice of the last one stays.
+            let key = be.start_key.unwrap_or(StartKey::KeepLogin);
             be.remember_start(key);
             file = change;
         }
@@ -4096,7 +4098,7 @@ async fn drive_reload_config_inner(
 ) -> Result<Option<(ReloadAction, Option<&'static str>)>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action. A
     // start also begins here, so nothing can land between the decision and the start.
-    let (action, note, started, rebuild_key, decided_at) = {
+    let (action, note, started, rebuild_file, decided_at) = {
         let mut be = backend.lock().await;
         let saves = be.saves;
         let reloaded = be.reload().await;
@@ -4104,7 +4106,7 @@ async fn drive_reload_config_inner(
             Ok(Some(reload)) => reload.note,
             _ => None,
         };
-        let mut rebuild_key = None;
+        let mut rebuild_file = None;
         let (action, started) = match reloaded {
             Ok(Some(Reload {
                 action: ReloadAction::Start,
@@ -4134,18 +4136,17 @@ async fn drive_reload_config_inner(
             }
             Ok(Some(Reload {
                 action: ReloadAction::Rebuild,
-                key,
                 file,
                 ..
             })) => {
-                rebuild_key = Some((key, file));
+                rebuild_file = Some(file);
                 (Ok(Some(ReloadAction::Rebuild)), None)
             }
             Ok(reloaded) => (Ok(reloaded.map(|reload| reload.action)), None),
             Err(e) => (Err(e), None),
         };
         *failed = be.failed_save(saves);
-        (action, note, started, rebuild_key, be.generation)
+        (action, note, started, rebuild_file, be.generation)
     };
     let action = action?;
     // Not in config mode → no reconcile to run, and nothing was mutated.
@@ -4182,7 +4183,7 @@ async fn drive_reload_config_inner(
         // place — see `rebuild_running_device` for the per-phase rationale (and the brief-reconnect
         // caveat, also documented above).
         ReloadAction::Rebuild => {
-            rebuild_running_device(backend, "reload-config", decided_at, failed, rebuild_key)
+            rebuild_running_device(backend, "reload-config", decided_at, failed, rebuild_file)
                 .await?
         }
     }
@@ -5367,9 +5368,9 @@ pub struct Backend {
     /// `prefs.json` intent flip" — the latter must not silently resurrect a node, so reload only
     /// retries when this is `true`.
     boot_attempted_up: bool,
-    /// The choice of the daemon's own last start or of the last reload, for the retry after a SIGHUP
+    /// The choice of the daemon's own last start, also of one by a reload, for the retry after a SIGHUP
     /// ([`drive_auto_start`]). `None` once the node is `Running`, and after a newer bring-up, a `down`, a
-    /// `logout` or a change of the profile. The retry then chooses as at boot.
+    /// `logout` or a change of the profile. The retry is then for the login that the node has.
     start_key: Option<StartKey>,
     /// The login that an auth key is for, until the server has answered. A bring-up changes it only after the old
     /// device has stopped ([`LoginChange`]).
@@ -12757,9 +12758,9 @@ impl Backend {
         let mut file = file;
         if action == ReloadAction::PersistedOnly {
             self.change_open_login(std::mem::take(&mut file));
-            match self.wants_running() {
-                true => self.remember_start(key),
-                false => self.start_key = None,
+            // A build that is under way keeps the choice of its start.
+            if !self.wants_running() {
+                self.start_key = None;
             }
         }
         Ok(Some(Reload {
@@ -12774,7 +12775,7 @@ impl Backend {
 /// What [`Backend::reload`] found.
 struct Reload {
     action: ReloadAction,
-    /// For the start or the rebuild, and for its retry.
+    /// For the start, and for its retry.
     key: StartKey,
     /// For the start or the rebuild.
     file: LoginChange,

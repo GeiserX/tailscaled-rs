@@ -1879,8 +1879,14 @@ mod tests {
         .save(&dir.join("prefs.json"))
         .await
         .unwrap();
-        let backend = Arc::new(Mutex::new(Backend::load(&dir).await.unwrap()));
-        backend.lock().await.mark_boot_attempted_up();
+        let mut backend = Backend::load(&dir).await.unwrap();
+        // The start at boot fails, because it cannot read the node key.
+        let key = dir.join("node.key.json");
+        std::fs::write(&key, "not a key").unwrap();
+        auto_start(&mut backend, None).await;
+        assert!(backend.device_handle().is_none());
+        std::fs::remove_file(key).unwrap();
+        let backend = Arc::new(Mutex::new(backend));
 
         auto_start_arc(&backend).await;
 

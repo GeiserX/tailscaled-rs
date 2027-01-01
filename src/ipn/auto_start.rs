@@ -230,12 +230,9 @@ pub(super) async fn start_again(backend: &Shared, planned: Option<u64>) -> Resul
             tracing::info!("auto-start retry: the daemon has not tried to start this profile");
             return Ok(());
         }
-        // Without a choice to repeat, a node that has logged in starts with that login, also if the server has
-        // ended it since. Only a start of `tailnetd` uses the key of the environment or the policy then.
-        let key = be.start_key.unwrap_or(match be.is_enrolled() {
-            true => StartKey::KeepLogin,
-            false => StartKey::AsAtBoot,
-        });
+        // Only a start at boot that is not done yet, or one that a user asked for with a reload, begins a login
+        // with the key of the environment or the policy. Each has left its choice.
+        let key = be.start_key.unwrap_or(StartKey::KeepLogin);
         // Without its node key the start would make a new one and stop at a login link. A key file that
         // cannot be read is not lost: the start repairs its mode, or fails and says why.
         if key == StartKey::KeepLogin && !be.has_open_key() && super::is_missing(&be.key_path).await
@@ -594,10 +591,10 @@ impl Backend {
             Some(KeyAnswer::Taken) => self.open_login = None,
             Some(KeyAnswer::Refused) => login.refused = true,
         }
-        // Later starts do without the key.
-        self.remember_start(match self.is_enrolled() || confirms_enrolment(state) {
-            true => StartKey::KeepLogin,
-            false => StartKey::AsAtBoot,
+        // Later starts do without the key. A refusal does not turn the login of a user into a start at boot.
+        self.remember_start(match self.start_key {
+            Some(key) if !self.is_enrolled() && !confirms_enrolment(state) => key,
+            _ => StartKey::KeepLogin,
         });
     }
 

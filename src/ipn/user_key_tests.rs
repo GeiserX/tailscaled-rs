@@ -11,7 +11,7 @@ use super::{
     Backend, UpOptions,
     alwayson::Actor,
     auto_start::{
-        KeySource, LoginChange, OpenLogin, WARN_ENV_KEY_REFUSED, WARN_FILE_KEY_REFUSED,
+        KeySource, LoginChange, OpenLogin, StartKey, WARN_ENV_KEY_REFUSED, WARN_FILE_KEY_REFUSED,
         WARN_KEY_REFUSED, WARN_POLICY_KEY_REFUSED, WARN_USER_KEY_REFUSED,
     },
     drive_reload_config, drive_switch_profile, drive_up,
@@ -715,7 +715,9 @@ async fn a_build_that_replaces_the_first_one_keeps_the_key_of_the_environment() 
         let held = {
             let mut be = node.be.lock().await;
             be.prefs.want_running = !by_user;
+            // As a start at boot that failed leaves it.
             be.mark_boot_attempted_up();
+            be.remember_start(StartKey::AsAtBoot);
             hold_builds(&mut be).await
         };
         let first = tokio::spawn({
