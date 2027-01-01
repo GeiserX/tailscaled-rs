@@ -439,6 +439,11 @@ already-running node additionally requires `--force-reauth` (`Backend::up_contro
 validation is that the scheme is `http`/`https`; a malformed URL fails loudly rather than silently
 falling back (`src/ipn/config.rs:110-117`).
 
+Everybody who may run `tnet up` (root, the daemon's own UID, the `--operator` user and, on macOS, members of the `admin`
+group) can also send the auth keys of the daemon to a server of their choice: `TS_AUTH_KEY` of `tailnetd` and the
+`AuthKey` of the system policy. On a host where that matters, use a one-time key with tags, or remove the variable after
+the login.
+
 ### 5.7 A write-authed caller chooses where the daemon writes — same-UID-trusted, authz-gated
 
 `file get` writes to a path the **caller** supplies, and the daemon (commonly root) performs that

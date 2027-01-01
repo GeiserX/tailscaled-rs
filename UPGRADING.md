@@ -16,6 +16,26 @@ then logged in again by itself. Now a logout ends the reconnect, also the one of
 - After a `tnet down`, the node still connects again as before.
 - If `tnet logout` fails and the node is still logged in, the reconnect of a `tnet down` before it stays.
 
+### When `tailnetd` uses an auth key of its own
+
+By itself, `tailnetd` now begins a login with `TS_AUTH_KEY` only when it starts. If that start fails, the next tries and a
+SIGHUP still use that key. A login that is open still keeps its key too.
+
+- **A SIGHUP no longer logs in a node whose login the server has ended.** It sends neither `TS_AUTH_KEY` nor the `AuthKey`
+  of the system policy. To log the node in, run `tnet up --auth-key` with a key, or restart `tailnetd` if it has
+  `TS_AUTH_KEY`.
+- **`TS_AUTH_KEY` now comes before the `AuthKey` of the system policy at `tnet up` too**, as at a start of `tailnetd`. Before,
+  `tnet up` took the key of the policy. If a managed node has both keys, it can get other tags or another owner now.
+  Remove the variable if you want the key of the policy.
+- **After `tnet up` with `--client-id`, `--client-secret` or `--id-token`, a lost engine or a SIGHUP uses no other key.**
+  Before, it could log the node in with `TS_AUTH_KEY`. Run `tnet up` with the credentials again. A plain `tnet up` can still
+  use `TS_AUTH_KEY` or the `AuthKey` of the system policy.
+- **The reconnect after a `tnet down` (`ReconnectAfter`) does not begin a login with `TS_AUTH_KEY`** on a node that never
+  logged in. It can still use the `AuthKey` of the system policy there.
+- **After a `tnet reload-config` on a node that is up, a lost engine or a SIGHUP no longer logs the node in with
+  `TS_AUTH_KEY`**, also if the config file names a new server. A `tnet reload-config` that starts a node that is down can
+  still use that key.
+
 ## 0.81.0
 
 ### An auth key is kept until the login is done

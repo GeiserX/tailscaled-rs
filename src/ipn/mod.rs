@@ -3701,6 +3701,10 @@ async fn drive_up_inner(
         *failed = be.failed_save(saves);
         pending.map(|mut pending| {
             authkey = be.open_login_with(&mut pending, brought, ended);
+            // The credentials of the user are for this start. No key of the daemon takes their place later.
+            if wif.is_some() {
+                be.remember_start(StartKey::KeepLogin);
+            }
             pending
         })
     }?;
@@ -3876,7 +3880,7 @@ async fn rebuild_running_device(
     cause: &'static str,
     decided_at: u64,
     failed: &mut Option<UnsavedPrefs>,
-    reload: Option<(StartKey, LoginChange)>,
+    reload: Option<LoginChange>,
 ) -> Result<()> {
     // Phases 1 and 2 under ONE brief lock: confirm nothing changed the lifecycle since the caller
     // decided to rebuild, PREFLIGHT the rebuilt config before anything is torn down (see the doc
@@ -3896,7 +3900,9 @@ async fn rebuild_running_device(
         // Not before: until this step the device of before is up, and `enrolment_loop` would take the
         // choice for the one of that device.
         let mut file = LoginChange::Keep;
-        if let Some((key, change)) = reload {
+        if let Some(change) = reload {
+            // This is no start, so the choice of the last one stays.
+            let key = be.start_key.unwrap_or(StartKey::KeepLogin);
             be.remember_start(key);
             file = change;
         }
@@ -4092,7 +4098,7 @@ async fn drive_reload_config_inner(
 ) -> Result<Option<(ReloadAction, Option<&'static str>)>> {
     // Phase 1: brief lock — re-read the config, merge + persist, and decide the reconcile action. A
     // start also begins here, so nothing can land between the decision and the start.
-    let (action, note, started, rebuild_key, decided_at) = {
+    let (action, note, started, rebuild_file, decided_at) = {
         let mut be = backend.lock().await;
         let saves = be.saves;
         let reloaded = be.reload().await;
@@ -4100,7 +4106,7 @@ async fn drive_reload_config_inner(
             Ok(Some(reload)) => reload.note,
             _ => None,
         };
-        let mut rebuild_key = None;
+        let mut rebuild_file = None;
         let (action, started) = match reloaded {
             Ok(Some(Reload {
                 action: ReloadAction::Start,
@@ -4130,18 +4136,17 @@ async fn drive_reload_config_inner(
             }
             Ok(Some(Reload {
                 action: ReloadAction::Rebuild,
-                key,
                 file,
                 ..
             })) => {
-                rebuild_key = Some((key, file));
+                rebuild_file = Some(file);
                 (Ok(Some(ReloadAction::Rebuild)), None)
             }
             Ok(reloaded) => (Ok(reloaded.map(|reload| reload.action)), None),
             Err(e) => (Err(e), None),
         };
         *failed = be.failed_save(saves);
-        (action, note, started, rebuild_key, be.generation)
+        (action, note, started, rebuild_file, be.generation)
     };
     let action = action?;
     // Not in config mode → no reconcile to run, and nothing was mutated.
@@ -4178,7 +4183,7 @@ async fn drive_reload_config_inner(
         // place — see `rebuild_running_device` for the per-phase rationale (and the brief-reconnect
         // caveat, also documented above).
         ReloadAction::Rebuild => {
-            rebuild_running_device(backend, "reload-config", decided_at, failed, rebuild_key)
+            rebuild_running_device(backend, "reload-config", decided_at, failed, rebuild_file)
                 .await?
         }
     }
@@ -5363,9 +5368,9 @@ pub struct Backend {
     /// `prefs.json` intent flip" — the latter must not silently resurrect a node, so reload only
     /// retries when this is `true`.
     boot_attempted_up: bool,
-    /// The choice of the daemon's own last start or of the last reload, for the retry after a SIGHUP
+    /// The choice of the daemon's own last start, also of one by a reload, for the retry after a SIGHUP
     /// ([`drive_auto_start`]). `None` once the node is `Running`, and after a newer bring-up, a `down`, a
-    /// `logout` or a change of the profile. The retry then chooses as at boot.
+    /// `logout` or a change of the profile. The retry is then for the login that the node has.
     start_key: Option<StartKey>,
     /// The login that an auth key is for, until the server has answered. A bring-up changes it only after the old
     /// device has stopped ([`LoginChange`]).
@@ -8828,8 +8833,9 @@ impl Backend {
             self.credentials_server = Some(config.control_server_url.clone());
         }
         // Nor does the key of the environment take the place of the one that this login has, or had before the
-        // server refused it, or of the credentials that a user gives.
-        if self.open_login.is_some() || wif.is_some() {
+        // server refused it, or of the credentials that a user gives. A start of the daemon's own that may use
+        // it brings it ([`begin_auto_start`](Backend::begin_auto_start)).
+        if self.open_login.is_some() || wif.is_some() || (origin == UpOrigin::Daemon && !resume) {
             config.auth_key = None;
         }
         // Registration credentials belong to the control server they were given for. A fresh
@@ -12689,10 +12695,6 @@ impl Backend {
             renews: new_login,
             seen: if settled { authkey } else { key_before },
         };
-        let key = match on_record {
-            true => StartKey::KeepLogin,
-            false => StartKey::AsAtBoot,
-        };
         // Decide the reconcile path from the now-updated prefs + the live device. Go's
         // `ConfigVAlpha.ToPrefs` ALWAYS re-applies `WantRunning` on a reload (`WantRunningSet` is
         // effectively always true: `mp.WantRunning = !Enabled.EqualBool(false)`,
@@ -12713,6 +12715,30 @@ impl Backend {
         //     its `up` builds again from the new prefs, as a `set` does.
         let build_in_flight =
             self.device.is_none() && self.building_generation == Some(self.generation);
+        let key = if self.device.is_some() || build_in_flight {
+            // This is no start of a node that is down, so the choice of the last start stays. That start is over
+            // if the file ends its login or names another server than the one that it was for. Without an open
+            // login nothing ends: the build of a start can still open one.
+            let ends = matches!(
+                &file,
+                LoginChange::Read {
+                    login: Some(None),
+                    ..
+                }
+            ) && self.open_login.is_some();
+            let started_for = self.credentials_server.as_ref().map(login_server_name);
+            let leaves = server.as_ref().is_some_and(|s| {
+                started_for.is_some() && !names_login_server(started_for.as_deref(), s)
+            });
+            if ends || leaves {
+                self.start_key = Some(StartKey::KeepLogin);
+            }
+            self.start_key.unwrap_or(StartKey::KeepLogin)
+        } else if on_record {
+            StartKey::KeepLogin
+        } else {
+            StartKey::AsAtBoot
+        };
         // A reloaded `Enabled:false` takes the node down HERE, under the lock this reload holds,
         // as Go's `ReloadConfig` → `setConfigLocked` does under `b.mu`
         // (`ipn/ipnlocal/local.go:1061-1075,1139-1149`): `down` stops the device and moves the
@@ -12752,9 +12778,9 @@ impl Backend {
         let mut file = file;
         if action == ReloadAction::PersistedOnly {
             self.change_open_login(std::mem::take(&mut file));
-            match self.wants_running() {
-                true => self.remember_start(key),
-                false => self.start_key = None,
+            // A build that is under way keeps the choice of its start.
+            if !self.wants_running() {
+                self.start_key = None;
             }
         }
         Ok(Some(Reload {
@@ -12769,7 +12795,7 @@ impl Backend {
 /// What [`Backend::reload`] found.
 struct Reload {
     action: ReloadAction,
-    /// For the start or the rebuild, and for its retry.
+    /// For the start, and for its retry.
     key: StartKey,
     /// For the start or the rebuild.
     file: LoginChange,
@@ -14097,7 +14123,9 @@ mod tests {
         let mut be = backend_for(&dir);
         be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
         be.prefs.want_running = false;
+        // Also with the choice of that start, so only the `down` keeps the node down.
         be.mark_boot_attempted_up();
+        be.remember_start(StartKey::AsAtBoot);
         let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
         drive_auto_start(&backend).await.expect("no error");
         let mut be = backend.lock().await;
@@ -23012,7 +23040,9 @@ mod tests {
                     backend
                 } else {
                     be.prefs.want_running = true;
+                    // As a start at boot that failed leaves it.
                     be.mark_boot_attempted_up();
+                    be.remember_start(StartKey::AsAtBoot);
                     let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
                     let _ = drive_auto_start(&backend).await;
                     backend
@@ -23022,7 +23052,11 @@ mod tests {
                     .into_iter()
                     .map(|b| (b.control, b.authkey == Some(secret_marker(FAKE_AUTH_KEY))))
                     .collect();
-                let expected: Vec<_> = server.map(|s| (s.to_string(), true)).into_iter().collect();
+                // Only the start at boot, and its retry, begin a login with the key of the environment.
+                let expected: Vec<_> = server
+                    .map(|s| (s.to_string(), !always_on))
+                    .into_iter()
+                    .collect();
                 assert_eq!(builds, expected, "always-on: {always_on}, {server:?}");
                 backend.lock().await.stop_device().await;
             }
@@ -25546,7 +25580,9 @@ mod tests {
             if what == "saved" {
                 let mut be = backend.lock().await;
                 (be.prefs.ssh_enabled, be.prefs.want_running) = (true, true);
+                // As a start at boot that failed leaves it.
                 be.mark_boot_attempted_up();
+                be.remember_start(StartKey::AsAtBoot);
             }
             let request = tokio::spawn(async move {
                 let (set, up) = (SetOptions::default(), UpOptions::default());
@@ -25557,9 +25593,13 @@ mod tests {
                     _ => drive_auto_start(&shared).await,
                 }
             });
-            while ASKED.load(SeqCst) < nth {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            let asked = async {
+                while ASKED.load(SeqCst) < nth {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let asked = tokio::time::timeout(Duration::from_secs(20), asked).await;
+            asked.unwrap_or_else(|_| panic!("{what} does not ask"));
             let lock = tokio::time::timeout(Duration::from_secs(2), backend.lock()).await;
             let free = lock.is_ok();
             drop(lock);
@@ -31281,8 +31321,8 @@ mod tests {
         }
     }
 
-    /// A node that waits for control gets a new config file. The choice of that reload stays while the
-    /// node is not `Running`, with the loop at work that forgets it.
+    /// A node that waits for control gets a new config file. The choice of its start stays while the
+    /// node is not `Running`, with the loop at work that forgets it, until a reload ends the login.
     #[tokio::test]
     async fn a_reload_of_a_starting_node_keeps_its_own_choice() {
         let (mut be, dir, control) = racing_backend("reload-starting").await;
@@ -31293,6 +31333,7 @@ mod tests {
         let watching = tokio::spawn(enrolment_loop(be.clone()));
         for (key, wanted) in [
             (Some("tskey-auth-new"), ReloadAction::Start),
+            // This ends the login, and the start with it.
             (None, ReloadAction::Rebuild),
         ] {
             let mut file = serde_json::json!({ "version": "alpha0" });
@@ -31305,7 +31346,11 @@ mod tests {
             wait_for_device(&be).await;
             settle().await;
             let be = be.lock().await;
-            assert_eq!(be.start_key, Some(StartKey::AsAtBoot), "{wanted:?}");
+            let choice = match key {
+                Some(_) => StartKey::AsAtBoot,
+                None => StartKey::KeepLogin,
+            };
+            assert_eq!(be.start_key, Some(choice), "{wanted:?}");
             assert_eq!(be.has_open_key(), key.is_some(), "{wanted:?}");
             let kept = |key: &str| be.open_login.as_ref().is_some_and(|l| l.has(&key.into()));
             assert!(key.is_none_or(kept), "{wanted:?}");
@@ -33399,6 +33444,8 @@ mod tests {
 
 #[cfg(test)]
 mod cert_dir_tests;
+#[cfg(test)]
+mod env_key_tests;
 #[cfg(test)]
 #[cfg(unix)]
 mod failed_save_tests;

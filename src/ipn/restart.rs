@@ -214,10 +214,9 @@ impl Backend {
             .map(|w| w.text.clone());
         tracing::error!(cause, "the engine of the node has ended by itself");
         // A node that has logged in starts with that login. Another one still needs the choice of the start
-        // before, or the choice of a start at boot. The key of the config file has its own rule.
+        // before, if there is one. The key of an open login has its own rule.
         let key = match self.start_key.take() {
             Some(key) if !ran => key,
-            None if !ran && !self.is_enrolled() => StartKey::AsAtBoot,
             _ => StartKey::KeepLogin,
         };
         // Wait until the engine has taken its routes, DNS settings and firewall rules out.
