@@ -17,59 +17,95 @@ use anyhow::{Context as _, Result};
 use tailscale::{
     AuditLogEntry, AuditLogError, AuditLogStore, AuditLogTransport, AuditLogger, AuditLoggerOpts,
     AuditStorageError, AuditTransaction, ClientAuditAction, DEFAULT_AUDIT_LOG_FILENAME, Device,
-    DeviceState, FileAuditLogStore,
+    DeviceState, FileAuditLogStore, NodeInfo, keys::NodePublicKey,
 };
 use tokio::time::Instant;
 
 /// What the last try to send leaves of the time that a stop of the engine may take.
 const FOR_THE_ENGINE: Duration = Duration::from_secs(2);
 
+/// The time between two looks at a node that cannot send yet. Most changes that matter also change its state.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+
 /// The login that a record is about, read when the record is written. A part is `None` if it was not known then.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Login {
     /// The control server. The ids of two servers can be the same.
     server: Option<String>,
+    /// The stable id of the tailnet. Not every server has one.
+    tailnet: Option<String>,
     /// The stable id of the node. Another account gets another one, and the same user keeps it with a new key.
     node: Option<String>,
-    /// The public node key. It counts only if `node` was not known.
+    /// The public node key. It counts only if `node` is not known.
     key: Option<String>,
 }
 
 impl Login {
     /// The login of a device on `server`.
     async fn of(device: &Device, server: Option<String>) -> Self {
-        let key = device.watch_key_state().borrow().node_key.public_key();
-        let node = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, device.self_node()).await;
-        // Between a new login and its first network map, the engine still has the node of the old one.
-        let node = node.ok().and_then(Result::ok);
-        let node = node.filter(|node| node.node_key == key);
-        Self {
-            server,
-            node: node.map(|node| node.stable_id.0),
-            key: Some(key.to_string()),
-        }
+        let (key, node) = key_and_node(device).await;
+        Self::new(server, key, node.as_ref())
     }
 
     /// The login of a node that has no device.
-    pub(super) fn of_key(
-        server: Option<String>,
-        key: Option<tailscale::keys::NodePublicKey>,
-    ) -> Self {
+    pub(super) fn of_key(server: Option<String>, key: Option<NodePublicKey>) -> Self {
         Self {
             server,
-            node: None,
             key: key.map(|key| key.to_string()),
+            ..Self::default()
+        }
+    }
+
+    fn new(server: Option<String>, key: NodePublicKey, node: Option<&NodeInfo>) -> Self {
+        let known = |id: &str| (!id.is_empty()).then(|| id.to_owned());
+        Self {
+            tailnet: node
+                .and_then(|node| node.stable_tailnet_id.as_ref())
+                .and_then(|id| known(&id.0)),
+            node: node.and_then(|node| known(&node.stable_id.0)),
+            ..Self::of_key(server, Some(key))
         }
     }
 
     /// Whether a record of this login is for the admin of the login `now`.
     fn is(&self, now: &Self) -> bool {
-        let same_node = match &self.node {
-            Some(_) => self.node == now.node,
-            None => self.key.is_some() && self.key == now.key,
+        let server = now.server.as_ref().and_then(|now| now.parse().ok());
+        let same_server =
+            server.is_some_and(|server| super::names_login_server(self.server.as_deref(), &server));
+        let same_tailnet = match (&self.tailnet, &now.tailnet) {
+            (Some(tailnet), Some(now)) => tailnet == now,
+            _ => true,
         };
-        self.server.is_some() && self.server == now.server && same_node
+        let same_node = match (&self.node, &now.node) {
+            (Some(node), Some(now)) => node == now,
+            _ => self.key.is_some() && self.key == now.key,
+        };
+        same_server && same_tailnet && same_node
     }
+}
+
+/// The node key that `device` has now, and its node if control has sent one for that key. Between a new login
+/// and its first network map, the engine still has the node of the old one.
+async fn key_and_node(device: &Device) -> (NodePublicKey, Option<NodeInfo>) {
+    let key = device.watch_key_state().borrow().node_key.public_key();
+    let node = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, device.self_node()).await;
+    let node = node.ok().and_then(Result::ok);
+    (key, node.filter(|node| node.node_key == key))
+}
+
+/// The login with which control takes a record now, or `None` while there is none: it can refuse a record for
+/// good then.
+async fn live_login(device: &Device, server: Option<String>) -> Option<Login> {
+    // `NeedsLogin`: after `up --force-reauth` on a node that is up, the old login works until the new one is done.
+    if !matches!(
+        device.device_state(),
+        DeviceState::Running | DeviceState::NeedsLogin(_)
+    ) {
+        return None;
+    }
+    let (key, node) = key_and_node(device).await;
+    let node = node.filter(|node| !node.key_expired(chrono::Utc::now()))?;
+    Some(Login::new(server, key, Some(&node)))
 }
 
 /// What is saved as the details of a record.
@@ -183,8 +219,9 @@ impl Audit {
     /// node is not connected, that waits for the next start.
     pub(super) async fn stop(&mut self, device: &Device, deadline: Instant) {
         if let Some(logger) = self.logger.take() {
+            let connected = live_login(device, None).await.is_some();
             let left = deadline.saturating_duration_since(Instant::now());
-            let wait = if is_connected(device).await {
+            let wait = if connected {
                 left.saturating_sub(FOR_THE_ENGINE)
             } else {
                 Duration::ZERO
@@ -214,20 +251,29 @@ impl Audit {
     }
 }
 
-/// Whether control takes a record now. Before that, it can refuse one for good.
-async fn is_connected(device: &Device) -> bool {
-    match device.device_state() {
-        DeviceState::Running => true,
-        // `up --force-reauth` on a node that is up: the old login works until the new one is done.
-        DeviceState::NeedsLogin(_) => super::works_while_logging_in(device).await,
-        _ => false,
-    }
-}
-
 /// Sends through the engine, as soon as the node is connected with the login of the record.
 struct Control {
     device: std::sync::Weak<Device>,
     server: Option<String>,
+}
+
+impl Control {
+    /// Wait until the node is connected. The engine counts each error as a try and deletes the record after some,
+    /// so this does not end with one.
+    async fn connected(&self) -> (Arc<Device>, Login) {
+        loop {
+            let Some(device) = self.device.upgrade() else {
+                return std::future::pending().await;
+            };
+            let mut states = device.watch_state();
+            if let Some(login) = live_login(&device, self.server.clone()).await {
+                return (device, login);
+            }
+            drop(device);
+            // A new network map does not always change the state.
+            let _ = tokio::time::timeout(LOOK_AGAIN, states.changed()).await;
+        }
+    }
 }
 
 impl AuditLogTransport for Control {
@@ -236,17 +282,7 @@ impl AuditLogTransport for Control {
         entry: AuditLogEntry,
     ) -> Pin<Box<dyn Future<Output = Result<(), AuditLogError>> + Send + '_>> {
         Box::pin(async move {
-            let device = || self.device.upgrade().ok_or(AuditLogError::NoNodeKey);
-            let mut states = device()?.watch_state();
-            while !is_connected(&*device()?).await {
-                let changed = states.changed().await;
-                changed.map_err(|_| AuditLogError::NoNodeKey)?;
-            }
-            let device = device()?;
-            let now = Login::of(&device, self.server.clone()).await;
-            if now.node.is_none() {
-                return Err(AuditLogError::NoNodeKey);
-            }
+            let (device, now) = self.connected().await;
             let saved = serde_json::from_str::<Saved>(&entry.details).ok();
             let Some(saved) = saved.filter(|saved| saved.login.is(&now)) else {
                 tracing::warn!("an audit record of another login was not sent: it is deleted");
@@ -266,31 +302,56 @@ mod tests {
 
     #[test]
     fn a_record_is_only_for_the_login_that_it_names() {
-        let login = |server: &str, node: &str, key: &str| {
+        let login = |server: &str, [tailnet, node, key]: [&str; 3]| {
             let known = |part: &str| (!part.is_empty()).then(|| part.to_owned());
             Login {
                 server: known(server),
+                tailnet: known(tailnet),
                 node: known(node),
                 key: known(key),
             }
         };
-        let now = login("a", "n1", "k1");
-        for (record, sent) in [
-            (login("a", "n1", "k1"), true),
+        let (a, tailscale) = ("https://a.example/", "https://login.tailscale.com/");
+        // (the record, the login now, whether it is the same)
+        for (record, now, same) in [
+            ((a, ["", "n1", "k1"]), (a, ["", "n1", "k1"]), true),
             // The same user logged in again after the key expired.
-            (login("a", "n1", "k0"), true),
+            ((a, ["", "n1", "k0"]), (a, ["", "n1", "k1"]), true),
             // An admin removed the node, and it came back with the key it had.
-            (login("a", "n0", "k1"), false),
+            ((a, ["", "n0", "k1"]), (a, ["", "n1", "k1"]), false),
+            // The ids of two tailnets can be the same. Not every server names its tailnets.
+            ((a, ["t0", "n1", "k1"]), (a, ["t1", "n1", "k1"]), false),
+            ((a, ["t1", "n1", "k0"]), (a, ["t1", "n1", "k1"]), true),
+            ((a, ["", "n1", "k0"]), (a, ["t1", "n1", "k1"]), true),
             // Another server, whose ids are the same.
-            (login("b", "n1", "k1"), false),
-            (login("", "n1", "k1"), false),
-            // The node was not known when the record was made: only the same key is the same login.
-            (login("a", "", "k1"), true),
-            (login("a", "", "k0"), false),
-            (login("a", "", ""), false),
+            (
+                ("https://b.example/", ["", "n1", "k1"]),
+                (a, ["", "n1", "k1"]),
+                false,
+            ),
+            (("", ["", "n1", "k1"]), (a, ["", "n1", "k1"]), false),
+            (("", ["", "n1", "k1"]), ("", ["", "n1", "k1"]), false),
+            // The same server under another name.
+            (
+                ("https://a.example", ["", "n1", "k1"]),
+                (a, ["", "n1", "k1"]),
+                true,
+            ),
+            (
+                ("https://controlplane.tailscale.com", ["", "n1", "k1"]),
+                (tailscale, ["", "n1", "k1"]),
+                true,
+            ),
+            // The node was not known when the record was made, or its server gives it no id.
+            ((a, ["", "", "k1"]), (a, ["", "n1", "k1"]), true),
+            ((a, ["", "", "k0"]), (a, ["", "n1", "k1"]), false),
+            ((a, ["", "", ""]), (a, ["", "n1", "k1"]), false),
+            ((a, ["", "", "k1"]), (a, ["", "", "k1"]), true),
+            ((a, ["", "", "k0"]), (a, ["", "", "k1"]), false),
         ] {
-            let what = serde_json::to_string(&record).unwrap();
-            assert_eq!(record.is(&now), sent, "{what}");
+            let what = format!("{record:?}, now {now:?}");
+            let (record, now) = (login(record.0, record.1), login(now.0, now.1));
+            assert_eq!(record.is(&now), same, "{what}");
         }
     }
 }

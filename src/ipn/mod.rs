@@ -1776,6 +1776,13 @@ async fn run_enrolment_loop(
     }
 }
 
+/// For a stop that does not delete the key file: a writer that is not done stays in its slot.
+fn log_unfinished_writer(writer_done: Result<KeyWriterStop>) {
+    if let Err(e) = writer_done {
+        tracing::warn!(error = %e, "node-key writer not finished at teardown");
+    }
+}
+
 /// The name under which a login is recorded for `server`: the URL without credentials.
 fn login_server_name(server: &url::Url) -> String {
     let mut server = server.clone();
@@ -9720,7 +9727,12 @@ impl Backend {
                 .disconnect_device(dir, profile, (device, server), details)
                 .await?;
         } else {
-            let server = self.recorded_login_server();
+            let server = self.recorded_login_server().filter(|name| !name.is_empty());
+            // An `up` that did not end recorded none.
+            let server = server.or_else(|| {
+                let configured = config::control_server(self.prefs.control_url.as_deref()).ok()?;
+                (!self.prefs.control_server_lost).then(|| login_server_name(&configured))
+            });
             let login = audit::Login::of_key(server, key_file_node_key(&self.key_path).await);
             self.audit.disconnect(dir, profile, login, details)?;
         }
@@ -9778,13 +9790,15 @@ impl Backend {
         if matches!(actor, alwayson::Actor::Operator { .. }) {
             self.check_config_unlocked()?;
         }
+        let deadline = shutdown_deadline();
         self.record_disconnect(record).await?;
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
         // before the flip below. A `down` on an already-down node is not a disconnect, nor is one on a node
         // that is logged out: the always-on policy can turn `want_running` on there.
         let was_running = self.wants_running();
-        self.stop_device().await;
+        let writer_done = self.tear_down_device_by(LoginAtStop::Kept, deadline).await;
+        log_unfinished_writer(writer_done);
         // Bump the generation so an `up` whose `Device::new` is still in flight (lock released) is
         // recognized as stale by `finish_up` and its device discarded — `down` wins. The bump also
         // notifies status watchers that the device was torn down.
@@ -10007,10 +10021,10 @@ impl Backend {
             return Ok(());
         }
         self.check_config_unlocked()?;
+        let deadline = shutdown_deadline();
         self.record_disconnect(record).await?;
         // After the logout, control does not take the record any more.
-        self.stop_audit(tokio::time::Instant::now() + SHUTDOWN_TIMEOUT)
-            .await;
+        self.stop_audit(deadline).await;
         // 1. Best-effort control-plane deregistration while the device is still alive. (Let-chain
         // rather than nested `if let` — clippy::collapsible_if; mirrors the `&&`-let style this
         // module already uses, e.g. the revert-guard arms.)
@@ -12087,6 +12101,15 @@ impl Backend {
 
     /// [`stop_device_checked`](Backend::stop_device_checked), with what becomes of the login.
     async fn tear_down_device(&mut self, login: LoginAtStop) -> Result<KeyWriterStop> {
+        self.tear_down_device_by(login, shutdown_deadline()).await
+    }
+
+    /// The same, for a command whose time is already running. The engine has until `deadline`.
+    async fn tear_down_device_by(
+        &mut self,
+        login: LoginAtStop,
+        deadline: tokio::time::Instant,
+    ) -> Result<KeyWriterStop> {
         // Step 0: keep the node's name from its netmap before the device goes. Go keeps its netmap
         // across a stop, so a serve write made while the node is down is still accepted and checked
         // against it (see `netmap_name`). The query is bounded like `status`'s.
@@ -12146,7 +12169,6 @@ impl Backend {
         // yet; a request still waiting for one gets an error.
         self.ping_legs.shutdown().await;
         // Step 1f: and the audit records. This waits only if there are some and control does not answer.
-        let deadline = shutdown_deadline();
         self.stop_audit(deadline).await;
         // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
         // device; `stop` ends the engine under it, so its key feed closes and its state is free.
@@ -12266,9 +12288,7 @@ impl Backend {
     /// file (`down`, shutdown, `up`, a profile switch): a writer that missed the deadline is logged and
     /// left in its slot.
     async fn stop_device(&mut self) {
-        if let Err(e) = self.stop_device_checked().await {
-            tracing::warn!(error = %e, "node-key writer not finished at teardown");
-        }
+        log_unfinished_writer(self.stop_device_checked().await);
     }
 
     /// Save the prefs, and record whether that worked ([`unsaved_prefs`](Backend::unsaved_prefs)).

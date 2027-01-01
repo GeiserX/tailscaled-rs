@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use serde_json::json;
 use tailscale::DeviceState;
 use tokio::sync::watch;
 
@@ -252,6 +253,140 @@ async fn a_reason_that_is_not_sent_is_not_for_the_admin_of_another_login() {
         assert!(now.borrow().audit.len() > sent, "{name}");
         node.end().await;
     }
+}
+
+/// The ids that control gives in its network map, before and after a new login of the profile.
+#[tokio::test]
+async fn a_reason_that_is_not_sent_needs_the_same_ids_or_the_same_key() {
+    let no_id = json!({"StableID": ""});
+    let tailnet_id = |id: &str| json!({"StableTailnetID": id});
+    for (before, after, new_key, sent) in [
+        // A server without stable ids: only the key says which login it is.
+        (no_id.clone(), no_id.clone(), false, true),
+        (no_id.clone(), no_id, true, false),
+        // The ids of the nodes of two tailnets can be the same.
+        (tailnet_id("t1"), tailnet_id("t1"), true, true),
+        (tailnet_id("t1"), tailnet_id("t2"), true, false),
+    ] {
+        let name = format!("{before} {after}, new key: {new_key}");
+        let tailnet = watch::Sender::<Tailnet>::default();
+        tailnet.send_modify(|tailnet| {
+            tailnet.audit_status = Some(503);
+            tailnet.map = json!({"Node": before});
+        });
+        let node = managed_in("ids", "1h", tailnet.clone()).await;
+        disconnect(&node, "down").await.unwrap();
+        assert!(unsent(&node).contains("a test"), "{name}");
+        tailnet.send_modify(|tailnet| {
+            tailnet.audit_status = None;
+            tailnet.map = json!({"Node": after});
+            if new_key {
+                tailnet.expire();
+            }
+        });
+        log_in(&node).await;
+        all_sent(&node).await;
+        assert_eq!(tailnet.borrow().audit.len(), usize::from(sent), "{name}");
+        node.end().await;
+    }
+}
+
+/// A node starts with the network map of its last run while control wants a new login. The record waits for that
+/// login, and the wait is not a try: after some tries the engine deletes a record.
+#[tokio::test]
+async fn a_reason_waits_for_a_login_without_using_up_its_tries() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    tailnet.send_modify(|tailnet| tailnet.audit_status = Some(503));
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("tries", server, LONG).await;
+    node.be.lock().await.test_sys_policy = policy("1h");
+    log_in(&node).await;
+    disconnect(&node, "down").await.unwrap();
+    let before = unsent(&node);
+    assert!(before.contains("a test"));
+
+    tailnet.send_modify(|tailnet| {
+        tailnet.audit_status = None;
+        tailnet.expire();
+    });
+    answer.send_replace(Answer::LoginUrl(1));
+    let mut node = node;
+    for restart in [false, true] {
+        if restart {
+            // The stop of a node that waits is not a try either.
+            node.be.lock().await.down(Actor::Daemon).await.unwrap();
+            assert_eq!(unsent(&node), before, "after a stop");
+            let mut be = Backend::load(&node.dir).await.unwrap();
+            be.test_sys_policy = policy("1h");
+            node.be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
+        }
+        node.up(None).await;
+        node.until("control wants a login", async |be| {
+            matches!(be.current_device_state(), Some(DeviceState::NeedsLogin(_)))
+        })
+        .await;
+        // The engine's first try comes at the start, and the next one after a tenth of a second.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(unsent(&node), before, "restart: {restart}");
+    }
+    answer.send_replace(Answer::Accept);
+    all_sent(&node).await;
+    assert_eq!(tailnet.borrow().audit.len(), 1);
+    node.end().await;
+}
+
+/// A `down` while no engine runs, such as after a failed start, also if this login was never recorded.
+#[tokio::test]
+async fn a_reason_of_a_down_without_an_engine_goes_to_the_server_of_the_settings() {
+    for (has_logged_in, recorded) in [
+        (true, None),
+        (false, None),
+        (false, Some("")),
+        (true, Some("")),
+    ] {
+        let name = format!("{has_logged_in}, {recorded:?}");
+        let tailnet = watch::Sender::<Tailnet>::default();
+        let node = managed_in("no-engine", "1h", tailnet.clone()).await;
+        {
+            let mut be = node.be.lock().await;
+            be.stop_device().await;
+            be.prefs.has_logged_in = has_logged_in;
+            be.prefs.login_server = recorded.map(String::from);
+            assert!(be.wants_running(), "{name}");
+            be.down(OPERATOR).await.unwrap();
+        }
+        assert!(unsent(&node).contains("a test"), "{name}");
+        assert!(tailnet.borrow().audit.is_empty(), "{name}");
+        log_in(&node).await;
+        all_sent(&node).await;
+        assert_eq!(tailnet.borrow().audit.len(), 1, "{name}");
+        node.end().await;
+    }
+}
+
+/// Everything that a `down` with a reason waits for is inside one limit: here control has sent no network map, and
+/// the engine does not end.
+#[tokio::test]
+async fn a_down_has_one_limit_for_the_reason_and_the_engine() {
+    let answer = watch::Sender::new(Answer::Hold);
+    let server = control_for(answer.subscribe(), watch::Sender::default()).await;
+    let node = Daemon::on_server("limit", server, LONG).await;
+    let (_hangs, hang) = watch::channel(());
+    let mut be = node.be.lock().await;
+    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
+    let built = build_device(&pending, None).await.unwrap();
+    be.finish_up(pending, Ok(built)).await.unwrap();
+    be.test_sys_policy = policy("1h");
+    be.host_hangs = Some(hang);
+    let begun = std::time::Instant::now();
+    be.down(OPERATOR).await.unwrap();
+    let took = begun.elapsed();
+    let limit = super::SHUTDOWN_TIMEOUT;
+    assert!(took >= limit, "the engine ended: {took:?}");
+    assert!(took < limit + Duration::from_millis(500), "{took:?}");
+    drop(be);
+    node.end().await;
 }
 
 /// While `up --force-reauth` waits for the user, the old login still works. So a logout sends the reason.

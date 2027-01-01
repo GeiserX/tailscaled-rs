@@ -73,7 +73,7 @@ pub(super) struct Tailnet {
     expired: HashSet<String>,
     pub(super) lock: super::lock_tests::Lock,
     /// Fields that replace those of every network map.
-    map: Value,
+    pub(super) map: Value,
     /// What nodes answered to control's own requests (c2n), by the path of the ping.
     c2n: HashMap<String, String>,
     /// The audit records that control took.
