@@ -159,14 +159,16 @@ pub fn check_disconnect_policy(
 pub(super) fn check_disconnect_for_test(
     settings: &[crate::localapi::PolicySetting],
     actor: Actor<'_>,
-) -> Result<(), DisconnectRefused> {
+    profile: &str,
+    username: Option<&str>,
+) -> Result<Option<String>, DisconnectRefused> {
     let Actor::Operator { reason } = actor else {
-        return Ok(());
+        return Ok(None);
     };
     let on = |key| syspolicy::configured_boolean(settings, key) == Some(true);
     let (always_on, override_with_reason) =
         (on(PKEY_ALWAYS_ON), on(PKEY_ALWAYS_ON_OVERRIDE_WITH_REASON));
-    decide(always_on, override_with_reason, reason, "", None).map(drop)
+    decide(always_on, override_with_reason, reason, profile, username)
 }
 
 /// The decision behind [`check_disconnect_policy`], over the two already-resolved policy booleans so

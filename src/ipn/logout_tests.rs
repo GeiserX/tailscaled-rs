@@ -1,7 +1,12 @@
 //! After a logout, the daemon does not log the node in again by itself, also if the system policy has a
 //! `ReconnectAfter`. On a real engine, against a control server on 127.0.0.1.
 
-use std::{future::Future as _, pin::pin, task::Poll, time::Duration};
+use std::{
+    future::Future,
+    pin::{Pin, pin},
+    task::Poll,
+    time::Duration,
+};
 
 use tailscale::DeviceState;
 use tokio::sync::watch;
@@ -15,7 +20,7 @@ use super::{
     restart_tests::{Daemon, LONG},
     syspolicy,
     tests::{
-        BlockedPrefs, ENV_AUTH_KEY, POLICY_AUTH_KEY, builds_of, hold_builds,
+        BlockedPrefs, ENV_AUTH_KEY, LogLines, POLICY_AUTH_KEY, builds_of, hold_builds,
         wait_for_bring_up_in_flight,
     },
 };
@@ -59,6 +64,59 @@ async fn assert_logged_out(node: &Daemon, what: &str) {
     assert!(!be.is_reconnect_armed(), "{what}: a reconnect is planned");
 }
 
+/// Let `task` run until it has to wait.
+async fn step(mut task: Pin<&mut impl Future<Output = ()>>) {
+    std::future::poll_fn(|cx| {
+        assert!(task.as_mut().poll(cx).is_pending(), "it ended");
+        Poll::Ready(())
+    })
+    .await;
+}
+
+/// Without a reason, the policy refuses a `down` and a `logout` of a node that runs, and nothing changes. With
+/// one, the reason goes to the log.
+#[tokio::test]
+async fn the_always_on_policy_asks_for_a_reason_to_disconnect() {
+    for way in ["down", "logout"] {
+        let node = managed("reason", "1h").await;
+        let mut be = node.be.lock().await;
+        let engine = be.device.clone().unwrap();
+        let (key, before) = (std::fs::read(&be.key_path).unwrap(), builds(&node));
+        for reason in [None, Some("")] {
+            let actor = Actor::Operator { reason };
+            let refused = match way {
+                "down" => be.down(actor).await,
+                _ => be.logout(actor).await,
+            };
+            let refused = refused.expect_err(way).to_string();
+            assert_eq!(refused, "disconnect not allowed: reason required", "{way}");
+            let same = |now| std::sync::Arc::ptr_eq(now, &engine);
+            assert!(be.device.as_ref().is_some_and(same), "{way}");
+            assert_eq!(be.current_device_state(), Some(DeviceState::Running));
+            assert_eq!(std::fs::read(&be.key_path).unwrap(), key, "{way}");
+            assert!(be.wants_running() && !be.prefs.logged_out, "{way}");
+            assert!(!be.override_always_on && !be.is_reconnect_armed(), "{way}");
+            assert_eq!(builds(&node), before, "{way}");
+        }
+        drop(engine);
+        let logs = LogLines::default();
+        {
+            let _guard = logs.capture();
+            match way {
+                "down" => be.down(OPERATOR).await.unwrap(),
+                _ => be.logout(OPERATOR).await.unwrap(),
+            }
+        }
+        let text = logs.text();
+        assert!(
+            text.contains("DISCONNECT_NODE") && text.contains("is being disconnected: a test"),
+            "{way}: {text}"
+        );
+        drop(be);
+        node.end().await;
+    }
+}
+
 /// The reconnect of the policy is for a node that a user took down. Go stops its timer at a logout too.
 #[tokio::test]
 async fn the_policy_reconnects_after_a_down_and_not_after_a_logout() {
@@ -98,6 +156,41 @@ async fn the_policy_reconnects_after_a_down_and_not_after_a_logout() {
     POLICY_AUTH_KEY.with(|k| *k.borrow_mut() = None);
 }
 
+/// The logout comes while [`reconnect_loop`] sleeps on the timer of a `down`. Without the logout, the node comes
+/// back when the same time is over.
+#[tokio::test]
+async fn a_logout_ends_the_timer_that_the_reconnect_waits_for() {
+    for logout in [false, true] {
+        let node = managed("waits", "1h").await;
+        ENV_AUTH_KEY.with(|k| *k.borrow_mut() = Some("tskey-auth-AGAIN".into()));
+        let before = builds(&node);
+        let mut reconnect = pin!(reconnect_loop(node.be.clone()));
+        step(reconnect.as_mut()).await;
+        node.be.lock().await.down(OPERATOR).await.unwrap();
+        // The loop takes the timer, and sleeps.
+        step(reconnect.as_mut()).await;
+        if logout {
+            node.be.lock().await.logout(OPERATOR).await.unwrap();
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        tokio::time::resume();
+        if logout {
+            let waited = tokio::time::timeout(Duration::from_millis(400), reconnect).await;
+            assert!(waited.is_err(), "the loop ended");
+            assert_logged_out(&node, "waits").await;
+            assert_eq!(builds(&node), before);
+        } else {
+            tokio::select! {
+                () = reconnect => panic!("the loop ended"),
+                () = node.until("the node is back", async |be| be.device.is_some()) => {}
+            }
+        }
+        node.end().await;
+    }
+    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+}
+
 /// The timer fires while the logout has the lock. It gets its turn after the logout and must not start the
 /// node then.
 #[tokio::test]
@@ -110,11 +203,8 @@ async fn a_reconnect_that_is_due_during_a_logout_does_not_start_the_node() {
         be.down(OPERATOR).await.unwrap();
         let armed = be.reconnect_tx.borrow().clone().expect("armed");
         let mut due = pin!(reconnect_now(&node.be, &armed));
-        std::future::poll_fn(|cx| {
-            assert!(due.as_mut().poll(cx).is_pending(), "it waits for the lock");
-            Poll::Ready(())
-        })
-        .await;
+        // It waits for the lock.
+        step(due.as_mut()).await;
         be.logout(OPERATOR).await.unwrap();
         drop(be);
         due.await;

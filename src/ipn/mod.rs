@@ -9648,11 +9648,7 @@ impl Backend {
         // change when it arrives, not a reshaping of the record.
         let username = None;
         let profile = self.current_profile_name().await;
-        #[cfg(test)]
-        if let Some(settings) = &self.test_sys_policy {
-            alwayson::check_disconnect_for_test(settings, actor)?;
-        }
-        if let Some(details) = alwayson::check_disconnect_policy(actor, &profile, username)? {
+        if let Some(details) = self.decide_disconnect(actor, &profile, username)? {
             tracing::info!(
                 action = alwayson::AUDIT_NODE_DISCONNECT,
                 details = %details,
@@ -9660,6 +9656,20 @@ impl Backend {
             );
         }
         Ok(())
+    }
+
+    /// What the system policy says about a disconnect.
+    fn decide_disconnect(
+        &self,
+        actor: alwayson::Actor<'_>,
+        profile: &str,
+        username: Option<&str>,
+    ) -> Result<Option<String>, alwayson::DisconnectRefused> {
+        #[cfg(test)]
+        if let Some(settings) = &self.test_sys_policy {
+            return alwayson::check_disconnect_for_test(settings, actor, profile, username);
+        }
+        alwayson::check_disconnect_policy(actor, profile, username)
     }
 
     /// Bring the node down (`WantRunning = false`) without logging out; tears down the engine.
