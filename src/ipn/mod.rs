@@ -29957,6 +29957,7 @@ mod tests {
             if unconfirmed == 0 {
                 assert!(saved.has_logged_in);
             }
+            assert!(held.finished().await);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -30005,6 +30006,7 @@ mod tests {
                 .any(|h| h.starts_with(WARN_SETTINGS_NOT_SAVED)),
             "{health:?}"
         );
+        assert!(held.finished().await);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
