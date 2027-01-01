@@ -80,6 +80,8 @@ pub(super) struct Tailnet {
     pub(super) audit: Vec<Value>,
     /// The HTTP status for audit records, in place of success.
     pub(super) audit_status: Option<u16>,
+    /// The time that control needs for an audit record.
+    pub(super) audit_takes: Duration,
     /// Control takes requests and does not answer them.
     pub(super) silent: bool,
     /// The next login is that of another account, so it gets another node.
@@ -338,6 +340,17 @@ async fn respond(
     if path == "/machine/register" {
         let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
         let key = body["NodeKey"].as_str().unwrap_or_default().to_owned();
+        // A logout is a registration that ends in the past (Go `controlclient.Direct.TryLogout`).
+        let ends = body["Expiry"]
+            .as_str()
+            .and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok());
+        // The year 1 is Go's zero time: no end.
+        if ends.is_some_and(|at| at.timestamp() > 0 && at < chrono::Utc::now()) {
+            tailnet.send_if_modified(|tailnet| {
+                tailnet.expired.insert(key.clone());
+                false
+            });
+        }
         let expired = tailnet.borrow().expired.contains(&key);
         let known = !expired && tailnet.borrow().accepted.contains_key(&key);
         let ready = |answer: &Answer| match answer {
@@ -435,10 +448,13 @@ async fn respond(
             });
         }
     } else if path == "/machine/audit-log" {
-        let known = tailnet
-            .borrow()
-            .accepted
-            .contains_key(body["NodeKey"].as_str().unwrap());
+        let takes = tailnet.borrow().audit_takes;
+        tokio::time::sleep(takes).await;
+        let key = body["NodeKey"].as_str().unwrap();
+        let known = {
+            let tailnet = tailnet.borrow();
+            tailnet.accepted.contains_key(key) && !tailnet.expired.contains(key)
+        };
         let status = if known { 200 } else { 401 };
         let status = tailnet.borrow().audit_status.unwrap_or(status);
         if status == 200 {

@@ -413,6 +413,52 @@ async fn a_logout_during_a_new_login_sends_the_reason() {
     node.end().await;
 }
 
+/// The logout itself comes only after the record: control does not take one from a node that is logged out.
+#[tokio::test]
+async fn a_logout_waits_until_control_has_the_reason() {
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let node = managed_in("slow-record", "1h", tailnet.clone()).await;
+    tailnet.send_modify(|tailnet| tailnet.audit_takes = Duration::from_millis(700));
+    disconnect(&node, "logout").await.unwrap();
+    assert!(!tailnet.borrow().audit.is_empty());
+    node.end().await;
+}
+
+/// The old login of a node that waits for a new one can expire. Control refuses its records then, and the engine
+/// deletes what control refuses, so the record waits for the new login.
+#[tokio::test]
+async fn a_reason_is_not_sent_with_a_key_that_expired_during_a_new_login() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("expired", server, LONG).await;
+    node.be.lock().await.test_sys_policy = policy("1h");
+    log_in(&node).await;
+    answer.send_replace(Answer::LoginUrl(1));
+    let opts = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    drive_up(&node.be, None, None, opts).await.unwrap();
+    node.until("the login waits for the user", async |be| {
+        matches!(be.current_device_state(), Some(DeviceState::NeedsLogin(_)))
+    })
+    .await;
+    tailnet.send_modify(Tailnet::expire);
+    node.until("the node knows that its key expired", async |be| {
+        let node = be.device.as_ref().unwrap().self_node().await;
+        node.is_ok_and(|node| node.key_expired(chrono::Utc::now()))
+    })
+    .await;
+    disconnect(&node, "down").await.unwrap();
+    assert!(unsent(&node).contains("a test"));
+    answer.send_replace(Answer::Accept);
+    log_in(&node).await;
+    all_sent(&node).await;
+    assert_eq!(tailnet.borrow().audit.len(), 1);
+    node.end().await;
+}
+
 /// The records could not be read when the node started. A disconnect tries again, and the admin gets the reason.
 #[tokio::test]
 async fn a_logout_sends_the_reason_also_if_the_start_could_not() {
