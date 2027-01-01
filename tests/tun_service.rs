@@ -42,11 +42,11 @@ fn sh_within(limit: u32, command: &str) -> String {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // So `timeout` says that it ended the command. What that has printed says nothing then.
+    // So `timeout` says that it ended the command.
     assert_ne!(
         out.status.code(),
         Some(124),
-        "`{command}`: not done after {limit} s"
+        "`{command}`: not done after {limit} s: {text}{stderr}"
     );
     assert!(out.status.success(), "`{command}`: {text}{stderr}");
     text
