@@ -25,7 +25,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) enum DialError {
     /// The name has no address in the tailnet or in its DNS.
     NoAddress { exit_node: bool },
-    /// The address belongs to the host that connects, such as `127.0.0.1`.
+    /// A loopback address, such as `127.0.0.1`, or one that is no single host, such as a multicast one.
+    /// Another address of the host counts as any other address.
     HostOnly,
     /// IPv6 is off in this node, as it is in userspace mode.
     NoIpv6,
@@ -50,7 +51,7 @@ impl fmt::Display for DialError {
                  exit node with `tnet set --exit-node`",
             ),
             Self::HostOnly => f.write_str(
-                "this address is the local host itself or no single host, and only the tailnet can be reached from here",
+                "this is a loopback address or no single host, and only the tailnet can be reached from here",
             ),
             Self::NoIpv6 => f.write_str("this node does not use IPv6"),
             Self::NoRoute => f.write_str(
@@ -169,7 +170,7 @@ async fn connect_udp(dev: &Arc<Device>, to: String) -> Result<ConnectedUdpSocket
         })
 }
 
-/// RFC 6761 section 6.3: these names are always the host itself, so no DNS server is asked.
+/// RFC 6761 section 6.3: these names are always loopback addresses, so no DNS server is asked.
 fn is_localhost(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
     let last = name.rsplit('.').next().unwrap_or(name);
