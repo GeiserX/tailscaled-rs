@@ -3,6 +3,39 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.82.1
+
+### Linux: a start that fails after a crash keeps the host off the network
+
+This is only for a node in TUN mode on an interface that you made yourself and that stays when `tailnetd` ends. If
+`tailnetd` crashed there while the node used an exit node, and the next start failed, the traffic of the host left
+directly, without the exit node. Now it does not: the routes of the crashed node stay, and the host is off the network
+until a start works. This is on purpose. Traffic that did not go to the exit node before the crash still leaves the host
+directly.
+
+- `tnet status` says that the node is down and when `tailnetd` starts it again. The log of `tailnetd` names the reason, and
+  says that the host stays off the network on purpose. Remove the reason. The next start then ends it, or run `tnet up`.
+- To go online without the exit node, stop `tailnetd` and run `ip link set dev <interface> down` with the name of your
+  TUN interface. The next start can use the interface again.
+- After such a failed start, `tnet down` and `tailnetd --cleanup` do not remove these routes.
+- The `docs/caveats.md` that the log can name is the one of the engine:
+  [A start that fails after a crash](https://github.com/GeiserX/tailscale-rs/blob/v0.75.1/docs/caveats.md#a-start-that-fails-after-a-crash).
+- **On a kernel without policy routing, a node with an exit node no longer starts if `ip route show table main` fails.**
+  Before, it started and wrote a warning to the log.
+
+### An exit node and a DNS server on the local network
+
+This is for a node that uses an exit node with `--exit-node-allow-lan-access`. It now asks the system which interface the
+route to a DNS server on the local network uses, and asks the server only there. A host with a routed bridge, a
+point-to-point link or two cards in one network can get no answer from that server where it got one before. Names that
+only this server knows then do not resolve on the node.
+
+- That is so if the route leads through an interface with no address, with the address of another one, or outside the
+  subnet of the server.
+- The log names the server, the interface and the reason. For a server over HTTPS it does so only at the level `debug`.
+- To get answers again, let the route lead through the interface that has an address in the subnet of the server, and let
+  it use an address of that interface.
+
 ## 0.82.0
 
 ### A node stays logged out after `tnet logout`
