@@ -27,6 +27,13 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.82.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.82.0...v0.82.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **deps:** keep the exit node closed when a start fails after a crash, with engine 0.75.1 ([#906](https://github.com/GeiserX/tailscaled-rs/issues/906)) ([59b3fc2](https://github.com/GeiserX/tailscaled-rs/commit/59b3fc25073d8909e0b9dd5e5e8d875f92c5dbfd))
+
 ## [0.82.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.81.0...v0.82.0) (2027-01-01)
 
 
