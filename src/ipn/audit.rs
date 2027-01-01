@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result};
 use tailscale::{
     AuditLogEntry, AuditLogError, AuditLogStore, AuditLogTransport, AuditLogger, AuditLoggerOpts,
     AuditStorageError, AuditTransaction, ClientAuditAction, DEFAULT_AUDIT_LOG_FILENAME, Device,
-    DeviceState, FileAuditLogStore, NodeInfo, keys::NodePublicKey,
+    DeviceState, FileAuditLogStore, NodeInfo, delete_audit_records, keys::NodePublicKey,
 };
 use tokio::time::Instant;
 
@@ -93,9 +93,9 @@ async fn key_and_node(device: &Device) -> (NodePublicKey, Option<NodeInfo>) {
     (key, node.filter(|node| node.node_key == key))
 }
 
-/// The login with which control takes a record now, or `None` while there is none: it can refuse a record for
-/// good then.
-async fn live_login(device: &Device, server: Option<String>) -> Option<Login> {
+/// The login with which control takes a record now, and its node key. `None` while there is none: control can
+/// refuse a record for good then.
+async fn live_login(device: &Device, server: Option<String>) -> Option<(NodePublicKey, Login)> {
     // `NeedsLogin`: after `up --force-reauth` on a node that is up, the old login works until the new one is done.
     if !matches!(
         device.device_state(),
@@ -105,7 +105,7 @@ async fn live_login(device: &Device, server: Option<String>) -> Option<Login> {
     }
     let (key, node) = key_and_node(device).await;
     let node = node.filter(|node| !node.key_expired(chrono::Utc::now()))?;
-    Some(Login::new(server, key, Some(&node)))
+    Some((key, Login::new(server, key, Some(&node))))
 }
 
 /// What is saved as the details of a record.
@@ -141,13 +141,13 @@ impl AuditLogStore for Store {
 /// The records of all profiles, and the logger of the profile that is up.
 #[derive(Default)]
 pub(super) struct Audit {
-    /// One for all loggers: each write replaces the whole file.
-    store: Option<Arc<Store>>,
+    /// One for all loggers: each write replaces the whole file, and the engine has a lock for each store.
+    store: Option<Arc<dyn AuditLogStore>>,
     logger: Option<AuditLogger>,
 }
 
 impl Audit {
-    fn store(&mut self, state_dir: &Path) -> Result<Arc<Store>> {
+    fn store(&mut self, state_dir: &Path) -> Result<Arc<dyn AuditLogStore>> {
         if let Some(store) = &self.store {
             return Ok(store.clone());
         }
@@ -233,10 +233,10 @@ impl Audit {
     /// Delete the unsent records of `profile`, whose login is over. If that fails they stay on disk, but no
     /// other login sends them.
     pub(super) fn forget(&mut self, state_dir: &Path, profile: &str) {
-        let forget = |store: Arc<Store>| {
+        let forget = |store: Arc<dyn AuditLogStore>| {
             let count = store.load(profile)?.len();
             if count > 0 {
-                store.save(profile, &[])?;
+                delete_audit_records(&store, profile)?;
             }
             Ok(count)
         };
@@ -260,14 +260,14 @@ struct Control {
 impl Control {
     /// Wait until the node is connected. The engine counts each error as a try and deletes the record after some,
     /// so this does not end with one.
-    async fn connected(&self) -> (Arc<Device>, Login) {
+    async fn connected(&self) -> (Arc<Device>, NodePublicKey, Login) {
         loop {
             let Some(device) = self.device.upgrade() else {
                 return std::future::pending().await;
             };
             let mut states = device.watch_state();
-            if let Some(login) = live_login(&device, self.server.clone()).await {
-                return (device, login);
+            if let Some((key, login)) = live_login(&device, self.server.clone()).await {
+                return (device, key, login);
             }
             drop(device);
             // A new network map does not always change the state.
@@ -282,16 +282,26 @@ impl AuditLogTransport for Control {
         entry: AuditLogEntry,
     ) -> Pin<Box<dyn Future<Output = Result<(), AuditLogError>> + Send + '_>> {
         Box::pin(async move {
-            let (device, now) = self.connected().await;
             let saved = serde_json::from_str::<Saved>(&entry.details).ok();
-            let Some(saved) = saved.filter(|saved| saved.login.is(&now)) else {
-                tracing::warn!("an audit record of another login was not sent: it is deleted");
-                return Ok(());
-            };
-            let time = entry.timestamp.into();
-            device
-                .send_audit_log(entry.action, saved.details, Some(time))
-                .await
+            loop {
+                let (device, key, now) = self.connected().await;
+                let Some(saved) = saved.as_ref().filter(|saved| saved.login.is(&now)) else {
+                    tracing::warn!("an audit record of another login was not sent: it is deleted");
+                    return Ok(());
+                };
+                #[cfg(test)]
+                super::logout_tests::before_send().await;
+                let (action, time) = (entry.action.clone(), entry.timestamp.into());
+                let details = saved.details.clone();
+                let sent = device.send_audit_log_as(key, action, details, Some(time));
+                match sent.await {
+                    // A new login came in between, and nothing was sent. Look at that one.
+                    Err(AuditLogError::NoNodeKey) => {}
+                    result => return result,
+                }
+                drop(device);
+                tokio::time::sleep(LOOK_AGAIN).await;
+            }
         })
     }
 }

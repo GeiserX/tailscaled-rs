@@ -82,6 +82,10 @@ pub(super) struct Tailnet {
     pub(super) audit_status: Option<u16>,
     /// The time that control needs for an audit record.
     pub(super) audit_takes: Duration,
+    /// How many audit records control was asked to take.
+    pub(super) audit_asked: usize,
+    /// Control sends no network map to a node that asks for its first one.
+    pub(super) hold_maps: bool,
     /// Control takes requests and does not answer them.
     pub(super) silent: bool,
     /// The next login is that of another account, so it gets another node.
@@ -421,6 +425,13 @@ async fn respond(
             let locked = sent.ok() == Some(Answer::AcceptLocked);
             tokio::spawn(async move {
                 let mut tailnet = tailnet.subscribe();
+                if tailnet
+                    .wait_for(|tailnet| !tailnet.hold_maps)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let mut first = true;
                 loop {
                     let mut map = {
@@ -448,6 +459,7 @@ async fn respond(
             });
         }
     } else if path == "/machine/audit-log" {
+        tailnet.send_modify(|tailnet| tailnet.audit_asked += 1);
         let takes = tailnet.borrow().audit_takes;
         tokio::time::sleep(takes).await;
         let key = body["NodeKey"].as_str().unwrap();

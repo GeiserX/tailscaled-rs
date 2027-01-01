@@ -2,15 +2,17 @@
 //! `ReconnectAfter`. On a real engine, against a control server on 127.0.0.1.
 
 use std::{
+    cell::RefCell,
     future::Future,
     pin::{Pin, pin},
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
 
 use serde_json::json;
 use tailscale::DeviceState;
-use tokio::sync::watch;
+use tokio::sync::{Barrier, watch};
 
 use super::{
     Backend, SetOptions, State, UpOptions,
@@ -33,6 +35,19 @@ const OPERATOR: Actor<'_> = Actor::Operator {
         user: Some("alice"),
     }),
 };
+
+thread_local! {
+    /// Where the next audit record waits twice after its login was checked, and before it is sent.
+    static BEFORE_SEND: RefCell<Option<Arc<Barrier>>> = const { RefCell::new(None) };
+}
+
+pub(super) async fn before_send() {
+    let barrier = BEFORE_SEND.with(|b| b.borrow_mut().take());
+    if let Some(barrier) = barrier {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+}
 
 /// A node that is logged in, with a system policy that reconnects it `after` a disconnect.
 async fn managed(name: &str, after: &str) -> Daemon {
@@ -456,6 +471,101 @@ async fn a_reason_is_not_sent_with_a_key_that_expired_during_a_new_login() {
     log_in(&node).await;
     all_sent(&node).await;
     assert_eq!(tailnet.borrow().audit.len(), 1);
+    node.end().await;
+}
+
+/// Log the running node in again in place, and wait until the engine has the key of the new login.
+async fn log_in_again(node: &Daemon) {
+    let device = node.be.lock().await.device.clone().unwrap();
+    let key = || device.watch_key_state().borrow().node_key.public_key();
+    let old = key();
+    let opts = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    // With an auth key it would be a new engine.
+    drive_up(&node.be, None, None, opts).await.unwrap();
+    node.until("the new login", async |be| {
+        let same = be
+            .device
+            .as_ref()
+            .is_some_and(|now| Arc::ptr_eq(now, &device));
+        assert!(same, "a new engine");
+        key() != old
+    })
+    .await;
+}
+
+/// A record whose login was right when it was checked does not go out with a new one. While control has sent no
+/// network map for the new login, nobody knows whose it is: the record waits, and that is not a try.
+#[tokio::test]
+async fn a_login_between_the_check_and_the_send_does_not_get_the_reason() {
+    for other_account in [true, false] {
+        let name = format!("another account: {other_account}");
+        let tailnet = watch::Sender::<Tailnet>::default();
+        tailnet.send_modify(|tailnet| tailnet.audit_status = Some(503));
+        let node = managed_in("between", "1h", tailnet.clone()).await;
+        disconnect(&node, "down").await.unwrap();
+        let before = unsent(&node);
+        assert!(before.contains("a test"), "{name}");
+
+        let asked = tailnet.borrow().audit_asked;
+        let barrier = Arc::new(Barrier::new(2));
+        BEFORE_SEND.with(|b| *b.borrow_mut() = Some(barrier.clone()));
+        tailnet.send_modify(|tailnet| tailnet.audit_status = None);
+        node.up(None).await;
+        barrier.wait().await;
+        tailnet.send_modify(|tailnet| {
+            tailnet.other_account = other_account;
+            tailnet.hold_maps = true;
+        });
+        log_in_again(&node).await;
+        barrier.wait().await;
+        // Longer than the time between two looks.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(unsent(&node), before, "{name}");
+        assert_eq!(tailnet.borrow().audit_asked, asked, "{name}");
+
+        tailnet.send_modify(|tailnet| tailnet.hold_maps = false);
+        all_sent(&node).await;
+        let sent = tailnet.borrow().audit.len();
+        assert_eq!(sent, usize::from(!other_account), "{name}");
+        node.end().await;
+    }
+}
+
+/// The new login comes while control takes the record. It went out with the old key, so the old admin gets it, and
+/// nobody gets it again.
+#[tokio::test]
+async fn a_login_during_a_send_leaves_the_reason_with_the_old_one() {
+    let tailnet = watch::Sender::<Tailnet>::default();
+    tailnet.send_modify(|tailnet| tailnet.audit_status = Some(503));
+    let node = managed_in("during", "1h", tailnet.clone()).await;
+    disconnect(&node, "down").await.unwrap();
+    assert!(unsent(&node).contains("a test"));
+    let asked = tailnet.borrow().audit_asked;
+    tailnet.send_modify(|tailnet| {
+        tailnet.audit_status = None;
+        tailnet.audit_takes = Duration::from_secs(3);
+        tailnet.other_account = true;
+    });
+    node.up(None).await;
+    let mut control = tailnet.subscribe();
+    let begun = control.wait_for(|tailnet| tailnet.audit_asked > asked);
+    drop(begun.await.unwrap());
+    let old = {
+        let be = node.be.lock().await;
+        let device = be.device.as_ref().unwrap();
+        device.watch_key_state().borrow().node_key.public_key()
+    };
+    log_in_again(&node).await;
+    assert!(tailnet.borrow().audit.is_empty(), "the send was over");
+    all_sent(&node).await;
+    // A second send would take as long as the first one.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let tailnet = tailnet.borrow().audit.clone();
+    let keys: Vec<_> = tailnet.iter().map(|record| &record["NodeKey"]).collect();
+    assert_eq!(keys, [&json!(old.to_string())]);
     node.end().await;
 }
 
