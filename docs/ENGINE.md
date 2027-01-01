@@ -27,7 +27,7 @@ The pin is the same `rev` on six lines in [`Cargo.toml`](../Cargo.toml): the fac
 engine crates the daemon names directly, and one that only the tests use. The facade line is:
 
 ```toml
-tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "e130c07cc0759726d5f532780afe6c8f4e2b5a12" }
+tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs", rev = "f73dc65cf203313b1b785974857457855290a1fa" }
 ```
 
 and `ts_control`, `ts_capabilityversion`, `ts_tka` and `ts_netcheck` follow it with the same `rev`, as does
@@ -47,8 +47,8 @@ and `ts_control`, `ts_capabilityversion`, `ts_tka` and `ts_netcheck` follow it w
 
 | Field                              | Value                                                                 |
 | ---------------------------------- | --------------------------------------------------------------------- |
-| Pinned engine `rev`                | `e130c07cc0759726d5f532780afe6c8f4e2b5a12`                            |
-| Engine version at that rev         | `0.75.0`, the commit of tag `v0.75.0`                                 |
+| Pinned engine `rev`                | `f73dc65cf203313b1b785974857457855290a1fa`                            |
+| Engine version at that rev         | `0.75.1`, the commit of tag `v0.75.1`                                 |
 | Engine `CapabilityVersion::CURRENT`| `152` (see [§2](#2-capability-version-tracking-discipline))           |
 
 ### Step-by-step
@@ -190,7 +190,7 @@ in turn decides which response semantics to use.
 
 ### The current value
 
-As of the pinned engine rev (`e130c07c`, engine `0.75.0`), the engine advertises:
+As of the pinned engine rev (`f73dc65c`, engine `0.75.1`), the engine advertises:
 
 ```rust
 /// The capability version this node declares to control.
@@ -216,7 +216,7 @@ directly when you need the live upstream number.
 flowchart LR
     GO["Upstream Go <code>tailcfg.go</code><br/>CurrentCapabilityVersion<br/><i>(the moving target)</i>"]
       -->|"hand-ported,<br/>kept in sync"| ENG_SRC["Engine <code>ts_capabilityversion</code><br/>CapabilityVersion::CURRENT = V152"]
-    ENG_SRC -->|"compiled into"| REV["Pinned engine rev<br/><code>e130c07c</code> (v0.75.0)"]
+    ENG_SRC -->|"compiled into"| REV["Pinned engine rev<br/><code>f73dc65c</code> (v0.75.1)"]
     REV -->|"linked via Cargo.toml + Cargo.lock"| DAEMON["tailscaled-rs daemon<br/><i>inherits capver 152</i>"]
     DAEMON -->|"advertises 152 in<br/>register / map poll"| CTRL["Control server<br/><i>selects response semantics</i>"]
 ```

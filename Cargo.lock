@@ -1543,8 +1543,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_tailscale"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "geiserx_ts_control",
@@ -1574,8 +1574,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_array256"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_bitset",
  "heapless",
@@ -1585,8 +1585,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_bart"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "cfg-if",
  "geiserx_ts_array256",
@@ -1598,8 +1598,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_bart_packetfilter"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_array256",
  "geiserx_ts_bart",
@@ -1612,8 +1612,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_bitset"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "cfg-if",
  "static_assertions",
@@ -1621,16 +1621,16 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_capabilityversion"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "geiserx_ts_control"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1681,8 +1681,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_control_noise"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1705,8 +1705,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_control_serde"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1725,8 +1725,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_dataplane"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "etherparse",
  "geiserx_ts_bart",
@@ -1744,8 +1744,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_derp"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -1771,8 +1771,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_disco_protocol"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "aead 0.5.2",
  "crypto_box",
@@ -1785,13 +1785,13 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_dns_wire"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 
 [[package]]
 name = "geiserx_ts_dynbitset"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_bitset",
  "smallvec",
@@ -1799,8 +1799,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_forwarder"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "etherparse",
@@ -1815,16 +1815,16 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_hexdump"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "heapless",
 ]
 
 [[package]]
 name = "geiserx_ts_host_net"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_netmon",
  "geiserx_ts_netns",
@@ -1841,8 +1841,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_http_util"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "futures",
@@ -1862,8 +1862,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_keys"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "crypto_box",
  "ed25519-dalek 2.2.0",
@@ -1877,8 +1877,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_magicsock"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "blake2 0.10.6",
  "geiserx_ts_capabilityversion",
@@ -1900,16 +1900,16 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_metrics"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "portable-atomic",
 ]
 
 [[package]]
 name = "geiserx_ts_netcheck"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "chrono",
  "geiserx_ts_control",
@@ -1927,8 +1927,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_netmon"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "tokio",
  "tracing",
@@ -1937,8 +1937,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_netns"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "futures-util",
  "libc",
@@ -1950,8 +1950,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_netstack_smoltcp"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1963,8 +1963,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_netstack_smoltcp_core"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "flume",
@@ -1977,8 +1977,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_netstack_smoltcp_socket"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "geiserx_ts_netstack_smoltcp_core",
@@ -1988,8 +1988,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_nodecapability"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "cfg-if",
  "serde",
@@ -1998,8 +1998,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_overlay_router"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_bart",
  "geiserx_ts_packet",
@@ -2010,8 +2010,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_packet"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -2020,8 +2020,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_packetfilter"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "hashbrown 0.17.1",
  "ipnet",
@@ -2031,8 +2031,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_packetfilter_serde"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_nodecapability",
  "geiserx_ts_peercapability",
@@ -2045,8 +2045,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_packetfilter_state"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_packetfilter",
  "geiserx_ts_packetfilter_serde",
@@ -2055,8 +2055,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_peercapability"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "serde",
  "url",
@@ -2064,8 +2064,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_portmapper"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_netns",
  "getrandom 0.4.2",
@@ -2079,8 +2079,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_runtime"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2136,13 +2136,13 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_time"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 
 [[package]]
 name = "geiserx_ts_tka"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2154,8 +2154,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_tls_util"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "ml-kem",
  "rand 0.10.5",
@@ -2174,16 +2174,16 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_transport"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_packet",
 ]
 
 [[package]]
 name = "geiserx_ts_transport_tun"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "bytes",
  "geiserx_ts_hexdump",
@@ -2197,8 +2197,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_tunnel"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "aead 0.5.2",
  "blake2 0.10.6",
@@ -2220,8 +2220,8 @@ dependencies = [
 
 [[package]]
 name = "geiserx_ts_underlay_router"
-version = "0.75.0"
-source = "git+https://github.com/GeiserX/tailscale-rs?rev=e130c07cc0759726d5f532780afe6c8f4e2b5a12#e130c07cc0759726d5f532780afe6c8f4e2b5a12"
+version = "0.75.1"
+source = "git+https://github.com/GeiserX/tailscale-rs?rev=f73dc65cf203313b1b785974857457855290a1fa#f73dc65cf203313b1b785974857457855290a1fa"
 dependencies = [
  "geiserx_ts_packet",
  "geiserx_ts_transport",

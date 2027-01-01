@@ -358,6 +358,9 @@ it brings the node up and also when the node stays down. A build with TUN also d
   gone. DNS settings without its mark stay, and so do those of another `tailnetd` that still runs.
 - On Linux, firewall rules, policy rules and `throw` routes can stay after a crash. `--cleanup` does not
   remove them. The next start in TUN mode replaces them.
+- If the next start fails on a TUN interface that you made yourself, the routes of the crashed node stay. If it used
+  an exit node, the host is off the network until a start works. To go online without the exit node, stop `tailnetd`
+  and run `ip link set dev <interface> down`.
 - On a Linux kernel without policy routing, routes in the table `main` can stay if the TUN interface is one that
   you made yourself. The next start takes them over. It cannot do that for routes of version 0.79.0 or older. The
   log names those, with a command to remove them where that is safe.
