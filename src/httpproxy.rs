@@ -218,18 +218,9 @@ where
     };
     *req.version_mut() = Version::HTTP_11;
 
-    let wants_trailers = req
-        .headers()
-        .get_all(header::TE)
-        .iter()
-        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
-        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"trailers"));
     let headers = req.headers_mut();
-    serve::clean_headers(headers, false);
+    serve::clean_request(headers, false);
     headers.insert(header::HOST, host);
-    if wants_trailers {
-        headers.insert(header::TE, HeaderValue::from_static("trailers"));
-    }
     if let Some(protocol) = &protocol {
         serve::set_upgrade(headers, protocol);
     }
@@ -242,7 +233,7 @@ where
     forwarded.extend_from_slice(from.to_string().as_bytes());
     headers.insert("x-forwarded-for", HeaderValue::from_bytes(&forwarded)?);
 
-    let response = serve::send_to_backend(socket, req).await?;
+    let response = serve::send_to_backend(socket, req, false).await?;
     serve::answer_client(response, protocol, client_side)
 }
 
@@ -311,7 +302,10 @@ mod tests {
             let Some(answer) = answer else {
                 return String::new();
             };
-            let n = far.read(&mut got).await.unwrap();
+            let mut n = far.read(&mut got).await.unwrap();
+            while !serve::is_whole_if_chunked(&got[..n]) {
+                n += far.read(&mut got[n..]).await.unwrap();
+            }
             far.write_all(answer.as_bytes()).await.unwrap();
             far.shutdown().await.unwrap();
             String::from_utf8_lossy(&got[..n]).into_owned()
@@ -377,6 +371,37 @@ mod tests {
         assert!(got.starts_with("http/1.1 201 created\r\n"), "{got}");
         assert!(got.contains("\r\nx-kept: yes\r\n") && got.ends_with("\r\n\r\nabc"));
         assert!(!got.contains("keep-alive") && !got.contains("proxy-authenticate"));
+    }
+
+    /// Go sends a body with each method, and the trailers that the other side announced, both ways.
+    #[tokio::test]
+    async fn a_chunked_body_and_its_trailers_go_on() {
+        for method in ["POST", "GET", "HEAD"] {
+            let (sent, got, _) = exchange(
+                &format!(
+                    "{method} http://web/ HTTP/1.1\r\nHost: web\r\nTransfer-Encoding: chunked\r\n\
+                     TE: trailers\r\nTrailer: X-Sum, Tailscale-User-Login\r\n\r\n\
+                     2\r\nhi\r\n0\r\nX-Sum: 1\r\nTailscale-User-Login: a\r\n\r\n"
+                ),
+                Some(if method == "HEAD" {
+                    "HTTP/1.1 200 OK\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Done\r\n\r\n\
+                     3\r\nabc\r\n0\r\nX-Done: yes\r\n\r\n"
+                }),
+            )
+            .await;
+            let (sent, got) = (lower(&sent), lower(&got));
+            assert!(got.starts_with("http/1.1 200 ok\r\n"), "{method}: {got}");
+            assert!(sent.contains("\r\n\r\n2\r\nhi\r\n0\r\n"), "{sent}");
+            assert!(sent.contains("\r\nx-sum: 1\r\n"), "{sent}");
+            // As the headers of this proxy, which keep these names.
+            assert!(sent.contains("\r\ntailscale-user-login: a\r\n"), "{sent}");
+            if method != "HEAD" {
+                assert!(got.contains("\r\ntrailer: x-done\r\n"), "{got}");
+                assert!(got.ends_with("\r\n0\r\nx-done: yes\r\n\r\n"), "{got}");
+            }
+        }
     }
 
     #[tokio::test]
