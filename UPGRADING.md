@@ -13,8 +13,9 @@ directly, without the exit node. Now it does not: the routes of the crashed node
 until a start works. This is on purpose. Traffic that did not go to the exit node before the crash still leaves the host
 directly.
 
-- `tnet status` says that the node is down and when `tailnetd` starts it again. The log of `tailnetd` names the reason, and
-  says that the host stays off the network on purpose. Remove the reason. The next start then ends it, or run `tnet up`.
+- `tnet status` says that the node is down. The log of `tailnetd` names the reason, and says that the host stays off the
+  network on purpose. Remove the reason, then run `tnet up`. If `tnet status` shows a time for the next start, `tailnetd`
+  also tries again by itself at that time.
 - To go online without the exit node, stop `tailnetd` and run `ip link set dev <interface> down` with the name of your
   TUN interface. The next start can use the interface again.
 - After such a failed start, `tnet down` and `tailnetd --cleanup` do not remove these routes.
