@@ -5,6 +5,16 @@ What to do before or after an upgrade, newest version first. Every change is in
 
 ## 0.83.0
 
+### `--operator` gives write access, and the help text said that it does not
+
+`tnet up --operator=<user>` and `tnet set --operator=<user>` let that user change the node without `sudo`: connect and
+disconnect it, and change its settings. That is so since 0.71.0, as in Go. But the help text and `docs/usage.md` still said
+that the setting is only stored and gives the user nothing. Only these texts change now.
+
+If you set an operator before 0.71.0, when it had no effect, that user got the access with the upgrade. To see who it is,
+run `tnet get operator`. To remove it, run `tnet set --operator=`. Each profile has its own operator, and both commands
+are for the current one.
+
 ### The proxies reach more than before
 
 This is for a node that runs `tailnetd` with `--socks5-server` or `--outbound-http-proxy-listen`. Before, these proxies

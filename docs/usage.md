@@ -192,7 +192,7 @@ installation, because the claim reaching control is the same one whether a comma
 That last part is a deliberate divergence, not a port: upstream's config loader does not run this
 check (see `Config::apply_to_prefs`), but a `--config` node is exactly the deployment with nobody
 reading command output, so the claim would otherwise be made silently and forever.
-`--operator`, `--report-posture`, `--webclient` and `--update-check` are **carried prefs**: they
+`--report-posture`, `--webclient` and `--update-check` are **carried prefs**: they
 are persisted and reported (`tnet get`),
 but nothing in this build acts on them yet — each flag's `--help` says exactly what it does and does
 not do. `--nickname` is the exception among them: like Go, it also renames the current login profile,

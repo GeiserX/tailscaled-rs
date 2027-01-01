@@ -234,9 +234,8 @@ struct UpLoginFlags {
     no_ssh: bool,
     /// Unix username allowed to operate this daemon without sudo (Go `tailscale up --operator`).
     /// Pass an EMPTY value (`--operator=`) to remove the operator, exactly as Go does; omitting
-    /// the flag leaves the setting unchanged. NOTE: this daemon only RECORDS the operator today —
-    /// LocalAPI writes are still gated purely on the peer UID (root or the daemon's owner;
-    /// THREAT_MODEL §4.1), so naming an operator grants that user nothing yet.
+    /// the flag leaves the setting unchanged. The operator can change
+    /// this node's settings. What touches the host itself still needs root, such as `--tun`.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
     /// Keep direct access to the local network while traffic goes through an exit node (Go
@@ -961,9 +960,8 @@ struct SetArgs {
     no_update_check: bool,
     /// Unix username allowed to operate this daemon without sudo (Go `tailscale set
     /// --operator`). Pass an EMPTY value (`--operator=`) to remove the operator, as Go does;
-    /// omitting the flag leaves the setting unchanged. NOTE: only RECORDED today — LocalAPI
-    /// writes are still gated purely on the peer UID (root or the daemon's owner; THREAT_MODEL
-    /// §4.1), so naming an operator grants that user nothing yet.
+    /// omitting the flag leaves the setting unchanged. The operator can change this
+    /// node's settings. What touches the host itself still needs root, such as `tnet up --tun`.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
     /// Nickname for this login profile (Go `tailscale set --nickname` / `Prefs.ProfileName`).
