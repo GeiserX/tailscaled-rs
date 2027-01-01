@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{sleep, timeout};
 
@@ -24,14 +24,45 @@ async fn request(listener: &UnixListener, cmd: &str) -> UnixStream {
     stream
 }
 
+/// The first status request after the answer to `up`.
+///
+/// After 500 ms without that answer, `tnet` asks for the status, to see if the daemon holds the command back. On a slow
+/// machine that can happen in each test, so such an early request must not count as the one that the test is about.
+/// `tnet` drops it when it has the answer.
+async fn status_after_up(listener: &UnixListener) -> UnixStream {
+    loop {
+        let mut status = request(listener, "status").await;
+        let dropped = timeout(Duration::from_millis(200), status.read_u8()).await;
+        if dropped.is_err() {
+            return status;
+        }
+    }
+}
+
 /// Accept the first status request, then either hold it open or reply after a delay.
 /// Leave any further requests unanswered, including a best-effort JSON state lookup.
 async fn run(args: &[&str], reply: Option<(u64, &str)>) -> Output {
-    serve(args, reply, None).await
+    serve(args, reply, None, Duration::ZERO).await
 }
 
-/// Like [`run`], but answer every later status request with `later`.
-async fn serve(args: &[&str], reply: Option<(u64, &str)>, later: Option<&str>) -> Output {
+/// [`run`] for an `up` that the daemon answers at once, and for one that it answers after `tnet` has asked for the
+/// status.
+async fn run_up(args: &[&str], reply: (u64, &str)) -> [(&'static str, Output); 2] {
+    let late = Duration::from_millis(700);
+    let (at_once, late) = tokio::join!(
+        serve(args, Some(reply), None, Duration::ZERO),
+        serve(args, Some(reply), None, late),
+    );
+    [("at once", at_once), ("late", late)]
+}
+
+/// Like [`run`], but answer every later status request with `later`, and an `up` after `up_after`.
+async fn serve(
+    args: &[&str],
+    reply: Option<(u64, &str)>,
+    later: Option<&str>,
+    up_after: Duration,
+) -> Output {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("wait-{}-{id}.sock", std::process::id()));
@@ -48,14 +79,16 @@ async fn serve(args: &[&str], reply: Option<(u64, &str)>, later: Option<&str>) -
 
     // An `up` without a key looks 20 seconds for a login link.
     let finished = timeout(Duration::from_secs(40), async {
-        if args[0] == "up" {
-            request(&listener, "up")
-                .await
-                .write_all(b"{\"kind\":\"ok\",\"message\":\"accepted\"}\n")
+        let mut status = if args[0] == "up" {
+            let mut up = request(&listener, "up").await;
+            sleep(up_after).await;
+            up.write_all(b"{\"kind\":\"ok\",\"message\":\"accepted\"}\n")
                 .await
                 .unwrap();
-        }
-        let mut status = request(&listener, "status").await;
+            status_after_up(&listener).await
+        } else {
+            request(&listener, "status").await
+        };
         if let Some((delay_ms, body)) = reply {
             sleep(Duration::from_millis(delay_ms)).await;
             // A client that timed out will already have closed the socket.
@@ -148,38 +181,44 @@ async fn wait_does_not_poll_again_when_the_deadline_falls_during_backoff() {
 #[tokio::test]
 async fn up_json_reports_confirmed_running_without_another_reply() {
     let args = ["up", "--authkey=test", "--timeout=3s", "--json"];
-    let out = run(&args, Some((0, RUNNING))).await;
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"BackendState": "Running"})
-    );
-    assert!(out.stderr.is_empty());
+    for (when, out) in run_up(&args, (0, RUNNING)).await {
+        assert!(out.status.success(), "{when}: {out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"BackendState": "Running"}),
+            "{when}"
+        );
+        assert!(out.stderr.is_empty(), "{when}: {out:?}");
+    }
 }
 
 #[tokio::test]
 async fn up_json_preserves_terminal_error_when_state_lookup_stalls() {
     let failed = r#"{"kind":"status","state":"NeedsLogin","error":"key expired"}"#;
     let args = ["up", "--authkey=test", "--timeout=3s", "--json"];
-    let out = run(&args, Some((0, failed))).await;
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"Error": "node registration failed: key expired"})
-    );
-    assert!(out.stderr.is_empty());
+    for (when, out) in run_up(&args, (0, failed)).await {
+        assert_eq!(out.status.code(), Some(1), "{when}: {out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"Error": "node registration failed: key expired"}),
+            "{when}"
+        );
+        assert!(out.stderr.is_empty(), "{when}: {out:?}");
+    }
 }
 
 #[tokio::test]
 async fn up_json_without_timeout_does_not_wait_for_running() {
     let starting = r#"{"kind":"status","state":"Starting"}"#;
-    let out = run(&["up", "--authkey=test", "--json"], Some((0, starting))).await;
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"BackendState": "Starting"})
-    );
-    assert!(out.stderr.is_empty());
+    for (when, out) in run_up(&["up", "--authkey=test", "--json"], (0, starting)).await {
+        assert!(out.status.success(), "{when}: {out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"BackendState": "Starting"}),
+            "{when}"
+        );
+        assert!(out.stderr.is_empty(), "{when}: {out:?}");
+    }
 }
 
 #[tokio::test]
@@ -187,7 +226,7 @@ async fn up_timeout_json_reports_state_from_a_responsive_daemon() {
     // The wait's deadline is spent, but the daemon still answers the state lookup.
     let starting = r#"{"kind":"status","state":"Starting"}"#;
     let args = ["up", "--authkey=test", "--timeout=1s", "--json"];
-    let out = serve(&args, Some((0, starting)), Some(starting)).await;
+    let out = serve(&args, Some((0, starting)), Some(starting), Duration::ZERO).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
@@ -203,7 +242,8 @@ async fn up_without_a_link_is_not_a_success() {
     let outcome = async |args: &[&str], state: &str| {
         let wants = state != "Stopped";
         let status = json!({"kind": "status", "state": state, "want_running": wants}).to_string();
-        serve(args, Some((0, status.as_str())), Some(status.as_str())).await
+        let status = status.as_str();
+        serve(args, Some((0, status)), Some(status), Duration::ZERO).await
     };
     let up = &["up"][..];
     let up_json = &["up", "--json"][..];
