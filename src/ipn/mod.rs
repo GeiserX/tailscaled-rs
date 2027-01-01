@@ -1909,9 +1909,7 @@ async fn sleep_until_armed(armed: Option<&ReconnectTimer>) {
 ///
 /// The bring-up carries **no auth key** of its own, which is what Go's `WantRunning:true` edit amounts
 /// to, only the one of a login that is still open ([`OpenLogin`]). Otherwise the node resumes
-/// from the registration it still holds. A profile whose key a `logout` discarded has nothing to resume,
-/// so this reaches `NeedsLogin` and takes the failure line — the honest report, and the same terminal
-/// state Go's edit leaves that profile in.
+/// from the registration it still holds. A `logout` cancels the timer ([`Backend::logout`]).
 async fn reconnect_now(
     backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>,
     armed: &ReconnectTimer,
@@ -5421,8 +5419,9 @@ pub struct Backend {
     /// the [`ReconnectAfter`][reconnect] timer
     /// would be pointless: the re-assert would put the node back up long before the timer fired.
     ///
-    /// Set on a disconnect and cleared on exactly the three events Go clears it on:
+    /// Set on a disconnect and cleared on the events Go clears it on:
     /// - a **connect** — [`begin_up`](Backend::begin_up), where `want_running` goes back to true;
+    /// - a **logout** — [`logout`](Backend::logout), after which nothing reconnects the node;
     /// - a **profile switch** — [`activate_profile`](Backend::activate_profile), because the
     ///   exemption was granted against the profile that asked for it;
     /// - an always-on **policy change** — [`sys_policy_changed`](Backend::sys_policy_changed), Go's
@@ -6109,9 +6108,8 @@ impl Backend {
     /// }
     /// ```
     ///
-    /// Called by [`down`](Backend::down) and [`logout`](Backend::logout) — the two verbs that make
-    /// that transition — **after** the gate has allowed the disconnect and the pref has been flipped,
-    /// and only when the pref really was true before (Go guards on `oldPrefs.WantRunning()`, so a
+    /// Called by [`down`](Backend::down), **after** the gate has allowed the disconnect and the pref has been
+    /// flipped, and only when the pref really was true before (Go guards on `oldPrefs.WantRunning()`, so a
     /// `down` on an already-down node neither grants an exemption nor re-arms a timer, and cannot be
     /// used to keep pushing a deadline out).
     ///
@@ -6128,6 +6126,15 @@ impl Backend {
         if let Some(after) = reconnect_after {
             self.start_reconnect_timer(after);
         }
+    }
+
+    /// The `ReconnectAfter` of the system policy.
+    fn reconnect_after(&self) -> Option<std::time::Duration> {
+        #[cfg(test)]
+        if let Some(settings) = &self.test_sys_policy {
+            return syspolicy::reconnect_after_in(settings);
+        }
+        syspolicy::reconnect_after()
     }
 
     /// Arm (or re-arm) the reconnect timer to fire `after` from now — Go
@@ -6180,7 +6187,7 @@ impl Backend {
     /// `resetAlwaysOnOverrideLocked`. `at` names the event for the log.
     ///
     /// Idempotent: with no exemption standing and no timer armed this does nothing and says nothing,
-    /// which is what lets the three reset sites (connect, profile switch, always-on policy change)
+    /// which is what lets the reset sites (connect, profile switch, logout, always-on policy change)
     /// call it unconditionally.
     fn reset_always_on_override(&mut self, at: &'static str) {
         let was_armed = self.is_reconnect_armed();
@@ -9631,7 +9638,7 @@ impl Backend {
     /// under Go's action name — written before the teardown, so a disconnect that then fails is
     /// still explained.
     async fn check_disconnect_policy(&self, actor: alwayson::Actor<'_>) -> Result<()> {
-        if !self.prefs.want_running {
+        if !self.wants_running() {
             return Ok(());
         }
         // Go's `actor.Username()` is best-effort and, outside Windows, has no implementation — so
@@ -9641,6 +9648,10 @@ impl Backend {
         // change when it arrives, not a reshaping of the record.
         let username = None;
         let profile = self.current_profile_name().await;
+        #[cfg(test)]
+        if let Some(settings) = &self.test_sys_policy {
+            alwayson::check_disconnect_for_test(settings, actor)?;
+        }
         if let Some(details) = alwayson::check_disconnect_policy(actor, &profile, username)? {
             tracing::info!(
                 action = alwayson::AUDIT_NODE_DISCONNECT,
@@ -9682,8 +9693,9 @@ impl Backend {
         }
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
-        // before the flip below. A `down` on an already-down node is not a disconnect.
-        let was_running = self.prefs.want_running;
+        // before the flip below. A `down` on an already-down node is not a disconnect, nor is one on a node
+        // that is logged out: the always-on policy can turn `want_running` on there.
+        let was_running = self.wants_running();
         self.stop_device().await;
         // Bump the generation so an `up` whose `Device::new` is still in flight (lock released) is
         // recognized as stale by `finish_up` and its device discarded — `down` wins. The bump also
@@ -9695,7 +9707,7 @@ impl Backend {
         // The disconnect stands: stop the always-on re-assert from undoing it, and give it the
         // deadline the administrator configured (if any) — Go's `onEditPrefsLocked`.
         if was_running {
-            self.on_permitted_disconnect(syspolicy::reconnect_after());
+            self.on_permitted_disconnect(self.reconnect_after());
         }
         // Disconnecting ends an exit-node override, on the same edge Go clears it: which node the
         // operator egresses through is not a choice that outlives the connection. Outside the
@@ -9906,9 +9918,6 @@ impl Backend {
             return Ok(());
         }
         self.check_config_unlocked()?;
-        // Read the pre-edit intent for the same transition guard `down` uses: Go routes a logout
-        // through the same `WantRunning:false` edit, so `onEditPrefsLocked` fires for it too.
-        let was_running = self.prefs.want_running;
         // 1. Best-effort control-plane deregistration while the device is still alive. (Let-chain
         // rather than nested `if let` — clippy::collapsible_if; mirrors the `&&`-let style this
         // module already uses, e.g. the revert-guard arms.)
@@ -9980,13 +9989,11 @@ impl Backend {
         self.open_login = None;
         self.login_unsaved = false;
         self.ever_configured = true;
-        // Same disconnect bookkeeping as `down` (Go makes no distinction — both are a
-        // `WantRunning:false` edit). What the timer can achieve differs, though: a logout has
-        // discarded the node key, so the reconnect it fires has no registration to resume and
-        // reaches `NeedsLogin` instead of `Running`, which the failure log says out loud.
-        if was_running {
-            self.on_permitted_disconnect(syspolicy::reconnect_after());
-        }
+        // No reconnect after a logout, also not the one of a `down` before it: it would log the node in again
+        // with any auth key that the daemon has. Go's `Logout` ends in `resetForProfileChangeLocked`, which
+        // stops the timer and ends the exemption (`ipn/ipnlocal/local.go:7653,8998`). A logout that failed
+        // above keeps both, because the node is still logged in.
+        self.reset_always_on_override("logout");
         // A logout is a disconnect, so it ends an exit-node override too — same edge as `down`.
         self.reset_exit_node_policy_override("logout");
         self.save_prefs().await;
@@ -15411,7 +15418,7 @@ mod tests {
     // policy registry is process-global and registering into it would leak into every other test in
     // this binary — the same split every other policy consumer here uses.
 
-    /// A permitted disconnect, as `down`/`logout` report it, with the administrator's bound.
+    /// A permitted disconnect, as `down` reports it, with the administrator's bound.
     fn permitted_disconnect(be: &mut Backend, after: Option<std::time::Duration>) {
         be.on_permitted_disconnect(after);
     }
@@ -15571,13 +15578,13 @@ mod tests {
             "a `down` on an already-down node is not a disconnect and grants no exemption"
         );
 
-        // A logout is the same edit in Go, and takes the same road here.
+        // A logout ends the exemption, as in Go.
         let mut be = backend_for(&dir);
         be.prefs.want_running = true;
         be.logout(alwayson::Actor::Operator { reason: None })
             .await
             .expect("logout");
-        assert!(be.override_always_on, "a logout is a disconnect too");
+        assert!(!be.override_always_on);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -29275,13 +29282,13 @@ mod tests {
     }
 
     /// Makes every save of the prefs fail: no file can replace a directory.
-    struct BlockedPrefs {
+    pub(super) struct BlockedPrefs {
         path: std::path::PathBuf,
         content: Vec<u8>,
     }
 
     impl BlockedPrefs {
-        fn new(dir: &std::path::Path) -> Self {
+        pub(super) fn new(dir: &std::path::Path) -> Self {
             let path = dir.join("prefs.json");
             let content = std::fs::read(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -29289,7 +29296,7 @@ mod tests {
             Self { path, content }
         }
 
-        fn unblock(self) {
+        pub(super) fn unblock(self) {
             std::fs::remove_dir(&self.path).unwrap();
             std::fs::write(&self.path, self.content).unwrap();
         }
@@ -33393,6 +33400,8 @@ mod host_cleanup_tests;
 pub(crate) mod late_start_tests;
 #[cfg(test)]
 mod lock_tests;
+#[cfg(test)]
+mod logout_tests;
 #[cfg(test)]
 mod relogin_tests;
 #[cfg(test)]

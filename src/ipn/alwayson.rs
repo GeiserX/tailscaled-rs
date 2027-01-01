@@ -35,8 +35,8 @@
 //! - [`Backend::override_always_on`](super::Backend::override_always_on) (Go's `overrideAlwaysOn`)
 //!   suppresses the re-assert for as long as the permitted disconnect stands, so it survives every
 //!   reconcile point;
-//! - the `ReconnectAfter` timer ends that window on the administrator's schedule: `down`/`logout`
-//!   arm it from [`syspolicy::reconnect_after`](super::syspolicy::reconnect_after) and
+//! - the `ReconnectAfter` timer ends that window on the administrator's schedule: `down`
+//!   arms it from [`syspolicy::reconnect_after`](super::syspolicy::reconnect_after) and
 //!   [`reconnect_loop`](super::reconnect_loop) fires it, bringing the node back up.
 //!
 //! The administrator's contract is therefore the one they configured: a user with a reason may take
@@ -152,6 +152,21 @@ pub fn check_disconnect_policy(
         profile,
         username,
     )
+}
+
+/// [`check_disconnect_policy`] with these settings in place of the registered policy.
+#[cfg(test)]
+pub(super) fn check_disconnect_for_test(
+    settings: &[crate::localapi::PolicySetting],
+    actor: Actor<'_>,
+) -> Result<(), DisconnectRefused> {
+    let Actor::Operator { reason } = actor else {
+        return Ok(());
+    };
+    let on = |key| syspolicy::configured_boolean(settings, key) == Some(true);
+    let (always_on, override_with_reason) =
+        (on(PKEY_ALWAYS_ON), on(PKEY_ALWAYS_ON_OVERRIDE_WITH_REASON));
+    decide(always_on, override_with_reason, reason, "", None).map(drop)
 }
 
 /// The decision behind [`check_disconnect_policy`], over the two already-resolved policy booleans so
