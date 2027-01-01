@@ -18,7 +18,8 @@ then logged in again by itself. Now a logout ends the reconnect, also the one of
 
 ### When `tailnetd` uses an auth key of its own
 
-By itself, `tailnetd` now begins a login with `TS_AUTH_KEY` only when it starts. A login that is open still keeps its key.
+By itself, `tailnetd` now begins a login with `TS_AUTH_KEY` only when it starts. If that start fails, the next tries and a
+SIGHUP still use that key. A login that is open still keeps its key too.
 
 - **A SIGHUP no longer logs in a node whose login the server has ended.** It sends neither `TS_AUTH_KEY` nor the `AuthKey`
   of the system policy. To log the node in, run `tnet up --auth-key` with a key, or restart `tailnetd` if it has
