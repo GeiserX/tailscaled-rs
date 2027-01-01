@@ -66,8 +66,7 @@ The flags that are only stored are [listed below](#commands-and-flags).
 | `debug` | has 19 of Go's verbs. Absent are mainly those that look into or disturb a running daemon, such as `component-logs`, `daemon-goroutines`, `daemon-logs`, `derp`, `localapi`, `peer-endpoint-changes`, `rotate-disco-key` and `ts2021`. | `debug.go` | daemon |
 | `--json-docs` | absent; a hidden flag | `cli.go:273` | daemon |
 
-These flags are stored and shown by `tnet get`, but change nothing yet: `--report-posture`, `--webclient` and
-`--update-check`.
+These flags are stored and shown by `tnet get`, but change nothing yet: `--report-posture` and `--webclient`.
 
 `tailnetd` has Go's flags except `--state` and `--syslog`. `--bird-socket`, `--encrypt-state` and
 `--hardware-attestation` are known and refused; [`THREAT_MODEL.md`](THREAT_MODEL.md) says what that means for
@@ -159,8 +158,8 @@ list is `UNENFORCED_POLICIES` in `src/ipn/syspolicy.rs`.
 - **The service is installed with `tnet install`**, and with `tailscaled install-system-daemon` in Go.
 - **`tnet funnel <port> off` ends the Funnel on that port.** Go reads the port as the target and ends the one on
   443.
-- **`--cleanup` does nothing while Go's `tailscaled` runs on the same host**, because both use the same names for
-  their interfaces and rules. It ends with an error if something could not be removed.
+- **`--cleanup` leaves the network settings of the host alone while Go's `tailscaled` runs there**, because both use
+  the same names for their interfaces and rules. It then ends with an error, as it does if something could not be removed.
 - **`exitNode` in the config file also takes a MagicDNS name.**
 - **`tnet down` needs no reason on an always-on node that is logged out**, because there is no connection to end.
 
