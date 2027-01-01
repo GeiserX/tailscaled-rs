@@ -390,19 +390,15 @@ async fn a_reason_of_a_down_without_an_engine_goes_to_the_server_of_the_settings
     }
 }
 
-/// Everything that a `down` with a reason waits for is inside one limit: here control has sent no network map, and
-/// the engine does not end.
+/// Everything that a `down` with a reason waits for is inside one limit: here control does not answer about the
+/// record, and then the engine does not end. With a limit for each, it would take three seconds longer.
 #[tokio::test]
 async fn a_down_has_one_limit_for_the_reason_and_the_engine() {
-    let answer = watch::Sender::new(Answer::Hold);
-    let server = control_for(answer.subscribe(), watch::Sender::default()).await;
-    let node = Daemon::on_server("limit", server, LONG).await;
+    let tailnet = watch::Sender::<Tailnet>::default();
+    tailnet.send_modify(|tailnet| tailnet.hold_audit = true);
+    let node = managed_in("limit", "1h", tailnet.clone()).await;
     let (_hangs, hang) = watch::channel(());
     let mut be = node.be.lock().await;
-    let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
-    let built = build_device(&pending, None).await.unwrap();
-    be.finish_up(pending, Ok(built)).await.unwrap();
-    be.test_sys_policy = policy("1h");
     be.host_hangs = Some(hang);
     let begun = std::time::Instant::now();
     be.down(OPERATOR).await.unwrap();
@@ -410,6 +406,7 @@ async fn a_down_has_one_limit_for_the_reason_and_the_engine() {
     let limit = super::SHUTDOWN_TIMEOUT;
     assert!(took >= limit, "the engine ended: {took:?}");
     assert!(took < limit + SLOW_HOST, "{took:?}");
+    assert_eq!(tailnet.borrow().audit_asked, 1);
     drop(be);
     node.end().await;
 }
