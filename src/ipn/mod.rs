@@ -6439,6 +6439,36 @@ impl Backend {
         entries
     }
 
+    /// Go `checkProfileNameLocked` (`ipn/ipnlocal/local.go:5939-5954`): refuse a name that another profile
+    /// has. `switch` also takes an id, and looks for that first, so the id of another profile is taken too.
+    async fn check_nickname(&self, name: &str) -> Result<()> {
+        let Ok(meta) = profile::load_profiles_file(&self.state_dir).await else {
+            return Ok(()); // the rename reports it
+        };
+        let id_taken = name == profile::DEFAULT_PROFILE_ID || meta.profiles.contains_key(name);
+        let taken = (id_taken && !profile::same_profile(name, &self.current_profile))
+            || (meta.profiles.iter()).any(|(id, other)| {
+                other.name == name && !profile::same_profile(id, &self.current_profile)
+            });
+        anyhow::ensure!(
+            name.is_empty() || !taken,
+            "profile name {} already in use",
+            syspolicy::quoted(name)
+        );
+        Ok(())
+    }
+
+    /// Go `checkFunnelEnabledLocked` (`ipn/ipnlocal/local.go:5524-5529`), for an edit that turns shields
+    /// up. Go asks at every edit. Here a node that already has both, from an older version, can still
+    /// change its other settings.
+    async fn check_shields_up(&self, shields_up: Option<bool>) -> Result<()> {
+        anyhow::ensure!(
+            shields_up != Some(true) || !serve::is_funnel_on(&self.serve_config().await),
+            "Cannot enable shields-up when Funnel is enabled."
+        );
+        Ok(())
+    }
+
     /// Set the display NAME of the current profile in `profiles.json` — the local half of Go's
     /// `--nickname` (`ipn/ipnlocal/profiles.go`, where `profileManager.SetPrefs` copies
     /// `ipn.Prefs.ProfileName` onto the current `LoginProfile`: `if prefsIn.ProfileName() != "" {
@@ -7673,6 +7703,14 @@ impl Backend {
             &self.prefs,
             false,
         )?;
+        self.check_nickname(
+            opts.nickname
+                .as_ref()
+                .and_then(Option::as_deref)
+                .unwrap_or(""),
+        )
+        .await?;
+        self.check_shields_up(opts.shields_up).await?;
         // And refuse the edit when the prefs it would LEAVE BEHIND run an SSH server the host or
         // the operator has ruled out. Go's `editPrefsLockedOnEntry` applies the edit to a COPY of
         // the current prefs and hands that copy to `checkPrefsLocked` → `checkSSHPrefsLocked`, so
@@ -8675,6 +8713,7 @@ impl Backend {
         // (see [`prospective_ssh`]): it returns `ssh_enabled` to its default before the overrides
         // land, so `up --reset` is the way back up on such a host.
         self.check_ssh_prefs_gated(opts.ssh, opts.reset, ssh_gate)?;
+        self.check_shields_up(opts.shields_up).await?;
         // The engine refuses to build a device that advertises an app connector. Judge the value
         // this `up` leaves behind (`--reset` returns it to `false`), so a saved `true` from an
         // older daemon is refused here too, with the way out, instead of after teardown.
@@ -11050,6 +11089,9 @@ impl Backend {
         } else {
             ExitNodeFacts::default()
         };
+        if let Some(full) = full_prefs {
+            self.check_shields_up(Some(full.shields_up)).await?;
+        }
         let auto_update_refusal = selfupdate::auto_update_refusal();
         self.check_prefs_with_base_gated(
             full_prefs,
@@ -17419,6 +17461,91 @@ mod tests {
             "ending the last foreground Funnel session must leave no Funnel ports"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn shields_up_is_refused_while_funnel_is_on() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-shields-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.netmap_name = Some("host.example.ts.net".into());
+        let shields = |up| SetOptions {
+            shields_up: Some(up),
+            ..Default::default()
+        };
+        let mut cfg = serve::ServeConfig::default();
+        cfg.tcp.insert(
+            "443".into(),
+            crate::localapi::TcpPortHandler {
+                https: true,
+                tcp_forward: "127.0.0.1:3000".into(),
+                ..Default::default()
+            },
+        );
+        // A serve without Funnel is no reason to refuse.
+        be.set_serve_config(&cfg).await.unwrap();
+        be.begin_set(shields(true)).await.unwrap();
+        be.begin_set(shields(false)).await.unwrap();
+
+        serve::set_funnel(&mut cfg, "host.example.ts.net", 443, true);
+        be.set_serve_config(&cfg).await.unwrap();
+        let text = "Cannot enable shields-up when Funnel is enabled.";
+        let set = be.begin_set(shields(true)).await.map(drop);
+        let up = UpOptions {
+            shields_up: Some(true),
+            ..Default::default()
+        };
+        let up = be.begin_up(up, None).await.map(drop);
+        let full = Prefs {
+            shields_up: true,
+            ..be.prefs.clone()
+        };
+        let check = be.check_prefs_with_base(Some(&full), None, None, None, None, None, None);
+        for refused in [set, up, check.await] {
+            assert_eq!(refused.unwrap_err().to_string(), text);
+        }
+        assert!(!be.prefs.shields_up);
+
+        // A node that has both already, from an older version, can still be changed.
+        be.prefs.shields_up = true;
+        let other = SetOptions {
+            hostname: Some("laptop".into()),
+            ..Default::default()
+        };
+        be.begin_set(other).await.unwrap();
+        be.begin_set(shields(false)).await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_nickname_of_another_profile_is_refused() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-nick-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let nick = |name: &str| SetOptions {
+            nickname: Some(Some(name.into())),
+            ..Default::default()
+        };
+        be.begin_set(nick("home")).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        for name in ["home", profile::DEFAULT_PROFILE_ID] {
+            assert_eq!(
+                be.begin_set(nick(name))
+                    .await
+                    .map(drop)
+                    .unwrap_err()
+                    .to_string(),
+                format!("profile name {name:?} already in use")
+            );
+            assert_eq!(be.prefs.node_nickname, None, "nothing was changed");
+        }
+        // Its own id, a new name, the same name again and no name are all fine.
+        for name in ["work", "office", "office", ""] {
+            be.begin_set(nick(name)).await.unwrap();
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]

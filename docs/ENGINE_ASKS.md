@@ -1773,11 +1773,11 @@ return `appc_routes_refusal` — replace that arm with the three renderers porte
 
 ---
 
-## 40. ✅ PARTLY SHIPPED — Peer route-reachability probing — `Device::route_check{,_probe}()` + a probe hint on `suggest_exit_node()` (for `tailscale routecheck` and `exit-node suggest --force-probe`)
+## 40. ✅ SHIPPED — Peer route-reachability probing — `Device::route_check{,_probe}()` + a probe hint on `suggest_exit_node()` (for `tailscale routecheck` and `exit-node suggest --force-probe`)
 
-> **Status 2026-12-23:** the report shipped after v0.68.0, and `tnet routecheck` with `--probe`
-> uses it. One part is open at the pin: `Device::suggest_exit_node` does not read the report, so
-> `tnet exit-node suggest --force-probe` is still refused. The text below is the ask as filed.
+> **Status 2027-01-01:** shipped. The report came after v0.68.0, and `tnet routecheck` with `--probe` uses it.
+> `Device::suggest_exit_node` now reads the cached report, and `tnet exit-node suggest --force-probe` makes a new one
+> first. The text below is the ask as filed.
 
 **Why:** Upstream v1.102.3 added `tailscale routecheck`
 (`cmd/tailscale/cli/routecheck.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`), which prints — for
