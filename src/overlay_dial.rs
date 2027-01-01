@@ -102,8 +102,8 @@ fn say_why(reason: &DialError) {
     }
 }
 
-/// The address of `host`. A name is asked only in the tailnet: its nodes, then its DNS, which goes
-/// through the exit node when one is set. The resolver of the host is never asked.
+/// The address of `host`. A name is looked up as MagicDNS does it: the nodes of the tailnet, then its
+/// DNS. With an exit node set, that question goes to the exit node, or it fails.
 async fn resolve(dev: &Arc<Device>, host: &str, port: u16) -> Result<SocketAddr, DialError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok((ip.to_canonical(), port).into());
@@ -113,7 +113,8 @@ async fn resolve(dev: &Arc<Device>, host: &str, port: u16) -> Result<SocketAddr,
     }
     // The engine has no public lookup that follows all its rules for a dial. A connected UDP socket
     // does the same lookup, and sends nothing.
-    Ok(connect_udp(dev, format!("{host}:{port}")).await?.peer())
+    let to = connect_udp(dev, format!("{host}:{port}")).await?.peer();
+    Ok((to.ip().to_canonical(), to.port()).into())
 }
 
 /// In a blocking task, because the compiler does not let a spawned task hold the engine's future.

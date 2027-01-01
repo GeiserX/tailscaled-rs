@@ -238,16 +238,19 @@ IP address, and connect only through the tailnet:
 | anything else, with no exit node | fails |
 | `localhost` and other addresses of the host itself | fails |
 
-With an exit node set, the proxies connect only through it, and fail if it is gone. They never connect from the host's own
-network, and never ask the host's DNS server.
+With an exit node set, the proxies connect only through it, and fail if it is gone. Names are then asked there too. They
+never connect from the host's own network.
+
+Without an exit node, a name goes to the DNS servers of the tailnet. In TUN mode, if the tailnet has none, it goes to the
+DNS server of the host, as every other name on that host does.
 
 The HTTP proxy takes `CONNECT`, which programs use for `https://`, and plain `http://` requests. It adds the address of
 the client to `X-Forwarded-For`, as Go's does.
 
 `tnet nc` prints the reason of a failure. The HTTP proxy sends it in the header `Tailscale-Connect-Error` for a `CONNECT`,
-and in the body of a `502` for a plain request. SOCKS5 can
-only send a number: 2 is an address of the host itself, 3 is no route or no exit node, 4 is no address for the name or no
-answer. The log of `tailnetd` has the reason, without the address, at most once a minute.
+and in the body of a `502` for a plain request. SOCKS5 can only send a number: 2 is an address of the host itself, 3 is no
+route or no exit node, 4 is no address for the name or no answer. The log of `tailnetd` has the reason, without the
+address, at most once a minute.
 
 The proxies have no password. Everybody who can reach the port can use them, so leave them on `127.0.0.1`, which is what a
 port alone means.

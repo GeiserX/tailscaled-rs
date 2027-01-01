@@ -67,10 +67,11 @@ mod atyp {
 /// Cap on a CONNECT to a busy server's connections — defense-in-depth against a local client opening
 /// unbounded overlay dials. Generous; the proxy is a local convenience, not a high-fanout service.
 const MAX_CONNECTIONS: usize = 256;
-/// Deadline for the SOCKS5 negotiation + CONNECT request. The dial has a limit of its own. Without it a client that connects and sends nothing parks a handler task forever, holding
-/// a [`MAX_CONNECTIONS`] permit — 256 such idle connections wedge the proxy (a slowloris). The splice
-/// itself is deliberately NOT bounded (a proxied tunnel is legitimately long-lived). Matches the
-/// engine's own loopback SOCKS5 `HANDSHAKE_TIMEOUT`.
+/// Deadline for the SOCKS5 negotiation + CONNECT request. Without it a client that connects and sends
+/// nothing parks a handler task forever, holding a [`MAX_CONNECTIONS`] permit — 256 such idle
+/// connections wedge the proxy (a slowloris). The dial has a limit of its own. The splice itself is
+/// deliberately NOT bounded (a proxied tunnel is legitimately long-lived). Matches the engine's own
+/// loopback SOCKS5 `HANDSHAKE_TIMEOUT`.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Run the SOCKS5 proxy on `listen_addr` until `shutdown` resolves. Binds a TCP listener and serves
