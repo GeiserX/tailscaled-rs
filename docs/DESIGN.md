@@ -205,8 +205,9 @@ Several local-host protections that an earlier draft listed as "do it yourself" 
   (it holds unencrypted key material), and re-tightens the socket's parent dir in `serve` itself —
   it doesn't trust the launcher to have done it.
 - **Zeroized secret handling.** Auth keys are carried as `secrecy::SecretString` (zeroized on drop,
-  no `Debug`/serialize), exposed exactly once at the engine registration call and never stored on
-  the backend or logged.
+  no `Debug`/serialize). The daemon keeps the key of an open login in memory until the control server has
+  registered the node, and never writes it to disk or to the log. See
+  [`THREAT_MODEL.md`](THREAT_MODEL.md) §4.3.
 - **`SO_PEERCRED` LocalAPI authorization.** Every control-socket connection is authorized by its
   peer process credentials, mirroring Tailscale's `ipnauth` model: anyone who can reach the socket
   may **read** (`status`), but only **root or the daemon's own UID may write** (`up`/`down`). The
