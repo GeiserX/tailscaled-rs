@@ -54,14 +54,10 @@ The flags that are only stored are [listed below](#commands-and-flags).
 | `up`, `login`, `set` | `--unattended`, which exists only on Windows | `up.go:135` | Windows |
 | `up`, `set` | no warning when the host does not forward the routes it advertises. `tnet status` shows such a warning. | `up.go:1299` | daemon |
 | `up`, `set` | no `mac-app-connector` risk, as the app connector itself is refused | `risks.go:18` | app connector |
-| `set` | `--shields-up` is accepted while Funnel is on. Turning Funnel on with shields up is refused, as in Go. | `ipn/ipnlocal/local.go:5524` | daemon |
-| `set`, `login` | a `--nickname` that another profile has is accepted | `ipn/ipnlocal/local.go:5939` | daemon |
 | `set` | `--sync=false` is refused | `up.go:975` | engine (ask #34) |
 | `switch --list` | the columns for the tailnet and the account are empty | `switch.go` | daemon (ask #42) |
 | `down`, `logout` | `--reason` is kept on this node and is not sent to the admin | `down.go` | daemon (ask #41) |
 | `ping` | `--size` is refused | `ping.go` | engine (ask #38) |
-| `exit-node suggest` | `--force-probe` is refused | `exitnode.go:51` | see [below](#to-be-checked) (ask #40) |
-| `nc` | does not check first that the node is running | `nc.go:52` | daemon |
 | `file cp` | does not ask the system's DNS for a target that is no peer | `file.go` | daemon |
 | `debug` | has 19 of Go's verbs. Absent are mainly those that look into or disturb a running daemon, such as `component-logs`, `daemon-goroutines`, `daemon-logs`, `derp`, `localapi`, `peer-endpoint-changes`, `rotate-disco-key` and `ts2021`. | `debug.go` | daemon |
 | `--json-docs` | absent; a hidden flag | `cli.go:273` | daemon |
@@ -160,6 +156,8 @@ list is `UNENFORCED_POLICIES` in `src/ipn/syspolicy.rs`.
   443.
 - **`--cleanup` leaves the network settings of the host alone while Go's `tailscaled` runs there**, because both use
   the same names for their interfaces and rules. It then ends with an error, as it does if something could not be removed.
+- **`tnet nc` still prints an answer that comes after the end of its input.** Go ends at once there. Both end when the
+  other side closes.
 - **`exitNode` in the config file also takes a MagicDNS name.**
 - **`tnet down` needs no reason on an always-on node that is logged out**, because there is no connection to end.
 
@@ -171,8 +169,6 @@ list is `UNENFORCED_POLICIES` in `src/ipn/syspolicy.rs`.
 
 ## To be checked
 
-- `exit-node suggest --force-probe`: the engine's suggestion now reads its own report of reachable routers. Is a
-  new probe before the suggestion enough?
 - `debug-rejects` and `pins` are new in Go since v1.102.4. It is not decided if they are in scope.
 
 ## How to keep this page right

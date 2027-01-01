@@ -192,12 +192,13 @@ installation, because the claim reaching control is the same one whether a comma
 That last part is a deliberate divergence, not a port: upstream's config loader does not run this
 check (see `Config::apply_to_prefs`), but a `--config` node is exactly the deployment with nobody
 reading command output, so the claim would otherwise be made silently and forever.
-`--report-posture`, `--webclient` and `--update-check` are **carried prefs**: they
-are persisted and reported (`tnet get`),
+`--report-posture` and `--webclient` are **carried prefs**: they are persisted and reported (`tnet get`),
 but nothing in this build acts on them yet — each flag's `--help` says exactly what it does and does
-not do. `--nickname` is the exception among them: like Go, it also renames the current login profile,
+not do. `--nickname` does more: like Go, it also renames the current login profile,
 so the name you pick is what `tnet switch --list` shows and what `tnet switch <name>` resolves
-against. `set` never re-authenticates and never changes whether the node is up or down.
+against. `--update-check` decides whether a program that watches the daemon hears of a newer version
+when the control server names one, as in Go. The daemon does not look for updates by itself. `set` never
+re-authenticates and never changes whether the node is up or down.
 
 ### Certificates for `tnet cert` and `tnet serve --https`
 

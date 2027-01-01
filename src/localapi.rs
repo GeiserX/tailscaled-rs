@@ -948,7 +948,13 @@ pub enum Request {
     ///
     /// Its own command for the reason [`CreateProfile`](Request::CreateProfile) is: a daemon that
     /// predates it answers `bad request`, and `login` stops there with nothing renamed.
-    SwitchToEmptyProfile,
+    SwitchToEmptyProfile {
+        /// The name that `tnet login --nickname` gives the new profile with the next request. If another
+        /// profile has it, the switch is refused and the node stays on its profile. Go switches first, and
+        /// then refuses the name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nickname: Option<String>,
+    },
     /// Delete a profile (Go `tailscale switch remove`). The target may be an id or a display name,
     /// like [`SwitchProfile`](Request::SwitchProfile). Refuses a target that matches no known profile
     /// (Go: `No profile named %q`) and the reserved `default` profile. Naming the profile that is
@@ -5254,12 +5260,12 @@ mod tests {
         }
         // `login`'s switch to an empty profile carries nothing: the daemon chooses the id.
         assert_eq!(
-            serde_json::to_string(&Request::SwitchToEmptyProfile).unwrap(),
+            serde_json::to_string(&Request::SwitchToEmptyProfile { nickname: None }).unwrap(),
             r#"{"cmd":"switch_to_empty_profile"}"#
         );
         assert!(matches!(
             serde_json::from_str::<Request>(r#"{"cmd":"switch_to_empty_profile"}"#).unwrap(),
-            Request::SwitchToEmptyProfile
+            Request::SwitchToEmptyProfile { nickname: None }
         ));
         // A `create` key on a switch is NOT a creation: `SwitchProfile` models no such field, so it
         // deserializes as the plain switch it reads as, and the daemon refuses an unknown target.

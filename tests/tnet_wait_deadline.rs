@@ -2,7 +2,10 @@
 //! readiness wait, including pending status requests and time between attempts.
 
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -77,6 +80,10 @@ async fn run_up(args: &[&str], reply: (u64, &str)) -> [(&'static str, Output); 2
     [("at once", at_once), ("late", late)]
 }
 
+/// Held while a test starts `tnet`. On macOS, a program that another thread starts at the same moment inherits the
+/// new pipes. Then the output of this one ends only when that one does too, which can take 20 seconds.
+static START: Mutex<()> = Mutex::new(());
+
 /// Like [`run`], but answer every later status request with `later`. For `late`, see [`status_after_up`].
 async fn serve(
     args: &[&str],
@@ -88,6 +95,7 @@ async fn serve(
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("wait-{}-{id}.sock", std::process::id()));
     let listener = UnixListener::bind(&path).unwrap();
+    let one_at_a_time = START.lock().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tnet"))
         .arg("--socket")
         .arg(&path)
@@ -97,6 +105,7 @@ async fn serve(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(one_at_a_time);
 
     // An `up` without a key looks 20 seconds for a login link.
     let finished = timeout(Duration::from_secs(40), async {
@@ -321,7 +330,11 @@ async fn up_says_that_it_waits_for_the_host_and_counts_that() {
         tnet.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut out = std::pin::pin!(tnet.output());
+        let tnet = {
+            let _one_at_a_time = START.lock().unwrap();
+            tnet.spawn().unwrap()
+        };
+        let mut out = std::pin::pin!(tnet.wait_with_output());
         let daemon = async {
             let mut up = request(&listener, "up").await;
             let mut told = false;

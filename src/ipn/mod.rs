@@ -6439,6 +6439,47 @@ impl Backend {
         entries
     }
 
+    /// Go `checkProfileNameLocked` (`ipn/ipnlocal/local.go:5939-5954`): refuse a name that another profile
+    /// has. `switch` also takes an id, and looks for that first, so the id of another profile is taken too.
+    async fn check_nickname(&self, name: &str) -> Result<()> {
+        self.check_profile_name(name, Some(&self.current_profile))
+            .await
+    }
+
+    /// Refuse a `name` that a profile other than `own` has.
+    async fn check_profile_name(&self, name: &str, own: Option<&str>) -> Result<()> {
+        let is_own = |id: &str| own.is_some_and(|own| profile::same_profile(id, own));
+        let Ok(meta) = profile::load_profiles_file(&self.state_dir).await else {
+            return Ok(()); // the rename reports it
+        };
+        let id_taken = name == profile::DEFAULT_PROFILE_ID || meta.profiles.contains_key(name);
+        // The list can lack the current profile until its login is saved.
+        let current = [
+            Some(self.current_profile.as_str()),
+            self.prefs.node_nickname.as_deref(),
+        ];
+        let taken = (id_taken && !is_own(name))
+            || (!is_own(&self.current_profile) && current.contains(&Some(name)))
+            || (meta.profiles.iter()).any(|(id, other)| other.name == name && !is_own(id));
+        anyhow::ensure!(
+            name.is_empty() || !taken,
+            "profile name {} already in use",
+            syspolicy::quoted(name)
+        );
+        Ok(())
+    }
+
+    /// Go `checkFunnelEnabledLocked` (`ipn/ipnlocal/local.go:5524-5529`), for an edit that turns shields
+    /// up. Go asks at every edit. Here a node that already has both, from an older version, can still
+    /// change its other settings.
+    async fn check_shields_up(&self, shields_up: Option<bool>) -> Result<()> {
+        anyhow::ensure!(
+            shields_up != Some(true) || !serve::is_funnel_on(&self.serve_config().await),
+            "Cannot enable shields-up when Funnel is enabled."
+        );
+        Ok(())
+    }
+
     /// Set the display NAME of the current profile in `profiles.json` — the local half of Go's
     /// `--nickname` (`ipn/ipnlocal/profiles.go`, where `profileManager.SetPrefs` copies
     /// `ipn.Prefs.ProfileName` onto the current `LoginProfile`: `if prefsIn.ProfileName() != "" {
@@ -6617,11 +6658,16 @@ impl Backend {
     /// settings, as `up --reset` does for that caller ([`UpOptions::preserve_tun_on_reset`]). A
     /// switch to a new profile is unchanged.
     ///
-    /// A locked config file refuses this, before anything changes. Go's `NewProfile` does not ask, and
+    /// A `nickname` that another profile has refuses this, and so does a locked config file, before anything
+    /// changes. Go's `NewProfile` does not ask, and
     /// only the login after it is refused, when the node has already left its profile.
-    pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+    pub async fn switch_to_empty_profile_as(
+        &mut self,
+        keep_tun: bool,
+        nickname: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         self.check_config_unlocked()?;
-        self.switch_to_empty_profile_drawing(keep_tun, || {
+        self.switch_to_empty_profile_drawing(keep_tun, nickname, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
         })
@@ -6632,7 +6678,7 @@ impl Backend {
     /// change the TUN settings.
     #[cfg(test)]
     pub(crate) async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
-        self.switch_to_empty_profile_as(false).await
+        self.switch_to_empty_profile_as(false, None).await
     }
 
     /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) with the id's random
@@ -6640,13 +6686,22 @@ impl Backend {
     async fn switch_to_empty_profile_drawing<E: std::fmt::Display>(
         &mut self,
         keep_tun: bool,
+        nickname: Option<&str>,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
         // Carry the active profile's operator grant across the empty-profile switch so a
         // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
-        let outcome = if !self.is_enrolled() {
+        // Asked once, for the name and for the road: a login can be confirmed in between. The reset
+        // looks again before it stops the node.
+        let enrolled = self.is_enrolled();
+        if let Some(name) = nickname {
+            // A profile that has logged in is left behind, and keeps its name.
+            let own = (!enrolled).then_some(self.current_profile.as_str());
+            self.check_profile_name(name, own).await?;
+        }
+        let outcome = if !enrolled {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
@@ -7673,6 +7728,14 @@ impl Backend {
             &self.prefs,
             false,
         )?;
+        self.check_nickname(
+            opts.nickname
+                .as_ref()
+                .and_then(Option::as_deref)
+                .unwrap_or(""),
+        )
+        .await?;
+        self.check_shields_up(opts.shields_up).await?;
         // And refuse the edit when the prefs it would LEAVE BEHIND run an SSH server the host or
         // the operator has ruled out. Go's `editPrefsLockedOnEntry` applies the edit to a COPY of
         // the current prefs and hands that copy to `checkPrefsLocked` → `checkSSHPrefsLocked`, so
@@ -8055,29 +8118,19 @@ impl Backend {
                         .map_err(|e| anyhow!("set accept-dns failed: {e:?}"))?;
                     ops.push(LiveSetOp::AcceptDns(self.prefs.accept_dns));
                 }
-                if named_advertise_routes {
-                    // Already pre-validated as `ipnet::IpNet` at the top of `begin_set` (before any
-                    // mutation/persist), the byte-identical parse `build_config` uses — so this parse
-                    // cannot fail here.
-                    let routes: Vec<ipnet::IpNet> = self
-                        .prefs
-                        .advertise_routes
-                        .iter()
-                        .map(|s| {
-                            s.parse()
-                                .expect("advertise routes pre-validated in begin_set")
-                        })
-                        .collect();
-                    dev.set_advertise_routes(routes.clone())
-                        .await
-                        .map_err(|e| anyhow!("set advertise-routes failed: {e:?}"))?;
-                    ops.push(LiveSetOp::AdvertiseRoutes(routes));
-                }
-                if named_advertise_exit_node {
-                    dev.set_advertise_exit_node(self.prefs.advertise_exit_node)
+                if named_advertise_routes || named_advertise_exit_node {
+                    // The routes can offer an exit node as well as the flag, so either one decides it.
+                    let (routes, exit_node) = config::advertised(&self.prefs)?;
+                    if named_advertise_routes {
+                        dev.set_advertise_routes(routes.clone())
+                            .await
+                            .map_err(|e| anyhow!("set advertise-routes failed: {e:?}"))?;
+                        ops.push(LiveSetOp::AdvertiseRoutes(routes));
+                    }
+                    dev.set_advertise_exit_node(exit_node)
                         .await
                         .map_err(|e| anyhow!("set advertise-exit-node failed: {e:?}"))?;
-                    ops.push(LiveSetOp::AdvertiseExitNode(self.prefs.advertise_exit_node));
+                    ops.push(LiveSetOp::AdvertiseExitNode(exit_node));
                 }
                 if named_exit_node_allow_lan_access {
                     // Since engine v0.68.0 this changes the TUN exit-node routes (local LAN subnets
@@ -8675,6 +8728,7 @@ impl Backend {
         // (see [`prospective_ssh`]): it returns `ssh_enabled` to its default before the overrides
         // land, so `up --reset` is the way back up on such a host.
         self.check_ssh_prefs_gated(opts.ssh, opts.reset, ssh_gate)?;
+        self.check_shields_up(opts.shields_up).await?;
         // The engine refuses to build a device that advertises an app connector. Judge the value
         // this `up` leaves behind (`--reset` returns it to `false`), so a saved `true` from an
         // older daemon is refused here too, with the way out, instead of after teardown.
@@ -11050,6 +11104,9 @@ impl Backend {
         } else {
             ExitNodeFacts::default()
         };
+        if let Some(full) = full_prefs {
+            self.check_shields_up(Some(full.shields_up)).await?;
+        }
         let auto_update_refusal = selfupdate::auto_update_refusal();
         self.check_prefs_with_base_gated(
             full_prefs,
@@ -17422,6 +17479,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shields_up_is_refused_while_funnel_is_on() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-shields-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.netmap_name = Some("host.example.ts.net".into());
+        let shields = |up| SetOptions {
+            shields_up: Some(up),
+            ..Default::default()
+        };
+        let mut cfg = serve::ServeConfig::default();
+        cfg.tcp.insert(
+            "443".into(),
+            crate::localapi::TcpPortHandler {
+                https: true,
+                tcp_forward: "127.0.0.1:3000".into(),
+                ..Default::default()
+            },
+        );
+        // A serve without Funnel is no reason to refuse.
+        be.set_serve_config(&cfg).await.unwrap();
+        be.begin_set(shields(true)).await.unwrap();
+        be.begin_set(shields(false)).await.unwrap();
+
+        serve::set_funnel(&mut cfg, "host.example.ts.net", 443, true);
+        be.set_serve_config(&cfg).await.unwrap();
+        let text = "Cannot enable shields-up when Funnel is enabled.";
+        let set = be.begin_set(shields(true)).await.map(drop);
+        let up = UpOptions {
+            shields_up: Some(true),
+            ..Default::default()
+        };
+        let up = be.begin_up(up, None).await.map(drop);
+        let full = Prefs {
+            shields_up: true,
+            ..be.prefs.clone()
+        };
+        let check = be.check_prefs_with_base(Some(&full), None, None, None, None, None, None);
+        for refused in [set, up, check.await] {
+            assert_eq!(refused.unwrap_err().to_string(), text);
+        }
+        assert!(!be.prefs.shields_up);
+
+        // A node that has both already, from an older version, can still be changed.
+        be.prefs.shields_up = true;
+        let other = SetOptions {
+            hostname: Some("laptop".into()),
+            ..Default::default()
+        };
+        be.begin_set(other).await.unwrap();
+        be.begin_set(shields(false)).await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_nickname_of_another_profile_is_refused() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-nick-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let nick = |name: &str| SetOptions {
+            nickname: Some(Some(name.into())),
+            ..Default::default()
+        };
+        be.begin_set(nick("home")).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        for name in ["home", profile::DEFAULT_PROFILE_ID] {
+            assert_eq!(
+                be.begin_set(nick(name))
+                    .await
+                    .map(drop)
+                    .unwrap_err()
+                    .to_string(),
+                format!("profile name {name:?} already in use")
+            );
+            assert_eq!(be.prefs.node_nickname, None, "nothing was changed");
+        }
+        // Its own id, a new name, the same name again and no name are all fine.
+        for name in ["work", "office", "office", ""] {
+            be.begin_set(nick(name)).await.unwrap();
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `tnet login --nickname` with a name that is taken leaves the node on its profile.
+    #[tokio::test]
+    async fn a_login_with_a_nickname_of_another_profile_does_not_switch() {
+        for (logged_in, own_name_refused) in [(true, true), (false, false)] {
+            let dir =
+                std::env::temp_dir().join(format!("tailnetd-login-nick-{}", std::process::id()));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.create_profile("work").await.unwrap();
+            be.prefs.has_logged_in = logged_in;
+            let named = SetOptions {
+                nickname: Some(Some("office".into())),
+                ..Default::default()
+            };
+            be.begin_set(named).await.unwrap();
+            for name in [profile::DEFAULT_PROFILE_ID, "office", "work"] {
+                if name != profile::DEFAULT_PROFILE_ID && !own_name_refused {
+                    continue;
+                }
+                let refused = be.switch_to_empty_profile_as(false, Some(name)).await;
+                let refused = refused.unwrap_err().to_string();
+                assert_eq!(refused, format!("profile name {name:?} already in use"));
+                assert_eq!(be.current_profile, "work", "the node stays on its profile");
+                assert_eq!(be.prefs.node_nickname.as_deref(), Some("office"));
+            }
+            // A profile that never logged in is not left behind, so its own name is free.
+            let free = if logged_in { "new" } else { "office" };
+            be.switch_to_empty_profile_as(false, Some(free))
+                .await
+                .unwrap();
+            assert_eq!(be.current_profile != "work", logged_in);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A login can be confirmed at any moment. `tnet login --nickname` with the name of the current
+    /// profile then changes nothing, also when `profiles.json` does not have that profile yet.
+    #[tokio::test]
+    async fn a_login_confirmed_during_the_nickname_check_keeps_the_profile() {
+        use tailscale::DeviceState;
+        let in_use = "already in use";
+        let confirmed = "the login of profile \"work\" has just been confirmed, so nothing was \
+                         changed. Run the command again";
+        for (case, name, states, listed, error) in [
+            (
+                "during",
+                "office",
+                vec![DeviceState::Connecting, DeviceState::Running],
+                true,
+                confirmed,
+            ),
+            ("before", "office", vec![DeviceState::Running], true, in_use),
+            (
+                "unlisted",
+                "office",
+                vec![DeviceState::Running],
+                false,
+                in_use,
+            ),
+            ("id", "work", vec![DeviceState::Running], false, in_use),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "tailnetd-login-confirmed-{case}-{}",
+                std::process::id()
+            ));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.create_profile("work").await.unwrap();
+            let named = SetOptions {
+                nickname: Some(Some("office".into())),
+                ..Default::default()
+            };
+            be.begin_set(named).await.unwrap();
+            if !listed {
+                let mut meta = profile::load_profiles_file(&dir).await.unwrap();
+                meta.profiles.remove("work");
+                profile::save_profiles_file(&dir, &meta).await.unwrap();
+            }
+            *be.test_device_states.lock().unwrap() = states.into();
+            let refused = be.switch_to_empty_profile_as(false, Some(name)).await;
+            assert_eq!(be.current_profile, "work", "{case}: the node stays");
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.ends_with(error), "{case}: {refused}");
+            assert_eq!(be.prefs.node_nickname.as_deref(), Some("office"), "{case}");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
     async fn funnel_under_shields_up_is_refused_on_every_road() {
         // Shields-up blocks every inbound connection; Funnel publishes a port to the public
         // internet. A node with both advertises an endpoint that accepts nothing, and no status
@@ -18466,7 +18698,7 @@ mod tests {
                 be.prefs.has_logged_in = true;
                 be.persist_prefs().await.unwrap();
                 let draw = || Ok::<_, std::convert::Infallible>([0x0a, 0x0b]);
-                be.switch_to_empty_profile_drawing(false, draw)
+                be.switch_to_empty_profile_drawing(false, None, draw)
                     .await
                     .unwrap();
                 be.prefs.want_running = true;
@@ -18608,7 +18840,7 @@ mod tests {
 
         let mut draws = [[0x0a, 0x0a], [0x0a, 0x0b]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -18641,7 +18873,7 @@ mod tests {
         assert_eq!(be.list_profiles().await.len(), 1);
 
         // A login that finishes is listed, under the nickname it was given.
-        be.switch_to_empty_profile_drawing(false, || {
+        be.switch_to_empty_profile_drawing(false, None, || {
             Ok::<_, std::convert::Infallible>([0x0c, 0x0d])
         })
         .await
@@ -18878,7 +19110,7 @@ mod tests {
 
         let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -23131,7 +23363,7 @@ mod tests {
 
             // An id that is drawn.
             let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
-            be.switch_to_empty_profile_drawing(false, || {
+            be.switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -25981,13 +26213,13 @@ mod tests {
         let before = state(&be);
         assert!(before.1.is_some(), "the prefs are on disk");
 
-        let refused = be.switch_to_empty_profile_as(false).await;
+        let refused = be.switch_to_empty_profile_as(false, None).await;
         assert_eq!(state(&be), before, "nothing changed: {refused:?}");
         assert_eq!(format!("{:#}", refused.unwrap_err()), CONFIG_LOCKED);
 
         std::fs::write(&config, r#"{"version":"alpha0","Locked":false}"#).unwrap();
         be.reload_config().await.unwrap();
-        let switched = be.switch_to_empty_profile_as(false).await.unwrap();
+        let switched = be.switch_to_empty_profile_as(false, None).await.unwrap();
         assert!(matches!(switched, SwitchOutcome::Switched { .. }));
         assert_eq!(be.prefs.hostname, None);
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -27310,7 +27542,7 @@ mod tests {
             .insert(abcd_key.clone(), retry);
 
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>([0xab, 0xcd])
             })
             .await
@@ -28399,7 +28631,7 @@ mod tests {
             be.ever_configured = true;
             be.persist_prefs().await.unwrap();
 
-            let outcome = be.switch_to_empty_profile_as(keep_tun).await.unwrap();
+            let outcome = be.switch_to_empty_profile_as(keep_tun, None).await.unwrap();
             assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
             assert_eq!(
                 be.prefs.hostname, None,
@@ -28534,7 +28766,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("nowhere"), target_dir).unwrap();
 
         let err = be
-            .switch_to_empty_profile_drawing(false, || Ok::<_, &str>([0xab, 0xcd]))
+            .switch_to_empty_profile_drawing(false, None, || Ok::<_, &str>([0xab, 0xcd]))
             .await
             .expect_err("prefs save failure must fail the empty-profile switch");
         assert!(

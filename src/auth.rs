@@ -364,7 +364,7 @@ fn write_gate(request: &crate::localapi::Request) -> Option<&'static str> {
         Request::ProfileList
         | Request::SwitchProfile { .. }
         | Request::CreateProfile { .. }
-        | Request::SwitchToEmptyProfile
+        | Request::SwitchToEmptyProfile { .. }
         | Request::DeleteProfile { .. } => Some("profiles access denied"),
         // Go's `dial` (`ipn/localapi/localapi.go:1323`) has no access check, so Go lets any caller
         // that reaches the socket dial the tailnet. This daemon keeps `nc` a write: it opens an
@@ -814,7 +814,7 @@ mod tests {
             "creating a profile writes even harder — still a write"
         );
         assert!(
-            requires_write(&Request::SwitchToEmptyProfile),
+            requires_write(&Request::SwitchToEmptyProfile { nickname: None }),
             "`login`'s switch to an empty profile tears the device down — a write"
         );
         assert!(
@@ -1012,7 +1012,7 @@ mod tests {
                 Some("profiles access denied"),
             ),
             (
-                Request::SwitchToEmptyProfile,
+                Request::SwitchToEmptyProfile { nickname: None },
                 Some("profiles access denied"),
             ),
             (

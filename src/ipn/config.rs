@@ -926,6 +926,29 @@ fn program_info(os: &str, can_update: bool) -> tailscale::ProgramInfo {
     }
 }
 
+/// What the node offers to other nodes, as the engine takes it: the subnet routes, and whether it offers an
+/// exit node. In the prefs an exit node can also be the two default routes, as in Go
+/// ([`offers_exit_node`](crate::prefs::offers_exit_node)). The engine offers one only for its flag, so those
+/// two are never among the routes.
+///
+/// A malformed CIDR is an error that names it. Left out without a word, the gap would be hard to notice. (The
+/// engine advertises IPv4, IPv6 and 4via6 prefixes. It logs and leaves out one that it would never forward to,
+/// such as a link-local one.)
+pub(super) fn advertised(prefs: &Prefs) -> Result<(Vec<ipnet::IpNet>, bool)> {
+    let mut routes = Vec::new();
+    for s in &prefs.advertise_routes {
+        let route: ipnet::IpNet = s
+            .parse()
+            .with_context(|| format!("invalid advertise route {s:?}"))?;
+        if route.prefix_len() > 0 {
+            routes.push(route);
+        }
+    }
+    let exit_node =
+        crate::prefs::offers_exit_node(prefs.advertise_exit_node, &prefs.advertise_routes);
+    Ok((routes, exit_node))
+}
+
 /// [`build_config`] over a key state the caller already holds, so the key file is neither read nor
 /// written. A preflight passes a throwaway key: loading the real file can create it, or migrate a
 /// legacy one with a rename, and that rename could land over a key the node-key writer has just
@@ -980,22 +1003,7 @@ pub(super) fn build_config_with_key(
             );
         }
     }
-    config.advertise_exit_node = prefs.advertise_exit_node;
-    // Advertised subnet routes: prefs store raw CIDR strings; parse each into `ipnet::IpNet`.
-    // A malformed CIDR FAILS LOUDLY (mirroring the `control_url` parse above) rather than being
-    // silently dropped — naming the bad value — because an operator who asked to advertise a
-    // route and instead got it silently discarded would have a confusing, hard-to-notice gap.
-    // (The engine advertises IPv4, IPv6 and 4via6 prefixes. It logs and leaves out one that it would
-    // never forward to, such as a link-local one.)
-    let advertise_routes = prefs
-        .advertise_routes
-        .iter()
-        .map(|s| {
-            s.parse::<ipnet::IpNet>()
-                .with_context(|| format!("invalid advertise route {s:?}"))
-        })
-        .collect::<Result<Vec<ipnet::IpNet>>>()?;
-    config.advertise_routes = advertise_routes;
+    (config.advertise_routes, config.advertise_exit_node) = advertised(prefs)?;
     // Forward every port of the advertised routes. The engine forwards in user space in both transport
     // modes, as Go does where it does not leave it to the kernel (`handleSubnetsInNetstack`,
     // `cmd/tailscaled/tailscaled.go:831-845,881,950`), and forwards nothing without this. Always set:

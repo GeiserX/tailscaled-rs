@@ -934,7 +934,7 @@ fn changes_active_profile(req: &Request) -> bool {
         req,
         Request::SwitchProfile { .. }
             | Request::CreateProfile { .. }
-            | Request::SwitchToEmptyProfile
+            | Request::SwitchToEmptyProfile { .. }
             | Request::DeleteProfile { .. }
     )
 }
@@ -5040,14 +5040,16 @@ async fn dispatch_with_operator_match(
         }
         // `login`'s first step (Go `LocalClient.SwitchToEmptyProfile`): move to a new, empty profile
         // so the login and its `--nickname` do not land on the profile the node was already on.
-        Request::SwitchToEmptyProfile => {
+        Request::SwitchToEmptyProfile { nickname } => {
             let mut be = backend.lock().await;
             // Resetting an unfinished profile in place must not let a caller that may not change
             // the data path (an operator) clear the host TUN settings with it.
             let keep_tun =
                 crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "login")
                     .is_err();
-            let outcome = be.switch_to_empty_profile_as(keep_tun).await;
+            let outcome = be
+                .switch_to_empty_profile_as(keep_tun, nickname.as_deref())
+                .await;
             switch_outcome_response(outcome, be.is_config_locked())
         }
         // `switch remove <id>` (Go `tailscale switch remove`). Refuses an unknown profile, and the
@@ -6497,8 +6499,15 @@ mod tests {
         ))
         .await;
         assert!(matches!(sw_def, Response::Ok { .. }), "{sw_def:?}");
+        // With a `--nickname` that is taken, the node stays where it is.
+        let taken = Request::SwitchToEmptyProfile {
+            nickname: Some("prod".into()),
+        };
+        let taken = Box::pin(dispatch(taken, Access::ReadWrite, None, &backend)).await;
+        assert!(matches!(taken, Response::Error { .. }), "{taken:?}");
+        assert_eq!(backend.lock().await.current_profile_id(), "default");
         let reply = Box::pin(dispatch(
-            Request::SwitchToEmptyProfile,
+            Request::SwitchToEmptyProfile { nickname: None },
             Access::ReadWrite,
             None,
             &backend,
@@ -12074,7 +12083,7 @@ mod tests {
         assert_eq!(policy.resolve(None, &backend).await, Access::ReadOnly);
         for req in [
             Request::Down { reason: None },
-            Request::SwitchToEmptyProfile,
+            Request::SwitchToEmptyProfile { nickname: None },
         ] {
             let resolved = resolve_under_profile_hold(policy, None, &backend, &req).await;
             assert_eq!(resolved.access, Access::ReadOnly, "{req:?}");
