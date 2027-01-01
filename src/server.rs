@@ -4545,13 +4545,21 @@ async fn read_capped_line(
     }
 }
 
+/// How long a disconnect waits for the name of its user.
+const USER_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The name of the user at the other end, for the record of a disconnect.
-fn disconnecting_user(peer_uid: Option<u32>) -> Option<String> {
-    crate::sys::user_name(peer_uid?)
+///
+/// Call it without the backend lock: the system may have to ask a server in the network for the name.
+async fn disconnecting_user(reason: Option<&str>, peer_uid: Option<u32>) -> Option<String> {
+    let (_, uid) = reason.zip(peer_uid)?;
+    let name = run_detached_account_lookup(None, move || crate::sys::user_name(uid));
+    // The record is also good without the name.
+    tokio::time::timeout(USER_NAME_TIMEOUT, name).await.ok()?
 }
 
 #[cfg(test)]
-async fn dispatch(
+pub(crate) async fn dispatch(
     req: Request,
     access: Access,
     peer_uid: Option<u32>,
@@ -5096,11 +5104,11 @@ async fn dispatch_with_operator_match(
         // `AlwaysOn.OverrideWithReason` is also set. The backend then sends it to the admin. The log
         // line below says only that there was one: the text is for the admin.
         Request::Logout { reason } => {
+            let user = disconnecting_user(reason.as_deref(), peer_uid).await;
             let mut be = backend.lock().await;
             if reason.is_some() {
                 tracing::info!(peer_uid = ?peer_uid, "logout requested with a reason");
             }
-            let user = disconnecting_user(peer_uid);
             match be
                 .logout(alwayson::Actor::Operator {
                     reason: reason.as_deref().map(|text| alwayson::Reason {
@@ -5129,11 +5137,11 @@ async fn dispatch_with_operator_match(
         // the same treatment as `logout --reason` and for the same reason: `Backend::down` runs the
         // same always-on gate, so a policy-managed node can refuse this `down`.
         Request::Down { reason } => {
+            let user = disconnecting_user(reason.as_deref(), peer_uid).await;
             let mut be = backend.lock().await;
             if reason.is_some() {
                 tracing::info!(peer_uid = ?peer_uid, "down requested with a reason");
             }
-            let user = disconnecting_user(peer_uid);
             match be
                 .down(alwayson::Actor::Operator {
                     reason: reason.as_deref().map(|text| alwayson::Reason {
@@ -5615,6 +5623,17 @@ fn switch_outcome_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name of the user is looked up only for a disconnect with a reason.
+    #[tokio::test]
+    async fn the_user_of_a_disconnect_is_looked_up_only_for_a_reason() {
+        let uid = rustix::process::getuid().as_raw();
+        assert_eq!(disconnecting_user(None, Some(uid)).await, None);
+        assert_eq!(disconnecting_user(Some("a test"), None).await, None);
+        let name = disconnecting_user(Some("a test"), Some(uid)).await;
+        assert!(name.is_some());
+        assert_eq!(name, crate::sys::user_name(uid));
+    }
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 

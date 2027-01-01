@@ -14,8 +14,8 @@
 //! ## Where the audit record goes
 //!
 //! [`Backend::down`] and [`Backend::logout`] hand the record to `audit.rs`, which saves it and sends it to
-//! the control server. Go's `tailscaled` does that only on Windows: elsewhere it writes the record to its own
-//! log (`ipn/ipnlocal/extension_host.go:517-540`). Here it goes to the admin on every system, and the text
+//! the control server. In Go, the audit log is an extension that `tailscaled` has on Windows. Without it, the
+//! record goes to Go's own log (`ipn/ipnlocal/extension_host.go:517-540`). Here it goes to the admin on every system, and the text
 //! is never in the log of the daemon.
 //!
 //! The *re-connect* half of always-on mode is the other side of this gate, and it is split the way

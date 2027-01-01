@@ -244,10 +244,10 @@ fn requests() -> Vec<Request> {
             port: 22,
         },
         Request::Down {
-            reason: some("lunch"),
+            reason: Some("lunch".into()),
         },
         Request::Logout {
-            reason: some("lunch"),
+            reason: Some("lunch".into()),
         },
         Request::Ip,
         Request::Whois {

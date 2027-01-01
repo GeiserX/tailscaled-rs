@@ -49,6 +49,37 @@ pub enum ConflictPolicy {
     Rename,
 }
 
+/// What a user wrote for the admin. `Debug` does not show it, so it cannot get into a log with the request.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReasonText(String);
+
+impl std::fmt::Debug for ReasonText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReasonText(..)")
+    }
+}
+
+impl std::ops::Deref for ReasonText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ReasonText {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl From<&str> for ReasonText {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
 /// A command sent by the CLI to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -989,7 +1020,7 @@ pub enum Request {
         /// allowed: reason required" and the node stays up. The reason of a permitted disconnect goes to
         /// the admin (`ipn/audit.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
+        reason: Option<ReasonText>,
     },
     /// Log the node out (the analogue of Go's `tailscale logout`): deregister the node key with the
     /// control plane, tear the datapath down, and **discard the persisted node key** so the next
@@ -1007,7 +1038,7 @@ pub enum Request {
         /// `AlwaysOn.OverrideWithReason` makes it refuse a logout with no reason. The reason of a
         /// permitted logout goes to the admin (`ipn/audit.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
+        reason: Option<ReasonText>,
     },
     /// Report this node's own tailnet addresses (Go `tailscale ip`). Read-only — gated like
     /// [`Status`](Request::Status).

@@ -12,9 +12,9 @@ use tailscale::DeviceState;
 use tokio::sync::watch;
 
 use super::{
-    SetOptions, State, UpOptions,
+    Backend, SetOptions, State, UpOptions,
     alwayson::{Actor, Reason},
-    build_device, drive_set,
+    build_device, drive_set, drive_up,
     late_start_tests::{Answer, Tailnet, control_for},
     profile, reconnect_loop, reconnect_now,
     restart_tests::{Daemon, LONG},
@@ -24,6 +24,7 @@ use super::{
         wait_for_bring_up_in_flight,
     },
 };
+use crate::localapi::{Request, Response};
 
 const OPERATOR: Actor<'_> = Actor::Operator {
     reason: Some(Reason {
@@ -79,6 +80,14 @@ async fn disconnect(node: &Daemon, way: &str) -> anyhow::Result<()> {
 fn unsent(node: &Daemon) -> String {
     let file = node.dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME);
     std::fs::read_to_string(file).unwrap_or_default()
+}
+
+/// Wait until no record is left. A stop before that can cut a send that control has taken, and repeat it.
+async fn all_sent(node: &Daemon) {
+    node.until("the records are sent", async |_| {
+        !unsent(node).contains("a test")
+    })
+    .await;
 }
 
 fn builds(node: &Daemon) -> usize {
@@ -140,7 +149,9 @@ async fn the_always_on_policy_asks_for_a_reason_to_disconnect() {
         let text = logs.text();
         assert!(text.contains("reason goes to the admin"), "{way}: {text}");
         assert!(!text.contains("a test"), "{way}: {text}");
-        let records = tailnet.borrow().audit.clone();
+        let mut records = tailnet.borrow().audit.clone();
+        // The stop can repeat the send that it cuts.
+        records.dedup();
         assert_eq!(records.len(), 1, "{way}: {records:?}");
         assert_eq!(records[0]["Action"], "DISCONNECT_NODE");
         let details = records[0]["Details"].as_str().unwrap();
@@ -164,12 +175,7 @@ async fn a_reason_that_is_not_sent_waits_for_the_same_login() {
 
         tailnet.send_modify(|tailnet| tailnet.audit_status = None);
         log_in(&node).await;
-        let mut control = tailnet.subscribe();
-        if way == "down" {
-            let sent = control.wait_for(|tailnet| !tailnet.audit.is_empty());
-            let sent = tokio::time::timeout(LONG, sent).await;
-            sent.expect("sent").unwrap();
-        }
+        all_sent(&node).await;
         // The stop sends what is left, so after it the count is final.
         node.be.lock().await.down(Actor::Daemon).await.unwrap();
         let sent = usize::from(way == "down");
@@ -177,6 +183,189 @@ async fn a_reason_that_is_not_sent_waits_for_the_same_login() {
         assert!(!unsent(&node).contains("a test"), "{way}");
         node.end().await;
     }
+}
+
+/// A login can end without a logout, and then the next one can be in another tailnet, whose admin must not get
+/// the record. It is deleted. If it is the same user again, the admin gets it, also after a restart.
+#[tokio::test]
+async fn a_reason_that_is_not_sent_is_not_for_the_admin_of_another_login() {
+    for (way, other_account) in [
+        ("restart", false),
+        ("the key expires", false),
+        ("the key expires", true),
+        ("the node is removed", true),
+        ("forced login", true),
+        ("no key file", true),
+        ("another server", true),
+    ] {
+        let name = format!("{way}, another account: {other_account}");
+        let tailnet = watch::Sender::<Tailnet>::default();
+        tailnet.send_modify(|tailnet| tailnet.audit_status = Some(503));
+        let node = managed_in("account", "1h", tailnet.clone()).await;
+        disconnect(&node, "down").await.unwrap();
+        assert!(unsent(&node).contains("a test"), "{name}");
+
+        tailnet.send_modify(|tailnet| {
+            tailnet.audit_status = None;
+            tailnet.other_account = other_account;
+            match way {
+                "the key expires" => tailnet.expire(),
+                "the node is removed" => tailnet.remove(),
+                _ => {}
+            }
+        });
+        let mut now = tailnet.clone();
+        let mut opts = UpOptions::default();
+        let answer = watch::Sender::new(Answer::Accept);
+        {
+            let mut be = node.be.lock().await;
+            match way {
+                "restart" => {
+                    *be = Backend::load(&node.dir).await.unwrap();
+                    be.test_sys_policy = policy("1h");
+                }
+                "forced login" => opts.force_reauth = true,
+                "no key file" => std::fs::remove_file(&be.key_path).unwrap(),
+                "another server" => {
+                    now = watch::Sender::default();
+                    let server = control_for(answer.subscribe(), now.clone()).await;
+                    opts.control_url = Some(server);
+                }
+                _ => {}
+            }
+        }
+        let key = (way != "restart").then(|| "tskey-auth-SECOND".into());
+        drive_up(&node.be, key, None, opts).await.unwrap();
+        all_sent(&node).await;
+        let login = {
+            let be = node.be.lock().await;
+            be.device.as_ref().unwrap().self_node().await.unwrap()
+        };
+        // The first node of each server has the same id.
+        let second = other_account && way != "another server";
+        let id = if second { "node2" } else { "node1" };
+        assert_eq!(login.stable_id.0, id, "{name}");
+        let sent = now.borrow().audit.len();
+        assert_eq!(sent, usize::from(!other_account), "{name}");
+        // A new reason is for the new admin.
+        disconnect(&node, "down").await.unwrap();
+        assert!(now.borrow().audit.len() > sent, "{name}");
+        node.end().await;
+    }
+}
+
+/// While `up --force-reauth` waits for the user, the old login still works. So a logout sends the reason.
+#[tokio::test]
+async fn a_logout_during_a_new_login_sends_the_reason() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("relogin", server, LONG).await;
+    node.be.lock().await.test_sys_policy = policy("1h");
+    log_in(&node).await;
+    answer.send_replace(Answer::LoginUrl(1));
+    let opts = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    drive_up(&node.be, None, None, opts).await.unwrap();
+    node.until("the login waits for the user", async |be| {
+        matches!(be.current_device_state(), Some(DeviceState::NeedsLogin(_)))
+    })
+    .await;
+    disconnect(&node, "logout").await.unwrap();
+    assert!(!tailnet.borrow().audit.is_empty());
+    node.end().await;
+}
+
+/// The records could not be read when the node started. A disconnect tries again, and the admin gets the reason.
+#[tokio::test]
+async fn a_logout_sends_the_reason_also_if_the_start_could_not() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("no-start", server, LONG).await;
+    node.be.lock().await.test_sys_policy = policy("1h");
+    let file = node.dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME);
+    std::fs::create_dir(&file).unwrap();
+    log_in(&node).await;
+    std::fs::remove_dir(&file).unwrap();
+    disconnect(&node, "logout").await.unwrap();
+    assert!(!tailnet.borrow().audit.is_empty());
+    node.end().await;
+}
+
+/// A control server that does not answer does not hold up a `down` for long, and the record waits.
+#[tokio::test]
+async fn a_server_that_never_answers_does_not_hold_up_a_down() {
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let node = managed_in("silent", "1h", tailnet.clone()).await;
+    tailnet.send_modify(|tailnet| tailnet.silent = true);
+    let begun = std::time::Instant::now();
+    disconnect(&node, "down").await.unwrap();
+    let took = begun.elapsed();
+    assert!(took < super::SHUTDOWN_TIMEOUT, "{took:?}");
+    assert!(unsent(&node).contains("a test"));
+    node.end().await;
+}
+
+/// From the request on the socket to the control server: with the name of the user, and without the text in
+/// our log.
+#[tokio::test]
+async fn the_admin_gets_the_reason_of_a_request_with_the_name_of_the_user() {
+    for way in ["down", "logout"] {
+        let tailnet = watch::Sender::<Tailnet>::default();
+        let node = managed_in("request", "1h", tailnet.clone()).await;
+        let uid = rustix::process::getuid().as_raw();
+        let reason = Some("a test".into());
+        let request = match way {
+            "down" => Request::Down { reason },
+            _ => Request::Logout { reason },
+        };
+        let logs = LogLines::default();
+        {
+            let _guard = logs.capture();
+            tracing::info!(?request, "request");
+            let access = crate::auth::Access::ReadWrite;
+            let answer = crate::server::dispatch(request, access, Some(uid), &node.be).await;
+            assert!(matches!(answer, Response::Ok { .. }), "{answer:?}");
+        }
+        let text = logs.text();
+        assert!(text.contains("requested with a reason"), "{way}: {text}");
+        assert!(!text.contains("a test"), "{way}: {text}");
+        let user = crate::sys::user_name(uid).unwrap();
+        let end = format!(" is being disconnected by {user:?}: a test");
+        let record = tailnet.borrow().audit[0].clone();
+        let details = record["Details"].as_str().unwrap();
+        assert!(details.ends_with(&end), "{way}: {details}");
+        node.end().await;
+    }
+}
+
+/// The error of a file that is no valid JSON quotes it, and the file has what users wrote.
+#[tokio::test]
+async fn a_damaged_file_of_records_does_not_show_its_contents() {
+    let logs = LogLines::default();
+    let _guard = logs.capture();
+    let node = managed("damaged", "1h").await;
+    let file = node.dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME);
+    node.be.lock().await.down(Actor::Daemon).await.unwrap();
+    for damaged in [r#"{"k": "a test"}"#, r#"{"k": [{"details": "a test"#] {
+        std::fs::write(&file, damaged).unwrap();
+        log_in(&node).await;
+        let refused = disconnect(&node, "down").await.unwrap_err();
+        let refused = format!("{refused:#}");
+        let end = format!(
+            "the file {} is damaged",
+            tailscale::DEFAULT_AUDIT_LOG_FILENAME
+        );
+        assert!(refused.ends_with(&end), "{refused}");
+        node.be.lock().await.down(Actor::Daemon).await.unwrap();
+    }
+    let text = logs.text();
+    assert!(text.contains("is damaged"), "{text}");
+    assert!(!text.contains("a test"), "{text}");
+    node.end().await;
 }
 
 /// The admin asked for a reason, so without the record there is no disconnect.
@@ -197,7 +386,8 @@ async fn a_reason_that_cannot_be_saved_refuses_the_disconnect() {
     }
 }
 
-/// A node that is not connected cannot send the record, so a `down` does not wait for it.
+/// A node that is not connected cannot send the record, so a `down` does not wait for it. The same login sends it
+/// when it connects.
 #[tokio::test]
 async fn a_down_of_a_node_that_is_not_connected_does_not_wait_to_send_the_reason() {
     let answer = watch::Sender::new(Answer::Hold);
@@ -217,6 +407,11 @@ async fn a_down_of_a_node_that_is_not_connected_does_not_wait_to_send_the_reason
     }
     assert!(unsent(&node).contains("a test"));
     assert!(tailnet.borrow().audit.is_empty());
+
+    answer.send_replace(Answer::Accept);
+    log_in(&node).await;
+    all_sent(&node).await;
+    assert_eq!(tailnet.borrow().audit.len(), 1);
     node.end().await;
 }
 

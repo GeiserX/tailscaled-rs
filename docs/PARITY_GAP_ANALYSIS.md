@@ -163,6 +163,8 @@ list is `UNENFORCED_POLICIES` in `src/ipn/syspolicy.rs`.
 - **`tnet nc` still prints an answer that comes after the end of its input.** Go ends at once there. Both end when the
   other side closes.
 - **`exitNode` in the config file also takes a MagicDNS name.**
+- **The reason of `tnet down` and `tnet logout` goes to the admin on every system**, if the policy of the machine asks
+  for one. `tailscaled` sends it on Windows, and writes it to its log elsewhere. Here it is never in the log.
 - **`tnet down` needs no reason on an always-on node that is logged out**, because there is no connection to end.
 
 ## Out of scope

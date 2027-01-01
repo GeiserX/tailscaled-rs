@@ -80,6 +80,10 @@ pub(super) struct Tailnet {
     pub(super) audit: Vec<Value>,
     /// The HTTP status for audit records, in place of success.
     pub(super) audit_status: Option<u16>,
+    /// Control takes requests and does not answer them.
+    pub(super) silent: bool,
+    /// The next login is that of another account, so it gets another node.
+    pub(super) other_account: bool,
 }
 
 impl Tailnet {
@@ -91,6 +95,14 @@ impl Tailnet {
     /// End the login of every node.
     pub(super) fn expire(&mut self) {
         self.expired = self.accepted.keys().cloned().collect();
+    }
+
+    /// An admin removes every node.
+    pub(super) fn remove(&mut self) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            node["NodeKey"] = format!("nodekey:{}", format!("{:02x}", 0xa0 + i).repeat(32)).into();
+        }
+        self.accepted.clear();
     }
 }
 
@@ -312,6 +324,9 @@ async fn respond(
 ) -> Result<Response<Reply>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
+    if tailnet.borrow().silent {
+        std::future::pending::<()>().await;
+    }
     if path.starts_with("/c2n/") {
         let answer = String::from_utf8(body.to_vec()).unwrap();
         tailnet.send_modify(|tailnet| drop(tailnet.c2n.insert(path, answer)));
@@ -348,9 +363,11 @@ async fn respond(
             let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();
             let old = body["OldNodeKey"].as_str().unwrap_or_default().to_owned();
             tailnet.send_if_modified(|tailnet| {
-                // A node that sends its old key stays the same node.
+                // A node that sends its old key stays the same node, for the same account.
                 let mut nodes = tailnet.nodes.iter_mut();
-                if let Some(node) = nodes.find(|node| node["NodeKey"] == *old) {
+                if !tailnet.other_account
+                    && let Some(node) = nodes.find(|node| node["NodeKey"] == *old)
+                {
                     node["NodeKey"] = key.clone().into();
                 }
                 tailnet.accepted.insert(key, lock_key);

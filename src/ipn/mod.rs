@@ -5742,21 +5742,18 @@ impl DeleteOutcome {
 /// file reads as "no persisted key" (the daemon then falls back to fresh auth rather than trusting
 /// garbage).
 async fn key_file_has_node_key(key_path: &std::path::Path) -> bool {
-    let Ok(bytes) = tokio::fs::read(key_path).await else {
-        // Missing (fresh node) or unreadable → treat as "no persisted key".
-        return false;
-    };
+    key_file_node_key(key_path).await.is_some()
+}
+
+/// The public node key of the key file. `None` if the file is missing (fresh node) or unreadable.
+async fn key_file_node_key(key_path: &std::path::Path) -> Option<tailscale::keys::NodePublicKey> {
+    let bytes = tokio::fs::read(key_path).await.ok()?;
     #[derive(serde::Deserialize)]
     struct KeyFile {
         key_state: tailscale::keys::PersistState,
     }
-    match serde_json::from_slice::<KeyFile>(&bytes) {
-        Ok(kf) => {
-            let _node_public = kf.key_state.node_key.public_key();
-            true
-        }
-        Err(_) => false,
-    }
+    let file = serde_json::from_slice::<KeyFile>(&bytes).ok()?;
+    Some(file.key_state.node_key.public_key())
 }
 
 /// Which profile [`Backend::activate_profile`] switches to.
@@ -6955,7 +6952,7 @@ impl Backend {
                 }
             }
         }
-        self.audit.forget(&self.state_dir, id)?;
+        self.audit.forget(&self.state_dir, id);
         remove(&prefs_path, changed).await?;
         remove(&serve_path, changed).await?;
         // Only now, so that a temporary file that cannot be removed leaves no half of a profile.
@@ -9165,9 +9162,10 @@ impl Backend {
         self.apply_peer_state_edits_made_during_bring_up(&device, &pending_config)
             .await;
         self.device = Some(device.clone());
-        self.audit
-            .start(&self.state_dir, &self.current_profile, &device);
         self.device_server = Some(pending_config.control_server_url.clone());
+        let server = self.device_server.as_ref().map(login_server_name);
+        self.audit
+            .start(&self.state_dir, &self.current_profile, &device, server);
         {
             let mut state = pending_cache_coord.inner.lock().await;
             if state.wipe_epoch == pending_cache_wipe_epoch {
@@ -9711,21 +9709,30 @@ impl Backend {
 
     /// Save the record of a disconnect, before anything is torn down. An error refuses the disconnect, as
     /// in Go (`ipn/ipnauth/policy.go:73`).
-    fn record_disconnect(&mut self, details: Option<String>) -> Result<()> {
+    async fn record_disconnect(&mut self, details: Option<String>) -> Result<()> {
         let Some(details) = details else {
             return Ok(());
         };
-        self.audit
-            .disconnect(&self.state_dir, &self.current_profile, details)?;
+        let (dir, profile) = (&self.state_dir, &self.current_profile);
+        if let Some(device) = &self.device {
+            let server = self.device_server.as_ref().map(login_server_name);
+            self.audit
+                .disconnect_device(dir, profile, (device, server), details)
+                .await?;
+        } else {
+            let server = self.recorded_login_server();
+            let login = audit::Login::of_key(server, key_file_node_key(&self.key_path).await);
+            self.audit.disconnect(dir, profile, login, details)?;
+        }
         // Without the text: it is for the admin.
         tracing::info!("the always-on policy allows the disconnect: its reason goes to the admin");
         Ok(())
     }
 
     /// Before the engine stops, and while control still knows the login.
-    async fn stop_audit(&mut self) {
+    async fn stop_audit(&mut self, deadline: tokio::time::Instant) {
         if let Some(device) = self.device.clone() {
-            self.audit.stop(&device).await;
+            self.audit.stop(&device, deadline).await;
         }
     }
 
@@ -9771,7 +9778,7 @@ impl Backend {
         if matches!(actor, alwayson::Actor::Operator { .. }) {
             self.check_config_unlocked()?;
         }
-        self.record_disconnect(record)?;
+        self.record_disconnect(record).await?;
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
         // before the flip below. A `down` on an already-down node is not a disconnect, nor is one on a node
@@ -9817,7 +9824,7 @@ impl Backend {
             // Without the old key the profile is a new node, which may go to any server.
             self.prefs.control_server_lost = false;
             self.prefs.no_key = true;
-            self.audit.forget(&self.state_dir, &self.current_profile)?;
+            self.audit.forget(&self.state_dir, &self.current_profile);
         }
         wiped
     }
@@ -10000,9 +10007,10 @@ impl Backend {
             return Ok(());
         }
         self.check_config_unlocked()?;
-        self.record_disconnect(record)?;
+        self.record_disconnect(record).await?;
         // After the logout, control does not take the record any more.
-        self.stop_audit().await;
+        self.stop_audit(tokio::time::Instant::now() + SHUTDOWN_TIMEOUT)
+            .await;
         // 1. Best-effort control-plane deregistration while the device is still alive. (Let-chain
         // rather than nested `if let` — clippy::collapsible_if; mirrors the `&&`-let style this
         // module already uses, e.g. the revert-guard arms.)
@@ -12138,10 +12146,10 @@ impl Backend {
         // yet; a request still waiting for one gets an error.
         self.ping_legs.shutdown().await;
         // Step 1f: and the audit records. This waits only if there are some and control does not answer.
-        self.stop_audit().await;
+        let deadline = shutdown_deadline();
+        self.stop_audit(deadline).await;
         // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
         // device; `stop` ends the engine under it, so its key feed closes and its state is free.
-        let deadline = shutdown_deadline();
         self.client_version = self.last_client_version();
         if let Some(dev) = self.device.take() {
             let states = dev.watch_state();
@@ -29249,7 +29257,9 @@ mod tests {
         let serve_file = serve::config_path(&dir, "work");
         assert!(serve_file.exists());
         for (profile, why) in [("work", "ill"), (profile::DEFAULT_PROFILE_ID, "tired")] {
-            be.audit.disconnect(&dir, profile, why.into()).unwrap();
+            be.audit
+                .disconnect(&dir, profile, audit::Login::default(), why.into())
+                .unwrap();
         }
 
         be.switch_profile(profile::DEFAULT_PROFILE_ID)
