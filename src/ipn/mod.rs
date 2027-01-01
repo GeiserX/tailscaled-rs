@@ -14123,7 +14123,9 @@ mod tests {
         let mut be = backend_for(&dir);
         be.prefs.control_url = Some("http://127.0.0.1:1".to_string());
         be.prefs.want_running = false;
+        // Also with the choice of that start, so only the `down` keeps the node down.
         be.mark_boot_attempted_up();
+        be.remember_start(StartKey::AsAtBoot);
         let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
         drive_auto_start(&backend).await.expect("no error");
         let mut be = backend.lock().await;
@@ -25578,7 +25580,9 @@ mod tests {
             if what == "saved" {
                 let mut be = backend.lock().await;
                 (be.prefs.ssh_enabled, be.prefs.want_running) = (true, true);
+                // As a start at boot that failed leaves it.
                 be.mark_boot_attempted_up();
+                be.remember_start(StartKey::AsAtBoot);
             }
             let request = tokio::spawn(async move {
                 let (set, up) = (SetOptions::default(), UpOptions::default());
@@ -25589,9 +25593,13 @@ mod tests {
                     _ => drive_auto_start(&shared).await,
                 }
             });
-            while ASKED.load(SeqCst) < nth {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            let asked = async {
+                while ASKED.load(SeqCst) < nth {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let asked = tokio::time::timeout(Duration::from_secs(20), asked).await;
+            asked.unwrap_or_else(|_| panic!("{what} does not ask"));
             let lock = tokio::time::timeout(Duration::from_secs(2), backend.lock()).await;
             let free = lock.is_ok();
             drop(lock);
