@@ -3247,11 +3247,6 @@ impl WifCreds {
         config.auth_exchange_attempts = 1;
     }
 
-    /// Whether `config` has credentials of this kind, from a command or from the environment.
-    fn are_in(config: &tailscale::Config) -> bool {
-        config.client_id.is_some() || config.client_secret.is_some() || config.id_token.is_some()
-    }
-
     fn apply_to_config(&self, config: &mut tailscale::Config) {
         use secrecy::ExposeSecret as _;
         config.client_id = self.client_id.clone();
@@ -9130,8 +9125,8 @@ impl Backend {
         // path, so it cannot cause `finish_up` to reject its own device. (The superseded-orphan
         // early-return above never reaches here, so a discarded stale build never bumps.)
         self.bump_generation();
-        // With workload-identity credentials nobody can tell which of the two the server answers.
-        let one_start = new_node_key || withhold_credentials || WifCreds::are_in(&pending_config);
+        // Also beside workload-identity credentials of the environment: the engine uses an auth key first.
+        let one_start = new_node_key || withhold_credentials;
         let env = (!one_start)
             .then(|| pending_config.auth_key.clone())
             .flatten()

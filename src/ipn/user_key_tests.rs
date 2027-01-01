@@ -661,6 +661,34 @@ async fn a_rebuild_takes_no_key_from_the_environment() {
     set_env(None);
 }
 
+/// The environment has an auth key and workload-identity credentials. The engine uses the key, so that one is
+/// kept for the login.
+#[tokio::test]
+async fn credentials_beside_the_key_of_the_environment_do_not_cost_the_key() {
+    for by_user in [false, true] {
+        for way in ["set", "engine ends", "up"] {
+            let what = format!("by a user: {by_user}, {way}");
+            let answer = watch::Sender::new(Answer::Down);
+            let server = control(answer.subscribe()).await;
+            let node = Daemon::on_server("beside", server.clone(), LONG).await;
+            set_env(Some(ENV));
+            ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = Some("client".into()));
+            let first = match by_user {
+                true => build_again(&node, &server, "up").await,
+                false => boot(&node).await,
+            };
+            assert_eq!(first, "env", "{what}");
+            for turn in 0..2 {
+                let sent = build_again(&node, &server, way).await;
+                assert_eq!(sent, "env", "{what}, turn {turn}");
+            }
+            node.end().await;
+        }
+    }
+    ENV_CLIENT_SECRET.with(|s| *s.borrow_mut() = None);
+    set_env(None);
+}
+
 /// Something changes while the first build of an `up` or of a start runs. The build that replaces it is for
 /// the same login, so it has the same key, also beside workload-identity credentials of the environment.
 #[tokio::test]
@@ -930,6 +958,25 @@ async fn another_server_does_not_get_the_key() {
         }
         node.end().await;
     }
+}
+
+/// The user names another server. The open login ends, but the key of the policy and the one of the
+/// environment are for any server that the user chooses, as before.
+#[tokio::test]
+async fn a_server_that_the_user_names_gets_the_key_of_the_policy_or_of_the_environment() {
+    for source in ["policy", "env"] {
+        let (node, _server, answer) = open_login(&format!("named-{source}"), source, false).await;
+        let other = control(answer.subscribe()).await;
+        let opts = UpOptions {
+            control_url: Some(other),
+            ..UpOptions::default()
+        };
+        let up = async || drive_up(&node.be, None, None, opts).await.unwrap();
+        assert_eq!(name_of(next_build(&node, up).await), source);
+        node.end().await;
+    }
+    set_env(None);
+    set_policy(None);
 }
 
 /// `up --force-reauth` ends the open login and its key.

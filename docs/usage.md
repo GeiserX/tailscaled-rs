@@ -96,9 +96,11 @@ a plain `tnet up` does not take `TS_AUTH_KEY` of `tailnetd` in its place.
 `tnet up --force-reauth` without a key of its own drops the key of the open login. Then it takes the `AuthKey` of the system
 policy, or `TS_AUTH_KEY` of `tailnetd`, also one that the server refused before. Without such a key it gives a login link.
 
-The key of a login goes only to the control server that it was given for. `TS_AUTH_KEY` of `tailnetd` also goes to another
-server that you name with `tnet up --login-server` or `tnet login`. Credentials for workload identity (`--client-id`,
-`--client-secret`, `--id-token`) count as a key of the command, but they are not kept after that command.
+The key of a login goes only to the control server that it was given for. The `AuthKey` of the system policy and
+`TS_AUTH_KEY` of `tailnetd` also go to another server that you name with `tnet up --login-server` or `tnet login`.
+
+Credentials for workload identity (`--client-id`, `--client-secret`, `--id-token`) count as a key of the command, but they
+are not kept after that command.
 
 `tnet up --timeout <DURATION>` (Go `tailscale up --timeout`) waits for the node to reach the Running
 state after bringing it up, exiting non-zero on timeout — useful to gate a follow-up step on

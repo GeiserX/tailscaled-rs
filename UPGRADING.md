@@ -20,8 +20,9 @@ Each start for the same server gets the key until the server takes it or refuses
   [docs/usage.md](docs/usage.md).
 - **A second `tnet up` without a key goes on with the login that is open.** On a node that never logged in, Go drops the
   key there and shows a login link. `tnet logout` and a switch to another profile drop the key.
-- **Another control server does not get the key**, and it is dropped. The exception is `TS_AUTH_KEY` of `tailnetd`:
-  if you name the other server yourself, with `tnet up --login-server` or `tnet login`, it gets that key, as before.
+- **Another control server does not get the key**, and it is dropped. There are two exceptions: the `AuthKey` of the
+  system policy and `TS_AUTH_KEY` of `tailnetd`. If you name the other server yourself, with `tnet up --login-server` or
+  `tnet login`, it gets such a key, as before.
 - **After a refusal, no later start gets the key**, and `tnet status` says which key the server refused. Give the node
   another key, or run `tnet up` for a login link. To try the same key once more, name it again with
   `tnet up --auth-key`. `tailnetd` tries the keys that it has itself again when it starts. It reads the file of the system
