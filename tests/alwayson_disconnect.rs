@@ -109,7 +109,7 @@ async fn a_policy_file_decides_whether_a_node_may_be_disconnected() {
     // of the second key.
     let err = be
         .down(Actor::Operator {
-            reason: Some("scheduled maintenance"),
+            reason: Some("scheduled maintenance".into()),
         })
         .await
         .expect_err("a reason must not lift a refusal the policy never offered to lift");
@@ -185,7 +185,9 @@ async fn a_policy_file_decides_whether_a_node_may_be_disconnected() {
     );
     // Go tests the reason for `== \"\"`, so an empty one is no reason at all.
     let err = be
-        .down(Actor::Operator { reason: Some("") })
+        .down(Actor::Operator {
+            reason: Some("".into()),
+        })
         .await
         .expect_err("an empty reason is no reason");
     assert_eq!(
@@ -201,7 +203,7 @@ async fn a_policy_file_decides_whether_a_node_may_be_disconnected() {
     // 3. …and a real reason gets through, all the way to a persisted disconnect.
     // ---------------------------------------------------------------------------------------
     be.down(Actor::Operator {
-        reason: Some("scheduled maintenance"),
+        reason: Some("scheduled maintenance".into()),
     })
     .await
     .expect("a reasoned disconnect must be permitted under an override policy");
@@ -242,7 +244,7 @@ async fn a_policy_file_decides_whether_a_node_may_be_disconnected() {
     let before = tokio::time::Instant::now();
     bounded
         .down(Actor::Operator {
-            reason: Some("laptop returned to IT"),
+            reason: Some("laptop returned to IT".into()),
         })
         .await
         .expect("a reasoned disconnect must be permitted");

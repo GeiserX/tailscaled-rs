@@ -76,6 +76,10 @@ pub(super) struct Tailnet {
     map: Value,
     /// What nodes answered to control's own requests (c2n), by the path of the ping.
     c2n: HashMap<String, String>,
+    /// The audit records that control took.
+    pub(super) audit: Vec<Value>,
+    /// The HTTP status for audit records, in place of success.
+    pub(super) audit_status: Option<u16>,
 }
 
 impl Tailnet {
@@ -413,6 +417,18 @@ async fn respond(
                 }
             });
         }
+    } else if path == "/machine/audit-log" {
+        let known = tailnet
+            .borrow()
+            .accepted
+            .contains_key(body["NodeKey"].as_str().unwrap());
+        let status = if known { 200 } else { 401 };
+        let status = tailnet.borrow().audit_status.unwrap_or(status);
+        if status == 200 {
+            tailnet.send_modify(|tailnet| tailnet.audit.push(body));
+        }
+        let response = Response::builder().status(status);
+        return Ok(response.body(Reply(reply_body)).unwrap());
     } else if let Some(path) = path.strip_prefix("/machine/tka/") {
         let mut answer = Err(String::new());
         tailnet.send_modify(|tailnet| {

@@ -56,7 +56,6 @@ The flags that are only stored are [listed below](#commands-and-flags).
 | `up`, `set` | no `mac-app-connector` risk, as the app connector itself is refused | `risks.go:18` | app connector |
 | `set` | `--sync=false` is refused | `up.go:975` | engine (ask #34) |
 | `switch --list` | the columns for the tailnet and the account are empty | `switch.go` | daemon (ask #42) |
-| `down`, `logout` | `--reason` is kept on this node and is not sent to the admin | `down.go` | daemon (ask #41) |
 | `ping` | `--size` is refused | `ping.go` | engine (ask #38) |
 | `file cp` | does not ask the system's DNS for a target that is no peer | `file.go` | daemon |
 | `debug` | has 19 of Go's verbs. Absent are mainly those that look into or disturb a running daemon, such as `component-logs`, `daemon-goroutines`, `daemon-logs`, `derp`, `localapi`, `peer-endpoint-changes`, `rotate-disco-key` and `ts2021`. | `debug.go` | daemon |

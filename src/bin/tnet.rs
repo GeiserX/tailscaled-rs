@@ -1231,9 +1231,8 @@ enum Command {
         /// "disconnect not allowed: reason required". With `AlwaysOn.Enabled` alone the disconnect is
         /// refused whatever you type here — that policy offers no override.
         ///
-        /// SCOPE: the same as `logout --reason` (which see) — the refusal is enforced by this
-        /// daemon, but the audit record a permitted disconnect leaves is written to the daemon's own
-        /// log and NOT forwarded to the control plane: this daemon does not send it there yet.
+        /// With both settings, the admin of the tailnet gets the text and your user name on this
+        /// machine. Without them, the text is not used.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`), e.g. `lose-ssh`
@@ -1259,9 +1258,8 @@ enum Command {
         /// policy (`tnet syspolicy list`) the logout is refused, unless
         /// `AlwaysOn.OverrideWithReason` is also set — and then this text is what lifts the refusal.
         ///
-        /// SCOPE: in Go the reason also lands in the node's audit log, which control keeps. Here the
-        /// audit record is written to the daemon's own log and is NOT forwarded to the control plane:
-        /// this daemon does not send it there yet.
+        /// With both settings, the admin of the tailnet gets the text and your user name on this
+        /// machine. Without them, the text is not used.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },

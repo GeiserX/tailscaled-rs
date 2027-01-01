@@ -1869,10 +1869,10 @@ flag already parses today and is refused at runtime with a message naming this g
 (`check_exit_node_suggest_flags` in `src/bin/tnet.rs`), so the same command line keeps working the day
 this lands. Consumed via a pin bump. Tracked in daemon bead tsd-reb30066. — daemon lane
 
-## 41. ✅ SHIPPED IN THE ENGINE, not used yet — A client audit-log submission to control — so `logout --reason` / `down --reason` reach the tailnet
+## 41. ✅ SHIPPED — A client audit-log submission to control — so `logout --reason` / `down --reason` reach the tailnet
 
-> **Status 2026-12-23:** shipped after v0.68.0 (`Device::send_audit_log`). The daemon does not use it yet, so
-> `--reason` still reaches only the daemon's log. The text below is the ask as filed.
+> **Status 2027-01-01:** the engine has it since v0.69.0 (`Device::send_audit_log`, `AuditLogger`), and the
+> daemon uses it (`src/ipn/audit.rs`). The text below is the ask as filed.
 
 **Why:** Upstream's `--reason` exists to satisfy a tailnet policy that requires a justification, and
 that policy is enforced on the **control plane**, not on the node. `runLogout`

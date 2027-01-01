@@ -986,9 +986,8 @@ pub enum Request {
         /// Same SCOPE as [`Logout::reason`](Request::Logout): the reason is what lifts the always-on
         /// refusal (`ipn::alwayson`) on a node whose policy file sets `AlwaysOn.Enabled` **and**
         /// `AlwaysOn.OverrideWithReason` — without it the daemon answers Go's "disconnect not
-        /// allowed: reason required" and the node stays up. What is still missing is delivery: the
-        /// audit record a permitted disconnect leaves goes to the daemon's own log, not to the
-        /// control plane: the daemon does not use the engine's audit-log call yet (ask #41).
+        /// allowed: reason required" and the node stays up. The reason of a permitted disconnect goes to
+        /// the admin (`ipn/audit.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -1003,12 +1002,10 @@ pub enum Request {
         /// which is also what an older client sending the bare `{"cmd":"logout"}` deserializes to.
         ///
         /// SCOPE: in Go the reason is what lets a user disconnect a node whose MDM policy requires a
-        /// justification, and it is recorded in the node's audit log. This fork now enforces the
-        /// first half: a policy file (see [`SyspolicyList`](Request::SyspolicyList)) that sets
+        /// justification, and the admin gets it. So it is here: a policy file (see [`SyspolicyList`](Request::SyspolicyList)) that sets
         /// `AlwaysOn.Enabled` makes the daemon refuse this logout outright, and one that also sets
-        /// `AlwaysOn.OverrideWithReason` makes it refuse a logout with no reason. The second half is
-        /// still local — the audit record is written to the daemon's own log rather than shipped to
-        /// control: the daemon does not use the engine's audit-log call yet (ask #41).
+        /// `AlwaysOn.OverrideWithReason` makes it refuse a logout with no reason. The reason of a
+        /// permitted logout goes to the admin (`ipn/audit.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

@@ -73,6 +73,7 @@ use crate::localapi::{PeerReport, SelfReport, StatusReport};
 use crate::prefs::{ExitNodeChoice, Prefs};
 
 pub mod alwayson;
+mod audit;
 mod auto_start;
 mod captive;
 mod change_user;
@@ -5199,6 +5200,8 @@ pub struct Backend {
     /// [`stop_device`](Backend::stop_device) before the device stops. Only ever populated in a daemon built with the `ssh`
     /// cargo feature; without it, spawning is a no-op and this stays `None`.
     ssh_task: Option<tokio::task::JoinHandle<()>>,
+    /// Sends the reason of a disconnect to the admin.
+    audit: audit::Audit,
     /// Whether this daemon can start a session as another user: [`change_user::check`]. A field so
     /// that tests can choose the answer.
     change_user: fn() -> Result<()>,
@@ -5925,6 +5928,7 @@ impl Backend {
             #[cfg(test)]
             host_hangs: None,
             host_cleanup: HostCleanup::default(),
+            audit: audit::Audit::default(),
             ssh_task: None,
             change_user: change_user::check,
             ssh_refused: None,
@@ -6951,6 +6955,7 @@ impl Backend {
                 }
             }
         }
+        self.audit.forget(&self.state_dir, id)?;
         remove(&prefs_path, changed).await?;
         remove(&serve_path, changed).await?;
         // Only now, so that a temporary file that cannot be removed leaves no half of a profile.
@@ -9160,6 +9165,8 @@ impl Backend {
         self.apply_peer_state_edits_made_during_bring_up(&device, &pending_config)
             .await;
         self.device = Some(device.clone());
+        self.audit
+            .start(&self.state_dir, &self.current_profile, &device);
         self.device_server = Some(pending_config.control_server_url.clone());
         {
             let mut state = pending_cache_coord.inner.lock().await;
@@ -9692,29 +9699,34 @@ impl Backend {
     /// does qualify is the window after a disconnect this gate PERMITTED and before the next
     /// reconcile point, where a second `down` is genuinely a no-op.
     ///
-    /// A permitted disconnect that the policy *required a reason for* leaves Go's audit record. This
-    /// daemon does not send it to control yet (engine ask #41), so it goes to the daemon log
-    /// under Go's action name — written before the teardown, so a disconnect that then fails is
-    /// still explained.
-    async fn check_disconnect_policy(&self, actor: alwayson::Actor<'_>) -> Result<()> {
+    /// The result is the record for the admin, if the policy *required a reason*. The caller passes it to
+    /// [`record_disconnect`](Backend::record_disconnect) once nothing else refuses the command.
+    async fn check_disconnect_policy(&self, actor: alwayson::Actor<'_>) -> Result<Option<String>> {
         if !self.wants_running() {
-            return Ok(());
+            return Ok(None);
         }
-        // Go's `actor.Username()` is best-effort and, outside Windows, has no implementation — so
-        // Go itself takes the no-username branch on every platform this daemon runs on. The LocalAPI
-        // peer is identified here by uid rather than by name (see `crate::auth`); resolving that uid
-        // to a passwd entry is the one thing a username branch would need, and it is a call-site
-        // change when it arrives, not a reshaping of the record.
-        let username = None;
         let profile = self.current_profile_name().await;
-        if let Some(details) = self.decide_disconnect(actor, &profile, username)? {
-            tracing::info!(
-                action = alwayson::AUDIT_NODE_DISCONNECT,
-                details = %details,
-                "audit: always-on disconnect permitted by policy"
-            );
-        }
+        Ok(self.decide_disconnect(actor, &profile)?)
+    }
+
+    /// Save the record of a disconnect, before anything is torn down. An error refuses the disconnect, as
+    /// in Go (`ipn/ipnauth/policy.go:73`).
+    fn record_disconnect(&mut self, details: Option<String>) -> Result<()> {
+        let Some(details) = details else {
+            return Ok(());
+        };
+        self.audit
+            .disconnect(&self.state_dir, &self.current_profile, details)?;
+        // Without the text: it is for the admin.
+        tracing::info!("the always-on policy allows the disconnect: its reason goes to the admin");
         Ok(())
+    }
+
+    /// Before the engine stops, and while control still knows the login.
+    async fn stop_audit(&mut self) {
+        if let Some(device) = self.device.clone() {
+            self.audit.stop(&device).await;
+        }
     }
 
     /// What the system policy says about a disconnect.
@@ -9722,13 +9734,12 @@ impl Backend {
         &self,
         actor: alwayson::Actor<'_>,
         profile: &str,
-        username: Option<&str>,
     ) -> Result<Option<String>, alwayson::DisconnectRefused> {
         #[cfg(test)]
         if let Some(settings) = &self.test_sys_policy {
-            return alwayson::check_disconnect_for_test(settings, actor, profile, username);
+            return alwayson::check_disconnect_for_test(settings, actor, profile);
         }
-        alwayson::check_disconnect_policy(actor, profile, username)
+        alwayson::check_disconnect_policy(actor, profile)
     }
 
     /// Bring the node down (`WantRunning = false`) without logging out; tears down the engine.
@@ -9756,10 +9767,11 @@ impl Backend {
 
     /// [`down`](Backend::down) without the error for a failed save.
     async fn stop_node(&mut self, actor: alwayson::Actor<'_>) -> Result<()> {
-        self.check_disconnect_policy(actor).await?;
+        let record = self.check_disconnect_policy(actor).await?;
         if matches!(actor, alwayson::Actor::Operator { .. }) {
             self.check_config_unlocked()?;
         }
+        self.record_disconnect(record)?;
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
         // before the flip below. A `down` on an already-down node is not a disconnect, nor is one on a node
@@ -9805,6 +9817,7 @@ impl Backend {
             // Without the old key the profile is a new node, which may go to any server.
             self.prefs.control_server_lost = false;
             self.prefs.no_key = true;
+            self.audit.forget(&self.state_dir, &self.current_profile)?;
         }
         wiped
     }
@@ -9980,13 +9993,16 @@ impl Backend {
         // logout is a disconnect (Go routes it through the same `editPrefsLocked` with
         // `WantRunning:false`, so the same `ipnauth.Disconnect` check applies), and a refusal must
         // leave the registration intact.
-        self.check_disconnect_policy(actor).await?;
+        let record = self.check_disconnect_policy(actor).await?;
         // Go answers a logout without a node key with success before it checks the lock, and changes
         // nothing (`ipn/ipnlocal/local.go:7602-7626`).
         if self.config_locked && !self.has_node_key {
             return Ok(());
         }
         self.check_config_unlocked()?;
+        self.record_disconnect(record)?;
+        // After the logout, control does not take the record any more.
+        self.stop_audit().await;
         // 1. Best-effort control-plane deregistration while the device is still alive. (Let-chain
         // rather than nested `if let` — clippy::collapsible_if; mirrors the `&&`-let style this
         // module already uses, e.g. the revert-guard arms.)
@@ -12121,6 +12137,8 @@ impl Backend {
         // Step 1e: and every ping leg. A leg that is still running lost its race or has no answer
         // yet; a request still waiting for one gets an error.
         self.ping_legs.shutdown().await;
+        // Step 1f: and the audit records. This waits only if there are some and control does not answer.
+        self.stop_audit().await;
         // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
         // device; `stop` ends the engine under it, so its key feed closes and its state is free.
         let deadline = shutdown_deadline();
@@ -13712,6 +13730,7 @@ mod tests {
             #[cfg(test)]
             host_hangs: None,
             host_cleanup: HostCleanup::default(),
+            audit: audit::Audit::default(),
             ssh_task: None,
             change_user: change_user::check,
             ssh_refused: None,
@@ -15651,7 +15670,7 @@ mod tests {
         let mut be = backend_for(&dir);
         be.prefs.want_running = true;
         be.down(alwayson::Actor::Operator {
-            reason: Some("laptop returned to IT"),
+            reason: Some("laptop returned to IT".into()),
         })
         .await
         .expect("an unmanaged node may always disconnect");
@@ -29229,11 +29248,17 @@ mod tests {
         serve::save(&sc, &dir, "work").await.unwrap();
         let serve_file = serve::config_path(&dir, "work");
         assert!(serve_file.exists());
+        for (profile, why) in [("work", "ill"), (profile::DEFAULT_PROFILE_ID, "tired")] {
+            be.audit.disconnect(&dir, profile, why.into()).unwrap();
+        }
 
         be.switch_profile(profile::DEFAULT_PROFILE_ID)
             .await
             .unwrap();
         be.delete_profile("work").await.unwrap();
+        let unsent = std::fs::read_to_string(dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME));
+        let unsent = unsent.unwrap();
+        assert!(!unsent.contains("ill") && unsent.contains("tired"));
         assert!(
             !serve_file.exists(),
             "deleting a profile must remove its serve-config.json"

@@ -12,10 +12,10 @@ use tailscale::DeviceState;
 use tokio::sync::watch;
 
 use super::{
-    SetOptions, State,
-    alwayson::Actor,
-    drive_set,
-    late_start_tests::{Answer, control},
+    SetOptions, State, UpOptions,
+    alwayson::{Actor, Reason},
+    build_device, drive_set,
+    late_start_tests::{Answer, Tailnet, control_for},
     profile, reconnect_loop, reconnect_now,
     restart_tests::{Daemon, LONG},
     syspolicy,
@@ -26,29 +26,59 @@ use super::{
 };
 
 const OPERATOR: Actor<'_> = Actor::Operator {
-    reason: Some("a test"),
+    reason: Some(Reason {
+        text: "a test",
+        user: Some("alice"),
+    }),
 };
 
 /// A node that is logged in, with a system policy that reconnects it `after` a disconnect.
 async fn managed(name: &str, after: &str) -> Daemon {
-    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
-    POLICY_AUTH_KEY.with(|k| *k.borrow_mut() = None);
-    let answer = watch::Sender::new(Answer::Accept);
-    let server = control(answer.subscribe()).await;
-    // The server lives as long as the sender does.
-    std::mem::forget(answer);
-    let node = Daemon::on_server(name, server, LONG).await;
+    managed_in(name, after, watch::Sender::default()).await
+}
+
+fn policy(after: &str) -> Option<Vec<crate::localapi::PolicySetting>> {
     let policy = format!(
         r#"{{"AlwaysOn.Enabled": true, "AlwaysOn.OverrideWithReason": true, "ReconnectAfter": "{after}"}}"#
     );
-    node.be.lock().await.test_sys_policy = Some(syspolicy::resolve_json_for_test(&policy).unwrap());
+    Some(syspolicy::resolve_json_for_test(&policy).unwrap())
+}
+
+/// The same, in this tailnet.
+async fn managed_in(name: &str, after: &str, tailnet: watch::Sender<Tailnet>) -> Daemon {
+    ENV_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+    POLICY_AUTH_KEY.with(|k| *k.borrow_mut() = None);
+    let answer = watch::Sender::new(Answer::Accept);
+    let server = control_for(answer.subscribe(), tailnet).await;
+    // The server lives as long as the sender does.
+    std::mem::forget(answer);
+    let node = Daemon::on_server(name, server, LONG).await;
+    node.be.lock().await.test_sys_policy = policy(after);
+    log_in(&node).await;
+    node
+}
+
+async fn log_in(node: &Daemon) {
     node.up(Some("tskey-auth-FIRST")).await;
     node.until("running", async |be| {
         be.current_device_state() == Some(DeviceState::Running)
     })
     .await;
     node.be.lock().await.record_enrolment().await.unwrap();
-    node
+}
+
+async fn disconnect(node: &Daemon, way: &str) -> anyhow::Result<()> {
+    let mut be = node.be.lock().await;
+    match way {
+        "down" => be.down(OPERATOR).await,
+        _ => be.logout(OPERATOR).await,
+    }
+}
+
+/// What is saved of the audit records.
+fn unsent(node: &Daemon) -> String {
+    let file = node.dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME);
+    std::fs::read_to_string(file).unwrap_or_default()
 }
 
 fn builds(node: &Daemon) -> usize {
@@ -74,15 +104,17 @@ async fn step(mut task: Pin<&mut impl Future<Output = ()>>) {
 }
 
 /// Without a reason, the policy refuses a `down` and a `logout` of a node that runs, and nothing changes. With
-/// one, the reason goes to the log.
+/// one, the admin has the reason when the command ends, and our own log does not.
 #[tokio::test]
 async fn the_always_on_policy_asks_for_a_reason_to_disconnect() {
     for way in ["down", "logout"] {
-        let node = managed("reason", "1h").await;
+        let tailnet = watch::Sender::<Tailnet>::default();
+        let node = managed_in("reason", "1h", tailnet.clone()).await;
         let mut be = node.be.lock().await;
         let engine = be.device.clone().unwrap();
         let (key, before) = (std::fs::read(&be.key_path).unwrap(), builds(&node));
         for reason in [None, Some("")] {
+            let reason = reason.map(Reason::from);
             let actor = Actor::Operator { reason };
             let refused = match way {
                 "down" => be.down(actor).await,
@@ -99,22 +131,93 @@ async fn the_always_on_policy_asks_for_a_reason_to_disconnect() {
             assert_eq!(builds(&node), before, "{way}");
         }
         drop(engine);
+        drop(be);
         let logs = LogLines::default();
         {
             let _guard = logs.capture();
-            match way {
-                "down" => be.down(OPERATOR).await.unwrap(),
-                _ => be.logout(OPERATOR).await.unwrap(),
-            }
+            disconnect(&node, way).await.unwrap();
         }
         let text = logs.text();
-        assert!(
-            text.contains("DISCONNECT_NODE") && text.contains("is being disconnected: a test"),
-            "{way}: {text}"
-        );
+        assert!(text.contains("reason goes to the admin"), "{way}: {text}");
+        assert!(!text.contains("a test"), "{way}: {text}");
+        let records = tailnet.borrow().audit.clone();
+        assert_eq!(records.len(), 1, "{way}: {records:?}");
+        assert_eq!(records[0]["Action"], "DISCONNECT_NODE");
+        let details = records[0]["Details"].as_str().unwrap();
+        let end = r#" is being disconnected by "alice": a test"#;
+        assert!(details.ends_with(end), "{way}: {details}");
+        assert!(!unsent(&node).contains("a test"), "{way}");
+        node.end().await;
+    }
+}
+
+/// While control takes no records, a `down` keeps the record for the next start. A `logout` ends the login
+/// that the record is about, and the next login can be in another tailnet, so the record is deleted.
+#[tokio::test]
+async fn a_reason_that_is_not_sent_waits_for_the_same_login() {
+    for way in ["down", "logout"] {
+        let tailnet = watch::Sender::<Tailnet>::default();
+        tailnet.send_modify(|tailnet| tailnet.audit_status = Some(503));
+        let node = managed_in("unsent", "1h", tailnet.clone()).await;
+        disconnect(&node, way).await.unwrap();
+        assert_eq!(unsent(&node).contains("a test"), way == "down", "{way}");
+
+        tailnet.send_modify(|tailnet| tailnet.audit_status = None);
+        log_in(&node).await;
+        let mut control = tailnet.subscribe();
+        if way == "down" {
+            let sent = control.wait_for(|tailnet| !tailnet.audit.is_empty());
+            let sent = tokio::time::timeout(LONG, sent).await;
+            sent.expect("sent").unwrap();
+        }
+        // The stop sends what is left, so after it the count is final.
+        node.be.lock().await.down(Actor::Daemon).await.unwrap();
+        let sent = usize::from(way == "down");
+        assert_eq!(tailnet.borrow().audit.len(), sent, "{way}");
+        assert!(!unsent(&node).contains("a test"), "{way}");
+        node.end().await;
+    }
+}
+
+/// The admin asked for a reason, so without the record there is no disconnect.
+#[tokio::test]
+async fn a_reason_that_cannot_be_saved_refuses_the_disconnect() {
+    for way in ["down", "logout"] {
+        let node = managed("unsaved", "1h").await;
+        let file = node.dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME);
+        std::fs::create_dir(&file).unwrap();
+        let refused = disconnect(&node, way).await.expect_err(way);
+        let start = "disconnect not allowed: cannot save the reason for the admin: ";
+        assert!(format!("{refused:#}").starts_with(start), "{refused:#}");
+        let be = node.be.lock().await;
+        assert!(be.wants_running() && be.key_path.exists(), "{way}");
+        assert_eq!(be.current_device_state(), Some(DeviceState::Running));
         drop(be);
         node.end().await;
     }
+}
+
+/// A node that is not connected cannot send the record, so a `down` does not wait for it.
+#[tokio::test]
+async fn a_down_of_a_node_that_is_not_connected_does_not_wait_to_send_the_reason() {
+    let answer = watch::Sender::new(Answer::Hold);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("offline", server, LONG).await;
+    {
+        let mut be = node.be.lock().await;
+        let pending = be.begin_up(UpOptions::default(), None).await.unwrap();
+        let built = build_device(&pending, None).await.unwrap();
+        be.finish_up(pending, Ok(built)).await.unwrap();
+        be.test_sys_policy = policy("1h");
+        let begun = std::time::Instant::now();
+        be.down(OPERATOR).await.unwrap();
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+    assert!(unsent(&node).contains("a test"));
+    assert!(tailnet.borrow().audit.is_empty());
+    node.end().await;
 }
 
 /// The reconnect of the policy is for a node that a user took down. Go stops its timer at a logout too.
