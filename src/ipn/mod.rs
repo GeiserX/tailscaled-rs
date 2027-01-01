@@ -8108,29 +8108,19 @@ impl Backend {
                         .map_err(|e| anyhow!("set accept-dns failed: {e:?}"))?;
                     ops.push(LiveSetOp::AcceptDns(self.prefs.accept_dns));
                 }
-                if named_advertise_routes {
-                    // Already pre-validated as `ipnet::IpNet` at the top of `begin_set` (before any
-                    // mutation/persist), the byte-identical parse `build_config` uses — so this parse
-                    // cannot fail here.
-                    let routes: Vec<ipnet::IpNet> = self
-                        .prefs
-                        .advertise_routes
-                        .iter()
-                        .map(|s| {
-                            s.parse()
-                                .expect("advertise routes pre-validated in begin_set")
-                        })
-                        .collect();
-                    dev.set_advertise_routes(routes.clone())
-                        .await
-                        .map_err(|e| anyhow!("set advertise-routes failed: {e:?}"))?;
-                    ops.push(LiveSetOp::AdvertiseRoutes(routes));
-                }
-                if named_advertise_exit_node {
-                    dev.set_advertise_exit_node(self.prefs.advertise_exit_node)
+                if named_advertise_routes || named_advertise_exit_node {
+                    // The routes can offer an exit node as well as the flag, so either one decides it.
+                    let (routes, exit_node) = config::advertised(&self.prefs)?;
+                    if named_advertise_routes {
+                        dev.set_advertise_routes(routes.clone())
+                            .await
+                            .map_err(|e| anyhow!("set advertise-routes failed: {e:?}"))?;
+                        ops.push(LiveSetOp::AdvertiseRoutes(routes));
+                    }
+                    dev.set_advertise_exit_node(exit_node)
                         .await
                         .map_err(|e| anyhow!("set advertise-exit-node failed: {e:?}"))?;
-                    ops.push(LiveSetOp::AdvertiseExitNode(self.prefs.advertise_exit_node));
+                    ops.push(LiveSetOp::AdvertiseExitNode(exit_node));
                 }
                 if named_exit_node_allow_lan_access {
                     // Since engine v0.68.0 this changes the TUN exit-node routes (local LAN subnets

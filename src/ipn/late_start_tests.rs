@@ -29,7 +29,11 @@ use tokio::{
 };
 use ts_control_noise::ChaCha20Poly1305BigEndian;
 
-use super::{Backend, UpOptions, build_device, serve};
+use super::{
+    Backend, UpOptions, build_device,
+    restart_tests::{Daemon, LONG},
+    serve,
+};
 
 /// What control answers a registration.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -888,4 +892,85 @@ async fn control_hears_that_the_node_did_not_update() {
     assert_eq!(host["StateEncrypted"], false, "{host}");
     device.stop();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The two default routes among `--advertise-routes` offer an exit node, as the flag does: in saved prefs, in
+/// the config file, and when they come or go on a node that runs. The engine gets them only as the flag.
+#[tokio::test]
+async fn the_two_default_routes_offer_an_exit_node() {
+    use super::{LiveSetOp, SetAction, SetOptions};
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("default-routes", server.clone(), LONG).await;
+    let offered = async |what: &str, wanted: &[&str]| {
+        let mut control = tailnet.subscribe();
+        let seen = control.wait_for(|tailnet| {
+            let node = tailnet.nodes.last();
+            let routes = node.and_then(|node| node["Hostinfo"]["RoutableIPs"].as_array());
+            let mut routes: Vec<_> = routes.into_iter().flatten().collect();
+            routes.sort_by_key(|route| route.to_string());
+            node.is_some() && routes == wanted
+        });
+        let seen = tokio::time::timeout(Duration::from_secs(20), seen).await;
+        assert!(seen.is_ok(), "{what}: {}", tailnet.borrow().nodes[0]);
+    };
+    let all = ["0.0.0.0/0", "10.0.0.0/8", "::/0"];
+    let subnet = "10.0.0.0/8".parse::<ipnet::IpNet>().unwrap();
+
+    // Prefs that an older version saved.
+    {
+        let mut be = node.be.lock().await;
+        be.prefs.advertise_routes = all.map(String::from).to_vec();
+        let config = be.build_config().await.unwrap();
+        assert_eq!(config.advertise_routes, [subnet]);
+        assert!(config.advertise_exit_node);
+    }
+    node.up(Some("tskey-auth-KEY")).await;
+    offered("start", &all).await;
+
+    // (the routes, the flag, what the engine gets, what control gets)
+    for (routes, flag, exit_node, wanted) in [
+        (Some(&all[1..2]), None, false, &all[1..2]),
+        (Some(&all[..]), None, true, &all[..]),
+        (Some(&all[1..2]), None, false, &all[1..2]),
+        (None, Some(true), true, &all[..]),
+        // The flag is still set.
+        (Some(&all[..]), None, true, &all[..]),
+        // The routes still offer it.
+        (None, Some(false), true, &all[..]),
+        (Some(&[][..]), None, false, &[][..]),
+    ] {
+        let name = format!("{routes:?}, {flag:?}");
+        let opts = SetOptions {
+            advertise_routes: routes.map(|routes| routes.iter().map(|r| r.to_string()).collect()),
+            advertise_exit_node: flag,
+            ..SetOptions::default()
+        };
+        let done = node.be.lock().await.begin_set(opts).await.unwrap();
+        let SetAction::Live(ops) = done.action else {
+            panic!("{name}: not live");
+        };
+        assert!(
+            ops.contains(&LiveSetOp::AdvertiseExitNode(exit_node)),
+            "{name}: {ops:?}"
+        );
+        let given = ops.iter().find_map(|op| match op {
+            LiveSetOp::AdvertiseRoutes(routes) => Some(routes.clone()),
+            _ => None,
+        });
+        let subnets = routes.map(|routes| vec![subnet; usize::from(routes.contains(&all[1]))]);
+        assert_eq!(given, subnets, "{name}");
+        offered(&name, wanted).await;
+    }
+
+    let file = json!({
+        "version": "alpha0", "ServerURL": server, "Locked": false, "AdvertiseRoutes": all,
+    });
+    super::tests::use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+    super::drive_reload_config(&node.be).await.unwrap();
+    offered("the config file", &all).await;
+    let config = node.be.lock().await.build_config().await.unwrap();
+    assert!(config.advertise_exit_node && config.advertise_routes == [subnet]);
+    node.end().await;
 }
