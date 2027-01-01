@@ -480,7 +480,18 @@ async fn only_a_refusal_ends_the_use_of_the_key() {
         answer.send_replace(trouble);
         // A device that asks this server at once.
         assert_eq!(build_again(&node, &server, "set").await, "user");
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        match trouble {
+            // The engine waits and reports nothing, so there is no state to look for.
+            Answer::Hold | Answer::Status(429) => {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            _ => {
+                node.until("the engine has the answer", async |be| {
+                    matches!(be.current_device_state(), Some(DeviceState::Failed(_)))
+                })
+                .await;
+            }
+        }
         {
             let be = node.be.lock().await;
             assert!(be.has_open_key(), "{trouble:?}");
