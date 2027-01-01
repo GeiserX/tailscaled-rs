@@ -307,12 +307,8 @@ pub struct Prefs {
     /// up/set --operator` / `ipn.Prefs.OperatorUser`). `None` (the default) = no operator. Maps to
     /// the engine `Config.operator_user`.
     ///
-    /// **Carried pref.** In Go this is purely a daemon-side LocalAPI authorization input; it never
-    /// touches the control protocol, and the engine (a library with no local API) never acts on it.
-    /// This daemon persists it and reports it, but its LocalAPI write policy is still the
-    /// root-or-owner-UID peer-credential check in [`crate::auth`] (THREAT_MODEL §4.1); consuming the
-    /// operator user there is a separate, still-unbuilt phase. So setting this today RECORDS the
-    /// intent — it neither widens nor narrows who may drive the daemon.
+    /// [`crate::auth`] gives this user write access to the LocalAPI, as Go does (THREAT_MODEL §4.1). It
+    /// never touches the control protocol, and the engine never acts on it.
     pub operator_user: Option<String>,
     /// A local display label for this node's login profile (Go `tailscale set --nickname` /
     /// `ipn.Prefs.ProfileName`). `None` (the default) = no nickname. Maps to the engine

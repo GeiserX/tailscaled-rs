@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `f73dc65c` (tag v0.75.1, since 2027-01-01) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `92bcb4d8` (tag v0.76.0, since 2027-01-01) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -26,6 +26,13 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump f73dc65c → 92bcb4d8 (v0.76.0), 2027-01-01.** The proxies look up a name with the new
+> `Device::resolve_dial`, which follows the rules of a dial and sends nothing to the target. Before, a connected UDP
+> socket did that in a blocking task. MagicDNS keeps the EDNS record in a short answer, and an answer over UDP is not
+> longer than the client allows. A WireGuard session that got too old while the host slept is renewed before data goes
+> out. A stale challenge of a peer relay no longer takes the place of the valid one. Capability version stays at 152.
+> No package joins or leaves the lockfile.
 
 > **Pin bump e130c07c → f73dc65c (v0.75.1), 2027-01-01.** No code of the daemon changes. On Linux, a start that
 > fails on a persistent TUN interface leaves the routes and policy rules of a crashed node there, so the traffic of

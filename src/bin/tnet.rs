@@ -234,9 +234,8 @@ struct UpLoginFlags {
     no_ssh: bool,
     /// Unix username allowed to operate this daemon without sudo (Go `tailscale up --operator`).
     /// Pass an EMPTY value (`--operator=`) to remove the operator, exactly as Go does; omitting
-    /// the flag leaves the setting unchanged. NOTE: this daemon only RECORDS the operator today —
-    /// LocalAPI writes are still gated purely on the peer UID (root or the daemon's owner;
-    /// THREAT_MODEL §4.1), so naming an operator grants that user nothing yet.
+    /// the flag leaves the setting unchanged. The operator can change
+    /// this node's settings. What touches the host itself still needs root, such as `--tun`.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
     /// Keep direct access to the local network while traffic goes through an exit node (Go
@@ -961,9 +960,8 @@ struct SetArgs {
     no_update_check: bool,
     /// Unix username allowed to operate this daemon without sudo (Go `tailscale set
     /// --operator`). Pass an EMPTY value (`--operator=`) to remove the operator, as Go does;
-    /// omitting the flag leaves the setting unchanged. NOTE: only RECORDED today — LocalAPI
-    /// writes are still gated purely on the peer UID (root or the daemon's owner; THREAT_MODEL
-    /// §4.1), so naming an operator grants that user nothing yet.
+    /// omitting the flag leaves the setting unchanged. The operator can change this
+    /// node's settings. What touches the host itself still needs root, such as `tnet up --tun`.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
     /// Nickname for this login profile (Go `tailscale set --nickname` / `Prefs.ProfileName`).
@@ -1809,7 +1807,8 @@ enum Command {
     /// Connect to a TCP port on a tailnet host and pipe stdin/stdout over the overlay (Go `tailscale
     /// nc`). Like netcat: bytes from stdin go to the peer, the peer's bytes go to stdout, until EOF.
     Nc {
-        /// Destination host: a tailnet IP or MagicDNS name.
+        /// Destination host: a name or an IP address. It is reached only through the tailnet: a node,
+        /// an address in an accepted subnet route, or anything else through the exit node.
         #[arg(value_name = "HOST")]
         host: String,
         /// Destination TCP port.

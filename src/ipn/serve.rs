@@ -1367,15 +1367,17 @@ fn service_backend(raw: &str) -> anyhow::Result<url::Url> {
 }
 
 use http_body_util::BodyExt as _;
+use hyper::body::Body as _;
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
     header,
 };
 use hyper_util::rt::TokioIo;
-type WebResponse = Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
+pub(crate) type WebResponse =
+    Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
 
-fn reply(status: u16, body: String) -> WebResponse {
+pub(crate) fn reply(status: u16, body: String) -> WebResponse {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1443,7 +1445,7 @@ const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// `ipn/ipnlocal/serve.go:823-837`), which can cut off an answer. Here the other side can go on. But a
 /// connection that only one side still holds must not stay for ever, so from then on it ends
 /// after [`IDLE_TIMEOUT`] without a byte.
-async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
+pub(crate) async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1511,7 +1513,7 @@ async fn copy_to_end(
 /// The HTTP/1 server that faces a client. Header names are written the way Go writes them.
 ///
 /// A request has no time limit once its head is there. Go has no limit for the head either.
-fn http_server() -> hyper::server::conn::http1::Builder {
+pub(crate) fn http_server() -> hyper::server::conn::http1::Builder {
     let mut server = hyper::server::conn::http1::Builder::new();
     server
         .title_case_headers(true)
@@ -1521,7 +1523,7 @@ fn http_server() -> hyper::server::conn::http1::Builder {
 }
 
 /// What a public connection carries after the backend agreed to an upgrade.
-type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+pub(crate) type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
 /// Serve the requests of one public Funnel connection from `backend`, a `host:port`. `client` is the
 /// address the relay gave for the public client.
@@ -1592,7 +1594,7 @@ async fn funnel_request(
     let protocol = upgrade_protocol(req.headers()).filter(|p| http_1_1 && !is_http(p));
     let client_side = hyper::upgrade::on(&mut req);
 
-    clean_headers(req.headers_mut(), true);
+    clean_request(req.headers_mut(), true);
     let headers = req.headers_mut();
     if let Some(host) = headers.get(header::HOST).cloned() {
         headers.insert("x-forwarded-host", host);
@@ -1617,7 +1619,17 @@ async fn funnel_request(
     *req.version_mut() = hyper::Version::HTTP_11;
 
     let socket = dial_backend(tokio::net::TcpStream::connect(backend)).await?;
-    let mut response = send_to_backend(socket, req).await?;
+    let response = send_to_backend(socket, req, true).await?;
+    answer_client(response, protocol, client_side)
+}
+
+/// Make the answer of a backend the answer for the client, with a tunnel when both agreed to the
+/// upgrade to `protocol`.
+pub(crate) fn answer_client(
+    mut response: Response<Incoming>,
+    protocol: Option<header::HeaderValue>,
+    client_side: hyper::upgrade::OnUpgrade,
+) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
     *response.version_mut() = hyper::Version::HTTP_11;
     let switched = upgrade_protocol(response.headers());
     let backend_side = hyper::upgrade::on(&mut response);
@@ -1644,7 +1656,7 @@ async fn funnel_request(
 
 /// The protocol a message asks to switch to, when its `Connection` header names the upgrade (Go
 /// `upgradeType`, `net/http/httputil/reverseproxy.go`).
-fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
+pub(crate) fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
     let named = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -1653,7 +1665,7 @@ fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
     headers.get(header::UPGRADE).filter(|_| named).cloned()
 }
 
-fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
+pub(crate) fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
     headers.insert(
         header::CONNECTION,
         header::HeaderValue::from_static("Upgrade"),
@@ -1664,7 +1676,7 @@ fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
 /// Whether `protocol` offers another version of HTTP, such as `h2c`. The proxy ignores such an
 /// upgrade, which RFC 9110 section 7.8 allows, because it would not see the requests that follow.
 /// The engine's Serve proxy does not pass them on either.
-fn is_http(protocol: &header::HeaderValue) -> bool {
+pub(crate) fn is_http(protocol: &header::HeaderValue) -> bool {
     protocol.as_bytes().split(|&b| b == b',').any(|offer| {
         let name = offer.split(|&b| b == b'/').next().unwrap_or_default();
         [&b"h2c"[..], b"h2", b"http"]
@@ -1702,7 +1714,8 @@ fn service_mount<'a>(web: &'a WebServerConfig, path: &str) -> Option<(&'a str, &
 // Go httputil.ReverseProxy and ipn/ipnlocal/serve.go:989-1016,1149-1207,1226-1229.
 // Never forward caller-provided identity, including underscore variants. Header names are in lower
 // case here, and removing a name removes each of its values.
-fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
+// `Trailer` stays, because hyper sends only the trailers that it names. Go announces them again.
+pub(crate) fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
     // hyper reads the body as chunked when both are there. The length must not go along.
     if headers.contains_key(header::TRANSFER_ENCODING) {
         headers.remove(header::CONTENT_LENGTH);
@@ -1714,8 +1727,8 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
         .flat_map(|v| v.split(','))
         .filter_map(|s| s.trim().parse::<header::HeaderName>().ok())
         // Go keeps Host outside the header map, so `Connection: host` cannot
-        // strip it (ipn/ipnlocal/serve.go:1008, httputil.ReverseProxy).
-        .filter(|name| name != header::HOST)
+        // strip it (ipn/ipnlocal/serve.go:1008, httputil.ReverseProxy). The same for the trailers.
+        .filter(|name| name != header::HOST && name != header::TRAILER)
         .collect::<Vec<_>>();
     for key in headers.keys() {
         let k = key.as_str().replace('_', "-");
@@ -1727,21 +1740,54 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
                 | "proxy-authenticate"
                 | "proxy-authorization"
                 | "te"
-                | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
-        ) || (request
-            && (k.starts_with("tailscale-")
-                || matches!(
-                    k.as_str(),
-                    "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
-                )))
+        ) || (request && is_identity(&k))
         {
             remove.push(key.clone());
         }
     }
     for key in remove {
         headers.remove(key);
+    }
+    if request && headers.contains_key(header::TRAILER) {
+        let names = headers.get_all(header::TRAILER).iter();
+        let names = names
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','));
+        let names = names.map(str::trim).filter(|name| {
+            let name = name.to_ascii_lowercase().replace('_', "-");
+            !name.is_empty() && !is_identity(&name)
+        });
+        let names = names.collect::<Vec<_>>().join(", ");
+        headers.remove(header::TRAILER);
+        if let Ok(names) = names.parse::<header::HeaderValue>()
+            && !names.is_empty()
+        {
+            headers.insert(header::TRAILER, names);
+        }
+    }
+}
+
+/// Whether `name`, in lower case and with `-` for `_`, tells a backend who the client is.
+fn is_identity(name: &str) -> bool {
+    name.starts_with("tailscale-")
+        || matches!(
+            name,
+            "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
+        )
+}
+
+/// [`clean_headers`] for a request, with Go's `Te: trailers` for a client that takes trailers.
+pub(crate) fn clean_request(headers: &mut hyper::HeaderMap, identity: bool) {
+    let trailers = headers
+        .get_all(header::TE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"trailers"));
+    clean_headers(headers, identity);
+    if trailers {
+        headers.insert(header::TE, header::HeaderValue::from_static("trailers"));
     }
 }
 
@@ -1776,9 +1822,14 @@ async fn service_request(
         target.push_str(query);
     }
     *req.uri_mut() = target.parse()?;
-    clean_headers(req.headers_mut(), true);
+    clean_request(req.headers_mut(), true);
+    // As Go's transport, whatever the client speaks. HTTP/1.1 needs a Host, and HTTP/1.0 may have none.
+    *req.version_mut() = hyper::Version::HTTP_11;
     if let Some(host) = req.headers().get(header::HOST).cloned() {
         req.headers_mut().insert("x-forwarded-host", host);
+    } else {
+        let host = &backend[url::Position::BeforeHost..url::Position::AfterPort];
+        req.headers_mut().insert(header::HOST, host.parse()?);
     }
     req.headers_mut()
         .insert("x-forwarded-for", peer.to_string().parse()?);
@@ -1796,9 +1847,10 @@ async fn service_request(
     .await?;
     let mut response = if backend.scheme() == "https" {
         let tls = tokio_rustls::TlsConnector::from(backend_tls_config()?);
-        send_to_backend(tls.connect(host.to_owned().try_into()?, socket).await?, req).await?
+        let socket = tls.connect(host.to_owned().try_into()?, socket).await?;
+        send_to_backend(socket, req, true).await?
     } else {
-        send_to_backend(socket, req).await?
+        send_to_backend(socket, req, true).await?
     };
     clean_headers(response.headers_mut(), false);
     Ok(response.map(|b| b.boxed_unsync()))
@@ -1833,8 +1885,15 @@ fn backend_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
-/// Send `req` over a connection of its own. The answer comes back as the backend sent it.
-async fn send_to_backend<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<Response<Incoming>>
+/// Send `req` over a connection of its own. The answer comes back as the backend sent it. `identity`:
+/// also keep the identity headers of the client out of the trailers, as [`clean_request`] does it for
+/// the headers. hyper drops these trailers already, because `Trailer` no longer names them. This is the
+/// second barrier.
+pub(crate) async fn send_to_backend<S>(
+    socket: S,
+    mut req: Request<Incoming>,
+    identity: bool,
+) -> anyhow::Result<Response<Incoming>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
@@ -1846,16 +1905,28 @@ where
         // It ends with the answer, or when the client goes away and drops the answer.
         let _ = connection.with_upgrades().await;
     });
-    // Keep untrusted request trailers out of the backend's identity headers too.
+    // Without this, hyper sends no body for a GET or a HEAD.
+    if !req.body().is_end_stream() && !req.headers().contains_key(header::CONTENT_LENGTH) {
+        let chunked = header::HeaderValue::from_static("chunked");
+        req.headers_mut().insert(header::TRANSFER_ENCODING, chunked);
+    }
     let req = req.map(|body| {
-        body.map_frame(|mut frame| {
+        body.map_frame(move |mut frame| {
             if let Some(trailers) = frame.trailers_mut() {
-                clean_headers(trailers, true);
+                clean_headers(trailers, identity);
             }
             frame
         })
     });
     Ok(sender.send_request(req).await?)
+}
+
+/// Whether `message` has its last chunk and its trailers, if its head says that it is chunked.
+#[cfg(test)]
+pub(crate) fn is_whole_if_chunked(message: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(message).to_ascii_lowercase();
+    !message.contains("\r\ntransfer-encoding: chunked\r\n")
+        || (message.contains("\r\n0\r\n") && message.ends_with("\r\n\r\n"))
 }
 
 #[cfg(test)]
@@ -2305,6 +2376,146 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Go sends a body with each method, and the trailers that the other side announced, both ways. A
+    /// client cannot give itself an identity in a trailer.
+    #[tokio::test]
+    async fn serve_and_funnel_send_a_chunked_body_and_its_trailers_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap().to_string();
+        for (funnel, method) in [
+            (false, "POST"),
+            (false, "GET"),
+            (true, "POST"),
+            (true, "GET"),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let address = address.clone();
+            let task = tokio::spawn(async move {
+                if funnel {
+                    return funnel_connection(server, &address, None).await;
+                }
+                let mut web = WebServerConfig::default();
+                let proxy = HttpHandler {
+                    proxy: format!("http://{address}"),
+                    ..Default::default()
+                };
+                web.handlers.insert("/".into(), proxy);
+                let endpoint = Arc::new(Endpoint {
+                    mode: tailscale::ServiceMode::Http { port: 80 },
+                    tls: false,
+                    target: ServiceTarget::Web(web),
+                });
+                service_connection(server, endpoint, "127.0.0.1".parse().unwrap()).await
+            });
+            let request = format!(
+                "{method} / HTTP/1.1\r\nHost: app\r\nConnection: close\r\nTE: trailers\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Trailer: X-Sum, Tailscale-User-Login, Tailscale_User_Name, X-Forwarded-For\r\n\r\n\
+                 2\r\nhi\r\n0\r\nX-Sum: 1\r\nTailscale-User-Login: fake\r\n\
+                 Tailscale_User_Name: fake\r\nX-Forwarded-For: fake\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut upstream, _) = backend.accept().await.unwrap();
+                let mut sent = Vec::new();
+                while !sent.windows(4).any(|w| w == b"\r\n\r\n") || !is_whole_if_chunked(&sent) {
+                    assert_ne!(upstream.read_buf(&mut sent).await.unwrap(), 0);
+                }
+                let sent = String::from_utf8(sent).unwrap().to_ascii_lowercase();
+                let case = format!("funnel={funnel} {method}: {sent}");
+                assert!(sent.contains("\r\n\r\n2\r\nhi\r\n0\r\n"), "{case}");
+                assert!(sent.contains("\r\nx-sum: 1\r\n"), "{case}");
+                assert!(sent.contains("\r\nte: trailers\r\n"), "{case}");
+                // Neither the values nor the names.
+                assert!(sent.contains("\r\ntrailer: x-sum\r\n"), "{case}");
+                assert!(!sent.contains("fake"), "{case}");
+                upstream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Done\r\n\r\n\
+                          3\r\nabc\r\n0\r\nX-Done: yes\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut got = String::new();
+                client.read_to_string(&mut got).await.unwrap();
+                let got = got.to_ascii_lowercase();
+                assert!(got.contains("\r\ntrailer: x-done\r\n"), "{case}{got}");
+                assert!(got.ends_with("\r\n0\r\nx-done: yes\r\n\r\n"), "{case}{got}");
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .expect("the exchange ends");
+        }
+    }
+
+    #[test]
+    fn the_trailer_header_names_no_identity_and_stays_otherwise() {
+        for (trailer, identity, want) in [
+            ("X-Sum, Tailscale-User-Login", true, Some("X-Sum")),
+            ("Tailscale_User_Name,x-forwarded-for", true, None),
+            (
+                "X-Sum, Tailscale-User-Login",
+                false,
+                Some("X-Sum, Tailscale-User-Login"),
+            ),
+        ] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(header::CONNECTION, "close, Trailer".parse().unwrap());
+            headers.insert(header::TRAILER, trailer.parse().unwrap());
+            clean_headers(&mut headers, identity);
+            let got = headers.get(header::TRAILER).map(|v| v.to_str().unwrap());
+            assert_eq!(got, want, "{trailer}");
+        }
+    }
+
+    /// Go's transport speaks HTTP/1.1 to the backend, whatever the client speaks.
+    #[tokio::test]
+    async fn serve_service_sends_an_http_1_0_request_as_1_1() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap().to_string();
+        for (host, want) in [("Host: app\r\n", "app"), ("", address.as_str())] {
+            let mut web = WebServerConfig::default();
+            let proxy = HttpHandler {
+                proxy: format!("http://{address}"),
+                ..Default::default()
+            };
+            web.handlers.insert("/".into(), proxy);
+            let endpoint = Arc::new(Endpoint {
+                mode: tailscale::ServiceMode::Http { port: 80 },
+                tls: false,
+                target: ServiceTarget::Web(web),
+            });
+            let (mut client, server) = tokio::io::duplex(4096);
+            let peer = "127.0.0.1".parse().unwrap();
+            let task = tokio::spawn(service_connection(server, endpoint, peer));
+            let request = format!("POST / HTTP/1.0\r\n{host}Content-Length: 2\r\n\r\nhi");
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut upstream, _) = backend.accept().await.unwrap();
+                let mut sent = Vec::new();
+                while !sent.ends_with(b"\r\n\r\nhi") {
+                    assert_ne!(upstream.read_buf(&mut sent).await.unwrap(), 0);
+                }
+                let sent = String::from_utf8(sent).unwrap();
+                assert!(sent.starts_with("POST / HTTP/1.1\r\n"), "{sent}");
+                assert!(sent.contains(&format!("\r\nHost: {want}\r\n")), "{sent}");
+                let answer =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+                upstream.write_all(answer).await.unwrap();
+                let mut got = String::new();
+                client.read_to_string(&mut got).await.unwrap();
+                // HTTP/1.0 has no chunks.
+                assert!(got.starts_with("HTTP/1.0 200 OK\r\n"), "{got}");
+                assert!(got.ends_with("\r\n\r\nabc"), "{got}");
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .expect("the exchange ends");
+        }
     }
 
     #[tokio::test]

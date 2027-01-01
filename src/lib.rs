@@ -64,6 +64,7 @@ pub mod httpproxy;
 pub mod ipforward;
 pub mod ipn;
 pub mod localapi;
+mod overlay_dial;
 pub mod portmap;
 pub mod prefs;
 pub mod qrcodes;

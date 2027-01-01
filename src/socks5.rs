@@ -8,9 +8,8 @@
 //! SOCKS5 proxy is the general-purpose escape hatch for that mode — point any SOCKS5-aware client at
 //! `localhost:1055` (curl `--socks5-hostname`, a browser, `ssh -o ProxyCommand`, …) and its
 //! connections are dialed **through the overlay** to tailnet peers, with no root and no TUN. This is
-//! exactly Go's model: the proxy reuses the engine's dialer ([`Device::connect_by_name`]), the same
-//! primitive `tnet nc` already uses, so a CONNECT to `host:port` resolves a MagicDNS name (or an IP
-//! literal) to a tailnet node and splices the streams.
+//! exactly Go's model: the proxy uses the dialer that `tnet nc` also uses, see
+//! [`crate::overlay_dial`].
 //!
 //! ## Scope (faithful to Go's `net/socks5` default)
 //!
@@ -20,15 +19,10 @@
 //!   local address the operator controls (the security boundary is the bind address, e.g.
 //!   `localhost:1055`, not SOCKS auth). If `USERNAME/PASSWORD` is offered we still select no-auth;
 //!   if no-auth is not offered we reply "no acceptable methods" and close.
-//! - **Address types:** IPv4 (`0x01`), DOMAINNAME (`0x03`), IPv6 (`0x04`) — all three are rendered to
-//!   a host string and dialed via [`Device::connect_by_name`], which resolves the string against the
-//!   netmap (a MagicDNS name → the peer's tailnet IP). NOTE: `connect_by_name` resolves by NAME and
-//!   does **not** parse a bare IP literal, so a `CONNECT 100.64.0.5:22` to a bare tailnet IP currently
-//!   fails `HostUnreachable` (a known gap vs Go, tracked in `tsd-httpfwd`'s sibling — use the peer's
-//!   MagicDNS name). Either way the proxy only ever reaches **tailnet** destinations; a non-tailnet
-//!   host (or an unresolvable name/IP) is answered with a SOCKS `HostUnreachable` reply and is
-//!   **never** dialed on the host network (no split-tunnel leak — the engine's dialer has no
-//!   host-socket egress path at all).
+//! - **Address types:** IPv4 (`0x01`), DOMAINNAME (`0x03`), IPv6 (`0x04`). All three are connected
+//!   through the tailnet only: to Tailscale addresses, to addresses in accepted subnet routes, and to
+//!   everything else through the exit node. Without a way there, the client gets a SOCKS error. The
+//!   proxy never connects from the host's own network.
 //!
 //! Bound only when the operator passes `--socks5-server <addr>`; off by default (Go is the same).
 
@@ -41,6 +35,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::ipn::Backend;
+use crate::overlay_dial::{DialError, device, dial};
 
 /// SOCKS protocol version 5 (the only version this server speaks).
 const SOCKS5_VERSION: u8 = 0x05;
@@ -55,6 +50,8 @@ const CMD_CONNECT: u8 = 0x01;
 mod reply {
     pub(super) const SUCCEEDED: u8 = 0x00;
     pub(super) const GENERAL_FAILURE: u8 = 0x01;
+    pub(super) const NOT_ALLOWED: u8 = 0x02;
+    pub(super) const NETWORK_UNREACHABLE: u8 = 0x03;
     pub(super) const HOST_UNREACHABLE: u8 = 0x04;
     pub(super) const COMMAND_NOT_SUPPORTED: u8 = 0x07;
     pub(super) const ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
@@ -70,11 +67,11 @@ mod atyp {
 /// Cap on a CONNECT to a busy server's connections — defense-in-depth against a local client opening
 /// unbounded overlay dials. Generous; the proxy is a local convenience, not a high-fanout service.
 const MAX_CONNECTIONS: usize = 256;
-/// Deadline for the SOCKS5 negotiation + CONNECT request + the overlay dial (everything BEFORE the
-/// splice). Without it a client that connects and sends nothing parks a handler task forever, holding
-/// a [`MAX_CONNECTIONS`] permit — 256 such idle connections wedge the proxy (a slowloris). The splice
-/// itself is deliberately NOT bounded (a proxied tunnel is legitimately long-lived). Matches the
-/// engine's own loopback SOCKS5 `HANDSHAKE_TIMEOUT`.
+/// Deadline for the SOCKS5 negotiation + CONNECT request. Without it a client that connects and sends
+/// nothing parks a handler task forever, holding a [`MAX_CONNECTIONS`] permit — 256 such idle
+/// connections wedge the proxy (a slowloris). The dial has a limit of its own. The splice itself is
+/// deliberately NOT bounded (a proxied tunnel is legitimately long-lived). Matches the engine's own
+/// loopback SOCKS5 `HANDSHAKE_TIMEOUT`.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Run the SOCKS5 proxy on `listen_addr` until `shutdown` resolves. Binds a TCP listener and serves
@@ -88,6 +85,7 @@ pub async fn serve(
 ) -> Result<()> {
     let (listener, bound) = crate::accept::bind("SOCKS5", listen_addr).await?;
     tracing::info!(addr = %bound, "SOCKS5 proxy listening (dials over the tailnet)");
+    crate::overlay_dial::warn_if_open_to_others("--socks5-server", &bound);
     crate::accept::serve(
         listener,
         "SOCKS5",
@@ -106,44 +104,53 @@ pub async fn serve(
 /// Handle one SOCKS5 client connection: method negotiation → CONNECT request → dial over the overlay
 /// → reply → bidirectional splice. Every failure path sends the correct SOCKS reply before closing.
 async fn handle_connection(mut client: TcpStream, backend: &Arc<Mutex<Backend>>) -> Result<()> {
-    // Bound the negotiation + CONNECT request + overlay dial with a deadline so a client that never
-    // sends (or a hung dial) cannot park this task forever holding a connection permit (slowloris).
-    // The splice AFTER this returns is intentionally left unbounded — a real tunnel is long-lived.
-    // On timeout we just drop the connection (the client is misbehaving; no reply is owed).
-    let overlay = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    // A client that never sends must not hold a connection permit forever (slowloris). The splice at
+    // the end has no limit: a real tunnel is long-lived.
+    let (host, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         negotiate_method(&mut client).await?;
-        let (host, port) = read_connect_request(&mut client).await?;
-
-        // Dial over the overlay using the engine's dialer (the same primitive `tnet nc` uses). An
-        // off-lock device handle, like the other diagnostics; if the node is down there is nothing to
-        // dial through, so reply GENERAL_FAILURE (the SOCKS analogue of "the proxy can't serve you").
-        let dev = { backend.lock().await.device_handle() };
-        let Some(dev) = dev else {
-            send_reply(&mut client, reply::GENERAL_FAILURE).await?;
-            bail!("SOCKS5 CONNECT {host}:{port} refused: node is not up");
-        };
-        match dev.connect_by_name(&host, port).await {
-            Ok(overlay) => {
-                send_reply(&mut client, reply::SUCCEEDED).await?;
-                Ok::<_, anyhow::Error>(overlay)
-            }
-            Err(e) => {
-                // A name that doesn't resolve to a tailnet node, or a peer that won't accept: HOST
-                // UNREACHABLE. We never fall back to a host-network dial (that would be a split-tunnel
-                // leak — the whole point is to reach the TAILNET).
-                send_reply(&mut client, reply::HOST_UNREACHABLE).await?;
-                bail!("SOCKS5 CONNECT {host}:{port} failed: {e}");
-            }
-        }
+        read_connect_request(&mut client).await
     })
     .await
-    {
-        Ok(res) => res?,
-        Err(_) => bail!("SOCKS5 handshake/dial timed out after {HANDSHAKE_TIMEOUT:?}"),
+    .map_err(|_| anyhow::anyhow!("SOCKS5 handshake timed out after {HANDSHAKE_TIMEOUT:?}"))??;
+
+    // A device handle taken off the lock, like the other diagnostics.
+    let dev = match device(backend).await {
+        Ok(dev) => dev,
+        Err(e) => {
+            send_reply(&mut client, reply_for(&e)).await?;
+            bail!("SOCKS5 CONNECT {host}:{port} failed: {e}");
+        }
     };
+    let Some(dev) = dev else {
+        send_reply(&mut client, reply::GENERAL_FAILURE).await?;
+        bail!("SOCKS5 CONNECT {host}:{port} refused: node is not up");
+    };
+    let overlay = match dial(&dev, &host, port).await {
+        Ok(overlay) => overlay,
+        Err(e) => {
+            send_reply(&mut client, reply_for(&e)).await?;
+            bail!("SOCKS5 CONNECT {host}:{port} failed: {e}");
+        }
+    };
+    // A tunnel can run for hours. It must not keep a stopped engine in memory.
+    drop(dev);
+    send_reply(&mut client, reply::SUCCEEDED).await?;
 
     splice(client, overlay).await;
     Ok(())
+}
+
+/// The reply code that comes nearest to `e`.
+fn reply_for(e: &DialError) -> u8 {
+    match e {
+        DialError::HostOnly => reply::NOT_ALLOWED,
+        DialError::NoRoute | DialError::ExitNodeGone | DialError::NoIpv6 => {
+            reply::NETWORK_UNREACHABLE
+        }
+        DialError::NoAddress { .. } | DialError::Timeout | DialError::Engine(_) => {
+            reply::HOST_UNREACHABLE
+        }
+    }
 }
 
 /// SOCKS5 method negotiation (RFC 1928 §3): read `VER NMETHODS METHODS...`, select no-auth. Replies
@@ -308,6 +315,34 @@ pub fn normalize_listen_addr(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that holds the lock of the daemon does not hold up a client without a limit.
+    #[tokio::test]
+    async fn a_client_does_not_wait_forever_for_the_lock() {
+        let (backend, held) = crate::overlay_dial::busy_backend("socks").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(async move { handle_connection(server, &backend).await });
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.unwrap();
+        client
+            .write_all(&[5, 1, 0, 1, 100, 64, 0, 9, 0, 80])
+            .await
+            .unwrap();
+        // From here on, the time runs as soon as nothing else does.
+        tokio::time::pause();
+        let mut answer = [0; 2];
+        let read = client.read_exact(&mut answer);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+        read.expect("it waits for the lock").unwrap();
+        assert_eq!(answer, [5, reply::HOST_UNREACHABLE]);
+        assert!(task.await.unwrap().is_err());
+        drop(held);
+    }
 
     #[test]
     fn normalize_bare_port_is_loopback() {

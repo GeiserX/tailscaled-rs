@@ -3,6 +3,28 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.83.0
+
+### `--operator` gives write access, and the help text said that it does not
+
+`tnet up --operator=<user>` and `tnet set --operator=<user>` let that user change the node without `sudo`: connect and
+disconnect it, and change its settings. That is so since 0.71.0, as in Go. But the help text and `docs/usage.md` still said
+that the setting is only stored and gives the user nothing. Only these texts change now.
+
+If you set an operator before 0.71.0, when it had no effect, that user got the access with the upgrade. To see who it is,
+run `tnet get operator`. To remove it, run `tnet set --operator=`. Each profile has its own operator, and both commands
+are for the current one.
+
+### The proxies reach more than before
+
+This is for a node that runs `tailnetd` with `--socks5-server` or `--outbound-http-proxy-listen`. Before, these proxies
+connected only to the name of a node, and the HTTP proxy only with `CONNECT`. Now they also reach IP addresses, accepted
+subnet routes and, through the exit node, the internet. The HTTP proxy also takes plain `http://` requests.
+
+The proxies have no password. If one of them listens on another address than `127.0.0.1`, everybody who can reach its port
+can now use all of this. To limit it, give the flag a port alone, such as `--socks5-server 1055`, or close the port in your
+firewall. `tailnetd` now writes a warning at the start for such a proxy.
+
 ## 0.82.1
 
 ### Linux: a start that fails after a crash keeps the host off the network

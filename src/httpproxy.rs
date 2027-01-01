@@ -6,54 +6,42 @@
 //!
 //! The sibling of the [SOCKS5 proxy](crate::socks5): the same general-purpose outbound path for the
 //! netstack (no-TUN) daemon, but for clients that speak the HTTP-proxy protocol (`https_proxy=...`,
-//! `curl -x`, system "HTTP proxy" settings) rather than SOCKS5. Both reuse the engine's overlay
-//! dialer ([`Device::connect_by_name`]) — the exact primitive `tnet nc` uses — so a `CONNECT` to a
-//! tailnet `host:port` resolves the host against the netmap (a MagicDNS name → the peer's tailnet IP)
-//! and splices the streams. (Like SOCKS5, `connect_by_name` resolves by NAME, not a bare IP literal,
-//! and only ever reaches tailnet destinations — an unresolvable/non-tailnet host fails the dial and
-//! is **never** dialed on the host network: no split-tunnel leak.)
+//! `curl -x`, system "HTTP proxy" settings) rather than SOCKS5. Both use the same dialer, see
+//! [`crate::overlay_dial`]: a connection goes through the tailnet or fails, and never leaves from the
+//! host's own network.
 //!
-//! ## Scope (faithful to Go's `httpProxyHandler`, with one honest reduction)
+//! ## Scope
 //!
-//! Go's handler serves **two** paths: `CONNECT` (HTTPS tunneling) and absolute-form forwarding (a
-//! plain `GET http://host/...`, via an `httputil.ReverseProxy`). This module implements the
-//! **`CONNECT`** path — the dominant case (every `https://` request through an HTTP proxy is a
-//! CONNECT tunnel) — faithfully:
-//! - success reply is Go's exact `HTTP/1.1 200 OK\r\n\r\n` (NOT the conventional
-//!   `200 Connection established`);
-//! - a dial failure is **HTTP 500** with a `Tailscale-Connect-Error: <err>` header, matching Go
-//!   (not the more typical 502/503);
-//! - unauthenticated (Go too — the bind address is the security boundary), CONNECT dials over the
-//!   overlay, and an unresolvable/non-tailnet host fails the dial → 500 (never a host-network
-//!   fallback: no split-tunnel leak).
+//! Both paths of Go's `httpProxyHandler`:
+//! - **`CONNECT`**: the tunnel for every `https://` request. The reply is Go's exact
+//!   `HTTP/1.1 200 OK\r\n\r\n`. A failed dial is a 500 with the header `Tailscale-Connect-Error`.
+//! - **a request with an absolute `http://` target**: sent on with the headers that Go's
+//!   `httputil.ReverseProxy` sends. A failed dial is a 502, as in Go, with the reason in the body.
 //!
-//! The absolute-form **forward** path (plain `GET http://…` proxying with hop-by-hop header
-//! stripping) is a tracked follow-up (`tsd-httpfwd`): it needs full HTTP/1.1 request+response
-//! parsing/relay, and is the less-common path (modern traffic is HTTPS → CONNECT). Until it lands, a
-//! non-CONNECT request is answered with a clear `501 Not Implemented` naming the gap — an honest
-//! omission, never a silent 400 of a request Go would have forwarded.
+//! There is no authentication (Go has none either): the bind address is the security boundary.
 //!
 //! Bound only when the operator passes `--outbound-http-proxy-listen <addr>`; off by default.
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use anyhow::{Context, Result};
+use hyper::body::{Body as _, Incoming};
+use hyper::header::{self, HeaderValue};
+use hyper::{Method, Request, Uri, Version};
+use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::ipn::Backend;
+use crate::ipn::serve::{self, Tunnel, WebResponse};
+use crate::overlay_dial::{device, dial};
 
 /// Cap on concurrent proxied connections (defense-in-depth; the proxy is a local convenience).
 const MAX_CONNECTIONS: usize = 256;
-/// Max bytes for the request line + headers before we give up (a client that never sends a complete
-/// request head must not grow the buffer without bound).
-const MAX_HEAD_BYTES: usize = 64 * 1024;
-/// Deadline for reading the request head + the overlay dial (everything BEFORE the CONNECT splice).
-/// Without it a client that connects and sends nothing parks a handler task forever, holding a
-/// [`MAX_CONNECTIONS`] permit (slowloris). The splice itself is left unbounded (a tunnel is
-/// long-lived). Mirrors [`crate::socks5`]'s `HANDSHAKE_TIMEOUT` and the engine loopback proxy.
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Deadline for the head of a request, and for the next request on an idle connection. Without it a
+/// client that connects and sends nothing holds a [`MAX_CONNECTIONS`] permit forever (slowloris). A
+/// tunnel has no limit. As in [`crate::socks5`].
+const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Run the outbound HTTP proxy on `listen_addr` until `shutdown` resolves. Errors only on the initial
 /// bind (a per-connection error is logged, never fatal) — matching Go, where a failed
@@ -65,6 +53,7 @@ pub async fn serve(
 ) -> Result<()> {
     let (listener, bound) = crate::accept::bind("HTTP-proxy", listen_addr).await?;
     tracing::info!(addr = %bound, "outbound HTTP proxy listening (dials over the tailnet)");
+    crate::overlay_dial::warn_if_open_to_others("--outbound-http-proxy-listen", &bound);
     crate::accept::serve(
         listener,
         "http-proxy",
@@ -80,189 +69,177 @@ pub async fn serve(
     Ok(())
 }
 
-/// Handle one HTTP-proxy client: read the request line, dispatch CONNECT (tunnel) vs everything else
-/// (the not-yet-implemented forward path → honest 501).
+/// Serve the requests of one client, then its tunnel, if there is one.
 async fn handle_connection(client: TcpStream, backend: &Arc<Mutex<Backend>>) -> Result<()> {
-    // Bound the request-head read + the overlay dial with a deadline so a client that never sends
-    // (or a hung dial) cannot park this task forever holding a connection permit (slowloris). The
-    // CONNECT splice runs AFTER this returns and is intentionally unbounded (a tunnel is long-lived).
-    let outcome =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handle_request_head(client, backend)).await {
-            Ok(res) => res?,
-            Err(_) => bail!("http-proxy: request head/dial timed out after {HANDSHAKE_TIMEOUT:?}"),
+    let from = client.peer_addr()?.ip();
+    let backend = backend.clone();
+    serve_client(client, from, move |host: String, port| {
+        let backend = backend.clone();
+        async move {
+            // Off-lock device handle.
+            let dev = device(&backend).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let dev = dev.context("node is not up")?;
+            dial(&dev, &host, port)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    })
+    .await
+}
+
+/// [`handle_connection`] with the dial as a parameter, for the tests.
+async fn serve_client<D, F, S>(client: TcpStream, from: std::net::IpAddr, dial: D) -> Result<()>
+where
+    D: Fn(String, u16) -> F,
+    F: Future<Output = Result<S>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let tunnel = std::sync::Mutex::new(None);
+    let (dial, slot) = (&dial, &tunnel);
+    let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+        let (response, upgraded) = if req.method() == Method::CONNECT {
+            connect(req, dial).await
+        } else {
+            forward(req, from, dial).await
         };
-    // CONNECT that dialed OK → splice (outside the timeout). Everything else already replied + closed.
-    if let HeadOutcome::Tunnel { client, overlay } = outcome {
-        splice(client, overlay).await;
-    }
-    Ok(())
-}
-
-/// What [`handle_request_head`] resolved to: either a CONNECT tunnel ready to splice, or `Done`
-/// (every error/501/400/500 path already wrote its reply and closed, so the caller does nothing).
-enum HeadOutcome {
-    Tunnel {
-        client: TcpStream,
-        overlay: tailscale::netstack::TcpStream,
-    },
-    Done,
-}
-
-/// Read the request line, dispatch CONNECT (parse + drain headers + dial + 200 reply) vs everything
-/// else (the not-yet-implemented forward path → honest 501). Returns a [`HeadOutcome`] so the caller
-/// can run the (unbounded) splice OUTSIDE this function's [`HANDSHAKE_TIMEOUT`].
-async fn handle_request_head(
-    client: TcpStream,
-    backend: &Arc<Mutex<Backend>>,
-) -> Result<HeadOutcome> {
-    let mut reader = BufReader::new(client);
-
-    // Read the request line: `METHOD TARGET HTTP/1.x`.
-    let mut request_line = String::new();
-    let n = read_line_capped(&mut reader, &mut request_line, MAX_HEAD_BYTES).await?;
-    if n == 0 {
-        return Ok(HeadOutcome::Done); // client closed before sending anything
-    }
-    let request_line = request_line.trim_end();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(reader, backend, target).await
-    } else {
-        // The absolute-form forward path (Go forwards a `GET http://…` via ReverseProxy) is a tracked
-        // follow-up (tsd-httpfwd). Answer honestly with 501 — NOT a silent 400 of a request Go would
-        // forward. We must still drain the rest of the request head so the write isn't on a
-        // half-read connection, but we don't parse it.
-        let body = "501 Not Implemented: this proxy currently supports only the CONNECT method \
-                    (HTTPS tunneling). Plain absolute-form HTTP forwarding is not yet implemented \
-                    (tsd-httpfwd); use CONNECT, or the SOCKS5 proxy (--socks5-server).";
-        let resp = format!(
-            "HTTP/1.1 501 Not Implemented\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let mut client = reader.into_inner();
-        client.write_all(resp.as_bytes()).await?;
-        client.flush().await?;
-        // Replied + closing; no splice. (Logged at debug via the bail in the caller's spawn.)
-        bail!(
-            "http-proxy: non-CONNECT method {method:?} not implemented (forward path is tsd-httpfwd)"
-        );
-    }
-}
-
-/// The CONNECT path: parse `host:port`, drain the remaining request headers, dial over the overlay,
-/// reply `HTTP/1.1 200 OK` (Go's exact line). On success returns [`HeadOutcome::Tunnel`] so the caller
-/// splices OUTSIDE the handshake timeout; every error path writes its reply and returns `Done`/errs.
-async fn handle_connect(
-    mut reader: BufReader<TcpStream>,
-    backend: &Arc<Mutex<Backend>>,
-    target: &str,
-) -> Result<HeadOutcome> {
-    let Some((host, port)) = parse_authority(target) else {
-        let mut client = reader.into_inner();
-        write_simple_status(
-            &mut client,
-            400,
-            "Bad Request",
-            "bogus CONNECT target (want host:port)",
-        )
+        *slot.lock().unwrap() = upgraded;
+        Ok::<_, std::convert::Infallible>(response)
+    });
+    serve::http_server()
+        .header_read_timeout(HEAD_TIMEOUT)
+        // Go's reply to a CONNECT has no other header.
+        .auto_date_header(false)
+        .serve_connection(TokioIo::new(client), service)
+        .with_upgrades()
         .await?;
-        bail!("http-proxy: bad CONNECT target {target:?}");
+    // Here and not in a task of its own, so that it counts as a connection of the proxy.
+    let tunnel = tunnel.into_inner().unwrap();
+    match tunnel {
+        Some(tunnel) => tunnel.await,
+        None => Ok(()),
+    }
+}
+
+/// The host and the port of `uri`, if it names both. The host is without the brackets of IPv6.
+fn target(uri: &Uri, default_port: Option<u16>) -> Option<(String, u16)> {
+    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
+    let port = match uri.authority()?.port() {
+        Some(port) => port.as_str().parse().ok()?,
+        None => default_port?,
     };
+    (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
+}
 
-    // Drain the rest of the request head (the headers up to the blank line). A CONNECT has no body;
-    // we ignore the headers (no auth), but must consume them so the splice starts at the tunnel body.
-    drain_headers(&mut reader).await?;
-
-    // Off-lock device handle; if the node is down there's nothing to dial through → 500 like Go.
-    let dev = { backend.lock().await.device_handle() };
-    let Some(dev) = dev else {
-        let mut client = reader.into_inner();
-        write_connect_error(&mut client, "node is not up").await?;
-        bail!("http-proxy CONNECT {host}:{port} refused: node is not up");
+async fn connect<F, S>(
+    mut req: Request<Incoming>,
+    dial: impl FnOnce(String, u16) -> F,
+) -> (WebResponse, Option<Tunnel>)
+where
+    F: Future<Output = Result<S>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let Some((host, port)) = target(req.uri(), None) else {
+        let why = "bogus CONNECT target (want host:port)";
+        return (serve::reply(400, why.into()), None);
     };
-
-    match dev.connect_by_name(&host, port).await {
-        Ok(overlay) => {
-            let mut client = reader.into_inner();
-            // Go writes exactly "HTTP/1.1 200 OK\r\n\r\n" (NOT "200 Connection established").
-            client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
-            client.flush().await?;
-            // Hand the spliceable pair back so the (unbounded) tunnel runs outside HANDSHAKE_TIMEOUT.
-            Ok(HeadOutcome::Tunnel { client, overlay })
-        }
+    // hyper would take the first bytes of the tunnel for the body.
+    if !req.body().is_end_stream() {
+        return (serve::reply(400, "a CONNECT has no body".into()), None);
+    }
+    let overlay = match dial(host, port).await {
+        Ok(overlay) => overlay,
         Err(e) => {
-            // Go: HTTP 500 + a `Tailscale-Connect-Error` header (never a host-network fallback).
-            let mut client = reader.into_inner();
-            write_connect_error(&mut client, &e.to_string()).await?;
-            bail!("http-proxy CONNECT {host}:{port} failed: {e}");
+            tracing::debug!(error = %e, "http-proxy: CONNECT failed");
+            let why = e.to_string();
+            let mut response = serve::reply(500, why.clone());
+            if let Ok(value) = HeaderValue::from_str(&sanitize_header_value(&why)) {
+                response
+                    .headers_mut()
+                    .insert("tailscale-connect-error", value);
+            }
+            return (response, None);
         }
-    }
+    };
+    let client = hyper::upgrade::on(&mut req);
+    let tunnel = async move {
+        // With what the client sent before it had the reply.
+        let client = TokioIo::new(client.await?);
+        Ok(serve::splice(client, overlay).await?)
+    };
+    let mut response = serve::reply(200, String::new());
+    response.headers_mut().clear();
+    (response, Some(Box::pin(tunnel)))
 }
 
-/// Parse a CONNECT authority `host:port` into `(host, port)`. Handles a bracketed IPv6 literal
-/// (`[::1]:443`). Returns `None` if there is no port or the port is invalid. Pure → unit-testable.
-fn parse_authority(target: &str) -> Option<(String, u16)> {
-    let target = target.trim();
-    if let Some(rest) = target.strip_prefix('[') {
-        // `[ipv6]:port`
-        let (host, after) = rest.split_once(']')?;
-        let port = after.strip_prefix(':')?;
-        let port: u16 = port.parse().ok()?;
-        if host.is_empty() || port == 0 {
-            return None;
-        }
-        return Some((host.to_string(), port));
+/// Send a request with an absolute target to its server. Go: `httputil.ReverseProxy` with an empty
+/// `Director`.
+async fn forward<F, S>(
+    req: Request<Incoming>,
+    from: std::net::IpAddr,
+    dial: impl FnOnce(String, u16) -> F,
+) -> (WebResponse, Option<Tunnel>)
+where
+    F: Future<Output = Result<S>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let refused = |why: &str| (serve::reply(400, why.into()), None);
+    match req.uri().scheme_str() {
+        None => return refused("bogus RequestURI; must be absolute URL or CONNECT"),
+        Some("http") => {}
+        Some(_) => return refused("only http:// can be sent to this proxy; use CONNECT for https"),
     }
-    // `host:port` — split on the LAST colon (host has no colon in the non-bracketed form).
-    let (host, port) = target.rsplit_once(':')?;
-    let port: u16 = port.parse().ok()?;
-    if host.is_empty() || port == 0 {
-        return None;
-    }
-    Some((host.to_string(), port))
+    let Some((host, port)) = target(req.uri(), Some(80)) else {
+        return refused("bogus RequestURI; it names no host");
+    };
+    let sent = async {
+        let socket = dial(host, port).await?;
+        send(req, from, socket).await
+    };
+    sent.await.unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "http-proxy: request failed");
+        (serve::reply(502, format!("Bad Gateway: {e}")), None)
+    })
 }
 
-/// Read header lines from `reader` until the blank line that terminates the request head (or EOF /
-/// the byte cap). Discards them — the CONNECT proxy consults no headers (no auth). Bounded so a
-/// header flood can't grow memory without limit.
-async fn drain_headers(reader: &mut BufReader<TcpStream>) -> Result<()> {
-    let mut total = 0usize;
-    loop {
-        let mut line = String::new();
-        let n = read_line_capped(reader, &mut line, MAX_HEAD_BYTES.saturating_sub(total)).await?;
-        if n == 0 {
-            break; // EOF before the blank line — client hung up; let the caller proceed/close.
-        }
-        total += n;
-        if line == "\r\n" || line == "\n" {
-            break; // end of header block
-        }
-        if total >= MAX_HEAD_BYTES {
-            bail!("http-proxy: request head exceeded {MAX_HEAD_BYTES} bytes");
-        }
-    }
-    Ok(())
-}
+async fn send<S>(
+    mut req: Request<Incoming>,
+    from: std::net::IpAddr,
+    socket: S,
+) -> Result<(WebResponse, Option<Tunnel>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let protocol = serve::upgrade_protocol(req.headers())
+        .filter(|p| req.version() == Version::HTTP_11 && !serve::is_http(p));
+    let client_side = hyper::upgrade::on(&mut req);
 
-/// `read_line` with a byte cap: reads up to and including the next `\n`, but errors if the line would
-/// exceed `cap` (so a newline-less flood can't grow `buf` unbounded). Returns bytes read (0 = EOF).
-async fn read_line_capped(
-    reader: &mut BufReader<TcpStream>,
-    buf: &mut String,
-    cap: usize,
-) -> Result<usize> {
-    let mut raw = Vec::new();
-    let mut limited = reader.take((cap as u64).saturating_add(1));
-    let n = limited.read_until(b'\n', &mut raw).await?;
-    if raw.len() as u64 > cap as u64 {
-        bail!("http-proxy: request line exceeded {cap} bytes");
+    // The name in the target counts, not the header `Host` (Go `Request.Host`).
+    let uri = std::mem::take(req.uri_mut());
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    let host = HeaderValue::from_str(authority.rsplit('@').next().unwrap_or_default())?;
+    *req.uri_mut() = match uri.path_and_query() {
+        Some(path) => path.clone().into(),
+        None => Uri::from_static("/"),
+    };
+    *req.version_mut() = Version::HTTP_11;
+
+    let headers = req.headers_mut();
+    serve::clean_request(headers, false);
+    headers.insert(header::HOST, host);
+    if let Some(protocol) = &protocol {
+        serve::set_upgrade(headers, protocol);
     }
-    buf.push_str(&String::from_utf8_lossy(&raw));
-    Ok(n)
+    // Go adds the client to the list that is there.
+    let mut forwarded: Vec<u8> = Vec::new();
+    for earlier in headers.get_all("x-forwarded-for") {
+        forwarded.extend_from_slice(earlier.as_bytes());
+        forwarded.extend_from_slice(b", ");
+    }
+    forwarded.extend_from_slice(from.to_string().as_bytes());
+    headers.insert("x-forwarded-for", HeaderValue::from_bytes(&forwarded)?);
+
+    let response = serve::send_to_backend(socket, req, false).await?;
+    serve::answer_client(response, protocol, client_side)
 }
 
 /// Max length of the `Tailscale-Connect-Error` header value. A diagnostic fits easily; the cap stops
@@ -283,53 +260,6 @@ fn sanitize_header_value(err: &str) -> String {
         .to_string()
 }
 
-/// Write Go's CONNECT-failure response: `HTTP/1.1 500 Internal Server Error` with the
-/// `Tailscale-Connect-Error: <err>` header (sanitized to a single header-safe line).
-async fn write_connect_error(client: &mut TcpStream, err: &str) -> Result<()> {
-    let safe = sanitize_header_value(err);
-    let resp = format!(
-        "HTTP/1.1 500 Internal Server Error\r\nTailscale-Connect-Error: {safe}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-    );
-    client.write_all(resp.as_bytes()).await?;
-    client.flush().await?;
-    Ok(())
-}
-
-/// Write a minimal `HTTP/1.1 <code> <reason>` response with a short text body.
-async fn write_simple_status(
-    client: &mut TcpStream,
-    code: u16,
-    reason: &str,
-    body: &str,
-) -> Result<()> {
-    let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    client.write_all(resp.as_bytes()).await?;
-    client.flush().await?;
-    Ok(())
-}
-
-/// Bidirectionally splice the client socket and the overlay stream until either side closes — the
-/// same shape as the SOCKS5 / nc / serve splices.
-async fn splice<O>(client: TcpStream, overlay: O)
-where
-    O: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let (mut cr, mut cw) = client.into_split();
-    let (mut or, mut ow) = tokio::io::split(overlay);
-    let client_to_peer = async {
-        let _ = tokio::io::copy(&mut cr, &mut ow).await;
-        let _ = ow.shutdown().await;
-    };
-    let peer_to_client = async {
-        let _ = tokio::io::copy(&mut or, &mut cw).await;
-        let _ = cw.shutdown().await;
-    };
-    tokio::join!(client_to_peer, peer_to_client);
-}
-
 /// Validate a `--outbound-http-proxy-listen` address (same rule as the SOCKS5 flag): a bare port →
 /// `127.0.0.1:<port>` (loopback default, since the proxy is unauthenticated), a full `host:port`
 /// as-is. Pure → unit-testable. Delegates to the shared SOCKS5 normalizer so both flags agree.
@@ -340,34 +270,304 @@ pub fn normalize_listen_addr(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    #[test]
-    fn parse_authority_host_port() {
-        assert_eq!(
-            parse_authority("example.ts.net:443"),
-            Some(("example.ts.net".to_string(), 443))
-        );
-        assert_eq!(
-            parse_authority("100.64.0.9:22"),
-            Some(("100.64.0.9".to_string(), 22))
-        );
+    /// A command that holds the lock of the daemon does not hold up a client without a limit.
+    #[tokio::test]
+    async fn a_client_does_not_wait_forever_for_the_lock() {
+        let (backend, held) = crate::overlay_dial::busy_backend("http").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for request in ["CONNECT web:443", "GET http://web/"] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let backend = backend.clone();
+            let task = tokio::spawn(async move { handle_connection(server, &backend).await });
+            let request = format!("{request} HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            // Let the proxy read it. From then on, the time runs as soon as nothing else does.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::pause();
+            let mut answer = String::new();
+            let read = client.read_to_string(&mut answer);
+            let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+            read.expect("it waits for the lock").unwrap();
+            assert!(answer.contains("no answer within 30 s"), "{answer}");
+            tokio::time::resume();
+            task.await.unwrap().unwrap();
+        }
+        drop(held);
     }
 
     #[test]
-    fn parse_authority_ipv6_bracketed() {
-        assert_eq!(
-            parse_authority("[fd7a:115c:a1e0::1]:443"),
-            Some(("fd7a:115c:a1e0::1".to_string(), 443))
+    fn target_needs_a_host_and_a_port() {
+        let at = |uri: &str, port| target(&uri.parse().unwrap(), port);
+        let is = |host: &str, port| Some((host.to_owned(), port));
+        assert_eq!(at("example.ts.net:443", None), is("example.ts.net", 443));
+        assert_eq!(at("100.64.0.9:22", None), is("100.64.0.9", 22));
+        assert_eq!(at("[fd7a::1]:443", None), is("fd7a::1", 443));
+        assert_eq!(at("http://u:p@web/x", Some(80)), is("web", 80));
+        assert_eq!(at("http://web:81/", Some(80)), is("web", 81));
+        for bad in ["example.ts.net", "host:0", "host:99999", "/path"] {
+            assert_eq!(at(bad, None), None, "{bad}");
+        }
+    }
+
+    /// What the proxy sends to the server for `request`, and what the client gets back when the server
+    /// answers with `answer`. `None`: the dial fails.
+    async fn exchange(request: &str, answer: Option<&str>) -> (String, String, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (proxied, _) = listener.accept().await.unwrap();
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let near = std::sync::Mutex::new(answer.map(|_| near));
+        let dialed = std::sync::Mutex::new(Vec::new());
+        let proxy = serve_client(proxied, [192, 0, 2, 7].into(), |host, port| {
+            dialed.lock().unwrap().push(format!("{host}:{port}"));
+            let near = near.lock().unwrap().take();
+            async move { near.context("no route in the tailnet") }
+        });
+        let server = async {
+            let mut got = vec![0; 1 << 14];
+            let Some(answer) = answer else {
+                return String::new();
+            };
+            let mut n = far.read(&mut got).await.unwrap();
+            while !serve::is_whole_if_chunked(&got[..n]) {
+                n += far.read(&mut got[n..]).await.unwrap();
+            }
+            far.write_all(answer.as_bytes()).await.unwrap();
+            far.shutdown().await.unwrap();
+            String::from_utf8_lossy(&got[..n]).into_owned()
+        };
+        let asker = async {
+            client.write_all(request.as_bytes()).await.unwrap();
+            // A client that stops to send before it has an answer is gone for the server.
+            let mut first = [0; 1 << 12];
+            let n = client.read(&mut first).await.unwrap();
+            let mut got = String::from_utf8_lossy(&first[..n]).into_owned();
+            if !request.contains("Connection: close") {
+                client.shutdown().await.unwrap();
+            }
+            client.read_to_string(&mut got).await.unwrap();
+            got
+        };
+        let (_, sent, got) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(proxy, server, asker)
+        })
+        .await
+        .expect("the exchange ends");
+        let dialed = dialed.lock().unwrap().clone();
+        (sent, got, dialed)
+    }
+
+    fn lower(text: &str) -> String {
+        text.to_ascii_lowercase()
+    }
+
+    /// Go `httputil.ReverseProxy`: `removeHopByHopHeaders`, `Te: trailers` put back, and the client
+    /// added to `X-Forwarded-For`.
+    #[tokio::test]
+    async fn a_plain_request_goes_on_with_the_headers_of_go() {
+        let (sent, got, dialed) = exchange(
+            "POST http://web.ts.net:81/a?b=c HTTP/1.1\r\nHost: other\r\nAccept: */*\r\n\
+             Proxy-Authorization: Basic c2VjcmV0\r\nProxy-Connection: keep-alive\r\n\
+             Connection: close, X-Hop\r\nX-Hop: 1\r\nKeep-Alive: 5\r\nTE: gzip, trailers\r\n\
+             X-Forwarded-For: 198.51.100.1\r\nTailscale-User-Login: a\r\nContent-Length: 2\r\n\r\nhi",
+            Some(
+                "HTTP/1.1 201 Created\r\nContent-Length: 3\r\nKeep-Alive: 9\r\nX-Kept: yes\r\n\
+                 Proxy-Authenticate: Basic\r\n\r\nabc",
+            ),
+        )
+        .await;
+        assert_eq!(dialed, ["web.ts.net:81"]);
+        let sent = lower(&sent);
+        assert!(sent.starts_with("post /a?b=c http/1.1\r\n"), "{sent}");
+        for line in [
+            "\r\nhost: web.ts.net:81\r\n",
+            "\r\naccept: */*\r\n",
+            "\r\nte: trailers\r\n",
+            "\r\nx-forwarded-for: 198.51.100.1, 192.0.2.7\r\n",
+            "\r\ntailscale-user-login: a\r\n",
+            "\r\ncontent-length: 2\r\n",
+        ] {
+            assert!(sent.contains(line), "{line:?} in {sent}");
+        }
+        for gone in ["proxy-", "x-hop", "keep-alive", "gzip", "user-agent"] {
+            assert!(!sent.contains(gone), "{gone} in {sent}");
+        }
+        assert!(sent.ends_with("\r\n\r\nhi"), "{sent}");
+        let got = lower(&got);
+        assert!(got.starts_with("http/1.1 201 created\r\n"), "{got}");
+        assert!(got.contains("\r\nx-kept: yes\r\n") && got.ends_with("\r\n\r\nabc"));
+        assert!(!got.contains("keep-alive") && !got.contains("proxy-authenticate"));
+    }
+
+    /// Go sends a body with each method, and the trailers that the other side announced, both ways.
+    #[tokio::test]
+    async fn a_chunked_body_and_its_trailers_go_on() {
+        for method in ["POST", "GET", "HEAD"] {
+            let (sent, got, _) = exchange(
+                &format!(
+                    "{method} http://web/ HTTP/1.1\r\nHost: web\r\nTransfer-Encoding: chunked\r\n\
+                     TE: trailers\r\nTrailer: X-Sum, Tailscale-User-Login\r\n\r\n\
+                     2\r\nhi\r\n0\r\nX-Sum: 1\r\nTailscale-User-Login: a\r\n\r\n"
+                ),
+                Some(if method == "HEAD" {
+                    "HTTP/1.1 200 OK\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Done\r\n\r\n\
+                     3\r\nabc\r\n0\r\nX-Done: yes\r\n\r\n"
+                }),
+            )
+            .await;
+            let (sent, got) = (lower(&sent), lower(&got));
+            assert!(got.starts_with("http/1.1 200 ok\r\n"), "{method}: {got}");
+            assert!(sent.contains("\r\n\r\n2\r\nhi\r\n0\r\n"), "{sent}");
+            assert!(sent.contains("\r\nx-sum: 1\r\n"), "{sent}");
+            // As the headers of this proxy, which keep these names.
+            assert!(sent.contains("\r\ntailscale-user-login: a\r\n"), "{sent}");
+            if method != "HEAD" {
+                assert!(got.contains("\r\ntrailer: x-done\r\n"), "{got}");
+                assert!(got.ends_with("\r\n0\r\nx-done: yes\r\n\r\n"), "{got}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_becomes_a_tunnel() {
+        let (sent, got, dialed) = exchange(
+            "GET http://web/ws HTTP/1.1\r\nHost: web\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\n\r\n",
+            Some(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\r\nframes",
+            ),
+        )
+        .await;
+        assert_eq!(dialed, ["web:80"]);
+        assert!(
+            lower(&sent).contains("\r\nupgrade: websocket\r\n"),
+            "{sent}"
+        );
+        assert!(
+            got.starts_with("HTTP/1.1 101 ") && got.ends_with("\r\n\r\nframes"),
+            "{got}"
         );
     }
 
-    #[test]
-    fn parse_authority_rejects_bad() {
-        assert_eq!(parse_authority("example.ts.net"), None); // no port
-        assert_eq!(parse_authority("host:0"), None); // port 0
-        assert_eq!(parse_authority("host:notaport"), None);
-        assert_eq!(parse_authority(":443"), None); // empty host
-        assert_eq!(parse_authority(""), None);
+    /// The bytes that a client sends right behind the CONNECT are part of the tunnel.
+    #[tokio::test]
+    async fn connect_has_the_reply_of_go_and_loses_no_byte() {
+        let (sent, got, dialed) = exchange(
+            "CONNECT [fd7a::1]:443 HTTP/1.1\r\nHost: x\r\n\r\nearly",
+            Some("from the server"),
+        )
+        .await;
+        assert_eq!(dialed, ["fd7a::1:443"]);
+        assert_eq!(sent, "early");
+        assert_eq!(got, "HTTP/1.1 200 OK\r\n\r\nfrom the server");
+    }
+
+    /// The bytes of a body would be missing in the tunnel.
+    #[tokio::test]
+    async fn connect_with_a_body_is_refused_without_a_dial() {
+        for body in [
+            "Content-Length: 5\r\n\r\nearly",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nearly\r\n0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            let request = format!("CONNECT web:443 HTTP/1.1\r\nHost: x\r\n{body}");
+            let (_, got, dialed) = exchange(&request, None).await;
+            assert!(got.starts_with("HTTP/1.1 400 "), "{body:?}: {got}");
+            assert!(dialed.is_empty(), "{body:?}");
+        }
+        let request = "CONNECT web:443 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\nearly";
+        let (sent, got, _) = exchange(request, Some("late")).await;
+        assert_eq!(
+            (sent.as_str(), got.as_str()),
+            ("early", "HTTP/1.1 200 OK\r\n\r\nlate")
+        );
+    }
+
+    /// A lookup can take long. It ends when the client leaves, and no longer holds the engine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_leaves_ends_its_lookup() {
+        let second = std::time::Duration::from_secs(1);
+        // A control server that never answers, so the engine has no network map and waits for one.
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = tailscale::Config {
+            control_server_url: format!("http://{}", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            ..Default::default()
+        };
+        let dev = Arc::new(tailscale::Device::new(&config, None).await.unwrap());
+        for request in [
+            "CONNECT web:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET http://web/ HTTP/1.1\r\nHost: web\r\n\r\n",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let (proxied, _) = listener.accept().await.unwrap();
+            let held = dev.clone();
+            let proxy = tokio::spawn(serve_client(proxied, address.ip(), move |host, port| {
+                let dev = held.clone();
+                async move {
+                    dial(&dev, &host, port)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                }
+            }));
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::sleep(second / 2).await;
+            // The proxy has one handle, and its lookup has another one.
+            assert!(
+                !proxy.is_finished() && Arc::strong_count(&dev) > 2,
+                "{request}"
+            );
+            drop(client);
+            let free = async {
+                while Arc::strong_count(&dev) > 1 {
+                    tokio::time::sleep(second / 100).await;
+                }
+            };
+            let free = tokio::time::timeout(5 * second, free).await;
+            assert!(free.is_ok(), "the lookup still runs: {request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_dial_says_why() {
+        let (_, got, _) = exchange("CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n", None).await;
+        assert!(got.starts_with("HTTP/1.1 500 "), "{got}");
+        assert!(
+            lower(&got).contains("\r\ntailscale-connect-error: no route in the tailnet\r\n"),
+            "{got}"
+        );
+        let (_, got, _) = exchange("GET http://1.1.1.1/ HTTP/1.1\r\nHost: x\r\n\r\n", None).await;
+        assert!(got.starts_with("HTTP/1.1 502 "), "{got}");
+        assert!(got.contains("no route in the tailnet"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_not_for_a_proxy_is_refused_without_a_dial() {
+        for request in [
+            "GET / HTTP/1.1\r\nHost: web\r\n\r\n",
+            "OPTIONS * HTTP/1.1\r\nHost: web\r\n\r\n",
+            "GET https://web/ HTTP/1.1\r\nHost: web\r\n\r\n",
+            "CONNECT web HTTP/1.1\r\n\r\n",
+        ] {
+            let (_, got, dialed) = exchange(request, None).await;
+            assert!(got.starts_with("HTTP/1.1 400 "), "{request:?}: {got}");
+            assert!(dialed.is_empty(), "{request:?}");
+        }
     }
 
     #[test]
