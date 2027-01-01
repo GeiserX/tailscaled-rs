@@ -280,21 +280,24 @@ mod tests {
                 .await
                 .unwrap();
             let (server, _) = listener.accept().await.unwrap();
-            let backend = backend.clone();
-            let task = tokio::spawn(async move { handle_connection(server, &backend).await });
             let request = format!("{request} HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n");
             client.write_all(request.as_bytes()).await.unwrap();
-            // Let the proxy read it. From then on, the time runs as soon as nothing else does.
+            // The request is there, so the proxy waits for the lock next.
+            server.peek(&mut [0]).await.unwrap();
+            let backend = backend.clone();
+            let task = tokio::spawn(async move { handle_connection(server, &backend).await });
             for _ in 0..100 {
                 tokio::task::yield_now().await;
             }
             tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(31)).await;
+            // The answer comes through a real socket, so it needs the real time.
+            tokio::time::resume();
             let mut answer = String::new();
             let read = client.read_to_string(&mut answer);
-            let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+            let read = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
             read.expect("it waits for the lock").unwrap();
             assert!(answer.contains("no answer within 30 s"), "{answer}");
-            tokio::time::resume();
             task.await.unwrap().unwrap();
         }
         drop(held);
