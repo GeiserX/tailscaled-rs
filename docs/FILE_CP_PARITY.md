@@ -1,9 +1,9 @@
 # `tnet file cp` vs Go `tailscale file cp` — the residual drift map
 
 Scope: bead **`tsd-52k`** — the four residual Go-fidelity gaps left open by the PR #137 review
-(stdin streaming, rich pre-send errors, the offline warning, system-DNS fallback), listed as one row
-in [`PARITY_GAP_ANALYSIS.md` §4.5](PARITY_GAP_ANALYSIS.md). That row records the gaps by name but not
-by *shape*, and its gating note is wrong (see [§6](#6-correcting-the-parity-doc-note)). This document
+(stdin streaming, rich pre-send errors, the offline warning, system-DNS fallback), which
+`PARITY_GAP_ANALYSIS.md` listed as one row (§4.5) until v0.82.1. That row recorded the gaps by name but not
+by *shape*, and its gating note was wrong (see [§6](#6-correcting-the-parity-doc-note)). This document
 is the source-grounded version: for each item, what Go actually does, what this fork actually does,
 and what closing it costs — so the implementing change can be scoped without re-deriving any of it.
 

@@ -8,7 +8,7 @@
     "upstream": {
       "ref": "v1.102.4",
       "commit": "bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8",
-      "note": "The revision every upstream citation below was read at, and the ref docs/PARITY_GAP_ANALYSIS.md pins.",
+      "note": "The revision every upstream citation below was read at, and the ref docs/PARITY_GAP_ANALYSIS.md named at the time.",
       "clone": "github.com/tailscale/tailscale cloned shallow at tag v1.102.4; HEAD verified as bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8."
     },
     "note": "Seventeen merged pull requests, each squash commit read against github.com/tailscale/tailscale at v1.102.4. #484, #497, #530, #531, #535, #538, #544 and #547 are an independent re-reading that replaced the previous edition of the same eight; every finding there was checked on both the Go and the Rust side, and findings that could not be confirmed on both sides were left out. #568, #570, #580 and #569 were audited separately at the same pin: the two engine-ask wording changes, and the watch stream's initial status, version and session id. #605, #611, #624 and #625 were read at the same pin by two separate passes that did not see each other's work. Each has one row; where the two passes disagreed, the Go source decided. #611 is a dependency bump rather than a port, and the engine delta it brought in was not audited. #631, the fix for the suggestion publish races, was read at the same pin. Where the merged commit or rustdoc discloses a divergence, the finding says so. Engine-side causes are named as such. Nothing is fixed here; each finding is left as tracked work."
