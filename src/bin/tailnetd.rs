@@ -203,8 +203,9 @@ struct Args {
     socks5_server: Option<String>,
     /// Run an outbound HTTP proxy on `[host:]port` that dials **over the tailnet** (Go `tailscaled
     /// --outbound-http-proxy-listen`). The HTTP-proxy sibling of `--socks5-server` for clients that
-    /// speak the HTTP-proxy protocol (`https_proxy=...`, `curl -x`). Supports the `CONNECT` method
-    /// (HTTPS tunneling — the common case); a bare port binds `127.0.0.1`. Unauthenticated, so the
+    /// speak the HTTP-proxy protocol (`https_proxy=...`, `curl -x`). It serves the
+    /// `CONNECT` method, which `https://` uses, and plain `http://` requests. A bare port binds
+    /// `127.0.0.1`. Unauthenticated, so the
     /// bind address is the security boundary. Off unless given.
     #[arg(long, value_name = "[HOST:]PORT")]
     outbound_http_proxy_listen: Option<String>,

@@ -1373,9 +1373,10 @@ use hyper::{
     header,
 };
 use hyper_util::rt::TokioIo;
-type WebResponse = Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
+pub(crate) type WebResponse =
+    Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
 
-fn reply(status: u16, body: String) -> WebResponse {
+pub(crate) fn reply(status: u16, body: String) -> WebResponse {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1443,7 +1444,7 @@ const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// `ipn/ipnlocal/serve.go:823-837`), which can cut off an answer. Here the other side can go on. But a
 /// connection that only one side still holds must not stay for ever, so from then on it ends
 /// after [`IDLE_TIMEOUT`] without a byte.
-async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
+pub(crate) async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1511,7 +1512,7 @@ async fn copy_to_end(
 /// The HTTP/1 server that faces a client. Header names are written the way Go writes them.
 ///
 /// A request has no time limit once its head is there. Go has no limit for the head either.
-fn http_server() -> hyper::server::conn::http1::Builder {
+pub(crate) fn http_server() -> hyper::server::conn::http1::Builder {
     let mut server = hyper::server::conn::http1::Builder::new();
     server
         .title_case_headers(true)
@@ -1521,7 +1522,7 @@ fn http_server() -> hyper::server::conn::http1::Builder {
 }
 
 /// What a public connection carries after the backend agreed to an upgrade.
-type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+pub(crate) type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
 /// Serve the requests of one public Funnel connection from `backend`, a `host:port`. `client` is the
 /// address the relay gave for the public client.
@@ -1617,7 +1618,17 @@ async fn funnel_request(
     *req.version_mut() = hyper::Version::HTTP_11;
 
     let socket = dial_backend(tokio::net::TcpStream::connect(backend)).await?;
-    let mut response = send_to_backend(socket, req).await?;
+    let response = send_to_backend(socket, req).await?;
+    answer_client(response, protocol, client_side)
+}
+
+/// Make the answer of a backend the answer for the client, with a tunnel when both agreed to the
+/// upgrade to `protocol`.
+pub(crate) fn answer_client(
+    mut response: Response<Incoming>,
+    protocol: Option<header::HeaderValue>,
+    client_side: hyper::upgrade::OnUpgrade,
+) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
     *response.version_mut() = hyper::Version::HTTP_11;
     let switched = upgrade_protocol(response.headers());
     let backend_side = hyper::upgrade::on(&mut response);
@@ -1644,7 +1655,7 @@ async fn funnel_request(
 
 /// The protocol a message asks to switch to, when its `Connection` header names the upgrade (Go
 /// `upgradeType`, `net/http/httputil/reverseproxy.go`).
-fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
+pub(crate) fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
     let named = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -1653,7 +1664,7 @@ fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
     headers.get(header::UPGRADE).filter(|_| named).cloned()
 }
 
-fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
+pub(crate) fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
     headers.insert(
         header::CONNECTION,
         header::HeaderValue::from_static("Upgrade"),
@@ -1664,7 +1675,7 @@ fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
 /// Whether `protocol` offers another version of HTTP, such as `h2c`. The proxy ignores such an
 /// upgrade, which RFC 9110 section 7.8 allows, because it would not see the requests that follow.
 /// The engine's Serve proxy does not pass them on either.
-fn is_http(protocol: &header::HeaderValue) -> bool {
+pub(crate) fn is_http(protocol: &header::HeaderValue) -> bool {
     protocol.as_bytes().split(|&b| b == b',').any(|offer| {
         let name = offer.split(|&b| b == b'/').next().unwrap_or_default();
         [&b"h2c"[..], b"h2", b"http"]
@@ -1702,7 +1713,7 @@ fn service_mount<'a>(web: &'a WebServerConfig, path: &str) -> Option<(&'a str, &
 // Go httputil.ReverseProxy and ipn/ipnlocal/serve.go:989-1016,1149-1207,1226-1229.
 // Never forward caller-provided identity, including underscore variants. Header names are in lower
 // case here, and removing a name removes each of its values.
-fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
+pub(crate) fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
     // hyper reads the body as chunked when both are there. The length must not go along.
     if headers.contains_key(header::TRANSFER_ENCODING) {
         headers.remove(header::CONTENT_LENGTH);
@@ -1834,7 +1845,10 @@ fn backend_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
 }
 
 /// Send `req` over a connection of its own. The answer comes back as the backend sent it.
-async fn send_to_backend<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<Response<Incoming>>
+pub(crate) async fn send_to_backend<S>(
+    socket: S,
+    req: Request<Incoming>,
+) -> anyhow::Result<Response<Incoming>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {

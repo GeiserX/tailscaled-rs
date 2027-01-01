@@ -111,14 +111,16 @@ fn each_proxy_flag_opens_its_own_proxy() {
         assert_eq!(answer, [5, 0], "--socks5-server");
 
         let mut stream = connect(http);
-        // The HTTP proxy only does CONNECT, and says so.
+        // The node is not up, so the HTTP proxy cannot send the request on, and says so.
         stream
-            .write_all(b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+            .write_all(
+                b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n",
+            )
             .unwrap();
         let mut answer = String::new();
         let read = stream.read_to_string(&mut answer);
         assert!(
-            answer.starts_with("HTTP/1.1 501 "),
+            answer.starts_with("HTTP/1.1 502 ") && answer.ends_with("node is not up"),
             "--outbound-http-proxy-listen: {read:?} {answer:?}\n{}",
             daemon.log()
         );
