@@ -68,19 +68,24 @@ impl Login {
     }
 
     /// Whether a record of this login is for the admin of the login `now`.
+    ///
+    /// The id of a node says who it is only inside its tailnet. If just one side names the tailnet, the key must be
+    /// the same too. If the node was not known when the record was made, the key is all there is: the record then
+    /// also goes to another tailnet that the same user has joined with that key since.
     fn is(&self, now: &Self) -> bool {
         let server = now.server.as_ref().and_then(|now| now.parse().ok());
         let same_server =
             server.is_some_and(|server| super::names_login_server(self.server.as_deref(), &server));
-        let same_tailnet = match (&self.tailnet, &now.tailnet) {
-            (Some(tailnet), Some(now)) => tailnet == now,
-            _ => true,
-        };
-        let same_node = match (&self.node, &now.node) {
-            (Some(node), Some(now)) => node == now,
-            _ => self.key.is_some() && self.key == now.key,
-        };
-        same_server && same_tailnet && same_node
+        // `None`: one side does not know it.
+        let same = |id: &Option<String>, now: &Option<String>| Some(id.as_ref()? == now.as_ref()?);
+        let same_tailnet = same(&self.tailnet, &now.tailnet);
+        let same_node = same(&self.node, &now.node);
+        let same_key = same(&self.key, &now.key) == Some(true);
+        let node_is_enough = self.tailnet.is_some() == now.tailnet.is_some();
+        same_server
+            && same_tailnet != Some(false)
+            && same_node != Some(false)
+            && (same_key || same_node == Some(true) && node_is_enough)
     }
 }
 
@@ -96,15 +101,18 @@ async fn key_and_node(device: &Device) -> (NodePublicKey, Option<NodeInfo>) {
 /// The login with which control takes a record now, and its node key. `None` while there is none: control can
 /// refuse a record for good then.
 async fn live_login(device: &Device, server: Option<String>) -> Option<(NodePublicKey, Login)> {
-    // `NeedsLogin`: after `up --force-reauth` on a node that is up, the old login works until the new one is done.
-    if !matches!(
-        device.device_state(),
-        DeviceState::Running | DeviceState::NeedsLogin(_)
-    ) {
+    let live = match device.device_state() {
+        DeviceState::Running => true,
+        // After `up --force-reauth` on a node that is up, the old login works until the new one is done. The engine
+        // knows if its key expired or an admin removed the node. Its `self_node` stays the old one then.
+        DeviceState::NeedsLogin(_) => super::works_while_logging_in(device).await,
+        _ => false,
+    };
+    if !live {
         return None;
     }
     let (key, node) = key_and_node(device).await;
-    let node = node.filter(|node| !node.key_expired(chrono::Utc::now()))?;
+    let node = node?;
     Some((key, Login::new(server, key, Some(&node))))
 }
 
@@ -219,10 +227,10 @@ impl Audit {
     /// node is not connected, that waits for the next start.
     pub(super) async fn stop(&mut self, device: &Device, deadline: Instant) {
         if let Some(logger) = self.logger.take() {
-            let connected = live_login(device, None).await.is_some();
-            let left = deadline.saturating_duration_since(Instant::now());
-            let wait = if connected {
-                left.saturating_sub(FOR_THE_ENGINE)
+            let end = deadline - FOR_THE_ENGINE;
+            let login = tokio::time::timeout_at(end, live_login(device, None)).await;
+            let wait = if matches!(login, Ok(Some(_))) {
+                end.saturating_duration_since(Instant::now())
             } else {
                 Duration::ZERO
             };
@@ -332,7 +340,13 @@ mod tests {
             // The ids of two tailnets can be the same. Not every server names its tailnets.
             ((a, ["t0", "n1", "k1"]), (a, ["t1", "n1", "k1"]), false),
             ((a, ["t1", "n1", "k0"]), (a, ["t1", "n1", "k1"]), true),
-            ((a, ["", "n1", "k0"]), (a, ["t1", "n1", "k1"]), true),
+            // Only one side names its tailnet, so the id of the node is not enough.
+            ((a, ["", "n1", "k0"]), (a, ["t1", "n1", "k1"]), false),
+            ((a, ["t1", "n1", "k0"]), (a, ["", "n1", "k1"]), false),
+            ((a, ["", "n1", "k1"]), (a, ["t1", "n1", "k1"]), true),
+            ((a, ["t1", "n1", "k1"]), (a, ["", "n1", "k1"]), true),
+            ((a, ["", "n0", "k1"]), (a, ["t1", "n1", "k1"]), false),
+            ((a, ["t0", "", "k1"]), (a, ["t1", "n1", "k1"]), false),
             // Another server, whose ids are the same.
             (
                 ("https://b.example/", ["", "n1", "k1"]),

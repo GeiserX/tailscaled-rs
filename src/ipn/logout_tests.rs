@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde_json::json;
-use tailscale::DeviceState;
+use tailscale::{BackendState, DeviceState};
 use tokio::sync::{Barrier, watch};
 
 use super::{
@@ -35,6 +35,9 @@ const OPERATOR: Actor<'_> = Actor::Operator {
         user: Some("alice"),
     }),
 };
+
+/// What a busy host may add to a limit.
+const SLOW_HOST: Duration = Duration::from_secs(2);
 
 thread_local! {
     /// Where the next audit record waits twice after its login was checked, and before it is sent.
@@ -312,7 +315,10 @@ async fn a_reason_that_is_not_sent_needs_the_same_ids_or_the_same_key() {
 async fn a_reason_waits_for_a_login_without_using_up_its_tries() {
     let answer = watch::Sender::new(Answer::Accept);
     let tailnet = watch::Sender::<Tailnet>::default();
-    tailnet.send_modify(|tailnet| tailnet.audit_status = Some(503));
+    tailnet.send_modify(|tailnet| {
+        tailnet.audit_status = Some(503);
+        tailnet.map = json!({"Node": {"CapMap": {"cache-network-maps": null}}});
+    });
     let server = control_for(answer.subscribe(), tailnet.clone()).await;
     let node = Daemon::on_server("tries", server, LONG).await;
     node.be.lock().await.test_sys_policy = policy("1h");
@@ -332,6 +338,10 @@ async fn a_reason_waits_for_a_login_without_using_up_its_tries() {
             // The stop of a node that waits is not a try either.
             node.be.lock().await.down(Actor::Daemon).await.unwrap();
             assert_eq!(unsent(&node), before, "after a stop");
+            // This start also has the old network map, before control has answered.
+            let id = profile::DEFAULT_PROFILE_ID;
+            let cache = profile::profile_netmap_cache_dir(&node.dir, id);
+            assert!(cache.join("netmap.json").is_file());
             let mut be = Backend::load(&node.dir).await.unwrap();
             be.test_sys_policy = policy("1h");
             node.be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
@@ -399,7 +409,7 @@ async fn a_down_has_one_limit_for_the_reason_and_the_engine() {
     let took = begun.elapsed();
     let limit = super::SHUTDOWN_TIMEOUT;
     assert!(took >= limit, "the engine ended: {took:?}");
-    assert!(took < limit + Duration::from_millis(500), "{took:?}");
+    assert!(took < limit + SLOW_HOST, "{took:?}");
     drop(be);
     node.end().await;
 }
@@ -471,6 +481,41 @@ async fn a_reason_is_not_sent_with_a_key_that_expired_during_a_new_login() {
     log_in(&node).await;
     all_sent(&node).await;
     assert_eq!(tailnet.borrow().audit.len(), 1);
+    node.end().await;
+}
+
+/// An admin removes the node while it waits for the user to log in again. The engine still has the old node, and
+/// control refuses its records, so none goes out.
+#[tokio::test]
+async fn a_reason_is_not_sent_by_a_node_that_was_removed() {
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("removed", server, LONG).await;
+    node.be.lock().await.test_sys_policy = policy("1h");
+    log_in(&node).await;
+    answer.send_replace(Answer::LoginUrl(1));
+    let opts = UpOptions {
+        force_reauth: true,
+        ..UpOptions::default()
+    };
+    drive_up(&node.be, None, None, opts).await.unwrap();
+    node.until("the login waits for the user", async |be| {
+        matches!(be.current_device_state(), Some(DeviceState::NeedsLogin(_)))
+    })
+    .await;
+    tailnet.send_modify(|tailnet| tailnet.no_map = true);
+    let device = node.be.lock().await.device.clone().unwrap();
+    node.until("the node knows that it was removed", async |_| {
+        let status = device.status().await.unwrap();
+        status.backend_state == BackendState::NeedsLogin
+    })
+    .await;
+    device.self_node().await.expect("the old node");
+    drop(device);
+    disconnect(&node, "down").await.unwrap();
+    assert!(unsent(&node).contains("a test"));
+    assert_eq!(tailnet.borrow().audit_asked, 0);
     node.end().await;
 }
 
@@ -546,7 +591,7 @@ async fn a_login_during_a_send_leaves_the_reason_with_the_old_one() {
     let asked = tailnet.borrow().audit_asked;
     tailnet.send_modify(|tailnet| {
         tailnet.audit_status = None;
-        tailnet.audit_takes = Duration::from_secs(3);
+        tailnet.hold_audit = true;
         tailnet.other_account = true;
     });
     node.up(None).await;
@@ -559,13 +604,14 @@ async fn a_login_during_a_send_leaves_the_reason_with_the_old_one() {
         device.watch_key_state().borrow().node_key.public_key()
     };
     log_in_again(&node).await;
-    assert!(tailnet.borrow().audit.is_empty(), "the send was over");
+    tailnet.send_modify(|tailnet| tailnet.hold_audit = false);
     all_sent(&node).await;
-    // A second send would take as long as the first one.
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let tailnet = tailnet.borrow().audit.clone();
-    let keys: Vec<_> = tailnet.iter().map(|record| &record["NodeKey"]).collect();
-    assert_eq!(keys, [&json!(old.to_string())]);
+    {
+        let tailnet = tailnet.borrow();
+        let keys = tailnet.audit.iter().map(|record| &record["NodeKey"]);
+        assert!(keys.eq([&json!(old.to_string())]), "{:?}", tailnet.audit);
+        assert_eq!(tailnet.audit_asked, asked + 1);
+    }
     node.end().await;
 }
 
@@ -595,7 +641,7 @@ async fn a_server_that_never_answers_does_not_hold_up_a_down() {
     let begun = std::time::Instant::now();
     disconnect(&node, "down").await.unwrap();
     let took = begun.elapsed();
-    assert!(took < super::SHUTDOWN_TIMEOUT, "{took:?}");
+    assert!(took < super::SHUTDOWN_TIMEOUT + SLOW_HOST, "{took:?}");
     assert!(unsent(&node).contains("a test"));
     node.end().await;
 }

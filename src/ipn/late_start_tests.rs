@@ -82,10 +82,14 @@ pub(super) struct Tailnet {
     pub(super) audit_status: Option<u16>,
     /// The time that control needs for an audit record.
     pub(super) audit_takes: Duration,
+    /// Control answers about an audit record only when this is over.
+    pub(super) hold_audit: bool,
     /// How many audit records control was asked to take.
     pub(super) audit_asked: usize,
     /// Control sends no network map to a node that asks for its first one.
     pub(super) hold_maps: bool,
+    /// Control answers a request for a network map as it does for a node that an admin removed.
+    pub(super) no_map: bool,
     /// Control takes requests and does not answer them.
     pub(super) silent: bool,
     /// The next login is that of another account, so it gets another node.
@@ -407,6 +411,10 @@ async fn respond(
         reply.send(response.to_string().into()).ok();
     } else if path == "/machine/map" {
         let key = body["NodeKey"].clone();
+        if tailnet.borrow().no_map {
+            let response = Response::builder().status(404);
+            return Ok(response.body(Reply(reply_body)).unwrap());
+        }
         let stream = body["Stream"] == true;
         tailnet.send_modify(|tailnet| {
             let mut nodes = tailnet.nodes.iter_mut();
@@ -437,7 +445,9 @@ async fn respond(
                     let mut map = {
                         let tailnet = tailnet.borrow_and_update();
                         // The node has a new key and asks for its map with that one.
-                        if !tailnet.nodes.iter().any(|node| node["NodeKey"] == key) {
+                        if tailnet.no_map
+                            || !tailnet.nodes.iter().any(|node| node["NodeKey"] == key)
+                        {
                             return;
                         }
                         network_map(&tailnet, &key, locked)
@@ -462,10 +472,13 @@ async fn respond(
         tailnet.send_modify(|tailnet| tailnet.audit_asked += 1);
         let takes = tailnet.borrow().audit_takes;
         tokio::time::sleep(takes).await;
+        let mut control = tailnet.subscribe();
+        let over = control.wait_for(|tailnet| !tailnet.hold_audit).await;
+        drop(over);
         let key = body["NodeKey"].as_str().unwrap();
         let known = {
             let tailnet = tailnet.borrow();
-            tailnet.accepted.contains_key(key) && !tailnet.expired.contains(key)
+            !tailnet.no_map && tailnet.accepted.contains_key(key) && !tailnet.expired.contains(key)
         };
         let status = if known { 200 } else { 401 };
         let status = tailnet.borrow().audit_status.unwrap_or(status);
