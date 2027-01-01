@@ -1632,6 +1632,14 @@ pub(super) fn apply_settings_to_prefs_for_test(
     apply_settings_to_prefs(settings, prefs, overrides)
 }
 
+/// [`auth_key`] for a machine whose policy has only this key.
+#[cfg(test)]
+pub(super) fn auth_key_for_test(key: &str, gate: AuthKeyGate) -> AuthKeyDecision {
+    let store = serde_json::json!({ "AuthKey": key }).to_string();
+    let store = parse_json_store(store.as_bytes()).unwrap();
+    auth_key_in(&[read_source(&store, JSON_FILE_SOURCE_NAME)], gate)
+}
+
 #[cfg(test)]
 pub(super) fn resolve_json_for_test(json: &str) -> Result<Vec<PolicySetting>, String> {
     let store = parse_json_store(json.as_bytes())?;

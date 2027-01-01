@@ -3,6 +3,37 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.81.0
+
+### An auth key is kept until the login is done
+
+If the control server was away when a node logged in with an auth key, a `tnet set`, a second `tnet up`, a
+`tnet reload-config` or a lost engine used to start the node again without that key, or with the one in `TS_AUTH_KEY`.
+The node then asked for a login in the browser, or logged in with the wrong key. Since 0.79.0 the `AuthKey` of the
+config file stays. Now that is so for each auth key: from `tnet up`, from `TS_AUTH_KEY` and from the system policy too.
+Each start for the same server gets the key until the server takes it or refuses it. The key stays in memory only.
+
+- **Any login that is done drops the key**, also one at the login link.
+- **If there are two keys, the one of the open login stays.** Only a new `tnet up --auth-key`, or a new `AuthKey` in the
+  config file after `tnet reload-config`, takes its place. When `tailnetd` starts, the order is as before: the config
+  file, `TS_AUTH_KEY`, the saved login, the system policy. The order for `tnet up` has not changed either. Both are in
+  [docs/usage.md](docs/usage.md).
+- **A second `tnet up` without a key goes on with the login that is open.** On a node that never logged in, Go drops the
+  key there and shows a login link. `tnet logout` and a switch to another profile drop the key.
+- **Another control server does not get the key**, and it is dropped. There are two exceptions: the `AuthKey` of the
+  system policy and `TS_AUTH_KEY` of `tailnetd`. If you name the other server yourself, with `tnet up --login-server` or
+  `tnet login`, it gets such a key, as before.
+- **After a refusal, no later start gets the key**, and `tnet status` says which key the server refused. Give the node
+  another key, or run `tnet up` for a login link. To try the same key once more, name it again with
+  `tnet up --auth-key`. `tailnetd` tries the keys that it has itself again when it starts. It reads the file of the system
+  policy only then, so a new `AuthKey` there needs a restart of `tailnetd`.
+- **`tnet up --force-reauth` without a key drops the key of the open login, but it does not always give a login link.** If
+  the system policy has an `AuthKey`, or `tailnetd` has `TS_AUTH_KEY`, that one is sent, also if the server refused it
+  before. That has not changed. After a refusal, a plain `tnet up` gives the link.
+- `tnet up --force-reauth` with an auth key is still for one start, if the node has a login.
+- **The credentials of `tnet up --client-id`, `--client-secret` or `--id-token` now win** over the `AuthKey` of the system
+  policy and over `TS_AUTH_KEY` of `tailnetd`. Before, one of these keys could log the node in instead.
+
 ## 0.80.0
 
 ### The CA says when a certificate is renewed

@@ -83,9 +83,9 @@ mod diag;
 mod host_cleanup;
 mod lock;
 mod netmap_view;
-use auto_start::{FileChange, FileLogin, StartKey};
+use auto_start::{KeySource, LoginChange, OpenLogin, StartKey};
 pub use auto_start::{
-    WARN_ENGINE_ENDED, WARN_FILE_KEY_REFUSED, WARN_NODE_NOT_STARTED, drive_auto_start,
+    WARN_ENGINE_ENDED, WARN_KEY_REFUSED, WARN_NODE_NOT_STARTED, drive_auto_start,
     drive_switch_profile,
 };
 pub(crate) use diag::SET_DNS_UNAVAILABLE;
@@ -1695,7 +1695,7 @@ async fn run_enrolment_loop(
                     names_login_server(be.prefs.login_server.as_deref(), server)
                 });
             let starting = be.start_key.is_some();
-            let file = be.file_login.as_ref();
+            let file = be.open_login.as_ref();
             let file = file.and_then(|login| Some((login.device?, login.refused)));
             let state = (!recorded || starting || file.is_some())
                 .then(|| states(&be))
@@ -1703,19 +1703,19 @@ async fn run_enrolment_loop(
             let unsaved = be.login_unsaved;
             (be.generation, unsaved, recorded, starting, file, state)
         };
-        // Whether the server has answered the key of the config file. The engine tries a refused key again by
+        // Whether the server has answered the key of the open login. The engine tries a refused key again by
         // itself, and it loses a registration that waits for approval with its connection, so the state of
         // the device does not keep that answer.
         let answers = |state: &tailscale::DeviceState| {
-            use auto_start::FileAnswer;
+            use auto_start::KeyAnswer;
             file.is_some_and(|(device, refused)| match device.answer(state) {
-                Some(FileAnswer::Refused) => !refused,
+                Some(KeyAnswer::Refused) => !refused,
                 answer => answer.is_some(),
             })
         };
         let confirmed = async {
             if unsaved {
-                // The next look at the state may be too late for an answer to the key of the file.
+                // The next look at the state may be too late for an answer to the key of the open login.
                 let answered = async {
                     if let Some(mut state) = state
                         && let Ok(state) = state.wait_for(answers).await
@@ -1755,7 +1755,7 @@ async fn run_enrolment_loop(
                     continue;
                 }
                 if let (Some((device, _)), Some(state)) = (file, &seen) {
-                    be.file_answer(device, state);
+                    be.key_answer(device, state);
                 }
                 if seen.is_some_and(|state| !confirms_enrolment(&state)) {
                     continue;
@@ -1908,7 +1908,7 @@ async fn sleep_until_armed(armed: Option<&ReconnectTimer>) {
 /// could load another profile, or a `down` could want this one to stay down.
 ///
 /// The bring-up carries **no auth key** of its own, which is what Go's `WantRunning:true` edit amounts
-/// to, only the one of the config file while its login is open ([`FileLogin`]). Otherwise the node resumes
+/// to, only the one of a login that is still open ([`OpenLogin`]). Otherwise the node resumes
 /// from the registration it still holds. A profile whose key a `logout` discarded has nothing to resume,
 /// so this reaches `NeedsLogin` and takes the failure line — the honest report, and the same terminal
 /// state Go's edit leaves that profile in.
@@ -1926,21 +1926,23 @@ async fn reconnect_now(
         // backend, so it names the profile the way every other operator-facing line here does (the
         // display name, falling back to the id) — the same choice the always-on audit record makes.
         let profile = be.current_profile_name().await;
-        let authkey = match be.file_login_is_open() {
+        let authkey = match be.has_open_key() {
             true => None,
-            false => be.policy_auth_key(origin).await,
+            false => be.policy_offer(origin).await,
         };
         // A failed save is in the log, and in the health warning.
         let begun = be
-            .begin_up_from(UpOptions::default(), None, origin, None, FileChange::Keep)
+            .begin_up_from(UpOptions::default(), None, origin, None, LoginChange::Keep)
             .await;
-        (profile, begun.map(|pending| (pending, authkey)))
+        let begun = begun.map(|mut pending| {
+            be.open_login_with(&mut pending, authkey, false);
+            pending
+        });
+        (profile, begun)
     };
     let after = armed.after_go();
     let up = match begun {
-        Ok((pending, authkey)) => {
-            build_until_settled(backend, pending, authkey, None, origin, false).await
-        }
+        Ok(pending) => build_until_settled(backend, pending, None, None, origin, false).await,
         Err(e) => Err(e),
     };
     match up {
@@ -3085,8 +3087,8 @@ pub struct PendingUp {
     /// The caller has an auth key or workload-identity credentials for this build (see
     /// [`Backend::built_with_credentials`]).
     has_credentials: bool,
-    /// The key of the config file, for a login that is open ([`FileLogin`]).
-    file_key: Option<secrecy::SecretString>,
+    /// The key of a login that is open ([`OpenLogin`]).
+    open_key: Option<secrecy::SecretString>,
     /// The answer of [`ask_change_user`] for this build, if somebody asked.
     can_change_user: Option<Result<()>>,
     /// The node starts with the login that it has: no auth key, also not the one from the environment.
@@ -3100,10 +3102,10 @@ pub struct PendingUp {
 }
 
 impl PendingUp {
-    /// The key for the registration: the one of the config file, or else `other`. A user's own key has
-    /// ended the login of the file.
+    /// The key for the registration: the one of the open login, or else `other`, which this bring-up alone
+    /// may send.
     fn auth_key(&self, other: Option<&secrecy::SecretString>) -> Option<secrecy::SecretString> {
-        self.file_key.as_ref().or(other).cloned()
+        self.open_key.as_ref().or(other).cloned()
     }
 
     /// Whether something has replaced this build already.
@@ -3666,21 +3668,24 @@ async fn drive_up_inner(
     let can_change_user = ask_change_user(backend, None, opts.ssh, opts.reset).await;
     let pending = {
         let mut be = backend.lock().await;
-        // What the user brings always wins over the key of the config file.
+        // What the user brings always wins over the key of a login that is open.
         let own_login = authkey.is_some() || wif.is_some() || opts.force_reauth;
         let file = match own_login {
-            true => FileChange::UserLogin,
-            false => FileChange::Keep,
+            true => LoginChange::UserLogin,
+            false => LoginChange::Keep,
         };
-        // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
-        if authkey.is_none() && (own_login || !be.has_file_key_for(&opts)) {
-            authkey = be.policy_auth_key(origin).await;
+        // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key, or
+        // credentials to get one.
+        let mut brought = authkey.take().map(|key| (key, KeySource::User));
+        let has_own = brought.is_some() || wif.is_some();
+        if !has_own && (own_login || !be.has_open_key_for(&opts)) {
+            brought = be.policy_offer(origin).await;
         }
         if opts.force_reauth {
-            opts.has_auth_key = authkey.is_some();
+            opts.has_auth_key = brought.is_some();
             if wif.is_none() && be.login_in_place(&opts).await? {
                 be.start_key = None;
-                be.change_file_login(file);
+                be.change_open_login(file);
                 // Nothing changed, but the last save may have failed.
                 if be.unsaved_prefs.is_some() {
                     let saves = be.saves;
@@ -3690,12 +3695,16 @@ async fn drive_up_inner(
                 return Ok(());
             }
         }
+        let ended = brought.is_some() && be.engine_state().await == Some(State::NeedsLogin);
         let saves = be.saves;
         let pending = be
             .begin_up_from(opts, wif.as_ref(), origin, can_change_user, file)
             .await;
         *failed = be.failed_save(saves);
-        pending
+        pending.map(|mut pending| {
+            authkey = be.open_login_with(&mut pending, brought, ended);
+            pending
+        })
     }?;
 
     build_until_settled(backend, pending, authkey, wif, origin, false).await
@@ -3734,6 +3743,7 @@ async fn build_until_settled(
     };
     loop {
         let sent = pending.auth_key(authkey.as_ref());
+        let of_the_env = pending.config.auth_key.is_some();
         pending.has_credentials |= sent.is_some();
         let built = build_device(&pending, sent.clone()).await;
         pending.can_change_user = ask_change_user(backend, None, None, false).await;
@@ -3744,10 +3754,10 @@ async fn build_until_settled(
             let finished = be.finish_up(pending, built).await;
             let orphan = finished.inspect_err(|e| record(&mut be, e, sent.as_ref()))?;
             let redo = if be.take_redo_build(built_generation) {
-                let next = be.begin_rebuild(wif.as_ref(), origin, FileChange::Keep);
+                let next = be.begin_rebuild(wif.as_ref(), origin, LoginChange::Keep, of_the_env);
                 let mut next = next.await;
                 if let (Ok(next), true) = (&mut next, keep_login)
-                    && next.file_key.is_none()
+                    && next.open_key.is_none()
                 {
                     next.start_with_the_login();
                 }
@@ -3837,7 +3847,7 @@ async fn newer_start(backend: &std::sync::Arc<tokio::sync::Mutex<Backend>>) -> R
 ///    already persisted the prefs, so they apply on the next successful `up`/`set` — but the running
 ///    node stays up now.)
 /// 2. **Brief lock** — [`begin_up`](Backend::begin_up) from the (already-updated) prefs. **No WIF
-///    creds, and no authkey** but the key of the config file while its login is open ([`FileLogin`]): a
+///    creds, and no authkey** but the key of a login that is still open ([`OpenLogin`]): a
 ///    rebuild resumes from the persisted node key; neither `set` nor `reload-config` starts a login.
 ///    NB `begin_up` sets `want_running = true`. Both callers decide
 ///    on a rebuild only while a device is up and stays up, and pass the
@@ -3868,13 +3878,13 @@ async fn rebuild_running_device(
     cause: &'static str,
     decided_at: u64,
     failed: &mut Option<UnsavedPrefs>,
-    reload: Option<(StartKey, FileChange)>,
+    reload: Option<(StartKey, LoginChange)>,
 ) -> Result<()> {
     // Phases 1 and 2 under ONE brief lock: confirm nothing changed the lifecycle since the caller
     // decided to rebuild, PREFLIGHT the rebuilt config before anything is torn down (see the doc
     // comment: a bad value must never drop a healthy tunnel), then begin a bring-up from the
-    // (already-updated) prefs. No WIF creds, and no authkey but that of the config file while its login
-    // is open: a rebuild resumes from the persisted node key, it never starts a login.
+    // (already-updated) prefs. No WIF creds, and no authkey but that of a login that is
+    // still open: a rebuild resumes from the persisted node key, it never starts a login.
     let pending = {
         let mut be = backend.lock().await;
         if be.generation != decided_at {
@@ -3887,13 +3897,13 @@ async fn rebuild_running_device(
         be.preflight_config().await?;
         // Not before: until this step the device of before is up, and `enrolment_loop` would take the
         // choice for the one of that device.
-        let mut file = FileChange::Keep;
+        let mut file = LoginChange::Keep;
         if let Some((key, change)) = reload {
             be.remember_start(key);
             file = change;
         }
         let saves = be.saves;
-        let pending = be.begin_rebuild(None, UpOrigin::Daemon, file).await;
+        let pending = be.begin_rebuild(None, UpOrigin::Daemon, file, false).await;
         if be.saves != saves {
             *failed = be.failed_save(saves);
         }
@@ -3939,7 +3949,7 @@ async fn rebuild_running_device(
 ///    this: only the live path is truly seamless, and a `set` that mixes live-applicable and
 ///    rebuild-only prefs takes this rebuild path for the whole change (the rebuild re-applies the live
 ///    ones from the persisted prefs too). **No `authkey` is involved** but the one of the config file while
-///    its login is open ([`FileLogin`]; otherwise the persisted node key is enough), and `want_running` is **never** changed — a `set` that rebuilds keeps a running node
+///    its login is open ([`OpenLogin`]; otherwise the persisted node key is enough), and `want_running` is **never** changed — a `set` that rebuilds keeps a running node
 ///    running and a (paradoxical) `set` on a down node still just persists; `set` is not `up`/`down`.
 ///
 /// This mirrors `drive_up`'s phasing for the rebuild case. The lock is taken briefly for
@@ -4034,7 +4044,7 @@ async fn drive_set_inner(
 ///    **CAVEAT — this is a brief reconnect** (the overlay drops and re-registers from the persisted node
 ///    key, then re-converges), identical to a rebuild-only `set`. The rebuild resumes
 ///    from the persisted node key, and gets the `AuthKey` of the file only for a login that is open
-///    ([`FileLogin`]).
+///    ([`OpenLogin`]).
 ///
 /// **`want_running` IS lifecycle-bearing on a reload** (unlike a `set`): Go's `ConfigVAlpha.ToPrefs`
 /// re-applies `WantRunning` on every reload (`WantRunningSet` is effectively always set), so a reloaded
@@ -4150,10 +4160,10 @@ async fn drive_reload_config_inner(
                 tracing::warn!(error = %format!("{e:#}"), "reload-config: the node did not start");
             };
             match started {
-                Some(Ok(Some((pending, authkey)))) => {
+                Some(Ok(Some(pending))) => {
                     let backend = backend.clone();
                     tokio::spawn(async move {
-                        let done = auto_start::finish_auto_start(&backend, pending, authkey).await;
+                        let done = auto_start::finish_auto_start(&backend, pending).await;
                         done.unwrap_or_else(failed);
                     });
                 }
@@ -5359,9 +5369,9 @@ pub struct Backend {
     /// ([`drive_auto_start`]). `None` once the node is `Running`, and after a newer bring-up, a `down`, a
     /// `logout` or a change of the profile. The retry then chooses as at boot.
     start_key: Option<StartKey>,
-    /// The login that the auth key of the config file is for. A bring-up changes it only after the old
-    /// device has stopped ([`FileChange`]).
-    file_login: Option<FileLogin>,
+    /// The login that an auth key is for, until the server has answered. A bring-up changes it only after the old
+    /// device has stopped ([`LoginChange`]).
+    open_login: Option<OpenLogin>,
     /// That the daemon's own start failed ([`record_failed_start`](Backend::record_failed_start)), or
     /// that the engine ended by itself, and why, for `tnet status`. `None` once a bring-up begins.
     failed_start: Option<String>,
@@ -5929,7 +5939,7 @@ impl Backend {
             config_server: None,
             boot_attempted_up: false,
             start_key: None,
-            file_login: None,
+            open_login: None,
             failed_start: None,
             restarts: Restarts::default(),
             lifecycle_tx,
@@ -6750,7 +6760,7 @@ impl Backend {
         self.ever_configured = false;
         self.boot_attempted_up = false;
         self.start_key = None;
-        self.file_login = None;
+        self.open_login = None;
         self.failed_start = None;
         self.restarts.planned = 0;
         // The same profile-change edge as a switch (see `activate_profile`).
@@ -6971,7 +6981,7 @@ impl Backend {
         // This process has not attempted a boot-up for the newly-active profile.
         self.boot_attempted_up = false;
         self.start_key = None;
-        self.file_login = None;
+        self.open_login = None;
         self.failed_start = None;
         self.restarts.planned = 0;
         // Adopt the target profile's node-key fact (computed above against the new `key_path`).
@@ -7400,22 +7410,33 @@ impl Backend {
     /// and last auth-key source, resolved through [`syspolicy::auth_key`] and logged the way Go logs
     /// it.
     ///
-    /// Called by [`up`](Backend::up) and [`drive_up`] — the two entry points that carry a
-    /// registration credential — and by nothing else: a `set`/`reload-config` rebuild deliberately
-    /// resumes from the persisted node key and must never (re)authenticate, which is also why Go
-    /// reads this in `Start` and nowhere else.
+    /// Only a start begins a login with this key: a `set`/`reload-config` rebuild deliberately resumes
+    /// from the persisted node key and must never (re)authenticate, which is also why Go reads this in
+    /// `Start` and nowhere else. While such a login is open, each build asks here again
+    /// ([`check_policy_login`](Backend::check_policy_login)).
     ///
     /// A bring-up that the daemon starts by itself does not take the key while another profile has
     /// logged in, for example after `current-profile` was lost
     /// ([`other_login`](syspolicy::AuthKeyGate::other_login)).
-    async fn policy_auth_key(&self, origin: UpOrigin) -> Option<secrecy::SecretString> {
+    ///
+    /// `asked`: the control plane asked for the login that is open now, before this device.
+    async fn policy_auth_key(
+        &self,
+        origin: UpOrigin,
+        asked: bool,
+    ) -> Option<secrecy::SecretString> {
+        #[cfg(not(test))]
+        use syspolicy::auth_key as decide;
+        #[cfg(test)]
+        use tests::policy_auth_key_decision as decide;
         let mut gate = self.auth_key_gate().await;
-        let mut decision = syspolicy::auth_key(gate);
+        gate.needs_login |= asked;
+        let mut decision = decide(gate);
         // Only then, so that a start without a policy key does not read the other profiles.
         if origin == UpOrigin::Daemon && matches!(decision, syspolicy::AuthKeyDecision::Use(_)) {
             gate.other_login =
                 profile::another_has_logged_in(&self.state_dir, &self.current_profile).await;
-            decision = syspolicy::auth_key(gate);
+            decision = decide(gate);
         }
         match decision {
             // The overwhelmingly common case: no policy file, or one that configures no key.
@@ -7452,7 +7473,7 @@ impl Backend {
     /// Runs all three phases ([`begin_up`](Backend::begin_up) → [`build_device`] →
     /// [`finish_up`](Backend::finish_up)) inline. Intended for callers that hold no shared lock — the
     /// daemon's boot-time auto-start, where there is no concurrency to protect. The auth key
-    /// ([`secrecy::SecretString`], zeroized on drop, never stored on the [`Backend`]) flows through to
+    /// ([`secrecy::SecretString`], zeroized on drop, kept only for as long as its login is open) flows through to
     /// [`build_device`], which exposes it exactly once for the `Device::new` engine call.
     ///
     /// For the **concurrent LocalAPI server**, use the explicit `begin_up` / `build_device` /
@@ -7469,20 +7490,21 @@ impl Backend {
         opts: UpOptions,
     ) -> Result<()> {
         let file = match authkey.is_some() || opts.force_reauth {
-            true => FileChange::UserLogin,
-            false => FileChange::Keep,
+            true => LoginChange::UserLogin,
+            false => LoginChange::Keep,
         };
         // Go `Start`'s auth-key precedence, last step: policy only when nothing else supplied a key.
-        let authkey = match authkey {
-            Some(key) => Some(key),
-            None => self.policy_auth_key(UpOrigin::Daemon).await,
+        let brought = match authkey {
+            Some(key) => Some((key, KeySource::User)),
+            None => self.policy_offer(UpOrigin::Daemon).await,
         };
         // The single-owner `up` (daemon auto-start / resume at boot) carries no workload-identity
         // creds — it resumes from the persisted node key or a config auth key. WIF registration is
         // driven only through the LocalAPI `up` path (`drive_up`).
-        let pending = self
+        let mut pending = self
             .begin_up_from(opts, None, UpOrigin::Daemon, None, file)
             .await?;
+        let authkey = self.open_login_with(&mut pending, brought, false);
         self.build_and_install(pending, authkey).await
     }
 
@@ -8184,8 +8206,8 @@ impl Backend {
     /// common, head-of-line-sensitive case (no prior device) returns immediately.
     pub async fn begin_up(&mut self, opts: UpOptions, wif: Option<&WifCreds>) -> Result<PendingUp> {
         let file = match wif.is_some() || opts.force_reauth {
-            true => FileChange::UserLogin,
-            false => FileChange::Keep,
+            true => LoginChange::UserLogin,
+            false => LoginChange::Keep,
         };
         self.begin_up_from(opts, wif, UpOrigin::Operator, None, file)
             .await
@@ -8199,7 +8221,7 @@ impl Backend {
         wif: Option<&WifCreds>,
         origin: UpOrigin,
         can_change_user: Option<Result<()>>,
-        file: FileChange,
+        file: LoginChange,
     ) -> Result<PendingUp> {
         // The daemon's own bring-up goes on without the SSH server when it cannot change the user
         // (see `spawn_ssh_task`): a pref that an older build saved must not keep the node down.
@@ -8217,21 +8239,30 @@ impl Backend {
     /// A rebuild from the saved prefs: the rebuild after `set` or `reload-config`, and the new build
     /// a superseded bring-up starts. Unlike a fresh bring-up it keeps the control server the
     /// registration credentials were bound to (see [`credentials_server`](Self::credentials_server)).
+    ///
+    /// `of_the_env`: this build replaces one that had the auth key of the environment and was never
+    /// installed. A rebuild of a node that is up takes no such key: if it needs one, it is in the
+    /// [`OpenLogin`].
     async fn begin_rebuild(
         &mut self,
         wif: Option<&WifCreds>,
         origin: UpOrigin,
-        file: FileChange,
+        file: LoginChange,
+        of_the_env: bool,
     ) -> Result<PendingUp> {
-        self.begin_up_checked(
+        let begun = self.begin_up_checked(
             UpOptions::default(),
             wif,
             crate::featureknob::can_run_tailscale_ssh(),
             origin,
             true,
             file,
-        )
-        .await
+        );
+        let mut pending = begun.await?;
+        if !of_the_env && pending.config.auth_key.take().is_some() {
+            pending.has_credentials = wif.is_some() || pending.open_key.is_some();
+        }
+        Ok(pending)
     }
 
     /// [`begin_up`](Self::begin_up) with this host's SSH verdict passed IN rather than read from the
@@ -8244,7 +8275,7 @@ impl Backend {
         wif: Option<&WifCreds>,
         ssh_gate: Result<()>,
     ) -> Result<PendingUp> {
-        let file = FileChange::Keep;
+        let file = LoginChange::Keep;
         self.begin_up_checked(opts, wif, ssh_gate, UpOrigin::Operator, false, file)
             .await
     }
@@ -8294,10 +8325,10 @@ impl Backend {
         prefs
     }
 
-    /// Whether `up` with these options takes the key of the config file, so that it needs no other one.
-    fn has_file_key_for(&self, opts: &UpOptions) -> bool {
+    /// Whether `up` with these options goes on with the login that is open, so that it needs no other key.
+    fn has_open_key_for(&self, opts: &UpOptions) -> bool {
         let server = config::control_server(self.prefs_after_up(opts).control_url.as_deref());
-        let login = self.file_login.as_ref().filter(|login| !login.refused);
+        let login = self.open_login.as_ref().filter(|login| !login.refused);
         login
             .zip(server.ok())
             .is_some_and(|(login, server)| login.is_at(&server))
@@ -8523,13 +8554,13 @@ impl Backend {
         ssh_gate: Result<()>,
         origin: UpOrigin,
         resume: bool,
-        mut file: FileChange,
+        mut file: LoginChange,
     ) -> Result<PendingUp> {
         // A login of the user counts only once nothing can refuse it any more. The rest also counts if this
         // bring-up fails at once, for the next one.
-        let user_login = matches!(file, FileChange::UserLogin);
+        let user_login = matches!(file, LoginChange::UserLogin);
         if self.device.is_none() && !user_login {
-            self.change_file_login(std::mem::take(&mut file));
+            self.change_open_login(std::mem::take(&mut file));
         }
         self.check_expected_profile(opts.expected_profile.as_deref())?;
         // A caller that may not change the TUN settings may still resubmit the saved values. The
@@ -8707,7 +8738,7 @@ impl Backend {
             .await;
         // The old device has given its last answer.
         if !user_login {
-            self.change_file_login(std::mem::take(&mut file));
+            self.change_open_login(std::mem::take(&mut file));
         }
         if let Err(e) = stopped {
             // The prefs in use have not changed, so the file gets its old content back.
@@ -8782,11 +8813,17 @@ impl Backend {
         if let Some(wif) = wif {
             wif.apply_to_config(&mut config);
         }
-        self.change_file_login(file);
-        // The config names the final server here, after the policy. The key of the file is for this server.
-        let file_key = self.file_key_for(&config.control_server_url);
-        if file_key.is_some() {
+        self.change_open_login(file);
+        self.check_policy_login(origin).await;
+        // The config names the final server here, after the policy. The key of the login is for one server.
+        let open_key = self.open_key_for(&config.control_server_url);
+        if open_key.is_some() {
             self.credentials_server = Some(config.control_server_url.clone());
+        }
+        // Nor does the key of the environment take the place of the one that this login has, or had before the
+        // server refused it, or of the credentials that a user gives.
+        if self.open_login.is_some() || wif.is_some() {
+            config.auth_key = None;
         }
         // Registration credentials belong to the control server they were given for. A fresh
         // bring-up (an operator `up`, boot auto-start, the always-on reconnect) binds them to its
@@ -8855,7 +8892,7 @@ impl Backend {
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         entry.push((cache_wipe_epoch, done_rx));
         // Also a key from the environment.
-        let has_credentials = wif.is_some() || config.auth_key.is_some();
+        let has_credentials = wif.is_some() || config.auth_key.is_some() || open_key.is_some();
         Ok(PendingUp {
             config,
             generation: self.generation,
@@ -8866,7 +8903,7 @@ impl Backend {
             _in_flight_done: done_tx,
             withhold_credentials,
             has_credentials,
-            file_key,
+            open_key,
             can_change_user: None,
             keep_login: false,
             new_node_key,
@@ -8992,10 +9029,10 @@ impl Backend {
             _in_flight_done,
             withhold_credentials,
             has_credentials,
-            file_key,
+            open_key,
             can_change_user,
             keep_login: _,
-            new_node_key: _,
+            new_node_key,
             lifecycle: _,
             host_cleanup: _,
         } = pending;
@@ -9088,7 +9125,13 @@ impl Backend {
         // path, so it cannot cause `finish_up` to reject its own device. (The superseded-orphan
         // early-return above never reaches here, so a discarded stale build never bumps.)
         self.bump_generation();
-        self.file_login_has_device(file_key.as_ref());
+        // Also beside workload-identity credentials of the environment: the engine uses an auth key first.
+        let one_start = new_node_key || withhold_credentials;
+        let env = (!one_start)
+            .then(|| pending_config.auth_key.clone())
+            .flatten()
+            .map(|key| (key.into(), &pending_config.control_server_url));
+        self.login_has_device(open_key.as_ref(), env);
         // Spawn the SSH server task iff SSH is enabled (and the daemon was built with the `ssh`
         // feature). It outlives this call, running the engine's fail-closed `listen_ssh` accept loop.
         self.spawn_ssh_task(device.clone(), can_change_user);
@@ -9934,7 +9977,7 @@ impl Backend {
         self.prefs.has_logged_in = false;
         self.prefs.login_server = None;
         self.start_key = None;
-        self.file_login = None;
+        self.open_login = None;
         self.login_unsaved = false;
         self.ever_configured = true;
         // Same disconnect bookkeeping as `down` (Go makes no distinction — both are a
@@ -10309,9 +10352,8 @@ impl Backend {
             health.push(unsaved.health());
         }
         health.extend(self.failed_start_health());
-        if want_running && self.file_login.as_ref().is_some_and(|login| login.refused) {
-            health.push(auto_start::WARN_FILE_KEY_REFUSED.to_string());
-        }
+        let refusal = self.open_login.as_ref().and_then(OpenLogin::refusal);
+        health.extend(refusal.filter(|_| want_running).map(str::to_string));
         if self.host_cleanup.is_running() {
             health.push(WARN_HOST_CLEANUP.to_string());
         }
@@ -12023,14 +12065,14 @@ impl Backend {
             if self.host_cleanup.settle(cache, left, ended).await {
                 tracing::info!("engine stopped, device torn down");
             }
-            // The last look: the server can have answered the key of the config file during all this. A stop
+            // The last look: the server can have answered the key of the open login during all this. A stop
             // does not change the state, and the state stays after the end of the engine.
-            let file_device = self.file_login.as_ref().and_then(|login| login.device);
-            if let Some(file_device) = file_device {
-                self.file_answer(file_device, &states.borrow());
+            let login_device = self.open_login.as_ref().and_then(|login| login.device);
+            if let Some(login_device) = login_device {
+                self.key_answer(login_device, &states.borrow());
             }
         }
-        if let Some(login) = &mut self.file_login {
+        if let Some(login) = &mut self.open_login {
             login.device = None;
         }
         // Step 3: the key writer ends once the engine's key feed is closed and the last save is done.
@@ -12562,14 +12604,14 @@ impl Backend {
         };
         // A start or a reload before this one has begun a login with the key of the file, and the server has
         // not answered yet, or it refused that key. That says nothing about the login on another server.
-        self.look_for_file_answer();
-        let login = self.file_login.as_ref();
+        self.look_for_key_answer();
+        let login = self.open_login.as_ref();
         let login = login.filter(|login| server.as_ref().is_some_and(|s| login.is_at(s)));
         // A start at boot uses the key also with a login that is still good.
         let renewing = !ended
             && login
                 .zip(authkey.as_ref())
-                .is_some_and(|(login, key)| login.wants(key));
+                .is_some_and(|(login, key)| login.wants(key, !same_key));
         let new_login = on_record && authkey.is_some() && (renewing || ended && !same_key);
         let has_login = on_record && !new_login;
         let note = match (ended && has_login && self.wants_running(), &authkey) {
@@ -12589,7 +12631,11 @@ impl Backend {
                 "reload-config: the node has a login on this control server, so the AuthKey is not used"
             );
         }
-        let new_key = authkey.is_some() && !has_login;
+        // The key that the file had before does not take the place of a later one, for example of the user,
+        // also after the server has refused that one.
+        let other = login.filter(|login| !login.is_of_the_file());
+        let goes_on = same_key && other.is_some();
+        let new_key = authkey.is_some() && !has_login && !goes_on;
         // Without an answer of the server nobody knows if the login has ended. The key is then still a new
         // one for the next reload. A node that waits for the approval of an admin has its answer: the
         // server took the login.
@@ -12602,22 +12648,26 @@ impl Backend {
         };
         let same = login.filter(|login| authkey.as_ref().is_some_and(|key| login.has(key)));
         let login = match (new_key, same) {
+            // The file has no say about a login with another key.
+            (false, _) if other.is_some() => None,
             // The login goes on, also if the server answers it only now. A refusal stays while the node is
             // meant to be down: only a start tries the key again.
             (true, Some(same)) if !same.refused || !self.wants_running() => None,
             (false, Some(same)) if same.refused => None,
+            // Without a key in the file its refusal stays: the daemon takes no key of another source by itself.
+            (false, None) if authkey.is_none() && login.is_some_and(|login| login.refused) => None,
             // A node that is meant to be down goes on with an open login only. A later `up` uses its key. If
             // the login on record has ended, only the device that stops now knows that, so the new one begins
             // here.
-            (true, _) if self.wants_running() || self.file_login.is_some() || new_login => Some(
+            (true, _) if self.wants_running() || self.open_login.is_some() || new_login => Some(
                 authkey
                     .clone()
                     .zip(server.as_ref())
-                    .map(|(key, server)| FileLogin::new(key, server, new_login)),
+                    .map(|(key, server)| OpenLogin::new(key, KeySource::File, server, new_login)),
             ),
             _ => Some(None),
         };
-        let file = FileChange::Read {
+        let file = LoginChange::Read {
             login,
             renews: new_login,
             seen: if settled { authkey } else { key_before },
@@ -12656,11 +12706,11 @@ impl Backend {
             // operator asking to disconnect — so the always-on gate does not apply (see
             // `alwayson::Actor::Daemon` for why refusing here would be the wrong shape).
             self.stop_node(alwayson::Actor::Daemon).await?;
-            self.change_file_login(file);
+            self.change_open_login(file);
             return Ok(Some(Reload {
                 action: ReloadAction::BringDown,
                 key,
-                file: FileChange::Keep,
+                file: LoginChange::Keep,
                 note,
             }));
         }
@@ -12684,7 +12734,7 @@ impl Backend {
         // Nothing starts here, so the file as it is now decides.
         let mut file = file;
         if action == ReloadAction::PersistedOnly {
-            self.change_file_login(std::mem::take(&mut file));
+            self.change_open_login(std::mem::take(&mut file));
             match self.wants_running() {
                 true => self.remember_start(key),
                 false => self.start_key = None,
@@ -12705,7 +12755,7 @@ struct Reload {
     /// For the start or the rebuild, and for its retry.
     key: StartKey,
     /// For the start or the rebuild.
-    file: FileChange,
+    file: LoginChange,
     /// Why the node is left without a login.
     note: Option<&'static str>,
 }
@@ -13581,7 +13631,7 @@ mod tests {
             config_server: None,
             boot_attempted_up: false,
             start_key: None,
-            file_login: None,
+            open_login: None,
             failed_start: None,
             restarts: Restarts::default(),
             lifecycle_tx: tokio::sync::watch::channel(0u64).0,
@@ -15709,7 +15759,7 @@ mod tests {
 
         // A rebuild after a `set` is not a connect: the node keeps the exit node it was allowed.
         be.record_exit_node_edit(exitnodepolicy::ExitNodeEdit::Override, "set");
-        be.begin_rebuild(None, UpOrigin::Daemon, FileChange::Keep)
+        be.begin_rebuild(None, UpOrigin::Daemon, LoginChange::Keep, false)
             .await
             .expect("rebuild from the saved prefs");
         assert!(
@@ -22531,7 +22581,7 @@ mod tests {
                         refused => assert_server_unknown(refused, &what),
                     }
                 }
-                let rebuild = be.begin_rebuild(None, UpOrigin::Daemon, FileChange::Keep);
+                let rebuild = be.begin_rebuild(None, UpOrigin::Daemon, LoginChange::Keep, false);
                 assert_server_unknown(rebuild.await, &name);
                 assert!(!be.prefs.want_running, "{name}");
                 assert_eq!(
@@ -22608,7 +22658,7 @@ mod tests {
                         None,
                         UpOrigin::Daemon,
                         None,
-                        FileChange::Keep,
+                        LoginChange::Keep,
                     )
                     .await
                     .unwrap();
@@ -25814,7 +25864,7 @@ mod tests {
                 None,
                 UpOrigin::Daemon,
                 None,
-                FileChange::Keep
+                LoginChange::Keep
             )
             .await
             .is_ok()
@@ -28949,12 +28999,25 @@ mod tests {
         /// The system policy that [`Backend::load`] finds on this thread.
         pub(super) static LOAD_POLICY: std::cell::RefCell<Option<Vec<crate::localapi::PolicySetting>>> =
             const { std::cell::RefCell::new(None) };
+        /// Stands in for the `AuthKey` of the registered system policy.
+        pub(super) static POLICY_AUTH_KEY: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
         /// Stands in for `TS_CLIENT_SECRET`, in the same way.
         pub(super) static ENV_CLIENT_SECRET: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
         /// Stands in for `TS_CONTROL_URL` in [`config::control_server`], in the same way.
         pub(super) static ENV_CONTROL_URL: std::cell::RefCell<Option<url::Url>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    /// [`syspolicy::auth_key`] with [`POLICY_AUTH_KEY`].
+    pub(super) fn policy_auth_key_decision(
+        gate: syspolicy::AuthKeyGate,
+    ) -> syspolicy::AuthKeyDecision {
+        match POLICY_AUTH_KEY.with(|k| k.borrow().clone()) {
+            Some(key) => syspolicy::auth_key_for_test(&key, gate),
+            None => syspolicy::auth_key(gate),
+        }
     }
 
     /// A marker that tells two secrets apart without keeping either.
@@ -30618,14 +30681,14 @@ mod tests {
 
             let be = std::sync::Arc::new(tokio::sync::Mutex::new(be));
             let mut held = be.clone().lock_owned().await;
-            let (pending, key) = held
-                .begin_auto_start(StartKey::AsAtBoot, FileChange::Keep)
+            let pending = held
+                .begin_auto_start(StartKey::AsAtBoot, LoginChange::Keep)
                 .await
                 .unwrap()
                 .unwrap();
             let start = tokio::spawn({
                 let be = be.clone();
-                async move { auto_start::finish_auto_start(&be, pending, key).await }
+                async move { auto_start::finish_auto_start(&be, pending).await }
             });
             for _ in 0..turns {
                 // The start waits for the lock by now, so it is next.
@@ -31123,7 +31186,7 @@ mod tests {
             let key = Some(FAKE_AUTH_KEY.into());
             be.auto_start(key).await.unwrap_err();
             let kept = |be: &Backend| match be.start_key {
-                _ if be.file_login_is_open() => "the key",
+                _ if be.has_open_key() => "the key",
                 Some(StartKey::AsAtBoot) => "as at boot",
                 Some(StartKey::KeepLogin) => "the login",
                 None => "nothing",
@@ -31139,7 +31202,7 @@ mod tests {
                     be.device_server = Some("https://controlplane.tailscale.com/".parse().unwrap());
                     let running = tailscale::DeviceState::Running;
                     be.test_device_states.lock().unwrap().push_back(running);
-                    be.file_login_has_device(Some(&FAKE_AUTH_KEY.into()));
+                    be.login_has_device(Some(&FAKE_AUTH_KEY.into()), None);
                     let saves = be.saves;
                     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(be));
                     let no_network = tailscale::RegistrationError::NetworkUnreachable;
@@ -31226,8 +31289,8 @@ mod tests {
             settle().await;
             let be = be.lock().await;
             assert_eq!(be.start_key, Some(StartKey::AsAtBoot), "{wanted:?}");
-            assert_eq!(be.file_login_is_open(), key.is_some(), "{wanted:?}");
-            let kept = |key: &str| be.file_login.as_ref().is_some_and(|l| l.has(&key.into()));
+            assert_eq!(be.has_open_key(), key.is_some(), "{wanted:?}");
+            let kept = |key: &str| be.open_login.as_ref().is_some_and(|l| l.has(&key.into()));
             assert!(key.is_none_or(kept), "{wanted:?}");
         }
         watching.abort();
@@ -33334,3 +33397,5 @@ mod lock_tests;
 mod relogin_tests;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod user_key_tests;

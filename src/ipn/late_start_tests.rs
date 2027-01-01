@@ -42,6 +42,8 @@ pub(crate) enum Answer {
     /// request then waits for another answer.
     LoginUrl(u8),
     Refusal,
+    /// An error of the server itself, as an HTTP status.
+    Status(u16),
     /// Success, but an admin must approve the node first.
     Approval,
     /// Success, and the network map.
@@ -321,12 +323,18 @@ async fn respond(
             Answer::LoginUrl(_) if known => true,
             Answer::LoginUrl(n) => offered != login_url(*n),
             Answer::Refusal | Answer::Approval | Answer::Accept | Answer::AcceptLocked => true,
+            Answer::Status(_) => true,
         };
         let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
         let answer = match answer {
             Some(Answer::LoginUrl(_)) if known => Some(Answer::Accept),
             answer => answer,
         };
+        if let Some(Answer::Status(status)) = answer {
+            reply.send("no".into()).ok();
+            let response = Response::builder().status(status);
+            return Ok(response.body(Reply(reply_body)).unwrap());
+        }
         let answer = answer.filter(|_| !expired);
         if answer.is_some_and(Answer::accepts) {
             let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();

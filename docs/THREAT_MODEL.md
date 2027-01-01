@@ -23,7 +23,7 @@ What is worth protecting, roughly in descending order of damage if disclosed:
 |---|---|---|
 | **Node / machine / WireGuard private keys** | Held by the **engine**; persisted unencrypted under the state dir (`node.key.json`) | Disclosure lets an attacker impersonate this node on the tailnet and decrypt its traffic. |
 | **Private keys of TLS certificates, and the ACME account key** | Made by the **engine**; unencrypted in `certs` in the state dir, each file `0600` | Disclosure lets an attacker pose as this node's HTTPS name until the certificate expires, and order or revoke certificates with the account. |
-| **Pre-auth keys** (`tskey-auth-…`) | Transit only — CLI → LocalAPI → engine registration call. Never stored by the daemon. | A leaked auth key lets an attacker enroll a rogue node into the tailnet. |
+| **Pre-auth keys** (`tskey-auth-…`) | CLI → LocalAPI → engine registration call. The daemon keeps the key in memory (`SecretString`) until the login is done, and never on disk. | A leaked auth key lets an attacker enroll a rogue node into the tailnet. |
 | **Tailnet membership / identity** | Defined by the keys above + the control plane's netmap | The node's place in the mesh: which peers it trusts, which routes it accepts. |
 | **Traffic confidentiality** | The engine's WireGuard data plane (direct UDP or DERP relay) | The actual application data flowing over the overlay. |
 | **The LocalAPI control surface** | `tailnetd`'s Unix domain socket (`tailnetd.sock`) | Anyone who can *write* to it can bring the node up/down and **repoint it at a control plane** of their choosing (see §5). |
@@ -202,14 +202,19 @@ which means **no `Debug`/`Display` rendering, no `serde` serialization, and zero
   off any accidental `{:?}` path (note at `src/bin/tnet.rs:30`).
 - In the daemon, the plaintext key from the wire is re-wrapped into a `SecretString` immediately at
   the dispatch boundary, confining it to the smallest scope (`src/server.rs:776`).
-- The key is **never stored** on the `Backend`; it flows through `up()` as a `SecretString` and is
-  handed to the engine **still wrapped** via `Device::new_with_secret`
-  (`src/ipn/mod.rs:310`). The daemon no longer materializes a plaintext `String` for the engine call
-  — the only plaintext window is the single `.expose_secret()` *inside* the engine's own
-  `new_with_secret` (engine ask #2, shipped in engine v0.8.0).
+- While a login is open, the `Backend` keeps its key as a `SecretString`, in memory only
+  (`OpenLogin`, `src/ipn/auto_start.rs`). A start of the node for the same control server can then send the
+  key again. This is so for a key from `tnet up`, `TS_AUTH_KEY`, the system policy or the config file.
+- The `Backend` drops this copy when the control server registers the node, and at a logout, a change of
+  the profile or a start for another server. After a refusal the copy stays, but no later start sends it. It
+  goes with the next login that replaces it.
+- The daemon hands the key to the engine **still wrapped** and makes no plaintext `String` for that call. The
+  only plaintext window is the single `.expose_secret()` *inside* the engine's own `new_with_secret` (engine
+  ask #2, shipped in engine v0.8.0).
 
-This does not make secrets *safe* in RAM (see §5/§6) — it eliminates the **accidental-copy and
-accidental-log** bug classes and shortens the in-memory lifetime.
+This does not make secrets *safe* in RAM (see §5/§6). It eliminates the **accidental-copy and
+accidental-log** bug classes. It does not make the time in memory short: with a control server that is away,
+the key stays until the login is done.
 
 ### 4.4 Fail-closed authorization — adversary (a)
 
