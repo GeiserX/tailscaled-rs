@@ -100,7 +100,8 @@ login link.
 
 By itself, `tailnetd` begins a login with a key only in these cases:
 
-- **When `tailnetd` starts.** If that start fails, the next tries and a SIGHUP use the same key.
+- **When `tailnetd` starts.** If that start fails, the next tries and a SIGHUP use the same key. That ends if a
+  `tnet reload-config` names another control server or takes the key of that login out of the config file.
 - **When the system policy connects the node again after a `tnet down`** (`ReconnectAfter`). Then it can use the `AuthKey` of
   the policy, if the node never logged in. It does not use `TS_AUTH_KEY`.
 

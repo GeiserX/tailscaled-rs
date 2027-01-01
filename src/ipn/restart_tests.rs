@@ -82,7 +82,7 @@ impl Daemon {
         .await;
     }
 
-    async fn builds(&self) -> usize {
+    pub(super) async fn builds(&self) -> usize {
         let be = self.be.lock().await;
         builds_of(&profile::profile_netmap_cache_dir(
             &self.dir,

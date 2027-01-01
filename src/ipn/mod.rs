@@ -12695,10 +12695,6 @@ impl Backend {
             renews: new_login,
             seen: if settled { authkey } else { key_before },
         };
-        let key = match on_record {
-            true => StartKey::KeepLogin,
-            false => StartKey::AsAtBoot,
-        };
         // Decide the reconcile path from the now-updated prefs + the live device. Go's
         // `ConfigVAlpha.ToPrefs` ALWAYS re-applies `WantRunning` on a reload (`WantRunningSet` is
         // effectively always true: `mp.WantRunning = !Enabled.EqualBool(false)`,
@@ -12719,6 +12715,30 @@ impl Backend {
         //     its `up` builds again from the new prefs, as a `set` does.
         let build_in_flight =
             self.device.is_none() && self.building_generation == Some(self.generation);
+        let key = if self.device.is_some() || build_in_flight {
+            // This is no start of a node that is down, so the choice of the last start stays. That start is over
+            // if the file ends its login or names another server than the one that it was for. Without an open
+            // login nothing ends: the build of a start can still open one.
+            let ends = matches!(
+                &file,
+                LoginChange::Read {
+                    login: Some(None),
+                    ..
+                }
+            ) && self.open_login.is_some();
+            let started_for = self.credentials_server.as_ref().map(login_server_name);
+            let leaves = server.as_ref().is_some_and(|s| {
+                started_for.is_some() && !names_login_server(started_for.as_deref(), s)
+            });
+            if ends || leaves {
+                self.start_key = Some(StartKey::KeepLogin);
+            }
+            self.start_key.unwrap_or(StartKey::KeepLogin)
+        } else if on_record {
+            StartKey::KeepLogin
+        } else {
+            StartKey::AsAtBoot
+        };
         // A reloaded `Enabled:false` takes the node down HERE, under the lock this reload holds,
         // as Go's `ReloadConfig` → `setConfigLocked` does under `b.mu`
         // (`ipn/ipnlocal/local.go:1061-1075,1139-1149`): `down` stops the device and moves the
@@ -31293,8 +31313,8 @@ mod tests {
         }
     }
 
-    /// A node that waits for control gets a new config file. The choice of that reload stays while the
-    /// node is not `Running`, with the loop at work that forgets it.
+    /// A node that waits for control gets a new config file. The choice of its start stays while the
+    /// node is not `Running`, with the loop at work that forgets it, until a reload ends the login.
     #[tokio::test]
     async fn a_reload_of_a_starting_node_keeps_its_own_choice() {
         let (mut be, dir, control) = racing_backend("reload-starting").await;
@@ -31305,6 +31325,7 @@ mod tests {
         let watching = tokio::spawn(enrolment_loop(be.clone()));
         for (key, wanted) in [
             (Some("tskey-auth-new"), ReloadAction::Start),
+            // This ends the login, and the start with it.
             (None, ReloadAction::Rebuild),
         ] {
             let mut file = serde_json::json!({ "version": "alpha0" });
@@ -31317,7 +31338,11 @@ mod tests {
             wait_for_device(&be).await;
             settle().await;
             let be = be.lock().await;
-            assert_eq!(be.start_key, Some(StartKey::AsAtBoot), "{wanted:?}");
+            let choice = match key {
+                Some(_) => StartKey::AsAtBoot,
+                None => StartKey::KeepLogin,
+            };
+            assert_eq!(be.start_key, Some(choice), "{wanted:?}");
             assert_eq!(be.has_open_key(), key.is_some(), "{wanted:?}");
             let kept = |key: &str| be.open_login.as_ref().is_some_and(|l| l.has(&key.into()));
             assert!(key.is_none_or(kept), "{wanted:?}");
