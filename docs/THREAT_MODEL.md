@@ -202,14 +202,19 @@ which means **no `Debug`/`Display` rendering, no `serde` serialization, and zero
   off any accidental `{:?}` path (note at `src/bin/tnet.rs:30`).
 - In the daemon, the plaintext key from the wire is re-wrapped into a `SecretString` immediately at
   the dispatch boundary, confining it to the smallest scope (`src/server.rs:776`).
-- The key is **never stored** on the `Backend`; it flows through `up()` as a `SecretString` and is
-  handed to the engine **still wrapped** via `Device::new_with_secret`
-  (`src/ipn/mod.rs:310`). The daemon no longer materializes a plaintext `String` for the engine call
-  — the only plaintext window is the single `.expose_secret()` *inside* the engine's own
-  `new_with_secret` (engine ask #2, shipped in engine v0.8.0).
+- While a login is open, the `Backend` keeps its key as a `SecretString`, in memory only
+  (`OpenLogin`, `src/ipn/auto_start.rs`). A start of the node for the same control server can then send the
+  key again. This is so for a key from `tnet up`, `TS_AUTH_KEY`, the system policy or the config file.
+- The `Backend` drops this copy when the control server registers the node, and at a logout, a change of
+  the profile or a start for another server. After a refusal the copy stays, but no later start sends it. It
+  goes with the next login that replaces it.
+- The daemon hands the key to the engine **still wrapped** and makes no plaintext `String` for that call. The
+  only plaintext window is the single `.expose_secret()` *inside* the engine's own `new_with_secret` (engine
+  ask #2, shipped in engine v0.8.0).
 
-This does not make secrets *safe* in RAM (see §5/§6) — it eliminates the **accidental-copy and
-accidental-log** bug classes and shortens the in-memory lifetime.
+This does not make secrets *safe* in RAM (see §5/§6). It eliminates the **accidental-copy and
+accidental-log** bug classes. It does not make the time in memory short: with a control server that is away,
+the key stays until the login is done.
 
 ### 4.4 Fail-closed authorization — adversary (a)
 
