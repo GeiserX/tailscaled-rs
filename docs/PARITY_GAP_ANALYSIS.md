@@ -81,12 +81,15 @@ What `tnet serve` can serve, on the node's own name and for a service (`--servic
 | plain HTTP (`--http`) | no | yes |
 | a text | no | yes |
 | TCP with TLS ended by the node (`--tls-terminated-tcp`) | no | yes |
-| a fixed redirect | yes | no |
-| a redirect with `${HOST}` or `${REQUEST_URI}` | no | no |
+| a fixed redirect | yes | only from a file, see below |
+| a redirect with `${HOST}` or `${REQUEST_URI}` | no | only from a file, see below |
 | files and folders, or a `unix:` socket | no | no |
 | `--proxy-protocol` (`ipn/serve.go:165`), `--accept-app-caps` (`ipn/serve.go:177`), `--tun` | no | no |
 
 Go serves all of them. Here the rest is refused when you run the command.
+
+A redirect for a service comes from a file for `tnet serve set-config`, in the older format with `Services`. The newer
+format with `endpoints` has no redirects, in Go neither.
 
 Funnel publishes only a port with one HTTPS proxy at `/`. `tnet funnel` and `tnet funnel status` say why another port
 is not public.
@@ -154,6 +157,8 @@ list is `UNENFORCED_POLICIES` in `src/ipn/syspolicy.rs`.
 - **The service is installed with `tnet install`**, and with `tailscaled install-system-daemon` in Go.
 - **`tnet funnel <port> off` ends the Funnel on that port.** Go reads the port as the target and ends the one on
   443.
+- **Open connections to a service end at once with `tnet serve clear` and `tnet down`**, also a WebSocket. In Go they stay
+  open without an answer.
 - **`--cleanup` leaves the network settings of the host alone while Go's `tailscaled` runs there**, because both use
   the same names for their interfaces and rules. It then ends with an error, as it does if something could not be removed.
 - **`tnet nc` still prints an answer that comes after the end of its input.** Go ends at once there. Both end when the

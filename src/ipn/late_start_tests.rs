@@ -745,6 +745,57 @@ async fn a_tailnet_source_is_a_node() {
     device.shutdown(Some(Duration::from_secs(5))).await;
 }
 
+/// A backend hears the name of a user only for a node of that user.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_knows_the_user_of_a_node() {
+    let peer = |id: u8, user: u8, more: Value| {
+        let mut node = json!({
+            "ID": id, "StableID": format!("node{id}"), "Name": format!("node{id}.tail.ts.net."),
+            "Key": format!("nodekey:{}", format!("{id:02x}").repeat(32)),
+            "DiscoKey": format!("discokey:{}", format!("{id:02x}").repeat(32)),
+            "Addresses": [format!("100.64.0.{id}/32")], "AllowedIPs": [format!("100.64.0.{id}/32")],
+            "User": user, "Cap": 130, "MachineAuthorized": true, "Online": true, "HomeDERP": 1,
+        });
+        let fields = node.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        node
+    };
+    let router = json!({
+        "AllowedIPs": ["100.64.0.9/32", "192.168.1.0/24"], "PrimaryRoutes": ["192.168.1.0/24"],
+    });
+    let map = json!({
+        "Peers": [
+            peer(7, 40, json!({})), peer(8, 40, json!({"Tags": ["tag:server"]})), peer(9, 40, router),
+            peer(10, 41, json!({})),
+        ],
+        "UserProfiles": [{"ID": 40, "LoginName": "zoe@example.com", "DisplayName": "Zoe"}],
+    });
+    let answer = watch::Sender::new(Answer::Accept);
+    let server = control_with_map(answer.subscribe(), map).await;
+    let config = tailscale::Config {
+        control_server_url: server.parse().unwrap(),
+        allow_http_key_fetch: true,
+        ..Default::default()
+    };
+    let device = std::sync::Arc::new(tailscale::Device::new(&config, None).await.unwrap());
+    device.self_node().await.unwrap();
+    for (ip, login) in [
+        ("100.64.0.7", Some("zoe@example.com")),
+        ("100.64.0.8", None),
+        ("100.64.0.9", Some("zoe@example.com")),
+        // Behind a subnet router, without a profile, and not in the tailnet.
+        ("192.168.1.5", None),
+        ("100.64.0.10", None),
+        ("203.0.113.1", None),
+    ] {
+        let weak = std::sync::Arc::downgrade(&device);
+        let client = super::serve::Client::new(ip.parse().unwrap(), weak);
+        let user = (client.user)().await.map(|user| user.login_name);
+        assert_eq!(user.as_deref(), login, "{ip}");
+    }
+    device.stop();
+}
+
 /// The tasks end when the device stops while they wait, also without an abort from the backend.
 pub(super) async fn a_stopped_device_ends_the_wait(mut be: Backend) {
     let answer = watch::Sender::new(Answer::LoginUrl(1));

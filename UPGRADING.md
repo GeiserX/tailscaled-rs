@@ -10,6 +10,13 @@ What to do before or after an upgrade, newest version first. Every change is in
 The app behind a service or a Funnel port now sees `Connection: close` on every request that does not switch to another
 protocol, such as WebSocket. `tailnetd` has always opened a new connection for each request, so there is nothing to do.
 
+### The app behind a service learns who the user is
+
+The app behind a web port of a service (`tnet serve --service`) now gets the login, the name and the picture of the tailnet
+user with each request, in the headers `Tailscale-User-Login`, `Tailscale-User-Name` and `Tailscale-User-Profile-Pic`, as in
+Go. If the app writes request headers to its log, these are now in there too. A tagged node has no user, so its requests come
+without them.
+
 ## 0.83.0
 
 ### `--operator` gives write access, and the help text said that it does not
