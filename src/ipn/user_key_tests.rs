@@ -275,7 +275,7 @@ async fn the_order_of_the_keys_at_the_first_start() {
         ("boot", true, "", "none"),
         ("up", false, "user env policy", "user"),
         ("up", true, "user env policy", "user"),
-        ("up", false, "env policy", "policy"),
+        ("up", false, "env policy", "env"),
         ("up", false, "env", "env"),
         ("up", true, "env policy", "none"),
     ]

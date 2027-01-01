@@ -86,21 +86,25 @@ If there is more than one key, the first of these is used:
 | `tnet up` while a login with a key is open | the key of the command, the key of the open login |
 | `tnet up`, and the node has a login | the key of the command, the login |
 | `tnet up`, and the server has ended the login | the key of the command, the `AuthKey` of the system policy, a login link |
-| `tnet up`, and the node has no login | the key of the command, the `AuthKey` of the system policy, `TS_AUTH_KEY` of `tailnetd`, a login link |
+| `tnet up`, and the node has no login | the key of the command, `TS_AUTH_KEY` of `tailnetd`, the `AuthKey` of the system policy, a login link |
 
 The key of the command is `--authkey-file`, `--auth-key` or `TS_AUTH_KEY` in the environment of `tnet`, in this order. That
 is not the same as `TS_AUTH_KEY` in the environment of `tailnetd`. The `AuthKey` of the system policy is not used if
 `tailnetd` runs with a config file, and `tailnetd` reads the policy only when it starts. After the server has refused a key,
 a plain `tnet up` does not take `TS_AUTH_KEY` of `tailnetd` in its place.
 
-`tnet up --force-reauth` without a key of its own drops the key of the open login. Then it takes the `AuthKey` of the system
-policy, or `TS_AUTH_KEY` of `tailnetd`, also one that the server refused before. Without such a key it gives a login link.
+`tnet up --force-reauth` without a key of its own drops the key of the open login. Then it takes `TS_AUTH_KEY` of
+`tailnetd`, or the `AuthKey` of the system policy, also one that the server refused before. Without such a key it gives a
+login link.
+
+By itself, `tailnetd` begins a login with `TS_AUTH_KEY` only when it starts. If the server has ended the login of the node,
+a SIGHUP sends no key. Nor does a reconnect after `tnet down` (`ReconnectAfter` of the system policy).
 
 The key of a login goes only to the control server that it was given for. The `AuthKey` of the system policy and
 `TS_AUTH_KEY` of `tailnetd` also go to another server that you name with `tnet up --login-server` or `tnet login`.
 
 Credentials for workload identity (`--client-id`, `--client-secret`, `--id-token`) count as a key of the command, but they
-are not kept after that command.
+are not kept after that command. If the engine is lost before the login is done, the next start uses no other key instead.
 
 `tnet up --timeout <DURATION>` (Go `tailscale up --timeout`) waits for the node to reach the Running
 state after bringing it up, exiting non-zero on timeout — useful to gate a follow-up step on

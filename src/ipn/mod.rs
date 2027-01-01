@@ -3701,6 +3701,10 @@ async fn drive_up_inner(
         *failed = be.failed_save(saves);
         pending.map(|mut pending| {
             authkey = be.open_login_with(&mut pending, brought, ended);
+            // The credentials of the user are for this start. No key of the daemon takes their place later.
+            if wif.is_some() {
+                be.remember_start(StartKey::KeepLogin);
+            }
             pending
         })
     }?;
@@ -8828,8 +8832,9 @@ impl Backend {
             self.credentials_server = Some(config.control_server_url.clone());
         }
         // Nor does the key of the environment take the place of the one that this login has, or had before the
-        // server refused it, or of the credentials that a user gives.
-        if self.open_login.is_some() || wif.is_some() {
+        // server refused it, or of the credentials that a user gives. A start of the daemon's own that may use
+        // it brings it ([`begin_auto_start`](Backend::begin_auto_start)).
+        if self.open_login.is_some() || wif.is_some() || (origin == UpOrigin::Daemon && !resume) {
             config.auth_key = None;
         }
         // Registration credentials belong to the control server they were given for. A fresh
@@ -23012,7 +23017,9 @@ mod tests {
                     backend
                 } else {
                     be.prefs.want_running = true;
+                    // As a start at boot that failed leaves it.
                     be.mark_boot_attempted_up();
+                    be.remember_start(StartKey::AsAtBoot);
                     let backend = std::sync::Arc::new(tokio::sync::Mutex::new(be));
                     let _ = drive_auto_start(&backend).await;
                     backend
@@ -23022,7 +23029,11 @@ mod tests {
                     .into_iter()
                     .map(|b| (b.control, b.authkey == Some(secret_marker(FAKE_AUTH_KEY))))
                     .collect();
-                let expected: Vec<_> = server.map(|s| (s.to_string(), true)).into_iter().collect();
+                // Only the start at boot, and its retry, begin a login with the key of the environment.
+                let expected: Vec<_> = server
+                    .map(|s| (s.to_string(), !always_on))
+                    .into_iter()
+                    .collect();
                 assert_eq!(builds, expected, "always-on: {always_on}, {server:?}");
                 backend.lock().await.stop_device().await;
             }
@@ -33399,6 +33410,8 @@ mod tests {
 
 #[cfg(test)]
 mod cert_dir_tests;
+#[cfg(test)]
+mod env_key_tests;
 #[cfg(test)]
 #[cfg(unix)]
 mod failed_save_tests;

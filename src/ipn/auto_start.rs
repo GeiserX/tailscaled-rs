@@ -230,7 +230,12 @@ pub(super) async fn start_again(backend: &Shared, planned: Option<u64>) -> Resul
             tracing::info!("auto-start retry: the daemon has not tried to start this profile");
             return Ok(());
         }
-        let key = be.start_key.unwrap_or(StartKey::AsAtBoot);
+        // Without a choice to repeat, a node that has logged in starts with that login, also if the server has
+        // ended it since. Only a start of `tailnetd` uses the key of the environment or the policy then.
+        let key = be.start_key.unwrap_or(match be.is_enrolled() {
+            true => StartKey::KeepLogin,
+            false => StartKey::AsAtBoot,
+        });
         // Without its node key the start would make a new one and stop at a login link. A key file that
         // cannot be read is not lost: the start repairs its mode, or fails and says why.
         if key == StartKey::KeepLogin && !be.has_open_key() && super::is_missing(&be.key_path).await
@@ -376,11 +381,12 @@ impl Backend {
         // A login of before that goes on, or that the server refused.
         let known =
             self.open_login.is_some() && !matches!(&file, LoginChange::Read { login: Some(_), .. });
-        // Policy only when nothing else supplied a key.
+        // Policy only when nothing else supplied a key, and not for a node with a login on record, also if its
+        // device says by now that the server has ended that login.
         let authkey = match authkey {
             Some(_) if known => None,
             Some(key) => Some((key, KeySource::Environment)),
-            None if key == StartKey::KeepLogin || is_open => None,
+            None if key == StartKey::KeepLogin || is_open || self.is_enrolled() => None,
             None => self.policy_offer(UpOrigin::Daemon).await,
         };
         let begun = self
@@ -455,6 +461,11 @@ impl Backend {
     ) -> Option<SecretString> {
         let (key, from) = brought?;
         if !self.takes_key(&key, from) {
+            return None;
+        }
+        // Go asks the policy only if nothing else gave a key (`ipn/ipnlocal/local.go:3297`).
+        if matches!(from, KeySource::Policy { .. }) && pending.config.auth_key.is_some() {
+            tracing::info!("using TS_AUTH_KEY in place of the AuthKey from system policy");
             return None;
         }
         if pending.new_node_key {
