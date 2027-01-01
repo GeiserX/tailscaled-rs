@@ -240,9 +240,9 @@ IP address, and connect only through the tailnet:
 
 Another address of the host counts as any other address.
 
-With an exit node set, the proxies connect only through it, and fail if it is gone. They never connect from the host's own
-network. Names are asked through the exit node too, with one exception: with `--exit-node-allow-lan-access`, a DNS server
-in the local network of the host can be asked directly, also when the exit node is gone.
+With an exit node set, the proxies reach anything else only through it, and fail if it is gone. They never connect from the
+host's own network. Names are asked through the exit node too, with one exception: with `--exit-node-allow-lan-access`, a
+DNS server in the local network of the host can be asked directly, also when the exit node is gone.
 
 Without an exit node, a name goes to the DNS servers of the tailnet. A server that is reached over HTTPS, such as
 `1.1.1.1`, is asked from the host's own network. On Linux in TUN mode, if the node can reach none of them, the name can
@@ -255,7 +255,8 @@ the client to `X-Forwarded-For`, as Go's does.
 `tnet nc` prints the reason of a failure. The HTTP proxy sends it in the header `Tailscale-Connect-Error` for a `CONNECT`,
 and in the body of a `502` for a plain request. SOCKS5 can only send a number: 2 is a loopback address, 3 is no route or no
 exit node, 4 is no address for the name or no answer. The log of `tailnetd` has the reason, without the address, at most
-once a minute.
+once a minute. It has none for a loopback address. At the level `debug`, the log also names the target of each failed SOCKS5
+request.
 
 The proxies have no password. Everybody who can reach the port can use them, so leave them on `127.0.0.1`, which is what a
 port alone means. On another address, `tailnetd` writes a warning at the start.

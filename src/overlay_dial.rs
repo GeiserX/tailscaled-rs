@@ -11,11 +11,13 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tailscale::netstack::TcpStream;
 use tailscale::{Device, StatusNode};
+
+use crate::ipn::Backend;
 
 /// The time for the lookup and the connect together.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,6 +90,15 @@ fn is_open_to_others(bound: &str) -> bool {
     !bound
         .parse::<SocketAddr>()
         .is_ok_and(|a| a.ip().to_canonical().is_loopback())
+}
+
+/// The engine for a dial, or `None` if the node is not up. A command can hold the lock for long, and a client must not
+/// wait without a limit.
+pub(crate) async fn device(
+    backend: &tokio::sync::Mutex<Backend>,
+) -> Result<Option<Arc<Device>>, DialError> {
+    let backend = tokio::time::timeout(DIAL_TIMEOUT, backend.lock()).await;
+    Ok(backend.map_err(|_| DialError::Timeout)?.device_handle())
 }
 
 /// Connect to `host`, a name or an IP address, through the tailnet.
@@ -252,6 +263,23 @@ fn is_own_address(peer: &StatusNode, route: &ipnet::IpNet) -> bool {
     route.prefix_len() == route.max_prefix_len()
         && (crate::ipn::doctor::is_tailnet_ip(route.addr())
             || peer.tailscale_ips.contains(&route.addr()))
+}
+
+/// A backend, and its lock, which a command holds.
+#[cfg(test)]
+pub(crate) async fn busy_backend(
+    name: &str,
+) -> (
+    Arc<tokio::sync::Mutex<Backend>>,
+    tokio::sync::OwnedMutexGuard<Backend>,
+) {
+    let dir = std::env::temp_dir().join(format!("tailnetd-busy-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Backend::load(&dir).await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let backend = Arc::new(tokio::sync::Mutex::new(backend));
+    let held = backend.clone().lock_owned().await;
+    (backend, held)
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::ipn::Backend;
-use crate::overlay_dial::{DialError, dial};
+use crate::overlay_dial::{DialError, device, dial};
 
 /// SOCKS protocol version 5 (the only version this server speaks).
 const SOCKS5_VERSION: u8 = 0x05;
@@ -114,7 +114,13 @@ async fn handle_connection(mut client: TcpStream, backend: &Arc<Mutex<Backend>>)
     .map_err(|_| anyhow::anyhow!("SOCKS5 handshake timed out after {HANDSHAKE_TIMEOUT:?}"))??;
 
     // A device handle taken off the lock, like the other diagnostics.
-    let dev = { backend.lock().await.device_handle() };
+    let dev = match device(backend).await {
+        Ok(dev) => dev,
+        Err(e) => {
+            send_reply(&mut client, reply_for(&e)).await?;
+            bail!("SOCKS5 CONNECT {host}:{port} failed: {e}");
+        }
+    };
     let Some(dev) = dev else {
         send_reply(&mut client, reply::GENERAL_FAILURE).await?;
         bail!("SOCKS5 CONNECT {host}:{port} refused: node is not up");
@@ -309,6 +315,34 @@ pub fn normalize_listen_addr(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that holds the lock of the daemon does not hold up a client without a limit.
+    #[tokio::test]
+    async fn a_client_does_not_wait_forever_for_the_lock() {
+        let (backend, held) = crate::overlay_dial::busy_backend("socks").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(async move { handle_connection(server, &backend).await });
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.unwrap();
+        client
+            .write_all(&[5, 1, 0, 1, 100, 64, 0, 9, 0, 80])
+            .await
+            .unwrap();
+        // From here on, the time runs as soon as nothing else does.
+        tokio::time::pause();
+        let mut answer = [0; 2];
+        let read = client.read_exact(&mut answer);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+        read.expect("it waits for the lock").unwrap();
+        assert_eq!(answer, [5, reply::HOST_UNREACHABLE]);
+        assert!(task.await.unwrap().is_err());
+        drop(held);
+    }
 
     #[test]
     fn normalize_bare_port_is_loopback() {

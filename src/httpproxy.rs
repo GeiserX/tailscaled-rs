@@ -34,7 +34,7 @@ use tokio::sync::Mutex;
 
 use crate::ipn::Backend;
 use crate::ipn::serve::{self, Tunnel, WebResponse};
-use crate::overlay_dial::dial;
+use crate::overlay_dial::{device, dial};
 
 /// Cap on concurrent proxied connections (defense-in-depth; the proxy is a local convenience).
 const MAX_CONNECTIONS: usize = 256;
@@ -77,7 +77,7 @@ async fn handle_connection(client: TcpStream, backend: &Arc<Mutex<Backend>>) -> 
         let backend = backend.clone();
         async move {
             // Off-lock device handle.
-            let dev = { backend.lock().await.device_handle() };
+            let dev = device(&backend).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let dev = dev.context("node is not up")?;
             dial(&dev, &host, port)
                 .await
@@ -271,6 +271,36 @@ pub fn normalize_listen_addr(addr: &str) -> Result<String> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// A command that holds the lock of the daemon does not hold up a client without a limit.
+    #[tokio::test]
+    async fn a_client_does_not_wait_forever_for_the_lock() {
+        let (backend, held) = crate::overlay_dial::busy_backend("http").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for request in ["CONNECT web:443", "GET http://web/"] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let backend = backend.clone();
+            let task = tokio::spawn(async move { handle_connection(server, &backend).await });
+            let request = format!("{request} HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            // Let the proxy read it. From then on, the time runs as soon as nothing else does.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::pause();
+            let mut answer = String::new();
+            let read = client.read_to_string(&mut answer);
+            let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+            read.expect("it waits for the lock").unwrap();
+            assert!(answer.contains("no answer within 30 s"), "{answer}");
+            tokio::time::resume();
+            task.await.unwrap().unwrap();
+        }
+        drop(held);
+    }
 
     #[test]
     fn target_needs_a_host_and_a_port() {
