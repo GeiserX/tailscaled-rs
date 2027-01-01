@@ -195,8 +195,8 @@ pub const PKEY_ALWAYS_ON_OVERRIDE_WITH_REASON: &str = "AlwaysOn.OverrideWithReas
 
 /// Go `pkey.ReconnectAfter` — how long a permitted disconnect may last before the daemon connects
 /// the node again on its own. Read by name by [`reconnect_after`], which is what
-/// [`Backend::down`](super::Backend::down)/[`logout`](super::Backend::logout) arm their reconnect
-/// timer from, so the spelling has exactly one definition, shared with [`DEFINITIONS`].
+/// [`Backend::down`](super::Backend::down) arms its reconnect timer from, so the spelling has
+/// exactly one definition, shared with [`DEFINITIONS`].
 pub const PKEY_RECONNECT_AFTER: &str = "ReconnectAfter";
 
 /// Go `pkey.AuthKey` — the policy key carrying the pre-authorized registration credential an
@@ -735,7 +735,7 @@ fn boolean_setting(settings: &[PolicySetting], key: &str, default: bool) -> bool
 /// Distinguishing "not configured" from a configured `false` is what [`apply_settings_to_prefs`]
 /// needs and [`boolean_setting`] does not — Go's `GetBoolean` collapses the two into its caller's
 /// default, which is the right answer for `EncryptState` and the wrong one for `AlwaysOn.Enabled`.
-fn configured_boolean(settings: &[PolicySetting], key: &str) -> Option<bool> {
+pub(super) fn configured_boolean(settings: &[PolicySetting], key: &str) -> Option<bool> {
     if !matches!(definition_of(key), Some(d) if d.ty == ValueType::Boolean) {
         return None;
     }
@@ -807,7 +807,7 @@ pub(super) fn reconnect_after() -> Option<std::time::Duration> {
 
 /// The decision behind [`reconnect_after`], over an already-merged setting list so it is testable
 /// without the process-global registry (the same split [`get_boolean`] uses).
-fn reconnect_after_in(settings: &[PolicySetting]) -> Option<std::time::Duration> {
+pub(super) fn reconnect_after_in(settings: &[PolicySetting]) -> Option<std::time::Duration> {
     let ns = configured_duration(settings, PKEY_RECONNECT_AFTER)?;
     // Go: `if reconnectAfter > 0`. A zero or negative `ReconnectAfter` is not a bound.
     let ns = u64::try_from(ns).ok().filter(|ns| *ns > 0)?;
@@ -1662,8 +1662,8 @@ pub(super) fn resolve_json_for_test(json: &str) -> Result<Vec<PolicySetting>, St
 /// is worse than one that is refused, because nothing tells the operator which happened. Go bridges
 /// the gap between the two with `overrideAlwaysOn` — and so does this fork now: while the override
 /// stands, the re-assert below is skipped, so the disconnect survives every reconcile point until
-/// the node's own `ReconnectAfter` timer fires (or the operator connects, switches profile, or the
-/// administrator changes an always-on key).
+/// the node's own `ReconnectAfter` timer fires (or the operator connects, logs out or switches profile, or
+/// the administrator changes an always-on key).
 fn apply_settings_to_prefs(
     settings: &[PolicySetting],
     prefs: &mut Prefs,

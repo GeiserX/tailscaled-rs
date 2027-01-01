@@ -917,6 +917,10 @@ not silently weaker than Go. They are surfaced to the user where relevant.
 - **`down`/`logout` are not reconcile points** (`#445`): `AlwaysOn.Enabled` re-asserts `want_running` at
   the next daemon start, `up`, `set` or config apply, but a disconnect the gate has just permitted still
   stops the node now. §4.5's `ReconnectAfter` row is what would bound that window.
+- **On an always-on node that is logged out, `tnet down` needs no reason and plans no reconnect.** Go sets
+  `WantRunning` again directly after the logout, so it refuses a `down` without a reason there, and with a reason it
+  starts the `ReconnectAfter` timer (`ipn/ipnlocal/local.go:3350,5658`). Here such a node has no connection to end, and
+  a timer could log it in again with an auth key of the daemon.
 
 These are the subject of `tsd-efv` (document the Go-tooling-compatibility boundary cleanly).
 

@@ -3,6 +3,19 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.82.0
+
+### A node stays logged out after `tnet logout`
+
+If the system policy has a `ReconnectAfter`, the node connects again some time after a `tnet down`. That also happened
+after a `tnet logout`. If `tailnetd` had an auth key, from `TS_AUTH_KEY` or from the `AuthKey` of the policy, the node
+then logged in again by itself. Now a logout ends the reconnect, also the one of a `tnet down` before it, as in Go.
+
+- If you used `ReconnectAfter` to bring back nodes that a user had logged out, log these nodes in yourself now, for
+  example with `tnet up`. It still uses the key that `tailnetd` has.
+- After a `tnet down`, the node still connects again as before.
+- If `tnet logout` fails and the node is still logged in, the reconnect of a `tnet down` before it stays.
+
 ## 0.81.0
 
 ### An auth key is kept until the login is done
