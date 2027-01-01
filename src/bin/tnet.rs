@@ -5605,7 +5605,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
     // Go `login`: `SwitchToEmptyProfile`, then `runUp` with the shared `up`/`login` flags.
     let mut expected_profile = None;
     for mut request in login_profile_requests(resolve_clearable_string(nickname)) {
-        let is_switch = matches!(request, Request::SwitchToEmptyProfile);
+        let is_switch = matches!(request, Request::SwitchToEmptyProfile { .. });
         if let Request::Set {
             expected_profile: ref mut slot,
             ..
@@ -17068,11 +17068,15 @@ fn check_host_routes(value: Option<&str>) -> Result<()> {
 /// `localClient.SwitchToEmptyProfile` ([`Request::SwitchToEmptyProfile`]), then, only when
 /// `--nickname` was given, [`login_nickname_request`]. The order is the whole point: the rename
 /// goes to the current profile, so sent first it would rename the account the node was already
-/// logged in to (upstream, `runUp` only sets `ProfileName` after the switch).
+/// logged in to (upstream, `runUp` only sets `ProfileName` after the switch). The switch also takes the
+/// name, to refuse one that is taken before the node leaves its profile.
 ///
 /// Pure → unit-testable.
 fn login_profile_requests(nickname: Option<Option<String>>) -> Vec<Request> {
-    std::iter::once(Request::SwitchToEmptyProfile)
+    let switch = Request::SwitchToEmptyProfile {
+        nickname: nickname.clone().flatten(),
+    };
+    std::iter::once(switch)
         .chain(login_nickname_request(nickname))
         .collect()
 }
@@ -31466,12 +31470,12 @@ mod tests {
             matches!(
                 &requests[..],
                 [
-                    Request::SwitchToEmptyProfile,
+                    Request::SwitchToEmptyProfile { nickname: Some(new) },
                     Request::Set {
                         nickname: Some(Some(name)),
                         ..
                     },
-                ] if name == "work"
+                ] if name == "work" && new == "work"
             ),
             "{requests:?}"
         );
@@ -31479,7 +31483,10 @@ mod tests {
         // Without `--nickname` Go still switches: every `login` starts from an empty profile.
         let requests = login_profile_requests(parse_login(&[]).1);
         assert!(
-            matches!(&requests[..], [Request::SwitchToEmptyProfile]),
+            matches!(
+                &requests[..],
+                [Request::SwitchToEmptyProfile { nickname: None }]
+            ),
             "{requests:?}"
         );
     }

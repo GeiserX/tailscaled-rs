@@ -270,6 +270,7 @@ switch_profile .target = "work"  required
 create_profile
 create_profile .id = "work"  required
 switch_to_empty_profile
+switch_to_empty_profile .nickname = "work"  optional
 delete_profile
 delete_profile .target = "work"  required
 nc

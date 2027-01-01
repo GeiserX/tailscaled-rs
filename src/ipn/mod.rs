@@ -6442,14 +6442,19 @@ impl Backend {
     /// Go `checkProfileNameLocked` (`ipn/ipnlocal/local.go:5939-5954`): refuse a name that another profile
     /// has. `switch` also takes an id, and looks for that first, so the id of another profile is taken too.
     async fn check_nickname(&self, name: &str) -> Result<()> {
+        self.check_profile_name(name, Some(&self.current_profile))
+            .await
+    }
+
+    /// Refuse a `name` that a profile other than `own` has.
+    async fn check_profile_name(&self, name: &str, own: Option<&str>) -> Result<()> {
+        let is_own = |id: &str| own.is_some_and(|own| profile::same_profile(id, own));
         let Ok(meta) = profile::load_profiles_file(&self.state_dir).await else {
             return Ok(()); // the rename reports it
         };
         let id_taken = name == profile::DEFAULT_PROFILE_ID || meta.profiles.contains_key(name);
-        let taken = (id_taken && !profile::same_profile(name, &self.current_profile))
-            || (meta.profiles.iter()).any(|(id, other)| {
-                other.name == name && !profile::same_profile(id, &self.current_profile)
-            });
+        let taken = (id_taken && !is_own(name))
+            || (meta.profiles.iter()).any(|(id, other)| other.name == name && !is_own(id));
         anyhow::ensure!(
             name.is_empty() || !taken,
             "profile name {} already in use",
@@ -6647,10 +6652,20 @@ impl Backend {
     /// settings, as `up --reset` does for that caller ([`UpOptions::preserve_tun_on_reset`]). A
     /// switch to a new profile is unchanged.
     ///
-    /// A locked config file refuses this, before anything changes. Go's `NewProfile` does not ask, and
+    /// A `nickname` that another profile has refuses this, and so does a locked config file, before anything
+    /// changes. Go's `NewProfile` does not ask, and
     /// only the login after it is refused, when the node has already left its profile.
-    pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+    pub async fn switch_to_empty_profile_as(
+        &mut self,
+        keep_tun: bool,
+        nickname: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         self.check_config_unlocked()?;
+        if let Some(name) = nickname {
+            // A profile that has logged in is left behind, and keeps its name.
+            let current = (!self.is_enrolled()).then_some(self.current_profile.as_str());
+            self.check_profile_name(name, current).await?;
+        }
         self.switch_to_empty_profile_drawing(keep_tun, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
@@ -6662,7 +6677,7 @@ impl Backend {
     /// change the TUN settings.
     #[cfg(test)]
     pub(crate) async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
-        self.switch_to_empty_profile_as(false).await
+        self.switch_to_empty_profile_as(false, None).await
     }
 
     /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) with the id's random
@@ -17548,6 +17563,42 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// `tnet login --nickname` with a name that is taken leaves the node on its profile.
+    #[tokio::test]
+    async fn a_login_with_a_nickname_of_another_profile_does_not_switch() {
+        for (logged_in, own_name_refused) in [(true, true), (false, false)] {
+            let dir =
+                std::env::temp_dir().join(format!("tailnetd-login-nick-{}", std::process::id()));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.create_profile("work").await.unwrap();
+            be.prefs.has_logged_in = logged_in;
+            let named = SetOptions {
+                nickname: Some(Some("office".into())),
+                ..Default::default()
+            };
+            be.begin_set(named).await.unwrap();
+            for name in [profile::DEFAULT_PROFILE_ID, "office", "work"] {
+                if name != profile::DEFAULT_PROFILE_ID && !own_name_refused {
+                    continue;
+                }
+                let refused = be.switch_to_empty_profile_as(false, Some(name)).await;
+                let refused = refused.unwrap_err().to_string();
+                assert_eq!(refused, format!("profile name {name:?} already in use"));
+                assert_eq!(be.current_profile, "work", "the node stays on its profile");
+                assert_eq!(be.prefs.node_nickname.as_deref(), Some("office"));
+            }
+            // A profile that never logged in is not left behind, so its own name is free.
+            let free = if logged_in { "new" } else { "office" };
+            be.switch_to_empty_profile_as(false, Some(free))
+                .await
+                .unwrap();
+            assert_eq!(be.current_profile != "work", logged_in);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
     #[tokio::test]
     async fn funnel_under_shields_up_is_refused_on_every_road() {
         // Shields-up blocks every inbound connection; Funnel publishes a port to the public
@@ -26108,13 +26159,13 @@ mod tests {
         let before = state(&be);
         assert!(before.1.is_some(), "the prefs are on disk");
 
-        let refused = be.switch_to_empty_profile_as(false).await;
+        let refused = be.switch_to_empty_profile_as(false, None).await;
         assert_eq!(state(&be), before, "nothing changed: {refused:?}");
         assert_eq!(format!("{:#}", refused.unwrap_err()), CONFIG_LOCKED);
 
         std::fs::write(&config, r#"{"version":"alpha0","Locked":false}"#).unwrap();
         be.reload_config().await.unwrap();
-        let switched = be.switch_to_empty_profile_as(false).await.unwrap();
+        let switched = be.switch_to_empty_profile_as(false, None).await.unwrap();
         assert!(matches!(switched, SwitchOutcome::Switched { .. }));
         assert_eq!(be.prefs.hostname, None);
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -28526,7 +28577,7 @@ mod tests {
             be.ever_configured = true;
             be.persist_prefs().await.unwrap();
 
-            let outcome = be.switch_to_empty_profile_as(keep_tun).await.unwrap();
+            let outcome = be.switch_to_empty_profile_as(keep_tun, None).await.unwrap();
             assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
             assert_eq!(
                 be.prefs.hostname, None,

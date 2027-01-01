@@ -235,7 +235,9 @@ fn requests() -> Vec<Request> {
         },
         Request::SwitchProfile { target: s("work") },
         Request::CreateProfile { id: s("work") },
-        Request::SwitchToEmptyProfile,
+        Request::SwitchToEmptyProfile {
+            nickname: some("work"),
+        },
         Request::DeleteProfile { target: s("work") },
         Request::Nc {
             host: s("peer"),
