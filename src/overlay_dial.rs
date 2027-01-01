@@ -1,0 +1,332 @@
+//! The dial that the SOCKS5 proxy, the HTTP proxy and `tnet nc` share.
+//!
+//! It connects only through the tailnet: to a Tailscale address, to an address in an accepted subnet
+//! route, and to everything else only through the exit node. With an exit node set, a connection goes
+//! through it, and fails if it is gone. There is no way from here to a socket of the host: the
+//! connection is made in the network stack of this process, in TUN mode too. So a change of the routes
+//! or of the exit node while a dial runs can make it fail, but it cannot send it out directly.
+//!
+//! The check of the routes before the connect is there for the error text. Without it, the packets to
+//! an address without a route are dropped, and the client waits for the time limit.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tailscale::netstack::TcpStream;
+use tailscale::{ConnectedUdpSocket, Device, StatusNode};
+
+/// The time for the lookup and the connect together.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why there is no connection.
+#[derive(Debug)]
+pub(crate) enum DialError {
+    /// The name has no address in the tailnet or in its DNS.
+    NoAddress { exit_node: bool },
+    /// The address belongs to the host that connects, such as `127.0.0.1`.
+    HostOnly,
+    /// IPv6 is off in this node, as it is in userspace mode.
+    NoIpv6,
+    /// No route in the tailnet leads to the address, and no exit node is set.
+    NoRoute,
+    /// An exit node is set, but the node cannot use it now.
+    ExitNodeGone,
+    /// No answer within [`DIAL_TIMEOUT`].
+    Timeout,
+    /// What the engine said.
+    Engine(tailscale::Error),
+}
+
+impl fmt::Display for DialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAddress { exit_node: true } => {
+                f.write_str("neither the tailnet nor the exit node has an address for this name")
+            }
+            Self::NoAddress { exit_node: false } => f.write_str(
+                "the tailnet has no address for this name; to reach names outside the tailnet, choose an \
+                 exit node with `tnet set --exit-node`",
+            ),
+            Self::HostOnly => f.write_str(
+                "this address is the local host itself or no single host, and only the tailnet can be reached from here",
+            ),
+            Self::NoIpv6 => f.write_str("this node does not use IPv6"),
+            Self::NoRoute => f.write_str(
+                "no route in the tailnet leads to this address; to reach addresses outside the tailnet, \
+                 choose an exit node with `tnet set --exit-node`",
+            ),
+            Self::ExitNodeGone => f.write_str(
+                "the chosen exit node cannot be used now, and nothing is sent without it",
+            ),
+            Self::Timeout => write!(f, "no answer within {} s", DIAL_TIMEOUT.as_secs()),
+            Self::Engine(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<tailscale::Error> for DialError {
+    fn from(e: tailscale::Error) -> Self {
+        Self::Engine(e)
+    }
+}
+
+/// Connect to `host`, a name or an IP address, through the tailnet.
+pub(crate) async fn dial(dev: &Arc<Device>, host: &str, port: u16) -> Result<TcpStream, DialError> {
+    let result = tokio::time::timeout(DIAL_TIMEOUT, async {
+        let to = resolve(dev, host, port).await?;
+        check(dev, to.ip()).await?;
+        // By address: a second lookup could give another one than the one that was checked.
+        Ok(dev.tcp_connect(to).await?)
+    })
+    .await
+    .unwrap_or(Err(DialError::Timeout));
+    if let Err(
+        reason @ (DialError::NoRoute | DialError::NoAddress { .. } | DialError::ExitNodeGone),
+    ) = &result
+    {
+        say_why(reason);
+    }
+    result
+}
+
+/// SOCKS5 has no field for a text, so the log of the daemon says why. Without the target, which is the
+/// user's business, and at most once a minute, because a browser asks often.
+fn say_why(reason: &DialError) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        tracing::info!("a proxy or `tnet nc` refused a connection: {reason}");
+    }
+}
+
+/// The address of `host`. A name is asked only in the tailnet: its nodes, then its DNS, which goes
+/// through the exit node when one is set. The resolver of the host is never asked.
+async fn resolve(dev: &Arc<Device>, host: &str, port: u16) -> Result<SocketAddr, DialError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok((ip.to_canonical(), port).into());
+    }
+    if is_localhost(host) {
+        return Err(DialError::HostOnly);
+    }
+    // The engine has no public lookup that follows all its rules for a dial. A connected UDP socket
+    // does the same lookup, and sends nothing.
+    Ok(connect_udp(dev, format!("{host}:{port}")).await?.peer())
+}
+
+/// In a blocking task, because the compiler does not let a spawned task hold the engine's future.
+async fn connect_udp(dev: &Arc<Device>, to: String) -> Result<ConnectedUdpSocket, DialError> {
+    let (held, runtime) = (dev.clone(), tokio::runtime::Handle::current());
+    tokio::task::spawn_blocking(move || runtime.block_on(held.dial_udp(&to)))
+        .await
+        .map_err(|_| DialError::Timeout)?
+        .map_err(|e| match e {
+            tailscale::Error::Internal(tailscale::InternalErrorKind::BadRequest) => {
+                match (dev.exit_node(), dev.active_exit_node()) {
+                    (None, _) => DialError::NoAddress { exit_node: false },
+                    (Some(_), None) => DialError::ExitNodeGone,
+                    (Some(_), Some(_)) => DialError::NoAddress { exit_node: true },
+                }
+            }
+            e => e.into(),
+        })
+}
+
+/// RFC 6761 section 6.3: these names are always the host itself, so no DNS server is asked.
+fn is_localhost(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let last = name.rsplit('.').next().unwrap_or(name);
+    last.eq_ignore_ascii_case("localhost")
+}
+
+async fn check(dev: &Device, ip: IpAddr) -> Result<(), DialError> {
+    let own = dev.tailscale_ips().await?;
+    if ip.is_ipv6() && own.1.is_none() {
+        return Err(DialError::NoIpv6);
+    }
+    if ip == own.0 || Some(ip) == own.1.map(IpAddr::V6) {
+        return Ok(());
+    }
+    let status = dev.status().await?;
+    let exit = match dev.exit_node() {
+        None => ExitNode::NotSet,
+        Some(_) => status
+            .active_exit_node
+            .as_ref()
+            .and_then(|id| status.peers.iter().find(|p| p.stable_id == *id))
+            .map_or(ExitNode::Gone, ExitNode::Peer),
+    };
+    refusal(ip, &status.peers, dev.accept_routes(), exit).map_or(Ok(()), Err)
+}
+
+#[derive(Clone, Copy)]
+enum ExitNode<'a> {
+    NotSet,
+    /// Set, but no peer matches.
+    Gone,
+    Peer(&'a StatusNode),
+}
+
+/// Why `ip` cannot be reached through the tailnet, or `None` if a route leads there.
+fn refusal(
+    ip: IpAddr,
+    peers: &[StatusNode],
+    accept_routes: bool,
+    exit: ExitNode<'_>,
+) -> Option<DialError> {
+    let no_single_host = ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_loopback() || no_single_host {
+        return Some(DialError::HostOnly);
+    }
+    let routed = peers.iter().filter(|p| !p.expired).any(|peer| {
+        peer.allowed_routes.iter().any(|route| {
+            route.prefix_len() != 0
+                && route.contains(&ip)
+                && (accept_routes || is_own_address(peer, route))
+        })
+    });
+    if routed {
+        return None;
+    }
+    match exit {
+        ExitNode::NotSet => Some(DialError::NoRoute),
+        ExitNode::Peer(peer)
+            if !peer.expired
+                && peer
+                    .allowed_routes
+                    .iter()
+                    .any(|r| r.prefix_len() == 0 && r.contains(&ip)) =>
+        {
+            None
+        }
+        ExitNode::Gone | ExitNode::Peer(_) => Some(DialError::ExitNodeGone),
+    }
+}
+
+/// Whether `route` is an address of the peer itself and not a subnet route, as the engine decides it
+/// (Go `cidrIsSubnet`, `wgengine/wgcfg/nmcfg/nmcfg.go`).
+fn is_own_address(peer: &StatusNode, route: &ipnet::IpNet) -> bool {
+    route.prefix_len() == route.max_prefix_len()
+        && (crate::ipn::doctor::is_tailnet_ip(route.addr())
+            || peer.tailscale_ips.contains(&route.addr()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(own: &str, routes: &[&str]) -> StatusNode {
+        let mut node = crate::ipn::test_status_node();
+        node.tailscale_ips = vec![own.parse().unwrap()];
+        node.allowed_routes = std::iter::once(format!("{own}/32"))
+            .chain(routes.iter().map(ToString::to_string))
+            .map(|r| r.parse().unwrap())
+            .collect();
+        node
+    }
+
+    /// The reason in one word, `ok` for a way through the tailnet.
+    fn ask(
+        ip: &str,
+        peers: &[StatusNode],
+        accept_routes: bool,
+        exit: ExitNode<'_>,
+    ) -> &'static str {
+        match refusal(ip.parse().unwrap(), peers, accept_routes, exit) {
+            None => "ok",
+            Some(DialError::HostOnly) => "host",
+            Some(DialError::NoRoute) => "no route",
+            Some(DialError::ExitNodeGone) => "exit node gone",
+            Some(other) => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn only_a_way_through_the_tailnet_is_allowed() {
+        let exit = peer("100.64.0.9", &["0.0.0.0/0", "::/0"]);
+        let router = peer("100.64.0.2", &["192.168.1.0/24", "198.51.100.7/32"]);
+        let peers = [router, exit.clone()];
+        let on = ExitNode::Peer(&exit);
+        use ExitNode::{Gone, NotSet};
+        for (ip, accept, exit, want) in [
+            ("100.64.0.2", false, NotSet, "ok"),
+            ("100.64.0.2", false, Gone, "ok"),
+            ("100.64.0.77", false, NotSet, "no route"),
+            // An accepted route, also when the host has the same network.
+            ("192.168.1.5", true, NotSet, "ok"),
+            ("192.168.1.5", true, Gone, "ok"),
+            ("192.168.1.5", false, NotSet, "no route"),
+            ("198.51.100.7", true, NotSet, "ok"),
+            ("198.51.100.7", false, NotSet, "no route"),
+            ("10.0.0.1", true, NotSet, "no route"),
+            // A peer that offers an exit node is not one until it is chosen.
+            ("1.1.1.1", true, NotSet, "no route"),
+            ("1.1.1.1", true, on, "ok"),
+            ("1.1.1.1", true, Gone, "exit node gone"),
+            ("2606:4700::1", true, on, "ok"),
+            ("192.168.1.5", false, on, "ok"),
+        ] {
+            assert_eq!(ask(ip, &peers, accept, exit), want, "{ip} accept={accept}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "127.9.9.9",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            for exit in [NotSet, Gone, on] {
+                assert_eq!(ask(ip, &peers, true, exit), "host", "{ip}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_that_cannot_be_used_leads_nowhere() {
+        let mut router = peer("100.64.0.2", &["192.168.1.0/24"]);
+        router.expired = true;
+        let mut expired = peer("100.64.0.9", &["0.0.0.0/0", "::/0"]);
+        expired.expired = true;
+        // The admin took the approval of the exit node away.
+        let plain = peer("100.64.0.9", &[]);
+        let peers = [router];
+        assert_eq!(
+            ask("192.168.1.5", &peers, true, ExitNode::NotSet),
+            "no route"
+        );
+        for exit in [&expired, &plain] {
+            let exit = ExitNode::Peer(exit);
+            assert_eq!(ask("1.1.1.1", &peers, true, exit), "exit node gone");
+        }
+    }
+
+    #[test]
+    fn localhost_names_are_known_without_a_question() {
+        for name in ["localhost", "LocalHost.", "db.localhost", "a.b.LOCALHOST."] {
+            assert!(is_localhost(name), "{name}");
+        }
+        for name in ["localhost.example.com", "mylocalhost", "", "."] {
+            assert!(!is_localhost(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_reason_names_the_way_out() {
+        assert!(
+            DialError::NoRoute
+                .to_string()
+                .contains("tnet set --exit-node")
+        );
+        assert!(
+            DialError::ExitNodeGone
+                .to_string()
+                .contains("nothing is sent without it")
+        );
+    }
+}

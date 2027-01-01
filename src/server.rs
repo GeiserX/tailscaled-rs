@@ -113,11 +113,6 @@ fn new_stream_pool() -> ConnPool {
 /// the stream treats the client as gone and releases its permit.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Deadline for the `nc` overlay connect (`connect_by_name`), mirroring the proxies' `HANDSHAKE_TIMEOUT`
-/// so an `nc` to a black-holed tailnet address can't park a stream permit for the netstack's full
-/// dead-connection window. The splice that follows is intentionally unbounded (a tunnel is long-lived).
-const NC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// How long to let in-flight connection handlers finish after a shutdown signal before they are
 /// aborted. Bounds shutdown latency so a wedged handler can't keep the daemon from exiting.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -4319,36 +4314,17 @@ async fn stream_nc(
         .await?;
         return Ok(false);
     };
-    // Resolve + connect over the overlay. `connect_by_name` resolves the host against the netmap (a
-    // MagicDNS name → the peer's tailnet IP); it resolves by NAME and only ever reaches tailnet nodes
-    // (no host-network egress). Bounded by NC_CONNECT_TIMEOUT so an nc to a black-holed tailnet
-    // address can't park this task (holding a stream permit) for the netstack's full dead-connection
-    // window — mirroring the proxies' HANDSHAKE_TIMEOUT.
     // The handle goes back as soon as the connect returns: the splice below can run for hours, and
     // holding the device through it would keep a stopped engine in memory.
-    let (_, connected) = released_after(dev, async |d| {
-        tokio::time::timeout(NC_CONNECT_TIMEOUT, d.connect_by_name(host, port)).await
-    })
-    .await;
+    let connected = crate::overlay_dial::dial(&dev, host, port).await;
+    drop(dev);
     let tcp = match connected {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+        Ok(s) => s,
+        Err(e) => {
             write_response(
                 write_half,
                 &Response::Error {
                     message: format!("nc: connect to {host}:{port} failed: {e}"),
-                },
-            )
-            .await?;
-            return Ok(false);
-        }
-        Err(_) => {
-            write_response(
-                write_half,
-                &Response::Error {
-                    message: format!(
-                        "nc: connect to {host}:{port} timed out after {NC_CONNECT_TIMEOUT:?}"
-                    ),
                 },
             )
             .await?;

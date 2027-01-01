@@ -196,9 +196,9 @@ struct Args {
     /// Run a SOCKS5 proxy on `[host:]port` that dials **over the tailnet** (Go `tailscaled
     /// --socks5-server`). A bare port (`1055`) binds `127.0.0.1:<port>`; pass an explicit address to
     /// bind elsewhere (the proxy is UNAUTHENTICATED — the bind address is the security boundary, so it
-    /// defaults to loopback). CONNECT requests resolve a MagicDNS name or IP to a tailnet node and
-    /// splice over the overlay (the engine's dialer), so a netstack/no-TUN daemon can route an app's
-    /// traffic through the tailnet without root or a TUN device. Off unless given.
+    /// defaults to loopback). It reaches names and IP addresses through the tailnet only: nodes,
+    /// accepted subnet routes, and everything else through the exit node. So a netstack/no-TUN daemon
+    /// can route an app's traffic through the tailnet without root or a TUN device. Off unless given.
     #[arg(long, value_name = "[HOST:]PORT")]
     socks5_server: Option<String>,
     /// Run an outbound HTTP proxy on `[host:]port` that dials **over the tailnet** (Go `tailscaled

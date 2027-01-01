@@ -1809,7 +1809,8 @@ enum Command {
     /// Connect to a TCP port on a tailnet host and pipe stdin/stdout over the overlay (Go `tailscale
     /// nc`). Like netcat: bytes from stdin go to the peer, the peer's bytes go to stdout, until EOF.
     Nc {
-        /// Destination host: a tailnet IP or MagicDNS name.
+        /// Destination host: a name or an IP address. It is reached only through the tailnet: a node,
+        /// an address in an accepted subnet route, or anything else through the exit node.
         #[arg(value_name = "HOST")]
         host: String,
         /// Destination TCP port.

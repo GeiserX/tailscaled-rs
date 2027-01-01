@@ -6,12 +6,9 @@
 //!
 //! The sibling of the [SOCKS5 proxy](crate::socks5): the same general-purpose outbound path for the
 //! netstack (no-TUN) daemon, but for clients that speak the HTTP-proxy protocol (`https_proxy=...`,
-//! `curl -x`, system "HTTP proxy" settings) rather than SOCKS5. Both reuse the engine's overlay
-//! dialer ([`Device::connect_by_name`]) — the exact primitive `tnet nc` uses — so a `CONNECT` to a
-//! tailnet `host:port` resolves the host against the netmap (a MagicDNS name → the peer's tailnet IP)
-//! and splices the streams. (Like SOCKS5, `connect_by_name` resolves by NAME, not a bare IP literal,
-//! and only ever reaches tailnet destinations — an unresolvable/non-tailnet host fails the dial and
-//! is **never** dialed on the host network: no split-tunnel leak.)
+//! `curl -x`, system "HTTP proxy" settings) rather than SOCKS5. Both use the same dialer, see
+//! [`crate::overlay_dial`]: a connection goes through the tailnet or fails, and never leaves from the
+//! host's own network.
 //!
 //! ## Scope (faithful to Go's `httpProxyHandler`, with one honest reduction)
 //!
@@ -23,9 +20,7 @@
 //!   `200 Connection established`);
 //! - a dial failure is **HTTP 500** with a `Tailscale-Connect-Error: <err>` header, matching Go
 //!   (not the more typical 502/503);
-//! - unauthenticated (Go too — the bind address is the security boundary), CONNECT dials over the
-//!   overlay, and an unresolvable/non-tailnet host fails the dial → 500 (never a host-network
-//!   fallback: no split-tunnel leak).
+//! - unauthenticated (Go too — the bind address is the security boundary).
 //!
 //! The absolute-form **forward** path (plain `GET http://…` proxying with hop-by-hop header
 //! stripping) is a tracked follow-up (`tsd-httpfwd`): it needs full HTTP/1.1 request+response
@@ -43,13 +38,14 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::ipn::Backend;
+use crate::overlay_dial::dial;
 
 /// Cap on concurrent proxied connections (defense-in-depth; the proxy is a local convenience).
 const MAX_CONNECTIONS: usize = 256;
 /// Max bytes for the request line + headers before we give up (a client that never sends a complete
 /// request head must not grow the buffer without bound).
 const MAX_HEAD_BYTES: usize = 64 * 1024;
-/// Deadline for reading the request head + the overlay dial (everything BEFORE the CONNECT splice).
+/// Deadline for reading the request head. The dial has a limit of its own.
 /// Without it a client that connects and sends nothing parks a handler task forever, holding a
 /// [`MAX_CONNECTIONS`] permit (slowloris). The splice itself is left unbounded (a tunnel is
 /// long-lived). Mirrors [`crate::socks5`]'s `HANDSHAKE_TIMEOUT` and the engine loopback proxy.
@@ -83,38 +79,57 @@ pub async fn serve(
 /// Handle one HTTP-proxy client: read the request line, dispatch CONNECT (tunnel) vs everything else
 /// (the not-yet-implemented forward path → honest 501).
 async fn handle_connection(client: TcpStream, backend: &Arc<Mutex<Backend>>) -> Result<()> {
-    // Bound the request-head read + the overlay dial with a deadline so a client that never sends
-    // (or a hung dial) cannot park this task forever holding a connection permit (slowloris). The
-    // CONNECT splice runs AFTER this returns and is intentionally unbounded (a tunnel is long-lived).
-    let outcome =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handle_request_head(client, backend)).await {
-            Ok(res) => res?,
-            Err(_) => bail!("http-proxy: request head/dial timed out after {HANDSHAKE_TIMEOUT:?}"),
-        };
-    // CONNECT that dialed OK → splice (outside the timeout). Everything else already replied + closed.
-    if let HeadOutcome::Tunnel { client, overlay } = outcome {
-        splice(client, overlay).await;
-    }
+    // A client that never sends must not hold a connection permit forever (slowloris). The splice at
+    // the end has no limit: a tunnel is long-lived.
+    let outcome = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handle_request_head(client)).await {
+        Ok(res) => res?,
+        Err(_) => bail!("http-proxy: request head timed out after {HANDSHAKE_TIMEOUT:?}"),
+    };
+    let HeadOutcome::Connect {
+        mut client,
+        host,
+        port,
+    } = outcome
+    else {
+        return Ok(());
+    };
+    // Off-lock device handle; if the node is down there's nothing to dial through → 500 like Go.
+    let dev = { backend.lock().await.device_handle() };
+    let Some(dev) = dev else {
+        write_connect_error(&mut client, "node is not up").await?;
+        bail!("http-proxy CONNECT {host}:{port} refused: node is not up");
+    };
+    let overlay = match dial(&dev, &host, port).await {
+        Ok(overlay) => overlay,
+        Err(e) => {
+            // Go: HTTP 500 + a `Tailscale-Connect-Error` header.
+            write_connect_error(&mut client, &e.to_string()).await?;
+            bail!("http-proxy CONNECT {host}:{port} failed: {e}");
+        }
+    };
+    // A tunnel can run for hours. It must not keep a stopped engine in memory.
+    drop(dev);
+    // Go writes exactly "HTTP/1.1 200 OK\r\n\r\n" (NOT "200 Connection established").
+    client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+    client.flush().await?;
+    splice(client, overlay).await;
     Ok(())
 }
 
-/// What [`handle_request_head`] resolved to: either a CONNECT tunnel ready to splice, or `Done`
-/// (every error/501/400/500 path already wrote its reply and closed, so the caller does nothing).
+/// What [`handle_request_head`] read: where a CONNECT wants to go, or `Done` when there is nothing
+/// left to do (the client has its reply).
 enum HeadOutcome {
-    Tunnel {
+    Connect {
         client: TcpStream,
-        overlay: tailscale::netstack::TcpStream,
+        host: String,
+        port: u16,
     },
     Done,
 }
 
-/// Read the request line, dispatch CONNECT (parse + drain headers + dial + 200 reply) vs everything
-/// else (the not-yet-implemented forward path → honest 501). Returns a [`HeadOutcome`] so the caller
-/// can run the (unbounded) splice OUTSIDE this function's [`HANDSHAKE_TIMEOUT`].
-async fn handle_request_head(
-    client: TcpStream,
-    backend: &Arc<Mutex<Backend>>,
-) -> Result<HeadOutcome> {
+/// Read the request line and dispatch CONNECT vs everything else (the not-yet-implemented forward
+/// path → honest 501).
+async fn handle_request_head(client: TcpStream) -> Result<HeadOutcome> {
     let mut reader = BufReader::new(client);
 
     // Read the request line: `METHOD TARGET HTTP/1.x`.
@@ -129,7 +144,7 @@ async fn handle_request_head(
     let target = parts.next().unwrap_or("");
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(reader, backend, target).await
+        read_connect(reader, target).await
     } else {
         // The absolute-form forward path (Go forwards a `GET http://…` via ReverseProxy) is a tracked
         // follow-up (tsd-httpfwd). Answer honestly with 501 — NOT a silent 400 of a request Go would
@@ -153,14 +168,8 @@ async fn handle_request_head(
     }
 }
 
-/// The CONNECT path: parse `host:port`, drain the remaining request headers, dial over the overlay,
-/// reply `HTTP/1.1 200 OK` (Go's exact line). On success returns [`HeadOutcome::Tunnel`] so the caller
-/// splices OUTSIDE the handshake timeout; every error path writes its reply and returns `Done`/errs.
-async fn handle_connect(
-    mut reader: BufReader<TcpStream>,
-    backend: &Arc<Mutex<Backend>>,
-    target: &str,
-) -> Result<HeadOutcome> {
+/// The CONNECT path: parse `host:port` and drain the remaining request headers.
+async fn read_connect(mut reader: BufReader<TcpStream>, target: &str) -> Result<HeadOutcome> {
     let Some((host, port)) = parse_authority(target) else {
         let mut client = reader.into_inner();
         write_simple_status(
@@ -177,30 +186,11 @@ async fn handle_connect(
     // we ignore the headers (no auth), but must consume them so the splice starts at the tunnel body.
     drain_headers(&mut reader).await?;
 
-    // Off-lock device handle; if the node is down there's nothing to dial through → 500 like Go.
-    let dev = { backend.lock().await.device_handle() };
-    let Some(dev) = dev else {
-        let mut client = reader.into_inner();
-        write_connect_error(&mut client, "node is not up").await?;
-        bail!("http-proxy CONNECT {host}:{port} refused: node is not up");
-    };
-
-    match dev.connect_by_name(&host, port).await {
-        Ok(overlay) => {
-            let mut client = reader.into_inner();
-            // Go writes exactly "HTTP/1.1 200 OK\r\n\r\n" (NOT "200 Connection established").
-            client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
-            client.flush().await?;
-            // Hand the spliceable pair back so the (unbounded) tunnel runs outside HANDSHAKE_TIMEOUT.
-            Ok(HeadOutcome::Tunnel { client, overlay })
-        }
-        Err(e) => {
-            // Go: HTTP 500 + a `Tailscale-Connect-Error` header (never a host-network fallback).
-            let mut client = reader.into_inner();
-            write_connect_error(&mut client, &e.to_string()).await?;
-            bail!("http-proxy CONNECT {host}:{port} failed: {e}");
-        }
-    }
+    Ok(HeadOutcome::Connect {
+        client: reader.into_inner(),
+        host,
+        port,
+    })
 }
 
 /// Parse a CONNECT authority `host:port` into `(host, port)`. Handles a bracketed IPv6 literal

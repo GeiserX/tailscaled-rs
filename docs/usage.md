@@ -223,6 +223,31 @@ Repair the folder before the next restart.
 Let's Encrypt gives [at most 5 certificates in 7 days for the same names](https://letsencrypt.org/docs/rate-limits/).
 After that, the node can get no new one for up to 34 hours.
 
+### The SOCKS5 and HTTP proxies, and `tnet nc`
+
+`tailnetd --socks5-server 1055` and `tailnetd --outbound-http-proxy-listen 1056` let a program use the tailnet without
+root and without a TUN interface. `tnet nc <host> <port>` does the same for one connection. All three take a name or an
+IP address, and connect only through the tailnet:
+
+| Target | What happens |
+| --- | --- |
+| a node of the tailnet | connects |
+| an address in an accepted subnet route (`--accept-routes`) | connects through the subnet router, also when the host is in the same network |
+| anything else, with an exit node set | connects through the exit node, which also looks up the names |
+| anything else, with an exit node set that is gone | fails |
+| anything else, with no exit node | fails |
+| `localhost` and other addresses of the host itself | fails |
+
+With an exit node set, the proxies connect only through it, and fail if it is gone. They never connect from the host's own
+network, and never ask the host's DNS server.
+
+`tnet nc` prints the reason of a failure, and the HTTP proxy sends it in the header `Tailscale-Connect-Error`. SOCKS5 can
+only send a number: 2 is an address of the host itself, 3 is no route or no exit node, 4 is no address for the name or no
+answer. The log of `tailnetd` has the reason, without the address, at most once a minute.
+
+The proxies have no password. Everybody who can reach the port can use them, so leave them on `127.0.0.1`, which is what a
+port alone means.
+
 ### The Linux firewall
 
 On Linux in TUN mode the node manages firewall rules, as Go does. They let tailnet traffic in, drop

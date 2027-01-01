@@ -160,7 +160,7 @@ impl Probe {
 /// own overlay address out of the host-path signal — and is deliberately left alone: sharing one
 /// predicate between a path filter and a resolver classifier would couple two things that only look
 /// alike.)
-fn is_tailnet_ip(addr: IpAddr) -> bool {
+pub(crate) fn is_tailnet_ip(addr: IpAddr) -> bool {
     match addr {
         // 100.64.0.0/10: first octet 100, second octet's top two bits 0b01 (64..=127).
         IpAddr::V4(v4) => v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40,
