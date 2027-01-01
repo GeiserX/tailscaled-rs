@@ -120,9 +120,10 @@ struct UpLoginFlags {
     /// `--exit-node=`. Mutually exclusive with `--exit-node`.
     #[arg(long)]
     clear_exit_node: bool,
-    /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
-    /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
-    /// persisted setting unchanged.
+    /// Offer this node to the tailnet as an exit node. Once an admin approves it, other nodes may
+    /// send their internet traffic through it, with the public address of this host. Mutually
+    /// exclusive with `--no-advertise-exit-node`; omitting both leaves the persisted setting
+    /// unchanged.
     #[arg(
         long,
         num_args = 0..=1,
@@ -837,9 +838,10 @@ struct SetArgs {
     /// Stop routing through any exit node. Equivalent to `--exit-node=`.
     #[arg(long)]
     clear_exit_node: bool,
-    /// Offer this node to the tailnet as an exit node (other nodes may route their traffic
-    /// through it). Mutually exclusive with `--no-advertise-exit-node`; omitting both leaves the
-    /// persisted setting unchanged.
+    /// Offer this node to the tailnet as an exit node. Once an admin approves it, other nodes may
+    /// send their internet traffic through it, with the public address of this host. Mutually
+    /// exclusive with `--no-advertise-exit-node`; omitting both leaves the persisted setting
+    /// unchanged.
     #[arg(
         long,
         num_args = 0..=1,
@@ -16040,8 +16042,13 @@ fn format_status(s: &tailscaled_rs::localapi::StatusReport, filter: StatusFilter
     if let Some(en) = p.effective_exit_node() {
         let _ = writeln!(out, "exit-node:    {en}");
     }
-    if p.advertise_exit_node {
-        let _ = writeln!(out, "advertising:  exit-node");
+    if tailscaled_rs::prefs::offers_exit_node(p.advertise_exit_node, &p.advertise_routes) {
+        let approved = match s.self_exit_node_approved {
+            Some(true) => " (approved)",
+            Some(false) => " (does not work yet: an admin must approve it)",
+            None => "",
+        };
+        let _ = writeln!(out, "advertising:  exit-node{approved}");
     }
     if !p.advertise_routes.is_empty() {
         let _ = writeln!(out, "adv-routes:   {}", p.advertise_routes.join(", "));
@@ -16290,6 +16297,9 @@ fn format_status_json(
             m.insert("DNSName".into(), json!(name));
         }
         m.insert("TailscaleIPs".into(), json!(self_ips));
+        if let Some(approved) = s.self_exit_node_approved {
+            m.insert("ExitNodeOption".into(), json!(approved));
+        }
         Value::Object(m)
     } else {
         Value::Null
@@ -29412,6 +29422,7 @@ mod tests {
             login: None,
             prefs: PrefsView::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,
@@ -29491,6 +29502,46 @@ mod tests {
     }
 
     #[test]
+    fn status_says_whether_the_offered_exit_node_is_approved() {
+        use tailscaled_rs::localapi::{PrefsView, StatusReport};
+        let status = |flag, routes: &[&str], approved| StatusReport {
+            self_ipv4: Some("100.64.0.1".into()),
+            self_exit_node_approved: approved,
+            prefs: PrefsView {
+                advertise_exit_node: flag,
+                advertise_routes: routes.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let waits = "advertising:  exit-node (does not work yet: an admin must approve it)\n";
+        for (flag, routes, approved, want) in [
+            (true, &[][..], Some(false), waits),
+            (false, &["0.0.0.0/0", "::/0"], Some(false), waits),
+            (
+                true,
+                &[],
+                Some(true),
+                "advertising:  exit-node (approved)\n",
+            ),
+            (true, &[], None, "advertising:  exit-node\n"),
+        ] {
+            let text = format_status(&status(flag, routes, approved), StatusFilter::default());
+            assert!(text.contains(want), "{text}");
+        }
+        let text = format_status(
+            &status(false, &["10.0.0.0/8"], Some(false)),
+            StatusFilter::default(),
+        );
+        assert!(!text.contains("exit-node"), "{text}");
+        for approved in [None, Some(false), Some(true)] {
+            let json = format_status_json(&status(true, &[], approved), StatusFilter::default());
+            let json: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+            assert_eq!(json["Self"]["ExitNodeOption"].as_bool(), approved);
+        }
+    }
+
+    #[test]
     fn format_status_json_is_go_shaped() {
         use tailscaled_rs::localapi::{PeerReport, PrefsView, StatusReport};
         let report = StatusReport {
@@ -29503,6 +29554,7 @@ mod tests {
             login: None,
             prefs: PrefsView::default(),
             self_ipv6: Some("fd7a:115c:a1e0::1".to_string()),
+            self_exit_node_approved: None,
             active_exit_node: Some("peer-b".to_string()),
             active_exit_node_id: Some("nABC123".to_string()),
             active_exit_node_online: Some(true),

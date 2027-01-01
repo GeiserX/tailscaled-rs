@@ -5,6 +5,22 @@ What to do before or after an upgrade, newest version first. Every change is in
 
 ## 0.85.0
 
+### An exit node now carries the traffic of its peers
+
+This is for a node with `--advertise-exit-node`. Before, it offered itself as an exit node but refused all internet traffic.
+Now it forwards this traffic if an admin approved it, and **the traffic of other people leaves with the public address of this
+host**. These peers can also reach services on that address from the inside, past a firewall in front of the host.
+
+- To see whether this is for you, run `tnet status`. It shows `advertising:  exit-node`.
+- To stay as before, run `tnet set --advertise-exit-node=false` before the upgrade, or take the approval away in the admin
+  console.
+- `docs/usage.md` says what peers can reach through it.
+
+### Connections through a route end when you turn it off
+
+If you remove a route from `--advertise-routes`, or turn off `--advertise-exit-node`, the open connections through it now end
+at once. Before, they went on until one side closed them.
+
 ### `tailnetd --tun` holds for every profile
 
 This is only for a node that runs `tailnetd` with `--tun` and has more than one profile. Before, the flag changed only the

@@ -328,9 +328,19 @@ address, or a peer that offers no exit was stored as a working pref and then rou
 command saying why.
 
 A node forwards TCP, UDP and ping to the routes it advertises, once the tailnet admin approves them. This
-needs no root and no IP forwarding in the kernel, because the node makes the connections itself. This does not
-include `--advertise-exit-node`: the node advertises itself as an exit node, but does not forward internet
-traffic for its peers.
+needs no root and no IP forwarding in the kernel, because the node makes the connections itself.
+
+With `--advertise-exit-node` the node offers itself as an exit node. Once an admin approves it, the peers that the rules of
+the tailnet allow reach the internet through it, with the public address of this host. `tnet status` shows
+`advertising:  exit-node` and whether it is approved.
+
+- It carries TCP, UDP and DNS. A ping to an internet address is not answered.
+- DNS questions of these peers go to the DNS servers of the host, or to those of the tailnet if the host has none.
+- Private networks, the networks that the host is in, and its loopback addresses cannot be reached through it. To share a
+  local network, advertise it with `--advertise-routes`.
+- **Services on the public address of the host can be reached.** The peers come from the inside, so a firewall in front of the
+  host does not stop them. Protect such a service on the host itself, or with the rules of the tailnet.
+- `tnet set --advertise-exit-node=false` stops it at once, also for open connections.
 
 `--advertise-routes` is validated as a **set**, together with `--advertise-exit-node`, the way Go's
 `netutil.CalcAdvertiseRoutes` validates the two (on `up`, `set`, `check-prefs` and a `--config` file

@@ -451,6 +451,7 @@ fn status() -> StatusReport {
         }),
         prefs: prefs_view(),
         self_ipv6: some("fd7a::1"),
+        self_exit_node_approved: Some(true),
         active_exit_node: some("peer"),
         active_exit_node_id: some("n1"),
         active_exit_node_online: Some(true),
