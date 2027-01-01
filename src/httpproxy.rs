@@ -209,9 +209,7 @@ async fn send<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let protocol = serve::upgrade_protocol(req.headers())
-        .filter(|p| req.version() == Version::HTTP_11 && !serve::is_http(p));
-    let client_side = hyper::upgrade::on(&mut req);
+    let (protocol, client_side) = serve::client_upgrade(&mut req)?;
 
     // The name in the target counts, not the header `Host` (Go `Request.Host`).
     let uri = std::mem::take(req.uri_mut());
@@ -395,6 +393,7 @@ mod tests {
             "\r\nx-forwarded-for: 198.51.100.1, 192.0.2.7\r\n",
             "\r\ntailscale-user-login: a\r\n",
             "\r\ncontent-length: 2\r\n",
+            "\r\nconnection: close\r\n",
         ] {
             assert!(sent.contains(line), "{line:?} in {sent}");
         }
@@ -459,6 +458,37 @@ mod tests {
             got.starts_with("HTTP/1.1 101 ") && got.ends_with("\r\n\r\nframes"),
             "{got}"
         );
+    }
+
+    /// The server gets these without the upgrade. So a 101 is not the answer to them.
+    #[tokio::test]
+    async fn an_upgrade_with_a_body_or_without_a_name_is_a_plain_request() {
+        for (rest, body) in [
+            ("websocket\r\nContent-Length: 2\r\n\r\nhi", "hi"),
+            (
+                "websocket\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+                "2\r\nhi\r\n0\r\n\r\n",
+            ),
+            ("\r\n\r\n", ""),
+        ] {
+            let request = format!(
+                "GET http://web/ws HTTP/1.1\r\nHost: web\r\nConnection: Upgrade\r\nUpgrade: {rest}"
+            );
+            for (answer, want) in [
+                ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "200"),
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \r\n\r\nraw",
+                    "502",
+                ),
+            ] {
+                let (sent, got, _) = exchange(&request, Some(answer)).await;
+                let sent = lower(&sent);
+                assert!(sent.contains("\r\nconnection: close\r\n"), "{sent}");
+                assert!(!sent.contains("upgrade"), "{sent}");
+                assert!(sent.ends_with(&format!("\r\n\r\n{body}")), "{sent}");
+                assert_eq!(got.split(' ').nth(1), Some(want), "{rest:?}: {got}");
+            }
+        }
     }
 
     /// The bytes that a client sends right behind the CONNECT are part of the tunnel.
