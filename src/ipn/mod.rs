@@ -6453,7 +6453,13 @@ impl Backend {
             return Ok(()); // the rename reports it
         };
         let id_taken = name == profile::DEFAULT_PROFILE_ID || meta.profiles.contains_key(name);
+        // The list can lack the current profile until its login is saved.
+        let current = [
+            Some(self.current_profile.as_str()),
+            self.prefs.node_nickname.as_deref(),
+        ];
         let taken = (id_taken && !is_own(name))
+            || (!is_own(&self.current_profile) && current.contains(&Some(name)))
             || (meta.profiles.iter()).any(|(id, other)| other.name == name && !is_own(id));
         anyhow::ensure!(
             name.is_empty() || !taken,
@@ -6661,12 +6667,7 @@ impl Backend {
         nickname: Option<&str>,
     ) -> Result<SwitchOutcome> {
         self.check_config_unlocked()?;
-        if let Some(name) = nickname {
-            // A profile that has logged in is left behind, and keeps its name.
-            let current = (!self.is_enrolled()).then_some(self.current_profile.as_str());
-            self.check_profile_name(name, current).await?;
-        }
-        self.switch_to_empty_profile_drawing(keep_tun, || {
+        self.switch_to_empty_profile_drawing(keep_tun, nickname, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
         })
@@ -6685,13 +6686,22 @@ impl Backend {
     async fn switch_to_empty_profile_drawing<E: std::fmt::Display>(
         &mut self,
         keep_tun: bool,
+        nickname: Option<&str>,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
         // Carry the active profile's operator grant across the empty-profile switch so a
         // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
-        let outcome = if !self.is_enrolled() {
+        // Asked once, for the name and for the road: a login can be confirmed in between. The reset
+        // looks again before it stops the node.
+        let enrolled = self.is_enrolled();
+        if let Some(name) = nickname {
+            // A profile that has logged in is left behind, and keeps its name.
+            let own = (!enrolled).then_some(self.current_profile.as_str());
+            self.check_profile_name(name, own).await?;
+        }
+        let outcome = if !enrolled {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
@@ -17589,6 +17599,60 @@ mod tests {
         }
     }
 
+    /// A login can be confirmed at any moment. `tnet login --nickname` with the name of the current
+    /// profile then changes nothing, also when `profiles.json` does not have that profile yet.
+    #[tokio::test]
+    async fn a_login_confirmed_during_the_nickname_check_keeps_the_profile() {
+        use tailscale::DeviceState;
+        let in_use = "already in use";
+        let confirmed = "the login of profile \"work\" has just been confirmed, so nothing was \
+                         changed. Run the command again";
+        for (case, name, states, listed, error) in [
+            (
+                "during",
+                "office",
+                vec![DeviceState::Connecting, DeviceState::Running],
+                true,
+                confirmed,
+            ),
+            ("before", "office", vec![DeviceState::Running], true, in_use),
+            (
+                "unlisted",
+                "office",
+                vec![DeviceState::Running],
+                false,
+                in_use,
+            ),
+            ("id", "work", vec![DeviceState::Running], false, in_use),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "tailnetd-login-confirmed-{case}-{}",
+                std::process::id()
+            ));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.create_profile("work").await.unwrap();
+            let named = SetOptions {
+                nickname: Some(Some("office".into())),
+                ..Default::default()
+            };
+            be.begin_set(named).await.unwrap();
+            if !listed {
+                let mut meta = profile::load_profiles_file(&dir).await.unwrap();
+                meta.profiles.remove("work");
+                profile::save_profiles_file(&dir, &meta).await.unwrap();
+            }
+            *be.test_device_states.lock().unwrap() = states.into();
+            let refused = be.switch_to_empty_profile_as(false, Some(name)).await;
+            assert_eq!(be.current_profile, "work", "{case}: the node stays");
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.ends_with(error), "{case}: {refused}");
+            assert_eq!(be.prefs.node_nickname.as_deref(), Some("office"), "{case}");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
     #[tokio::test]
     async fn funnel_under_shields_up_is_refused_on_every_road() {
         // Shields-up blocks every inbound connection; Funnel publishes a port to the public
@@ -18634,7 +18698,7 @@ mod tests {
                 be.prefs.has_logged_in = true;
                 be.persist_prefs().await.unwrap();
                 let draw = || Ok::<_, std::convert::Infallible>([0x0a, 0x0b]);
-                be.switch_to_empty_profile_drawing(false, draw)
+                be.switch_to_empty_profile_drawing(false, None, draw)
                     .await
                     .unwrap();
                 be.prefs.want_running = true;
@@ -18776,7 +18840,7 @@ mod tests {
 
         let mut draws = [[0x0a, 0x0a], [0x0a, 0x0b]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -18809,7 +18873,7 @@ mod tests {
         assert_eq!(be.list_profiles().await.len(), 1);
 
         // A login that finishes is listed, under the nickname it was given.
-        be.switch_to_empty_profile_drawing(false, || {
+        be.switch_to_empty_profile_drawing(false, None, || {
             Ok::<_, std::convert::Infallible>([0x0c, 0x0d])
         })
         .await
@@ -19046,7 +19110,7 @@ mod tests {
 
         let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -23299,7 +23363,7 @@ mod tests {
 
             // An id that is drawn.
             let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
-            be.switch_to_empty_profile_drawing(false, || {
+            be.switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -27478,7 +27542,7 @@ mod tests {
             .insert(abcd_key.clone(), retry);
 
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>([0xab, 0xcd])
             })
             .await
@@ -28702,7 +28766,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("nowhere"), target_dir).unwrap();
 
         let err = be
-            .switch_to_empty_profile_drawing(false, || Ok::<_, &str>([0xab, 0xcd]))
+            .switch_to_empty_profile_drawing(false, None, || Ok::<_, &str>([0xab, 0xcd]))
             .await
             .expect_err("prefs save failure must fail the empty-profile switch");
         assert!(
