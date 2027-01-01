@@ -72,6 +72,23 @@ impl From<tailscale::Error> for DialError {
     }
 }
 
+/// Warn once at the start if the proxy of `flag` listens on `bound` and other hosts can reach that.
+pub(crate) fn warn_if_open_to_others(flag: &str, bound: &str) {
+    if is_open_to_others(bound) {
+        tracing::warn!(
+            "{flag} listens on {bound} and has no password: everybody who can reach this port can reach \
+             the tailnet, and the internet through the exit node; to allow only this host, give the flag \
+             a port alone"
+        );
+    }
+}
+
+fn is_open_to_others(bound: &str) -> bool {
+    !bound
+        .parse::<SocketAddr>()
+        .is_ok_and(|a| a.ip().to_canonical().is_loopback())
+}
+
 /// Connect to `host`, a name or an IP address, through the tailnet.
 pub(crate) async fn dial(dev: &Arc<Device>, host: &str, port: u16) -> Result<TcpStream, DialError> {
     let connect = connect_checked(
@@ -361,6 +378,27 @@ mod tests {
         }
         for name in ["localhost.example.com", "mylocalhost", "", "."] {
             assert!(!is_localhost(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_loopback_listener_is_closed_to_others() {
+        for bound in [
+            "127.0.0.1:1055",
+            "127.0.0.2:1",
+            "[::1]:1055",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            assert!(!is_open_to_others(bound), "{bound}");
+        }
+        for bound in [
+            "0.0.0.0:1055",
+            "[::]:1055",
+            "192.168.1.5:1055",
+            "100.64.0.9:1",
+            "?",
+        ] {
+            assert!(is_open_to_others(bound), "{bound}");
         }
     }
 

@@ -13,7 +13,7 @@ subnet routes and, through the exit node, the internet. The HTTP proxy also take
 
 The proxies have no password. If one of them listens on another address than `127.0.0.1`, everybody who can reach its port
 can now use all of this. To limit it, give the flag a port alone, such as `--socks5-server 1055`, or close the port in your
-firewall.
+firewall. `tailnetd` now writes a warning at the start for such a proxy.
 
 ## 0.82.1
 

@@ -85,6 +85,7 @@ pub async fn serve(
 ) -> Result<()> {
     let (listener, bound) = crate::accept::bind("SOCKS5", listen_addr).await?;
     tracing::info!(addr = %bound, "SOCKS5 proxy listening (dials over the tailnet)");
+    crate::overlay_dial::warn_if_open_to_others("--socks5-server", &bound);
     crate::accept::serve(
         listener,
         "SOCKS5",

@@ -254,7 +254,7 @@ route or no exit node, 4 is no address for the name or no answer. The log of `ta
 address, at most once a minute.
 
 The proxies have no password. Everybody who can reach the port can use them, so leave them on `127.0.0.1`, which is what a
-port alone means.
+port alone means. On another address, `tailnetd` writes a warning at the start.
 
 ### The Linux firewall
 

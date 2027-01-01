@@ -52,6 +52,7 @@ pub async fn serve(
 ) -> Result<()> {
     let (listener, bound) = crate::accept::bind("HTTP-proxy", listen_addr).await?;
     tracing::info!(addr = %bound, "outbound HTTP proxy listening (dials over the tailnet)");
+    crate::overlay_dial::warn_if_open_to_others("--outbound-http-proxy-listen", &bound);
     crate::accept::serve(
         listener,
         "http-proxy",

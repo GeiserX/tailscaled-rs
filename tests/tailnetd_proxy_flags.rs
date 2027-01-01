@@ -102,6 +102,12 @@ fn each_proxy_flag_opens_its_own_proxy() {
             continue;
         }
 
+        assert!(
+            !daemon.log().contains("has no password"),
+            "{}",
+            daemon.log()
+        );
+
         let mut stream = connect(socks);
         // SOCKS5 with one method, "no authentication"; the proxy picks it (RFC 1928, section 3).
         stream.write_all(&[5, 1, 0]).unwrap();
@@ -127,4 +133,27 @@ fn each_proxy_flag_opens_its_own_proxy() {
         return;
     }
     panic!("the ports were taken ten times");
+}
+
+#[test]
+fn a_proxy_that_others_can_reach_is_named_in_a_warning() {
+    let mut daemon = start(99, "0.0.0.0:0", "0.0.0.0:0");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    for flag in ["--socks5-server", "--outbound-http-proxy-listen"] {
+        let says = format!("{flag} listens on 0.0.0.0:");
+        while !daemon
+            .log()
+            .lines()
+            .any(|l| l.contains("WARN") && l.contains(&says) && l.contains("has no password"))
+        {
+            let ended = daemon.child.try_wait().unwrap();
+            let late = Instant::now() >= deadline;
+            assert!(
+                ended.is_none() && !late,
+                "no warning for {flag}:\n{}",
+                daemon.log()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
 }
