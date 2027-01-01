@@ -6538,9 +6538,8 @@ impl Backend {
     /// Create profile `id` and switch to it — the explicit form of what `switch` used to do by
     /// accident (`tnet switch --new <id>`).
     ///
-    /// A **fork extension with no upstream counterpart**: Go creates a profile through an interactive
-    /// `tailscale login`, which this fork does not have yet (`docs/PARITY_GAP_ANALYSIS.md` §4.5, bead
-    /// `tsd-91w`), and Go's `switch` refuses an unknown target outright. Keeping creation reachable
+    /// A **fork extension with no upstream counterpart**: Go creates a profile only through
+    /// `tailscale login`, and Go's `switch` refuses an unknown target outright. Keeping creation reachable
     /// but making it *asked for* is what separates the two cases a bare `switch <target>` used to
     /// conflate: a typo (refused, node untouched) and a deliberate new account (created).
     ///
