@@ -465,6 +465,54 @@ mod tests {
         );
     }
 
+    /// A lookup can take long. It ends when the client leaves, and no longer holds the engine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_leaves_ends_its_lookup() {
+        let second = std::time::Duration::from_secs(1);
+        // A control server that never answers, so the engine has no network map and waits for one.
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = tailscale::Config {
+            control_server_url: format!("http://{}", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            ..Default::default()
+        };
+        let dev = Arc::new(tailscale::Device::new(&config, None).await.unwrap());
+        for request in [
+            "CONNECT web:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET http://web/ HTTP/1.1\r\nHost: web\r\n\r\n",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let (proxied, _) = listener.accept().await.unwrap();
+            let held = dev.clone();
+            let proxy = tokio::spawn(serve_client(proxied, address.ip(), move |host, port| {
+                let dev = held.clone();
+                async move {
+                    dial(&dev, &host, port)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                }
+            }));
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::sleep(second / 2).await;
+            // The proxy has one handle, and its lookup has another one.
+            assert!(
+                !proxy.is_finished() && Arc::strong_count(&dev) > 2,
+                "{request}"
+            );
+            drop(client);
+            let free = async {
+                while Arc::strong_count(&dev) > 1 {
+                    tokio::time::sleep(second / 100).await;
+                }
+            };
+            let free = tokio::time::timeout(5 * second, free).await;
+            assert!(free.is_ok(), "the lookup still runs: {request}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_dial_says_why() {
         let (_, got, _) = exchange("CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n", None).await;

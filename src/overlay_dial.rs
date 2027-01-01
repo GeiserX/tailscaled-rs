@@ -11,11 +11,11 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tailscale::netstack::TcpStream;
-use tailscale::{ConnectedUdpSocket, Device, StatusNode};
+use tailscale::{Device, StatusNode};
 
 /// The time for the lookup and the connect together.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -91,13 +91,9 @@ fn is_open_to_others(bound: &str) -> bool {
 }
 
 /// Connect to `host`, a name or an IP address, through the tailnet.
-pub(crate) async fn dial(dev: &Arc<Device>, host: &str, port: u16) -> Result<TcpStream, DialError> {
+pub(crate) async fn dial(dev: &Device, host: &str, port: u16) -> Result<TcpStream, DialError> {
     let connect = connect_checked(
-        || {
-            resolve(host, port, |to| async move {
-                Ok(connect_udp(dev, to).await?.peer())
-            })
-        },
+        || resolve(host, port, |to| look_up(dev, to)),
         |ip| check(dev, ip),
         |to| async move { Ok(dev.tcp_connect(to).await?) },
     );
@@ -159,28 +155,22 @@ where
     if is_localhost(host) {
         return Err(DialError::HostOnly);
     }
-    // The engine has no public lookup that follows all its rules for a dial. A connected UDP socket
-    // does the same lookup, and sends nothing.
     let to = lookup(format!("{host}:{port}")).await?;
     Ok((to.ip().to_canonical(), to.port()).into())
 }
 
-/// In a blocking task, because the compiler does not let a spawned task hold the engine's future.
-async fn connect_udp(dev: &Arc<Device>, to: String) -> Result<ConnectedUdpSocket, DialError> {
-    let (held, runtime) = (dev.clone(), tokio::runtime::Handle::current());
-    tokio::task::spawn_blocking(move || runtime.block_on(held.dial_udp(&to)))
-        .await
-        .map_err(|_| DialError::Timeout)?
-        .map_err(|e| match e {
-            tailscale::Error::Internal(tailscale::InternalErrorKind::BadRequest) => {
-                match (dev.exit_node(), dev.active_exit_node()) {
-                    (None, _) => DialError::NoAddress { exit_node: false },
-                    (Some(_), None) => DialError::ExitNodeGone,
-                    (Some(_), Some(_)) => DialError::NoAddress { exit_node: true },
-                }
+/// The address that the engine would connect to for the name in `to`.
+async fn look_up(dev: &Device, to: String) -> Result<SocketAddr, DialError> {
+    dev.resolve_dial("tcp", &to).await.map_err(|e| match e {
+        tailscale::Error::Internal(tailscale::InternalErrorKind::BadRequest) => {
+            match (dev.exit_node(), dev.active_exit_node()) {
+                (None, _) => DialError::NoAddress { exit_node: false },
+                (Some(_), None) => DialError::ExitNodeGone,
+                (Some(_), Some(_)) => DialError::NoAddress { exit_node: true },
             }
-            e => e.into(),
-        })
+        }
+        e => e.into(),
+    })
 }
 
 /// RFC 6761 section 6.3: these names are always loopback addresses, so no DNS server is asked.
