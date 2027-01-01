@@ -27,6 +27,13 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.81.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.80.0...v0.81.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **up:** keep the auth key of each login until the control server answers ([#900](https://github.com/GeiserX/tailscaled-rs/issues/900)) ([c84c771](https://github.com/GeiserX/tailscaled-rs/commit/c84c771dfa4d4af05ae5adf6b4dfd39ef86106a6))
+
 ## [0.80.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.79.0...v0.80.0) (2026-12-31)
 
 
