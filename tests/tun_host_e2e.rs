@@ -25,8 +25,9 @@
 //! `tun_host_node_starts_again_after_refused_routes` runs the daemon itself, with an `ip` that refuses
 //! routes at first, and checks that the node says so and comes back.
 //! `tun_host_stop_waits_for_a_program_that_hangs` stops it while `ip` hangs, and
-//! `tun_host_start_and_stop_wait_after_a_down` does so after a `down`, once with a start in between. CI
-//! runs all six.
+//! `tun_host_start_and_stop_wait_after_a_down` does so after a `down`, once with a start in between.
+//! `tun_host_flag_holds_after_a_profile_switch` runs `tailnetd --tun` and switches the profile. CI runs all
+//! seven.
 //!
 //! Host commands block until they finish, and a DNS query only gets its answer if the engine's
 //! tasks keep running meanwhile. So every command runs on tokio's blocking pool, on a
@@ -669,6 +670,11 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// Start it with these flags more.
+    fn start_with(flags: &[&str]) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("tailnetd-tun-again-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -691,6 +697,7 @@ impl Daemon {
             .arg(&dir)
             .arg("--socket")
             .arg(dir.join("s"))
+            .args(flags)
             .env("PATH", format!("{}:{path}", dir.join("bin").display()))
             .env("TS_DEBUG_ENV_FILE", "/dev/null")
             .env_remove("TS_AUTH_KEY")
@@ -912,6 +919,66 @@ async fn tun_host_start_and_stop_wait_after_a_down() {
     }
     .await;
     end_after_a_hang(daemon, outcome).await;
+}
+
+/// `--tun` belongs to the daemon and not to a profile, as in Go: a new profile has the interface too, and
+/// so has the first one after the way back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux with systemd-resolved and iptables, --features tun and a headscale with MagicDNS + TAILNETD_HS_URL/TAILNETD_HS_AUTHKEY; see the module docs"]
+async fn tun_host_flag_holds_after_a_profile_switch() {
+    let Some((url, key)) = live_env("tun_host_flag_holds_after_a_profile_switch") else {
+        return;
+    };
+    let daemon = Daemon::start_with(&["--tun", IF_NAME]);
+    let outcome = async {
+        let tnet = |args: &[&str]| {
+            let out = tokio::task::block_in_place(|| daemon.tnet(args).output()).unwrap();
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!("`tnet {}` failed: {out:?}", args[0]))
+            }
+        };
+        let routed = async || {
+            host_until("ip", &["-4", "route", "show", "table", TABLE], |ok, out| {
+                ok && routes_into(out, QUAD_100, IF_NAME)
+            })
+            .await
+            .map(drop)
+        };
+        // Without `--tun`: only the daemon has the flag.
+        let up = [
+            "up",
+            "--timeout=60s",
+            "--login-server",
+            &url,
+            "--auth-key",
+            &key,
+        ];
+        daemon.status_until(|_, out| !out.is_empty()).await?;
+        tnet(&up)?;
+        routed().await.map_err(|e| format!("first profile: {e}"))?;
+        tnet(&["switch", "--new", "second"])?;
+        // So that the next check cannot pass on what the first profile left.
+        host_is_clean().await?;
+        tnet(&up)?;
+        routed().await.map_err(|e| format!("new profile: {e}"))?;
+        tnet(&["switch", "default"])?;
+        daemon
+            .status_until(|ok, out| ok && out.contains("Running"))
+            .await?;
+        routed()
+            .await
+            .map_err(|e| format!("first profile again: {e}"))
+    }
+    .await;
+    drop(daemon);
+    if let Err(why) = outcome {
+        panic!("{why}");
+    }
+    host_is_clean()
+        .await
+        .unwrap_or_else(|e| panic!("something outlived the daemon: {e}"));
 }
 
 /// Offline tests of the output parsers, so the live checks cannot pass on a misread.

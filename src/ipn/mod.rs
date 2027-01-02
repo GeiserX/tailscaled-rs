@@ -12546,7 +12546,8 @@ impl Backend {
         self.prefs_tx.subscribe()
     }
 
-    /// Apply `tailnetd --tun` to the loaded prefs, persisting only if it actually changed something.
+    /// Apply `tailnetd --tun` to the loaded prefs, persisting only if it actually changed something, and
+    /// keep it for each profile that becomes active later.
     /// Returns whether it did, so the caller can say so in the boot log.
     ///
     /// Go carries the tunnel interface as a launch argument and hands it straight to
