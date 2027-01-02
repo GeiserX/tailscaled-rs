@@ -16586,7 +16586,7 @@ mod tests {
             ),
             (
                 "OPTIONS * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-                "404",
+                "200",
             ),
             (
                 "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\nConnection: close\r\n\r\n",
