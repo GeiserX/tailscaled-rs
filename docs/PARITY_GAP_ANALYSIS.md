@@ -6,9 +6,9 @@ This page lists the differences between this project (`tailnetd` and `tnet`) and
 | Compared | Version |
 | --- | --- |
 | Go | v1.106.8, commit `0b1472be1ee128b85c6214f3076941d7ac5f877e` |
-| This daemon | 0.83.0 |
+| This daemon | 0.84.0 |
 | The engine | v0.76.2, see [the current pin](ENGINE.md#what-current-is-right-now) |
-| Date | 2027-01-01 |
+| Date | 2027-01-02 |
 
 Three other pages hold the details:
 
