@@ -3,6 +3,21 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.85.0
+
+### `tailnetd --tun` holds for every profile
+
+This is only for a node that runs `tailnetd` with `--tun` and has more than one profile. Before, the flag changed only the
+profile that was active at the start. After `tnet switch`, or a `tnet login` that made a new profile, the node could run
+without the system tunnel, and the traffic of the host then went neither to the tailnet nor to its exit node. Now the flag
+holds for each profile that becomes active, as in Go.
+
+- With `--tun=<name>`, a profile that ran without the system tunnel gets it with the next switch to it. If you want to
+  keep such a profile, start `tailnetd` without `--tun`, and set the tunnel for each profile with `tnet up --tun` or
+  `tnet up --no-tun`.
+- With `--tun=userspace-networking`, a profile that had the system tunnel loses it with the next switch to it.
+- The flag is saved in each of these profiles. It stays there if you start `tailnetd` without `--tun` later.
+
 ## 0.84.0
 
 ### The reason of a disconnect goes to the admin

@@ -1783,6 +1783,25 @@ fn log_unfinished_writer(writer_done: Result<KeyWriterStop>) {
     }
 }
 
+/// Apply a resolved `--tun` transport choice onto `prefs`, returning whether anything changed.
+fn apply_tun_transport_to_prefs(
+    prefs: &mut Prefs,
+    transport: &crate::tunflag::TunTransport,
+) -> bool {
+    let (tun_enabled, tun_name) = match transport {
+        crate::tunflag::TunTransport::Netstack => (false, prefs.tun_name.clone()),
+        // `None` (Go's bare `utun` on darwin) means "let the platform default choose", which is
+        // exactly what a `None` `tun_name` already means to `build_config`.
+        crate::tunflag::TunTransport::Tun { name } => (true, name.clone()),
+    };
+    if prefs.tun_enabled == tun_enabled && prefs.tun_name == tun_name {
+        return false;
+    }
+    prefs.tun_enabled = tun_enabled;
+    prefs.tun_name = tun_name;
+    true
+}
+
 /// The name under which a login is recorded for `server`: the URL without credentials.
 fn login_server_name(server: &url::Url) -> String {
     let mut server = server.clone();
@@ -5181,6 +5200,11 @@ pub struct Backend {
     /// the listen port the daemon was launched with). `Some(p)` pins the bind so the node's UDP
     /// endpoint is stable across restarts; the engine falls back to an ephemeral port if `p` is taken.
     listen_port: Option<u16>,
+    /// The `--tun` transport choice the daemon was launched with, if any. Remembered here so every
+    /// profile that becomes active (`switch_profile`, `create_profile`, `switch_to_empty_profile`)
+    /// inherits the daemon's own transport choice, matching Go where `--tun` belongs to the daemon
+    /// rather than to one profile (`cmd/tailscaled/tailscaled.go:72-85,216`).
+    tun_flag: Option<crate::tunflag::TunTransport>,
     /// The running engine, if up. `None` when stopped/needs-login.
     ///
     /// Held behind an [`Arc`](std::sync::Arc) (not a bare `Device`) so the engine handle can be
@@ -5932,6 +5956,7 @@ impl Backend {
             // No fixed listen port by default (ephemeral, OS-chosen — Go's port 0); `tailnetd`'s
             // `main()` calls `set_listen_port` right after this when `--port`/`PORT` was given.
             listen_port: None,
+            tun_flag: None,
             device: None,
             tun_cache: None,
             #[cfg(test)]
@@ -6773,6 +6798,8 @@ impl Backend {
             next_prefs.tun_enabled = self.prefs.tun_enabled;
             next_prefs.tun_name = self.prefs.tun_name.clone();
             next_prefs.tun_mtu = self.prefs.tun_mtu;
+        } else if let Some(transport) = &self.tun_flag {
+            apply_tun_transport_to_prefs(&mut next_prefs, transport);
         }
         if let Some(op) = keep_operator {
             next_prefs.operator_user = Some(op.to_string());
@@ -7084,6 +7111,17 @@ impl Backend {
         // (the swap above already persisted everything a switch owes to disk).
         // The server of its login first, as in `load`.
         self.prefs.login_server = self.recorded_login_server();
+        // Apply the daemon's `--tun` choice to every profile that becomes active, before system
+        // policy runs (so policy overrides stay in memory only). Sync the watcher's update-check
+        // baseline first so persisting the transport does not look like toggling `auto_update_check`.
+        let tun_changed = self
+            .tun_flag
+            .as_ref()
+            .is_some_and(|t| apply_tun_transport_to_prefs(&mut self.prefs, t));
+        if tun_changed {
+            self.adopt_profile_prefs(false);
+            self.save_prefs().await;
+        }
         self.reconcile_sys_policy("profile switch");
         self.adopt_profile_prefs(carried_operator);
         // The device is down (we tore it down above, and a start of the target is up to the caller), so
@@ -7173,6 +7211,9 @@ impl Backend {
         if is_new && let Some(op) = carry_operator {
             prefs.operator_user = Some(op.to_string());
             carried_operator = true;
+        }
+        if is_new && let Some(transport) = &self.tun_flag {
+            apply_tun_transport_to_prefs(&mut prefs, transport);
         }
         let new_prefs = is_new.then_some((&prefs, prefs_path.as_path()));
         let register = how != Activate::New { list: false };
@@ -12505,7 +12546,8 @@ impl Backend {
         self.prefs_tx.subscribe()
     }
 
-    /// Apply `tailnetd --tun` to the loaded prefs, persisting only if it actually changed something.
+    /// Apply `tailnetd --tun` to the loaded prefs, persisting only if it actually changed something, and
+    /// keep it for each profile that becomes active later.
     /// Returns whether it did, so the caller can say so in the boot log.
     ///
     /// Go carries the tunnel interface as a launch argument and hands it straight to
@@ -12533,17 +12575,10 @@ impl Backend {
     /// while TUN is off, so clearing them would throw away a name the operator set for the next time
     /// they enable it.
     pub async fn apply_tun_flag(&mut self, transport: &crate::tunflag::TunTransport) -> bool {
-        let (tun_enabled, tun_name) = match transport {
-            crate::tunflag::TunTransport::Netstack => (false, self.prefs.tun_name.clone()),
-            // `None` (Go's bare `utun` on darwin) means "let the platform default choose", which is
-            // exactly what a `None` `tun_name` already means to `build_config`.
-            crate::tunflag::TunTransport::Tun { name } => (true, name.clone()),
-        };
-        if self.prefs.tun_enabled == tun_enabled && self.prefs.tun_name == tun_name {
+        self.tun_flag = Some(transport.clone());
+        if !apply_tun_transport_to_prefs(&mut self.prefs, transport) {
             return false;
         }
-        self.prefs.tun_enabled = tun_enabled;
-        self.prefs.tun_name = tun_name;
         self.save_prefs().await;
         self.unsaved_prefs.is_none()
     }
@@ -13771,6 +13806,7 @@ mod tests {
             config_locked: false,
             // No fixed listen port by default (ephemeral); tests that exercise it set it explicitly.
             listen_port: None,
+            tun_flag: None,
             device: None,
             tun_cache: None,
             #[cfg(test)]
@@ -26195,6 +26231,95 @@ mod tests {
             .await;
         assert!(changed, "TUN with no name is a change from netstack");
         assert!(be.prefs.tun_enabled && be.prefs.tun_name.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn apply_tun_flag_applies_across_profile_switches_and_resets() {
+        let dir =
+            std::env::temp_dir().join(format!("tailnetd-tunflag-switch-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        // Create a second profile via `tnet switch --new` before `--tun` is active, so its saved
+        // prefs on disk have `tun_enabled = false`.
+        let mut setup = Backend::load(&dir).await.unwrap();
+        setup.create_profile("work").await.unwrap();
+        setup.switch_profile("default").await.unwrap();
+        drop(setup);
+
+        // Start a daemon with `--tun=tailscale0`.
+        let mut be = Backend::load(&dir).await.unwrap();
+        let tun = crate::tunflag::TunTransport::Tun {
+            name: Some("tailscale0".to_string()),
+        };
+        assert!(be.apply_tun_flag(&tun).await);
+        assert!(be.prefs.tun_enabled);
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+
+        // (1) Switching to an existing profile made by `tnet` must keep `--tun=tailscale0`.
+        be.switch_profile("work").await.unwrap();
+        assert!(
+            be.prefs.tun_enabled,
+            "switching to an existing profile must keep daemon --tun enabled"
+        );
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+        let work_prefs = Prefs::load(&dir.join("profiles/work/prefs.json"))
+            .await
+            .unwrap();
+        assert!(work_prefs.tun_enabled);
+        assert_eq!(work_prefs.tun_name.as_deref(), Some("tailscale0"));
+
+        // (2) Creating a brand-new profile (`tnet switch --new`) must inherit `--tun=tailscale0`
+        //     without marking the new profile `ever_configured`.
+        be.create_profile("personal").await.unwrap();
+        assert!(
+            be.prefs.tun_enabled,
+            "creating a new profile must apply daemon --tun"
+        );
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+        assert!(
+            !be.ever_configured,
+            "daemon --tun must not mark a new profile ever_configured"
+        );
+        let personal_prefs = Prefs::load(&dir.join("profiles/personal/prefs.json"))
+            .await
+            .unwrap();
+        assert!(personal_prefs.tun_enabled);
+        assert_eq!(personal_prefs.tun_name.as_deref(), Some("tailscale0"));
+
+        // (3) Resetting an unenrolled profile (`tnet login`) must keep `--tun=tailscale0`.
+        be.ever_configured = true;
+        be.switch_to_empty_profile().await.unwrap();
+        assert!(
+            be.prefs.tun_enabled,
+            "resetting an unenrolled profile must keep daemon --tun"
+        );
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+
+        // (4) Switching to a new profile from an enrolled profile (`tnet login`) must keep `--tun`.
+        be.prefs.has_logged_in = true;
+        be.switch_to_empty_profile().await.unwrap();
+        assert!(
+            be.prefs.tun_enabled,
+            "new empty profile from enrolled profile must apply daemon --tun"
+        );
+        assert_eq!(be.prefs.tun_name.as_deref(), Some("tailscale0"));
+
+        // (5) An explicit `--tun=userspace-networking` must override an existing profile that had
+        //     `tun_enabled = true` on disk, while leaving its saved `tun_name` untouched.
+        drop(be);
+        let mut netstack_be = Backend::load(&dir).await.unwrap();
+        netstack_be
+            .apply_tun_flag(&crate::tunflag::TunTransport::Netstack)
+            .await;
+        netstack_be.switch_profile("work").await.unwrap();
+        assert!(
+            !netstack_be.prefs.tun_enabled,
+            "--tun=userspace-networking must apply when switching to a TUN profile"
+        );
+        assert_eq!(netstack_be.prefs.tun_name.as_deref(), Some("tailscale0"));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
