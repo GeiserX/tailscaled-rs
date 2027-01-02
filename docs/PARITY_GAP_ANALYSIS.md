@@ -7,7 +7,7 @@ This page lists the differences between this project (`tailnetd` and `tnet`) and
 | --- | --- |
 | Go | v1.106.8, commit `0b1472be1ee128b85c6214f3076941d7ac5f877e` |
 | This daemon | 0.83.0 |
-| The engine | v0.76.0, see [the current pin](ENGINE.md#what-current-is-right-now) |
+| The engine | v0.76.2, see [the current pin](ENGINE.md#what-current-is-right-now) |
 | Date | 2027-01-01 |
 
 Three other pages hold the details:
@@ -56,7 +56,6 @@ The flags that are only stored are [listed below](#commands-and-flags).
 | `up`, `set` | no `mac-app-connector` risk, as the app connector itself is refused | `risks.go:18` | app connector |
 | `set` | `--sync=false` is refused | `up.go:975` | engine (ask #34) |
 | `switch --list` | the columns for the tailnet and the account are empty | `switch.go` | daemon (ask #42) |
-| `down`, `logout` | `--reason` is kept on this node and is not sent to the admin | `down.go` | daemon (ask #41) |
 | `ping` | `--size` is refused | `ping.go` | engine (ask #38) |
 | `file cp` | does not ask the system's DNS for a target that is no peer | `file.go` | daemon |
 | `debug` | has 19 of Go's verbs. Absent are mainly those that look into or disturb a running daemon, such as `component-logs`, `daemon-goroutines`, `daemon-logs`, `derp`, `localapi`, `peer-endpoint-changes`, `rotate-disco-key` and `ts2021`. | `debug.go` | daemon |
@@ -164,6 +163,8 @@ list is `UNENFORCED_POLICIES` in `src/ipn/syspolicy.rs`.
 - **`tnet nc` still prints an answer that comes after the end of its input.** Go ends at once there. Both end when the
   other side closes.
 - **`exitNode` in the config file also takes a MagicDNS name.**
+- **The reason of `tnet down` and `tnet logout` goes to the admin on every system**, if the policy of the machine asks
+  for one. `tailscaled` sends it on Windows, and writes it to its log elsewhere. Here it is never in the log.
 - **`tnet down` needs no reason on an always-on node that is logged out**, because there is no connection to end.
 
 ## Out of scope

@@ -1231,9 +1231,8 @@ enum Command {
         /// "disconnect not allowed: reason required". With `AlwaysOn.Enabled` alone the disconnect is
         /// refused whatever you type here — that policy offers no override.
         ///
-        /// SCOPE: the same as `logout --reason` (which see) — the refusal is enforced by this
-        /// daemon, but the audit record a permitted disconnect leaves is written to the daemon's own
-        /// log and NOT forwarded to the control plane: this daemon does not send it there yet.
+        /// With both settings, the admin of the tailnet gets the text and your user name on this
+        /// machine. Without them, the text is not used.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`), e.g. `lose-ssh`
@@ -1251,7 +1250,7 @@ enum Command {
     /// Log out: deregister this node from the control plane and discard its node key, so the next
     /// `up` registers as a fresh login (requires a new auth key / interactive login). Unlike `down`,
     /// which keeps the registration for a seamless reconnect, `logout` ends it. Mirrors Go
-    /// `tailscale logout`.
+    /// `tailscale logout`. If the control server does not answer, this can take about half a minute.
     Logout {
         /// Why this node is being logged out (Go `tailscale logout --reason`), for a fleet where a
         /// policy asks the operator to justify a disconnect. A logout is a disconnect, so it is
@@ -1259,9 +1258,8 @@ enum Command {
         /// policy (`tnet syspolicy list`) the logout is refused, unless
         /// `AlwaysOn.OverrideWithReason` is also set — and then this text is what lifts the refusal.
         ///
-        /// SCOPE: in Go the reason also lands in the node's audit log, which control keeps. Here the
-        /// audit record is written to the daemon's own log and is NOT forwarded to the control plane:
-        /// this daemon does not send it there yet.
+        /// With both settings, the admin of the tailnet gets the text and your user name on this
+        /// machine. Without them, the text is not used.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },
@@ -4643,7 +4641,10 @@ async fn main() -> Result<()> {
             accept_risk,
             args,
         } => run_down(&socket, reason, accept_risk.as_deref(), &args).await,
-        Command::Logout { reason } => dispatch_simple(&socket, Request::Logout { reason }).await,
+        Command::Logout { reason } => {
+            let reason = reason.map(Into::into);
+            dispatch_simple(&socket, Request::Logout { reason }).await
+        }
         // `reload-config` (Go `tailscaled`'s `reload-config`): re-read the daemon's `--config` and adopt
         // it into the running node. A dedicated renderer (not `dispatch_simple`) so it prints a clean
         // success line and exits 1 on the daemon's error (no `--config` in use / malformed file), like
@@ -5076,6 +5077,7 @@ async fn run_down(
         eprintln!("Tailscale was already stopped.");
         return Ok(());
     }
+    let reason = reason.map(Into::into);
     dispatch_simple(socket, Request::Down { reason }).await
 }
 

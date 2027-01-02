@@ -73,9 +73,27 @@ pub(super) struct Tailnet {
     expired: HashSet<String>,
     pub(super) lock: super::lock_tests::Lock,
     /// Fields that replace those of every network map.
-    map: Value,
+    pub(super) map: Value,
     /// What nodes answered to control's own requests (c2n), by the path of the ping.
     c2n: HashMap<String, String>,
+    /// The audit records that control took.
+    pub(super) audit: Vec<Value>,
+    /// The HTTP status for audit records, in place of success.
+    pub(super) audit_status: Option<u16>,
+    /// The time that control needs for an audit record.
+    pub(super) audit_takes: Duration,
+    /// Control answers about an audit record only when this is over.
+    pub(super) hold_audit: bool,
+    /// How many audit records control was asked to take.
+    pub(super) audit_asked: usize,
+    /// Control sends no network map to a node that asks for its first one.
+    pub(super) hold_maps: bool,
+    /// Control answers a request for a network map as it does for a node that an admin removed.
+    pub(super) no_map: bool,
+    /// Control takes requests and does not answer them.
+    pub(super) silent: bool,
+    /// The next login is that of another account, so it gets another node.
+    pub(super) other_account: bool,
 }
 
 impl Tailnet {
@@ -87,6 +105,14 @@ impl Tailnet {
     /// End the login of every node.
     pub(super) fn expire(&mut self) {
         self.expired = self.accepted.keys().cloned().collect();
+    }
+
+    /// An admin removes every node.
+    pub(super) fn remove(&mut self) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            node["NodeKey"] = format!("nodekey:{}", format!("{:02x}", 0xa0 + i).repeat(32)).into();
+        }
+        self.accepted.clear();
     }
 }
 
@@ -308,6 +334,9 @@ async fn respond(
 ) -> Result<Response<Reply>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
+    if tailnet.borrow().silent {
+        std::future::pending::<()>().await;
+    }
     if path.starts_with("/c2n/") {
         let answer = String::from_utf8(body.to_vec()).unwrap();
         tailnet.send_modify(|tailnet| drop(tailnet.c2n.insert(path, answer)));
@@ -319,6 +348,17 @@ async fn respond(
     if path == "/machine/register" {
         let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
         let key = body["NodeKey"].as_str().unwrap_or_default().to_owned();
+        // A logout is a registration that ends in the past (Go `controlclient.Direct.TryLogout`).
+        let ends = body["Expiry"]
+            .as_str()
+            .and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok());
+        // The year 1 is Go's zero time: no end.
+        if ends.is_some_and(|at| at.timestamp() > 0 && at < chrono::Utc::now()) {
+            tailnet.send_if_modified(|tailnet| {
+                tailnet.expired.insert(key.clone());
+                false
+            });
+        }
         let expired = tailnet.borrow().expired.contains(&key);
         let known = !expired && tailnet.borrow().accepted.contains_key(&key);
         let ready = |answer: &Answer| match answer {
@@ -344,9 +384,11 @@ async fn respond(
             let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();
             let old = body["OldNodeKey"].as_str().unwrap_or_default().to_owned();
             tailnet.send_if_modified(|tailnet| {
-                // A node that sends its old key stays the same node.
+                // A node that sends its old key stays the same node, for the same account.
                 let mut nodes = tailnet.nodes.iter_mut();
-                if let Some(node) = nodes.find(|node| node["NodeKey"] == *old) {
+                if !tailnet.other_account
+                    && let Some(node) = nodes.find(|node| node["NodeKey"] == *old)
+                {
                     node["NodeKey"] = key.clone().into();
                 }
                 tailnet.accepted.insert(key, lock_key);
@@ -369,6 +411,10 @@ async fn respond(
         reply.send(response.to_string().into()).ok();
     } else if path == "/machine/map" {
         let key = body["NodeKey"].clone();
+        if tailnet.borrow().no_map {
+            let response = Response::builder().status(404);
+            return Ok(response.body(Reply(reply_body)).unwrap());
+        }
         let stream = body["Stream"] == true;
         tailnet.send_modify(|tailnet| {
             let mut nodes = tailnet.nodes.iter_mut();
@@ -387,12 +433,21 @@ async fn respond(
             let locked = sent.ok() == Some(Answer::AcceptLocked);
             tokio::spawn(async move {
                 let mut tailnet = tailnet.subscribe();
+                if tailnet
+                    .wait_for(|tailnet| !tailnet.hold_maps)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let mut first = true;
                 loop {
                     let mut map = {
                         let tailnet = tailnet.borrow_and_update();
                         // The node has a new key and asks for its map with that one.
-                        if !tailnet.nodes.iter().any(|node| node["NodeKey"] == key) {
+                        if tailnet.no_map
+                            || !tailnet.nodes.iter().any(|node| node["NodeKey"] == key)
+                        {
                             return;
                         }
                         network_map(&tailnet, &key, locked)
@@ -413,6 +468,25 @@ async fn respond(
                 }
             });
         }
+    } else if path == "/machine/audit-log" {
+        tailnet.send_modify(|tailnet| tailnet.audit_asked += 1);
+        let takes = tailnet.borrow().audit_takes;
+        tokio::time::sleep(takes).await;
+        let mut control = tailnet.subscribe();
+        let over = control.wait_for(|tailnet| !tailnet.hold_audit).await;
+        drop(over);
+        let key = body["NodeKey"].as_str().unwrap();
+        let known = {
+            let tailnet = tailnet.borrow();
+            !tailnet.no_map && tailnet.accepted.contains_key(key) && !tailnet.expired.contains(key)
+        };
+        let status = if known { 200 } else { 401 };
+        let status = tailnet.borrow().audit_status.unwrap_or(status);
+        if status == 200 {
+            tailnet.send_modify(|tailnet| tailnet.audit.push(body));
+        }
+        let response = Response::builder().status(status);
+        return Ok(response.body(Reply(reply_body)).unwrap());
     } else if let Some(path) = path.strip_prefix("/machine/tka/") {
         let mut answer = Err(String::new());
         tailnet.send_modify(|tailnet| {

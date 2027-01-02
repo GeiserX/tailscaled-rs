@@ -5,6 +5,18 @@ What to do before or after an upgrade, newest version first. Every change is in
 
 ## 0.84.0
 
+### The reason of a disconnect goes to the admin
+
+This is only for a node whose system policy sets both `AlwaysOn.Enabled` and `AlwaysOn.OverrideWithReason`. There,
+`tnet down` and `tnet logout` need a `--reason`. Before, the text stayed in the log of `tailnetd`. Now the admin of the
+tailnet gets it, together with the name of the profile and the name of the user on this machine. The text is no longer in
+the log.
+
+- If the text cannot be saved for the admin, the command is refused and the node stays connected.
+- If the node is not connected, the admin gets the text when it connects again. `tnet logout` deletes what was not
+  sent, and so does a login with another account. The node also gives up after some failed tries, so the admin does
+  not get every text. If the control server gives its nodes no stable ID, a new node key counts as another account.
+
 ### An app behind Serve or Funnel is told that its connection closes
 
 The app behind a service or a Funnel port now sees `Connection: close` on every request that does not switch to another

@@ -97,7 +97,12 @@ pub(crate) fn lookup_user_by_uid(uid: u32) -> Option<(CString, c_int)> {
     user_by_uid(uid, RECORD_BUF)
 }
 
-#[cfg(any(target_os = "macos", test))]
+/// The name of the user `uid`.
+pub(crate) fn user_name(uid: u32) -> Option<String> {
+    let (name, _) = user_by_uid(uid, RECORD_BUF)?;
+    name.into_string().ok()
+}
+
 fn user_by_uid(uid: u32, size: usize) -> Option<(CString, c_int)> {
     record(
         size,
