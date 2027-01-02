@@ -1924,7 +1924,7 @@ fn service_redirect(redirect: &str) -> anyhow::Result<(hyper::StatusCode, &str)>
         code.len() == 3 && code.starts_with('3') && code.bytes().all(|b| b.is_ascii_digit())
     });
     let (code, target) = code.unwrap_or(("302", redirect));
-    let scheme = target.split_once("://").map(|(scheme, _)| scheme);
+    let scheme = target.split_once(':').map(|(scheme, _)| scheme);
     let is_url = scheme.is_some_and(|s| {
         s.starts_with(|c: char| c.is_ascii_alphabetic())
             && (s.bytes()).all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
@@ -2683,7 +2683,12 @@ mod tests {
             ("399:/", true),
             ("com.example.app://open", true),
             ("a+b-c://open", true),
+            ("mailto:help@example.com", true),
+            ("301:tel:+15551234567", true),
             ("1a://open", false),
+            (":open", false),
+            ("new/page:1", false),
+            ("a?b=c:d", false),
             ("200:https://a.example/", false),
             ("new/page", false),
             ("${REQUEST_URI}", false),
