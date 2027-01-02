@@ -3,6 +3,13 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.84.0
+
+### An app behind Serve or Funnel is told that its connection closes
+
+The app behind a service or a Funnel port now sees `Connection: close` on every request that does not switch to another
+protocol, such as WebSocket. `tailnetd` has always opened a new connection for each request, so there is nothing to do.
+
 ## 0.83.0
 
 ### `--operator` gives write access, and the help text said that it does not

@@ -1565,6 +1565,25 @@ where
     }
 }
 
+/// The protocol that a client may switch to, and its side of the connection.
+///
+/// A request with a body does not switch. hyper reads what follows as the body, so the first bytes of the new
+/// protocol would get lost. The request goes on without the upgrade, which RFC 9110 section 7.8 allows.
+pub(crate) fn client_upgrade(
+    req: &mut Request<Incoming>,
+) -> anyhow::Result<(Option<header::HeaderValue>, hyper::upgrade::OnUpgrade)> {
+    let protocol = upgrade_protocol(req.headers());
+    let is_printable =
+        |p: &header::HeaderValue| p.as_bytes().iter().all(|b| matches!(b, b' '..=b'~'));
+    ensure!(
+        protocol.as_ref().is_none_or(is_printable),
+        "the client asked for an invalid protocol"
+    );
+    let may_switch = req.version() == hyper::Version::HTTP_11 && req.body().is_end_stream();
+    let protocol = protocol.filter(|p| may_switch && !is_http(p));
+    Ok((protocol, hyper::upgrade::on(req)))
+}
+
 /// Send one public request to `backend`. Go `ReverseProxy` with the `Rewrite` of
 /// `ipn/ipnlocal/serve.go:989-1016`.
 async fn funnel_request(
@@ -1574,8 +1593,7 @@ async fn funnel_request(
 ) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
     // Go's server refuses these before the handler sees them (`net/http/server.go`, `readRequest`).
     let hosts = req.headers().get_all(header::HOST).iter().count();
-    let http_1_1 = req.version() == hyper::Version::HTTP_11;
-    if hosts > 1 || (hosts == 0 && http_1_1) {
+    if hosts > 1 || (hosts == 0 && req.version() == hyper::Version::HTTP_11) {
         return Ok((reply(400, "Bad Request".into()), None));
     }
     // `OPTIONS *` and CONNECT name no path, so no handler matches (`serve.go:883-891`).
@@ -1591,8 +1609,7 @@ async fn funnel_request(
     if let Some(target) = req.uri().path_and_query().cloned() {
         *req.uri_mut() = target.into();
     }
-    let protocol = upgrade_protocol(req.headers()).filter(|p| http_1_1 && !is_http(p));
-    let client_side = hyper::upgrade::on(&mut req);
+    let (protocol, client_side) = client_upgrade(&mut req)?;
 
     clean_request(req.headers_mut(), true);
     let headers = req.headers_mut();
@@ -1655,14 +1672,15 @@ pub(crate) fn answer_client(
 }
 
 /// The protocol a message asks to switch to, when its `Connection` header names the upgrade (Go
-/// `upgradeType`, `net/http/httputil/reverseproxy.go`).
+/// `upgradeType`, `net/http/httputil/reverseproxy.go`). An empty one is no protocol.
 pub(crate) fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
     let named = headers
         .get_all(header::CONNECTION)
         .iter()
         .flat_map(|v| v.as_bytes().split(|&b| b == b','))
         .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
-    headers.get(header::UPGRADE).filter(|_| named).cloned()
+    let protocol = headers.get(header::UPGRADE);
+    protocol.filter(|p| named && !p.is_empty()).cloned()
 }
 
 pub(crate) fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
@@ -1905,6 +1923,11 @@ where
         // It ends with the answer, or when the client goes away and drops the answer.
         let _ = connection.with_upgrades().await;
     });
+    // No other request uses this connection. A backend must not look for one in what it did not read of the body.
+    if !req.headers().contains_key(header::UPGRADE) {
+        let close = header::HeaderValue::from_static("close");
+        req.headers_mut().insert(header::CONNECTION, close);
+    }
     // Without this, hyper sends no body for a GET or a HEAD.
     if !req.body().is_end_stream() && !req.headers().contains_key(header::CONTENT_LENGTH) {
         let chunked = header::HeaderValue::from_static("chunked");

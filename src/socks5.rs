@@ -325,19 +325,25 @@ mod tests {
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
+        let sent = [5, 1, 0, 5, 1, 0, 1, 100, 64, 0, 9, 0, 80];
+        client.write_all(&sent).await.unwrap();
+        // All of it is there, so the proxy waits for the lock right after its first answer.
+        while server.peek(&mut [0; 13]).await.unwrap() < sent.len() {
+            tokio::task::yield_now().await;
+        }
         let task = tokio::spawn(async move { handle_connection(server, &backend).await });
-        client.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0; 2];
         client.read_exact(&mut method).await.unwrap();
-        client
-            .write_all(&[5, 1, 0, 1, 100, 64, 0, 9, 0, 80])
-            .await
-            .unwrap();
-        // From here on, the time runs as soon as nothing else does.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
         tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        // The answer comes through a real socket, so it needs the real time.
+        tokio::time::resume();
         let mut answer = [0; 2];
         let read = client.read_exact(&mut answer);
-        let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
         read.expect("it waits for the lock").unwrap();
         assert_eq!(answer, [5, reply::HOST_UNREACHABLE]);
         assert!(task.await.unwrap().is_err());

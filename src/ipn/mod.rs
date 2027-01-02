@@ -16964,7 +16964,8 @@ mod tests {
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut client = engine.connect(target, target).await.unwrap();
-            client.write_all(ask("websocket").as_bytes()).await.unwrap();
+            let empty = ask("websocket\r\nContent-Length: 0");
+            client.write_all(empty.as_bytes()).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
             let head = read_head(&mut server).await.unwrap();
             assert_eq!(header(&head, "Upgrade"), ["websocket"], "{head}");
@@ -16990,20 +16991,53 @@ mod tests {
 
             // Another version of HTTP is not a protocol to switch to: its requests would pass
             // unread. The request itself is served.
-            for http in ["h2c", "websocket, H2C", "HTTP/2.0"] {
+            // A request with a body does not switch either, and an empty name is no protocol.
+            for other in [
+                "h2c",
+                "websocket, H2C",
+                "HTTP/2.0",
+                "websocket\r\nContent-Length: 2",
+                "websocket\r\nTransfer-Encoding: chunked",
+                "",
+            ] {
                 let mut client = engine.connect(target, target).await.unwrap();
-                client.write_all(ask(http).as_bytes()).await.unwrap();
+                client.write_all(ask(other).as_bytes()).await.unwrap();
                 let (mut server, _) = listener.accept().await.unwrap();
                 let head = read_head(&mut server).await.unwrap();
                 assert!(header(&head, "Upgrade").is_empty(), "{head}");
+                assert_eq!(header(&head, "Connection"), ["close"], "{head}");
                 // A switch that nobody asked for is not passed on.
                 server
                     .write_all(format!("{switch}\r\n").as_bytes())
                     .await
                     .unwrap();
                 let answer = read_head(&mut client).await.unwrap();
-                assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+                assert!(answer.starts_with("HTTP/1.1 502 "), "{other}: {answer}");
             }
+            // The body arrives whole, and the client can send its next request on the same connection.
+            let mut client = engine.connect(target, target).await.unwrap();
+            for (length, body) in [
+                ("Content-Length: 2", "hi"),
+                ("Transfer-Encoding: chunked", "2\r\nhi\r\n0\r\n\r\n"),
+            ] {
+                let request = ask(&format!("websocket\r\n{length}")) + body;
+                client.write_all(request.as_bytes()).await.unwrap();
+                let (mut server, _) = listener.accept().await.unwrap();
+                read_head(&mut server).await.unwrap();
+                let mut got = vec![0; body.len()];
+                server.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, body.as_bytes(), "{length}");
+                let ok = b"HTTP/1.1 204 No Content\r\n\r\n";
+                server.write_all(ok).await.unwrap();
+                let answer = read_head(&mut client).await.unwrap();
+                assert!(answer.starts_with("HTTP/1.1 204 "), "{answer}");
+            }
+            // As Go, without a word to the backend.
+            client.write_all(ask("wébsocket").as_bytes()).await.unwrap();
+            let answer = read_head(&mut client).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            let more = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+            assert!(more.is_err(), "the backend was asked");
         })
         .await
         .unwrap();
