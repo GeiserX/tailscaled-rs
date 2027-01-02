@@ -21,6 +21,9 @@ use tailscale::{
 };
 use tokio::time::Instant;
 
+/// Why a disconnect is refused without a record.
+pub(super) const NOT_SAVED: &str = "disconnect not allowed: cannot save the reason for the admin";
+
 /// What the last try to send leaves of the time that a stop of the engine may take.
 const FOR_THE_ENGINE: Duration = Duration::from_secs(2);
 
@@ -220,7 +223,7 @@ impl Audit {
         };
         logger
             .and_then(|logger| Ok(logger.enqueue(ClientAuditAction::node_disconnect(), details)?))
-            .context("disconnect not allowed: cannot save the reason for the admin")
+            .context(NOT_SAVED)
     }
 
     /// Before the engine stops, which must be over at `deadline`: try once more to send what is left. If the

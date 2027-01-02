@@ -95,6 +95,12 @@ async fn disconnect(node: &Daemon, way: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The result of `wait`, with the same limit as [`Daemon::until`].
+async fn soon<T>(what: &str, wait: impl Future<Output = T>) -> T {
+    let done = tokio::time::timeout(Duration::from_secs(40), wait).await;
+    done.unwrap_or_else(|_| panic!("never: {what}"))
+}
+
 /// What is saved of the audit records.
 fn unsent(node: &Daemon) -> String {
     let file = node.dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME);
@@ -556,13 +562,13 @@ async fn a_login_between_the_check_and_the_send_does_not_get_the_reason() {
         BEFORE_SEND.with(|b| *b.borrow_mut() = Some(barrier.clone()));
         tailnet.send_modify(|tailnet| tailnet.audit_status = None);
         node.up(None).await;
-        barrier.wait().await;
+        soon("the first look at the login", barrier.wait()).await;
         tailnet.send_modify(|tailnet| {
             tailnet.other_account = other_account;
             tailnet.hold_maps = true;
         });
         log_in_again(&node).await;
-        barrier.wait().await;
+        soon("the send", barrier.wait()).await;
         // Longer than the time between two looks.
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(unsent(&node), before, "{name}");
@@ -594,7 +600,7 @@ async fn a_login_during_a_send_leaves_the_reason_with_the_old_one() {
     node.up(None).await;
     let mut control = tailnet.subscribe();
     let begun = control.wait_for(|tailnet| tailnet.audit_asked > asked);
-    drop(begun.await.unwrap());
+    drop(soon("control has the record", begun).await.unwrap());
     let old = {
         let be = node.be.lock().await;
         let device = be.device.as_ref().unwrap();
@@ -718,6 +724,35 @@ async fn a_reason_that_cannot_be_saved_refuses_the_disconnect() {
         drop(be);
         node.end().await;
     }
+}
+
+/// Without an engine, the key file says whose login it is. If it cannot be read, no login would send the record. A
+/// `logout` ends that login, so it goes on.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_that_cannot_be_read_refuses_a_down_and_not_a_logout() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let node = managed("unreadable-key", "1h").await;
+    let mut be = node.be.lock().await;
+    be.stop_device().await;
+    let (key, aside) = (be.key_path.clone(), node.dir.join("aside"));
+    std::fs::rename(&key, &aside).unwrap();
+    // No user can read this as a file, root neither.
+    std::fs::create_dir(&key).unwrap();
+    let refused = format!("{:#}", be.down(OPERATOR).await.unwrap_err());
+    let start = "disconnect not allowed: cannot save the reason for the admin: reading ";
+    assert!(refused.starts_with(start), "{refused}");
+    assert!(be.wants_running());
+    assert_eq!(unsent(&node), "");
+
+    std::fs::remove_dir(&key).unwrap();
+    std::fs::rename(&aside, &key).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
+    be.logout(OPERATOR).await.unwrap();
+    drop(be);
+    assert_logged_out(&node, "logout").await;
+    assert!(!unsent(&node).contains("a test"));
+    node.end().await;
 }
 
 /// A node that is not connected cannot send the record, so a `down` does not wait for it. The same login sends it

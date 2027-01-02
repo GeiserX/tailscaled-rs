@@ -5749,18 +5749,23 @@ impl DeleteOutcome {
 /// file reads as "no persisted key" (the daemon then falls back to fresh auth rather than trusting
 /// garbage).
 async fn key_file_has_node_key(key_path: &std::path::Path) -> bool {
-    key_file_node_key(key_path).await.is_some()
+    matches!(key_file_node_key(key_path).await, Ok(Some(_)))
 }
 
-/// The public node key of the key file. `None` if the file is missing (fresh node) or unreadable.
-async fn key_file_node_key(key_path: &std::path::Path) -> Option<tailscale::keys::NodePublicKey> {
-    let bytes = tokio::fs::read(key_path).await.ok()?;
+/// The public node key of the key file. `None` if the file is missing (fresh node) or damaged.
+async fn key_file_node_key(
+    key_path: &std::path::Path,
+) -> std::io::Result<Option<tailscale::keys::NodePublicKey>> {
+    let bytes = match tokio::fs::read(key_path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
     #[derive(serde::Deserialize)]
     struct KeyFile {
         key_state: tailscale::keys::PersistState,
     }
-    let file = serde_json::from_slice::<KeyFile>(&bytes).ok()?;
-    Some(file.key_state.node_key.public_key())
+    let file = serde_json::from_slice::<KeyFile>(&bytes).ok();
+    Ok(file.map(|file| file.key_state.node_key.public_key()))
 }
 
 /// Which profile [`Backend::activate_profile`] switches to.
@@ -9715,8 +9720,12 @@ impl Backend {
     }
 
     /// Save the record of a disconnect, before anything is torn down. An error refuses the disconnect, as
-    /// in Go (`ipn/ipnauth/policy.go:73`).
-    async fn record_disconnect(&mut self, details: Option<String>) -> Result<()> {
+    /// in Go (`ipn/ipnauth/policy.go:73`). `login` is what becomes of the login.
+    async fn record_disconnect(
+        &mut self,
+        details: Option<String>,
+        login: LoginAtStop,
+    ) -> Result<()> {
         let Some(details) = details else {
             return Ok(());
         };
@@ -9733,7 +9742,16 @@ impl Backend {
                 let configured = config::control_server(self.prefs.control_url.as_deref()).ok()?;
                 (!self.prefs.control_server_lost).then(|| login_server_name(&configured))
             });
-            let login = audit::Login::of_key(server, key_file_node_key(&self.key_path).await);
+            let key = match key_file_node_key(&self.key_path).await {
+                // A start can repair the mode of the file, but no login sends a record without a key.
+                Err(e) if login == LoginAtStop::Kept => {
+                    return Err(e)
+                        .with_context(|| format!("reading {}", self.key_path.display()))
+                        .context(audit::NOT_SAVED);
+                }
+                key => key.ok().flatten(),
+            };
+            let login = audit::Login::of_key(server, key);
             self.audit.disconnect(dir, profile, login, details)?;
         }
         // Without the text: it is for the admin.
@@ -9791,7 +9809,7 @@ impl Backend {
             self.check_config_unlocked()?;
         }
         let deadline = shutdown_deadline();
-        self.record_disconnect(record).await?;
+        self.record_disconnect(record, LoginAtStop::Kept).await?;
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
         // before the flip below. A `down` on an already-down node is not a disconnect, nor is one on a node
@@ -10022,7 +10040,7 @@ impl Backend {
         }
         self.check_config_unlocked()?;
         let deadline = shutdown_deadline();
-        self.record_disconnect(record).await?;
+        self.record_disconnect(record, LoginAtStop::Ended).await?;
         // After the logout, control does not take the record any more.
         self.stop_audit(deadline).await;
         // 1. Best-effort control-plane deregistration while the device is still alive. (Let-chain
