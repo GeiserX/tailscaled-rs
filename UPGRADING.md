@@ -13,9 +13,9 @@ tailnet gets it, together with the name of the profile and the name of the user 
 the log.
 
 - If the text cannot be saved for the admin, the command is refused and the node stays connected.
-- If the node is not connected, the admin gets the text when it connects again. `tnet logout` deletes what was not sent,
-  and so does a login with another account. If the control server gives its nodes no stable ID, a new node key counts as
-  another account.
+- If the node is not connected, the admin gets the text when it connects again. `tnet logout` deletes what was not
+  sent, and so does a login with another account. The node also gives up after some failed tries, so the admin does
+  not get every text. If the control server gives its nodes no stable ID, a new node key counts as another account.
 
 ### An app behind Serve or Funnel is told that its connection closes
 
