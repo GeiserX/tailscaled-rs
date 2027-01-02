@@ -2,7 +2,7 @@
 
 This lists the changes the downstream daemon (`tailscaled-rs`) needs from the `tailscale-rs`
 library to unblock end-to-end features. Each ask is self-contained, additive, and
-backward-compatible. The daemon pins engine rev `f73dc65c` (tag v0.75.1, since 2027-01-01) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
+backward-compatible. The daemon pins engine rev `a57a6d43` (tag v0.76.2, since 2027-01-02) ([current-pin table](ENGINE.md#what-current-is-right-now)); individual asks
 note the rev they were verified against (older "verified vs `e126bba`/v0.6.9" / `81446f88`/v0.28.2
 / `6035651b`/v0.29.1 / `f3793636`/v0.31.0 / `575104b1`/v0.32.0 / `f8192568`/v0.33.0 / `1694d208`/v0.34.2
 / `faf46b34`/v0.35.8 notes below predate the current pin and are kept as historical context — the SHIPPED
@@ -26,6 +26,19 @@ v0.40.0 header below, each clippy+test-verified.
 >   the daemon's port to Go's `ipn.ServeConfig` shape. See the first pin-bump note below.
 > - The bumps to `9d847a6e` (engine 0.43.0) and `eabd2cf2` (engine 0.57.4) were not logged when they
 >   landed. Each now has a one-line note below.
+
+> **Pin bump 92bcb4d8 → a57a6d43 (v0.76.2), 2027-01-02.** The daemon sends the reason of a disconnect with the new
+> `Device::send_audit_log_as`, which sends a record only while the node has the node key that the daemon names. So a
+> login to another tailnet never gets a record of the one before. `delete_audit_records` deletes the records of a
+> profile. Since v0.76.1 the first connection to a peer comes up over a direct path when the relay does not work.
+> Capability version stays at 152. No package joins or leaves the lockfile.
+
+> **Pin bump f73dc65c → 92bcb4d8 (v0.76.0), 2027-01-01.** The proxies look up a name with the new
+> `Device::resolve_dial`, which follows the rules of a dial and sends nothing to the target. Before, a connected UDP
+> socket did that in a blocking task. MagicDNS keeps the EDNS record in a short answer, and an answer over UDP is not
+> longer than the client allows. A WireGuard session that got too old while the host slept is renewed before data goes
+> out. A stale challenge of a peer relay no longer takes the place of the valid one. Capability version stays at 152.
+> No package joins or leaves the lockfile.
 
 > **Pin bump e130c07c → f73dc65c (v0.75.1), 2027-01-01.** No code of the daemon changes. On Linux, a start that
 > fails on a persistent TUN interface leaves the routes and policy rules of a crashed node there, so the traffic of
@@ -1766,11 +1779,11 @@ return `appc_routes_refusal` — replace that arm with the three renderers porte
 
 ---
 
-## 40. ✅ PARTLY SHIPPED — Peer route-reachability probing — `Device::route_check{,_probe}()` + a probe hint on `suggest_exit_node()` (for `tailscale routecheck` and `exit-node suggest --force-probe`)
+## 40. ✅ SHIPPED — Peer route-reachability probing — `Device::route_check{,_probe}()` + a probe hint on `suggest_exit_node()` (for `tailscale routecheck` and `exit-node suggest --force-probe`)
 
-> **Status 2026-12-23:** the report shipped after v0.68.0, and `tnet routecheck` with `--probe`
-> uses it. One part is open at the pin: `Device::suggest_exit_node` does not read the report, so
-> `tnet exit-node suggest --force-probe` is still refused. The text below is the ask as filed.
+> **Status 2027-01-01:** shipped. The report came after v0.68.0, and `tnet routecheck` with `--probe` uses it.
+> `Device::suggest_exit_node` now reads the cached report, and `tnet exit-node suggest --force-probe` makes a new one
+> first. The text below is the ask as filed.
 
 **Why:** Upstream v1.102.3 added `tailscale routecheck`
 (`cmd/tailscale/cli/routecheck.go` @ `53a0d659afa51835dd7a9283873cca44261454f8`), which prints — for
@@ -1862,10 +1875,10 @@ flag already parses today and is refused at runtime with a message naming this g
 (`check_exit_node_suggest_flags` in `src/bin/tnet.rs`), so the same command line keeps working the day
 this lands. Consumed via a pin bump. Tracked in daemon bead tsd-reb30066. — daemon lane
 
-## 41. ✅ SHIPPED IN THE ENGINE, not used yet — A client audit-log submission to control — so `logout --reason` / `down --reason` reach the tailnet
+## 41. ✅ SHIPPED — A client audit-log submission to control — so `logout --reason` / `down --reason` reach the tailnet
 
-> **Status 2026-12-23:** shipped after v0.68.0 (`Device::send_audit_log`). The daemon does not use it yet, so
-> `--reason` still reaches only the daemon's log. The text below is the ask as filed.
+> **Status 2027-01-01:** the engine has it since v0.69.0 (`Device::send_audit_log`, `AuditLogger`), and the
+> daemon uses it (`src/ipn/audit.rs`). The text below is the ask as filed.
 
 **Why:** Upstream's `--reason` exists to satisfy a tailnet policy that requires a justification, and
 that policy is enforced on the **control plane**, not on the node. `runLogout`

@@ -113,11 +113,6 @@ fn new_stream_pool() -> ConnPool {
 /// the stream treats the client as gone and releases its permit.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Deadline for the `nc` overlay connect (`connect_by_name`), mirroring the proxies' `HANDSHAKE_TIMEOUT`
-/// so an `nc` to a black-holed tailnet address can't park a stream permit for the netstack's full
-/// dead-connection window. The splice that follows is intentionally unbounded (a tunnel is long-lived).
-const NC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// How long to let in-flight connection handlers finish after a shutdown signal before they are
 /// aborted. Bounds shutdown latency so a wedged handler can't keep the daemon from exiting.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -939,7 +934,7 @@ fn changes_active_profile(req: &Request) -> bool {
         req,
         Request::SwitchProfile { .. }
             | Request::CreateProfile { .. }
-            | Request::SwitchToEmptyProfile
+            | Request::SwitchToEmptyProfile { .. }
             | Request::DeleteProfile { .. }
     )
 }
@@ -4319,36 +4314,17 @@ async fn stream_nc(
         .await?;
         return Ok(false);
     };
-    // Resolve + connect over the overlay. `connect_by_name` resolves the host against the netmap (a
-    // MagicDNS name → the peer's tailnet IP); it resolves by NAME and only ever reaches tailnet nodes
-    // (no host-network egress). Bounded by NC_CONNECT_TIMEOUT so an nc to a black-holed tailnet
-    // address can't park this task (holding a stream permit) for the netstack's full dead-connection
-    // window — mirroring the proxies' HANDSHAKE_TIMEOUT.
     // The handle goes back as soon as the connect returns: the splice below can run for hours, and
     // holding the device through it would keep a stopped engine in memory.
-    let (_, connected) = released_after(dev, async |d| {
-        tokio::time::timeout(NC_CONNECT_TIMEOUT, d.connect_by_name(host, port)).await
-    })
-    .await;
+    let connected = crate::overlay_dial::dial(&dev, host, port).await;
+    drop(dev);
     let tcp = match connected {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+        Ok(s) => s,
+        Err(e) => {
             write_response(
                 write_half,
                 &Response::Error {
                     message: format!("nc: connect to {host}:{port} failed: {e}"),
-                },
-            )
-            .await?;
-            return Ok(false);
-        }
-        Err(_) => {
-            write_response(
-                write_half,
-                &Response::Error {
-                    message: format!(
-                        "nc: connect to {host}:{port} timed out after {NC_CONNECT_TIMEOUT:?}"
-                    ),
                 },
             )
             .await?;
@@ -4569,8 +4545,21 @@ async fn read_capped_line(
     }
 }
 
+/// How long a disconnect waits for the name of its user.
+const USER_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The name of the user at the other end, for the record of a disconnect.
+///
+/// Call it without the backend lock: the system may have to ask a server in the network for the name.
+async fn disconnecting_user(reason: Option<&str>, peer_uid: Option<u32>) -> Option<String> {
+    let (_, uid) = reason.zip(peer_uid)?;
+    let name = run_detached_account_lookup(None, move || crate::sys::user_name(uid));
+    // The record is also good without the name.
+    tokio::time::timeout(USER_NAME_TIMEOUT, name).await.ok()?
+}
+
 #[cfg(test)]
-async fn dispatch(
+pub(crate) async fn dispatch(
     req: Request,
     access: Access,
     peer_uid: Option<u32>,
@@ -5064,14 +5053,16 @@ async fn dispatch_with_operator_match(
         }
         // `login`'s first step (Go `LocalClient.SwitchToEmptyProfile`): move to a new, empty profile
         // so the login and its `--nickname` do not land on the profile the node was already on.
-        Request::SwitchToEmptyProfile => {
+        Request::SwitchToEmptyProfile { nickname } => {
             let mut be = backend.lock().await;
             // Resetting an unfinished profile in place must not let a caller that may not change
             // the data path (an operator) clear the host TUN settings with it.
             let keep_tun =
                 crate::ipn::check_host_setting_caller(peer_uid, auth::current_euid(), "login")
                     .is_err();
-            let outcome = be.switch_to_empty_profile_as(keep_tun).await;
+            let outcome = be
+                .switch_to_empty_profile_as(keep_tun, nickname.as_deref())
+                .await;
             switch_outcome_response(outcome, be.is_config_locked())
         }
         // `switch remove <id>` (Go `tailscale switch remove`). Refuses an unknown profile, and the
@@ -5110,22 +5101,20 @@ async fn dispatch_with_operator_match(
         // operator's justification, and it is now load-bearing: `Backend::logout` runs the always-on
         // gate (`ipn::alwayson`) first, so on a node whose policy file sets `AlwaysOn.Enabled` this
         // logout can be REFUSED — with Go's message — and the reason is what lifts the refusal when
-        // `AlwaysOn.OverrideWithReason` is also set. The log line below is written before the
-        // attempt, so a logout that is refused, or that fails later, still carries the justification
-        // an operator reading the log wants attached to it. (The reason is still not forwarded to
-        // control: the daemon does not use the engine's audit-log call yet, ask #41.)
+        // `AlwaysOn.OverrideWithReason` is also set. The backend then sends it to the admin. The log
+        // line below says only that there was one: the text is for the admin.
         Request::Logout { reason } => {
+            let user = disconnecting_user(reason.as_deref(), peer_uid).await;
             let mut be = backend.lock().await;
-            if let Some(reason) = reason.as_deref() {
-                tracing::info!(
-                    peer_uid = ?peer_uid,
-                    reason = %alwayson::sanitize_request_reason(reason),
-                    "logout requested with an operator-supplied reason"
-                );
+            if reason.is_some() {
+                tracing::info!(peer_uid = ?peer_uid, "logout requested with a reason");
             }
             match be
                 .logout(alwayson::Actor::Operator {
-                    reason: reason.as_deref(),
+                    reason: reason.as_deref().map(|text| alwayson::Reason {
+                        text,
+                        user: user.as_deref(),
+                    }),
                 })
                 .await
             {
@@ -5146,20 +5135,19 @@ async fn dispatch_with_operator_match(
         // `down` (Go `tailscale down`): clears want-running, keeping the node key so a later `up`
         // resumes. `--reason` (Go attaches it to the prefs edit as `apitype.RequestReasonKey`) gets
         // the same treatment as `logout --reason` and for the same reason: `Backend::down` runs the
-        // same always-on gate, so a policy-managed node can refuse this `down`, and the log line is
-        // written BEFORE the attempt so a refused or failed `down` is still explained.
+        // same always-on gate, so a policy-managed node can refuse this `down`.
         Request::Down { reason } => {
+            let user = disconnecting_user(reason.as_deref(), peer_uid).await;
             let mut be = backend.lock().await;
-            if let Some(reason) = reason.as_deref() {
-                tracing::info!(
-                    peer_uid = ?peer_uid,
-                    reason = %alwayson::sanitize_request_reason(reason),
-                    "down requested with an operator-supplied reason"
-                );
+            if reason.is_some() {
+                tracing::info!(peer_uid = ?peer_uid, "down requested with a reason");
             }
             match be
                 .down(alwayson::Actor::Operator {
-                    reason: reason.as_deref(),
+                    reason: reason.as_deref().map(|text| alwayson::Reason {
+                        text,
+                        user: user.as_deref(),
+                    }),
                 })
                 .await
             {
@@ -5635,6 +5623,17 @@ fn switch_outcome_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name of the user is looked up only for a disconnect with a reason.
+    #[tokio::test]
+    async fn the_user_of_a_disconnect_is_looked_up_only_for_a_reason() {
+        let uid = rustix::process::getuid().as_raw();
+        assert_eq!(disconnecting_user(None, Some(uid)).await, None);
+        assert_eq!(disconnecting_user(Some("a test"), None).await, None);
+        let name = disconnecting_user(Some("a test"), Some(uid)).await;
+        assert!(name.is_some());
+        assert_eq!(name, crate::sys::user_name(uid));
+    }
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 
@@ -6521,8 +6520,15 @@ mod tests {
         ))
         .await;
         assert!(matches!(sw_def, Response::Ok { .. }), "{sw_def:?}");
+        // With a `--nickname` that is taken, the node stays where it is.
+        let taken = Request::SwitchToEmptyProfile {
+            nickname: Some("prod".into()),
+        };
+        let taken = Box::pin(dispatch(taken, Access::ReadWrite, None, &backend)).await;
+        assert!(matches!(taken, Response::Error { .. }), "{taken:?}");
+        assert_eq!(backend.lock().await.current_profile_id(), "default");
         let reply = Box::pin(dispatch(
-            Request::SwitchToEmptyProfile,
+            Request::SwitchToEmptyProfile { nickname: None },
             Access::ReadWrite,
             None,
             &backend,
@@ -12098,7 +12104,7 @@ mod tests {
         assert_eq!(policy.resolve(None, &backend).await, Access::ReadOnly);
         for req in [
             Request::Down { reason: None },
-            Request::SwitchToEmptyProfile,
+            Request::SwitchToEmptyProfile { nickname: None },
         ] {
             let resolved = resolve_under_profile_hold(policy, None, &backend, &req).await;
             assert_eq!(resolved.access, Access::ReadOnly, "{req:?}");

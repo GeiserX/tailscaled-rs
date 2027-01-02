@@ -18,8 +18,7 @@
 //!
 //! SCOPE: `--reason` is carried to the daemon, where the always-on gate (`src/ipn/alwayson.rs`) is
 //! what can *require* it — a policy file setting `AlwaysOn.Enabled` + `AlwaysOn.OverrideWithReason`
-//! makes a reasonless `down` a refusal. It is still not forwarded to the control plane: the audit
-//! record lands in the daemon's log, because the engine has no audit-log transport. The refusals
+//! makes a reasonless `down` a refusal. The daemon sends it to the admin. The refusals
 //! themselves are covered by `tests/alwayson_disconnect.rs`; this file is about the CLI surface.
 //!
 //! Upstream: `cmd/tailscale/cli/down.go` and `cmd/tailscale/cli/risks.go` @

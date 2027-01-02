@@ -234,9 +234,8 @@ struct UpLoginFlags {
     no_ssh: bool,
     /// Unix username allowed to operate this daemon without sudo (Go `tailscale up --operator`).
     /// Pass an EMPTY value (`--operator=`) to remove the operator, exactly as Go does; omitting
-    /// the flag leaves the setting unchanged. NOTE: this daemon only RECORDS the operator today —
-    /// LocalAPI writes are still gated purely on the peer UID (root or the daemon's owner;
-    /// THREAT_MODEL §4.1), so naming an operator grants that user nothing yet.
+    /// the flag leaves the setting unchanged. The operator can change
+    /// this node's settings. What touches the host itself still needs root, such as `--tun`.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
     /// Keep direct access to the local network while traffic goes through an exit node (Go
@@ -961,9 +960,8 @@ struct SetArgs {
     no_update_check: bool,
     /// Unix username allowed to operate this daemon without sudo (Go `tailscale set
     /// --operator`). Pass an EMPTY value (`--operator=`) to remove the operator, as Go does;
-    /// omitting the flag leaves the setting unchanged. NOTE: only RECORDED today — LocalAPI
-    /// writes are still gated purely on the peer UID (root or the daemon's owner; THREAT_MODEL
-    /// §4.1), so naming an operator grants that user nothing yet.
+    /// omitting the flag leaves the setting unchanged. The operator can change this
+    /// node's settings. What touches the host itself still needs root, such as `tnet up --tun`.
     #[arg(long, value_name = "USER")]
     operator: Option<String>,
     /// Nickname for this login profile (Go `tailscale set --nickname` / `Prefs.ProfileName`).
@@ -1233,9 +1231,8 @@ enum Command {
         /// "disconnect not allowed: reason required". With `AlwaysOn.Enabled` alone the disconnect is
         /// refused whatever you type here — that policy offers no override.
         ///
-        /// SCOPE: the same as `logout --reason` (which see) — the refusal is enforced by this
-        /// daemon, but the audit record a permitted disconnect leaves is written to the daemon's own
-        /// log and NOT forwarded to the control plane: this daemon does not send it there yet.
+        /// With both settings, the admin of the tailnet gets the text and your user name on this
+        /// machine. Without them, the text is not used.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
         /// Pre-accept a named risk and skip its safety refusal (Go `--accept-risk`), e.g. `lose-ssh`
@@ -1253,7 +1250,7 @@ enum Command {
     /// Log out: deregister this node from the control plane and discard its node key, so the next
     /// `up` registers as a fresh login (requires a new auth key / interactive login). Unlike `down`,
     /// which keeps the registration for a seamless reconnect, `logout` ends it. Mirrors Go
-    /// `tailscale logout`.
+    /// `tailscale logout`. If the control server does not answer, this can take about half a minute.
     Logout {
         /// Why this node is being logged out (Go `tailscale logout --reason`), for a fleet where a
         /// policy asks the operator to justify a disconnect. A logout is a disconnect, so it is
@@ -1261,9 +1258,8 @@ enum Command {
         /// policy (`tnet syspolicy list`) the logout is refused, unless
         /// `AlwaysOn.OverrideWithReason` is also set — and then this text is what lifts the refusal.
         ///
-        /// SCOPE: in Go the reason also lands in the node's audit log, which control keeps. Here the
-        /// audit record is written to the daemon's own log and is NOT forwarded to the control plane:
-        /// this daemon does not send it there yet.
+        /// With both settings, the admin of the tailnet gets the text and your user name on this
+        /// machine. Without them, the text is not used.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },
@@ -1809,7 +1805,8 @@ enum Command {
     /// Connect to a TCP port on a tailnet host and pipe stdin/stdout over the overlay (Go `tailscale
     /// nc`). Like netcat: bytes from stdin go to the peer, the peer's bytes go to stdout, until EOF.
     Nc {
-        /// Destination host: a tailnet IP or MagicDNS name.
+        /// Destination host: a name or an IP address. It is reached only through the tailnet: a node,
+        /// an address in an accepted subnet route, or anything else through the exit node.
         #[arg(value_name = "HOST")]
         host: String,
         /// Destination TCP port.
@@ -2977,8 +2974,8 @@ enum ExitNodeCmd {
     /// candidate by DERP-region proximity / latency and prints its name plus the `tnet set
     /// --exit-node=<id>` command to engage it. Prints a clear notice when no candidate is available.
     Suggest {
-        /// Perform a routecheck probe before suggesting. Refused in this build: the engine can probe
-        /// (`tnet routecheck --probe`), but its suggestion does not use the result yet.
+        /// First check again which exit nodes answer, then suggest one. The result counts only if the
+        /// tailnet lets its nodes check that; `tnet routecheck` shows it.
         #[arg(long = "force-probe")]
         force_probe: bool,
     },
@@ -4644,7 +4641,10 @@ async fn main() -> Result<()> {
             accept_risk,
             args,
         } => run_down(&socket, reason, accept_risk.as_deref(), &args).await,
-        Command::Logout { reason } => dispatch_simple(&socket, Request::Logout { reason }).await,
+        Command::Logout { reason } => {
+            let reason = reason.map(Into::into);
+            dispatch_simple(&socket, Request::Logout { reason }).await
+        }
         // `reload-config` (Go `tailscaled`'s `reload-config`): re-read the daemon's `--config` and adopt
         // it into the running node. A dedicated renderer (not `dispatch_simple`) so it prints a clean
         // success line and exits 1 on the daemon's error (no `--config` in use / malformed file), like
@@ -5077,6 +5077,7 @@ async fn run_down(
         eprintln!("Tailscale was already stopped.");
         return Ok(());
     }
+    let reason = reason.map(Into::into);
     dispatch_simple(socket, Request::Down { reason }).await
 }
 
@@ -5606,7 +5607,7 @@ async fn run_login(socket: &std::path::Path, login: LoginArgs) -> Result<()> {
     // Go `login`: `SwitchToEmptyProfile`, then `runUp` with the shared `up`/`login` flags.
     let mut expected_profile = None;
     for mut request in login_profile_requests(resolve_clearable_string(nickname)) {
-        let is_switch = matches!(request, Request::SwitchToEmptyProfile);
+        let is_switch = matches!(request, Request::SwitchToEmptyProfile { .. });
         if let Request::Set {
             expected_profile: ref mut slot,
             ..
@@ -11544,22 +11545,6 @@ async fn run_exit_node_list(socket: &std::path::Path, filter: &str, args: &[Stri
     Ok(())
 }
 
-/// Refuse `exit-node suggest --force-probe`.
-///
-/// Go probes the routers and ranks the exit nodes off that fresh report. The engine can probe, but
-/// its suggestion does not read the report, so to accept the flag would promise a ranking that this
-/// build does not make (`docs/ENGINE_ASKS.md` #40).
-fn check_exit_node_suggest_flags(force_probe: bool) -> Result<()> {
-    if force_probe {
-        anyhow::bail!(
-            "--force-probe is not supported by this build: the engine's exit-node suggestion does \
-             not use the reachability report of a routecheck probe. `tnet routecheck --probe` \
-             prints that report"
-        );
-    }
-    Ok(())
-}
-
 /// The notice `exit-node suggest` prints when the daemon has no node to suggest — Go's empty
 /// `SuggestExitNode` response (`cmd/tailscale/cli/exitnode.go:169-172`).
 fn exit_node_suggest_empty_notice() -> &'static str {
@@ -11572,11 +11557,25 @@ fn exit_node_suggest_empty_notice() -> &'static str {
 /// Go's empty response). The suggested name is control-supplied text, so it is run through
 /// `sanitize_for_terminal` before printing.
 ///
-/// `--force-probe` is refused first, before the socket is touched — the flag asks for a measurement
-/// this build cannot take, so there is nothing to ask the daemon for. See
-/// [`check_exit_node_suggest_flags`].
+/// `--force-probe` first asks for a new routecheck report, which the engine's suggestion then reads, in
+/// Go's order (`serveSuggestExitNode`, `ipn/localapi/localapi.go:1871-1886`).
 async fn run_exit_node_suggest(socket: &std::path::Path, force_probe: bool) -> Result<()> {
-    check_exit_node_suggest_flags(force_probe)?;
+    if force_probe {
+        let probe = Request::RouteCheck {
+            probe: true,
+            timeout_ms: None,
+        };
+        // Without a report, such as before the first netmap, the suggestion says what is missing.
+        match round_trip(socket, &probe).await {
+            Ok(Response::RouteCheck { .. }) => {}
+            Ok(Response::Error { message }) => anyhow::bail!("suggest exit node: {message}"),
+            Ok(other) => anyhow::bail!("unexpected response to routecheck: {other:?}"),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("talking to daemon at {}", socket.display()));
+            }
+        }
+    }
     let response = round_trip(socket, &Request::SuggestExitNode)
         .await
         .with_context(|| format!("talking to daemon at {}", socket.display()))?;
@@ -17071,11 +17070,15 @@ fn check_host_routes(value: Option<&str>) -> Result<()> {
 /// `localClient.SwitchToEmptyProfile` ([`Request::SwitchToEmptyProfile`]), then, only when
 /// `--nickname` was given, [`login_nickname_request`]. The order is the whole point: the rename
 /// goes to the current profile, so sent first it would rename the account the node was already
-/// logged in to (upstream, `runUp` only sets `ProfileName` after the switch).
+/// logged in to (upstream, `runUp` only sets `ProfileName` after the switch). The switch also takes the
+/// name, to refuse one that is taken before the node leaves its profile.
 ///
 /// Pure → unit-testable.
 fn login_profile_requests(nickname: Option<Option<String>>) -> Vec<Request> {
-    std::iter::once(Request::SwitchToEmptyProfile)
+    let switch = Request::SwitchToEmptyProfile {
+        nickname: nickname.clone().flatten(),
+    };
+    std::iter::once(switch)
         .chain(login_nickname_request(nickname))
         .collect()
 }
@@ -18097,9 +18100,27 @@ fn open_browser_best_effort(url: &str) {
 /// Protocol: send `Request::Nc`, read ONE ack line — `Ok` means the overlay connection is live (the
 /// daemon has switched that socket into raw splice mode), `Error` means the connect failed (printed +
 /// exit 1, the connection was never hijacked). On `Ok`, copy concurrently in both directions until
-/// EOF: local stdin → socket (→ peer) and socket (← peer) → local stdout. A clean EOF on either side
-/// ends the session (exit 0).
+/// EOF: local stdin → socket (→ peer) and socket (← peer) → local stdout.
+///
+/// The session ends when the peer closes, as in Go (`cmd/tailscale/cli/nc.go:73-83`). Go also ends it at
+/// the end of stdin, which can lose the answer to `echo … | tailscale nc …`. Here the end of stdin only
+/// closes our half, and the answer is still printed.
 async fn run_nc(socket: &std::path::Path, host: &str, port: u16) -> Result<()> {
+    // Go's first check (`nc.go:48-56`). Go prints to stdout; here it is stderr, because stdout carries
+    // the data of the connection.
+    match round_trip(socket, &Request::Status { peers: false }).await {
+        Ok(Response::Status(status)) => {
+            if let Some(description) =
+                is_running_or_starting(&status.state, status.auth_url.as_deref())
+            {
+                eprintln!("{description}");
+                std::process::exit(1);
+            }
+        }
+        Ok(Response::Error { message }) => anyhow::bail!("{message}"),
+        Ok(other) => anyhow::bail!("unexpected response to status request: {other:?}"),
+        Err(e) => return Err(e).context("connect (is tailnetd running?)"),
+    }
     let stream = UnixStream::connect(socket)
         .await
         .context("connect (is tailnetd running?)")?;
@@ -18138,17 +18159,24 @@ async fn run_nc(socket: &std::path::Path, host: &str, port: u16) -> Result<()> {
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let stdin_to_peer = async {
-        let r = tokio::io::copy(&mut stdin, &mut write_half).await;
+        let _ = tokio::io::copy(&mut stdin, &mut write_half).await;
         let _ = write_half.shutdown().await; // half-close so the peer sees our EOF
-        r
+        std::future::pending::<()>().await;
     };
     let peer_to_stdout = async {
-        let r = tokio::io::copy(&mut reader, &mut stdout).await;
-        let _ = stdout.flush().await;
-        r
+        tokio::io::copy(&mut reader, &mut stdout).await?;
+        stdout.flush().await
     };
-    let (_s2p, _p2s) = tokio::join!(stdin_to_peer, peer_to_stdout);
-    Ok(())
+    let ended = tokio::select! {
+        ended = peer_to_stdout => ended,
+        () = stdin_to_peer => unreachable!("it waits for the peer"),
+    };
+    // Not a return: the runtime would wait for the read of stdin that is still blocked.
+    if let Err(e) = ended {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 /// `tnet ssh [user@]<host> [args...]` (Go `tailscale ssh`): resolve the peer + its advertised SSH host
@@ -26673,32 +26701,13 @@ mod tests {
     }
 
     #[test]
-    fn exit_node_suggest_accepts_gos_force_probe_and_refuses_it() {
-        // Go v1.102.3 grew `exit-node suggest --force-probe`, which re-runs the `net/routecheck`
-        // reachability probe (`SuggestExitNodeWithProbe`) before ranking. The parser must accept the
-        // flag — a command line copied from Go should reach a message naming the missing capability,
-        // not clap's "unexpected argument".
-        let ExitNodeCmd::Suggest { force_probe } = parse_exit_node_suggest(&["--force-probe"])
-        else {
-            panic!("`--force-probe` must parse as the suggest sub-verb");
-        };
-        assert!(force_probe, "--force-probe must reach the sub-verb");
-
-        // …and it must be refused, not ignored: this build ranks without the probe's report.
-        let err = check_exit_node_suggest_flags(force_probe)
-            .expect_err("the suggestion does not use the probe")
-            .to_string();
-        assert!(err.contains("--force-probe"), "{err}");
-        assert!(err.contains("not supported by this build"), "{err}");
-        assert!(err.contains("routecheck"), "{err}");
-
-        // The plain Go/`tnet` spelling is untouched — no flag, no refusal.
-        let ExitNodeCmd::Suggest { force_probe } = parse_exit_node_suggest(&[]) else {
-            panic!("`exit-node suggest` must parse as the suggest sub-verb");
-        };
-        assert!(!force_probe, "the flag must default off");
-        check_exit_node_suggest_flags(force_probe)
-            .expect("the unprobed suggestion is what this build serves");
+    fn exit_node_suggest_takes_gos_force_probe() {
+        for (args, want) in [(&["--force-probe"][..], true), (&[], false)] {
+            let ExitNodeCmd::Suggest { force_probe } = parse_exit_node_suggest(args) else {
+                panic!("{args:?} must parse as the suggest sub-verb");
+            };
+            assert_eq!(force_probe, want);
+        }
     }
 
     #[test]
@@ -31463,12 +31472,12 @@ mod tests {
             matches!(
                 &requests[..],
                 [
-                    Request::SwitchToEmptyProfile,
+                    Request::SwitchToEmptyProfile { nickname: Some(new) },
                     Request::Set {
                         nickname: Some(Some(name)),
                         ..
                     },
-                ] if name == "work"
+                ] if name == "work" && new == "work"
             ),
             "{requests:?}"
         );
@@ -31476,7 +31485,10 @@ mod tests {
         // Without `--nickname` Go still switches: every `login` starts from an empty profile.
         let requests = login_profile_requests(parse_login(&[]).1);
         assert!(
-            matches!(&requests[..], [Request::SwitchToEmptyProfile]),
+            matches!(
+                &requests[..],
+                [Request::SwitchToEmptyProfile { nickname: None }]
+            ),
             "{requests:?}"
         );
     }

@@ -29,7 +29,11 @@ use tokio::{
 };
 use ts_control_noise::ChaCha20Poly1305BigEndian;
 
-use super::{Backend, UpOptions, build_device, serve};
+use super::{
+    Backend, UpOptions, build_device,
+    restart_tests::{Daemon, LONG},
+    serve,
+};
 
 /// What control answers a registration.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,9 +73,27 @@ pub(super) struct Tailnet {
     expired: HashSet<String>,
     pub(super) lock: super::lock_tests::Lock,
     /// Fields that replace those of every network map.
-    map: Value,
+    pub(super) map: Value,
     /// What nodes answered to control's own requests (c2n), by the path of the ping.
     c2n: HashMap<String, String>,
+    /// The audit records that control took.
+    pub(super) audit: Vec<Value>,
+    /// The HTTP status for audit records, in place of success.
+    pub(super) audit_status: Option<u16>,
+    /// The time that control needs for an audit record.
+    pub(super) audit_takes: Duration,
+    /// Control answers about an audit record only when this is over.
+    pub(super) hold_audit: bool,
+    /// How many audit records control was asked to take.
+    pub(super) audit_asked: usize,
+    /// Control sends no network map to a node that asks for its first one.
+    pub(super) hold_maps: bool,
+    /// Control answers a request for a network map as it does for a node that an admin removed.
+    pub(super) no_map: bool,
+    /// Control takes requests and does not answer them.
+    pub(super) silent: bool,
+    /// The next login is that of another account, so it gets another node.
+    pub(super) other_account: bool,
 }
 
 impl Tailnet {
@@ -83,6 +105,14 @@ impl Tailnet {
     /// End the login of every node.
     pub(super) fn expire(&mut self) {
         self.expired = self.accepted.keys().cloned().collect();
+    }
+
+    /// An admin removes every node.
+    pub(super) fn remove(&mut self) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            node["NodeKey"] = format!("nodekey:{}", format!("{:02x}", 0xa0 + i).repeat(32)).into();
+        }
+        self.accepted.clear();
     }
 }
 
@@ -304,6 +334,9 @@ async fn respond(
 ) -> Result<Response<Reply>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
+    if tailnet.borrow().silent {
+        std::future::pending::<()>().await;
+    }
     if path.starts_with("/c2n/") {
         let answer = String::from_utf8(body.to_vec()).unwrap();
         tailnet.send_modify(|tailnet| drop(tailnet.c2n.insert(path, answer)));
@@ -315,6 +348,17 @@ async fn respond(
     if path == "/machine/register" {
         let offered = body["Followup"].as_str().unwrap_or_default().to_owned();
         let key = body["NodeKey"].as_str().unwrap_or_default().to_owned();
+        // A logout is a registration that ends in the past (Go `controlclient.Direct.TryLogout`).
+        let ends = body["Expiry"]
+            .as_str()
+            .and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok());
+        // The year 1 is Go's zero time: no end.
+        if ends.is_some_and(|at| at.timestamp() > 0 && at < chrono::Utc::now()) {
+            tailnet.send_if_modified(|tailnet| {
+                tailnet.expired.insert(key.clone());
+                false
+            });
+        }
         let expired = tailnet.borrow().expired.contains(&key);
         let known = !expired && tailnet.borrow().accepted.contains_key(&key);
         let ready = |answer: &Answer| match answer {
@@ -340,9 +384,11 @@ async fn respond(
             let lock_key = body["NLKey"].as_str().unwrap_or_default().to_owned();
             let old = body["OldNodeKey"].as_str().unwrap_or_default().to_owned();
             tailnet.send_if_modified(|tailnet| {
-                // A node that sends its old key stays the same node.
+                // A node that sends its old key stays the same node, for the same account.
                 let mut nodes = tailnet.nodes.iter_mut();
-                if let Some(node) = nodes.find(|node| node["NodeKey"] == *old) {
+                if !tailnet.other_account
+                    && let Some(node) = nodes.find(|node| node["NodeKey"] == *old)
+                {
                     node["NodeKey"] = key.clone().into();
                 }
                 tailnet.accepted.insert(key, lock_key);
@@ -365,6 +411,10 @@ async fn respond(
         reply.send(response.to_string().into()).ok();
     } else if path == "/machine/map" {
         let key = body["NodeKey"].clone();
+        if tailnet.borrow().no_map {
+            let response = Response::builder().status(404);
+            return Ok(response.body(Reply(reply_body)).unwrap());
+        }
         let stream = body["Stream"] == true;
         tailnet.send_modify(|tailnet| {
             let mut nodes = tailnet.nodes.iter_mut();
@@ -383,12 +433,21 @@ async fn respond(
             let locked = sent.ok() == Some(Answer::AcceptLocked);
             tokio::spawn(async move {
                 let mut tailnet = tailnet.subscribe();
+                if tailnet
+                    .wait_for(|tailnet| !tailnet.hold_maps)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let mut first = true;
                 loop {
                     let mut map = {
                         let tailnet = tailnet.borrow_and_update();
                         // The node has a new key and asks for its map with that one.
-                        if !tailnet.nodes.iter().any(|node| node["NodeKey"] == key) {
+                        if tailnet.no_map
+                            || !tailnet.nodes.iter().any(|node| node["NodeKey"] == key)
+                        {
                             return;
                         }
                         network_map(&tailnet, &key, locked)
@@ -409,6 +468,25 @@ async fn respond(
                 }
             });
         }
+    } else if path == "/machine/audit-log" {
+        tailnet.send_modify(|tailnet| tailnet.audit_asked += 1);
+        let takes = tailnet.borrow().audit_takes;
+        tokio::time::sleep(takes).await;
+        let mut control = tailnet.subscribe();
+        let over = control.wait_for(|tailnet| !tailnet.hold_audit).await;
+        drop(over);
+        let key = body["NodeKey"].as_str().unwrap();
+        let known = {
+            let tailnet = tailnet.borrow();
+            !tailnet.no_map && tailnet.accepted.contains_key(key) && !tailnet.expired.contains(key)
+        };
+        let status = if known { 200 } else { 401 };
+        let status = tailnet.borrow().audit_status.unwrap_or(status);
+        if status == 200 {
+            tailnet.send_modify(|tailnet| tailnet.audit.push(body));
+        }
+        let response = Response::builder().status(status);
+        return Ok(response.body(Reply(reply_body)).unwrap());
     } else if let Some(path) = path.strip_prefix("/machine/tka/") {
         let mut answer = Err(String::new());
         tailnet.send_modify(|tailnet| {
@@ -741,6 +819,57 @@ async fn a_tailnet_source_is_a_node() {
     device.shutdown(Some(Duration::from_secs(5))).await;
 }
 
+/// A backend hears the name of a user only for a node of that user.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_knows_the_user_of_a_node() {
+    let peer = |id: u8, user: u8, more: Value| {
+        let mut node = json!({
+            "ID": id, "StableID": format!("node{id}"), "Name": format!("node{id}.tail.ts.net."),
+            "Key": format!("nodekey:{}", format!("{id:02x}").repeat(32)),
+            "DiscoKey": format!("discokey:{}", format!("{id:02x}").repeat(32)),
+            "Addresses": [format!("100.64.0.{id}/32")], "AllowedIPs": [format!("100.64.0.{id}/32")],
+            "User": user, "Cap": 130, "MachineAuthorized": true, "Online": true, "HomeDERP": 1,
+        });
+        let fields = node.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        node
+    };
+    let router = json!({
+        "AllowedIPs": ["100.64.0.9/32", "192.168.1.0/24"], "PrimaryRoutes": ["192.168.1.0/24"],
+    });
+    let map = json!({
+        "Peers": [
+            peer(7, 40, json!({})), peer(8, 40, json!({"Tags": ["tag:server"]})), peer(9, 40, router),
+            peer(10, 41, json!({})),
+        ],
+        "UserProfiles": [{"ID": 40, "LoginName": "zoe@example.com", "DisplayName": "Zoe"}],
+    });
+    let answer = watch::Sender::new(Answer::Accept);
+    let server = control_with_map(answer.subscribe(), map).await;
+    let config = tailscale::Config {
+        control_server_url: server.parse().unwrap(),
+        allow_http_key_fetch: true,
+        ..Default::default()
+    };
+    let device = std::sync::Arc::new(tailscale::Device::new(&config, None).await.unwrap());
+    device.self_node().await.unwrap();
+    for (ip, login) in [
+        ("100.64.0.7", Some("zoe@example.com")),
+        ("100.64.0.8", None),
+        ("100.64.0.9", Some("zoe@example.com")),
+        // Behind a subnet router, without a profile, and not in the tailnet.
+        ("192.168.1.5", None),
+        ("100.64.0.10", None),
+        ("203.0.113.1", None),
+    ] {
+        let weak = std::sync::Arc::downgrade(&device);
+        let client = super::serve::Client::new(ip.parse().unwrap(), weak);
+        let user = (client.user)().await.map(|user| user.login_name);
+        assert_eq!(user.as_deref(), login, "{ip}");
+    }
+    device.stop();
+}
+
 /// The tasks end when the device stops while they wait, also without an abort from the backend.
 pub(super) async fn a_stopped_device_ends_the_wait(mut be: Backend) {
     let answer = watch::Sender::new(Answer::LoginUrl(1));
@@ -888,4 +1017,85 @@ async fn control_hears_that_the_node_did_not_update() {
     assert_eq!(host["StateEncrypted"], false, "{host}");
     device.stop();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The two default routes among `--advertise-routes` offer an exit node, as the flag does: in saved prefs, in
+/// the config file, and when they come or go on a node that runs. The engine gets them only as the flag.
+#[tokio::test]
+async fn the_two_default_routes_offer_an_exit_node() {
+    use super::{LiveSetOp, SetAction, SetOptions};
+    let answer = watch::Sender::new(Answer::Accept);
+    let tailnet = watch::Sender::<Tailnet>::default();
+    let server = control_for(answer.subscribe(), tailnet.clone()).await;
+    let node = Daemon::on_server("default-routes", server.clone(), LONG).await;
+    let offered = async |what: &str, wanted: &[&str]| {
+        let mut control = tailnet.subscribe();
+        let seen = control.wait_for(|tailnet| {
+            let node = tailnet.nodes.last();
+            let routes = node.and_then(|node| node["Hostinfo"]["RoutableIPs"].as_array());
+            let mut routes: Vec<_> = routes.into_iter().flatten().collect();
+            routes.sort_by_key(|route| route.to_string());
+            node.is_some() && routes == wanted
+        });
+        let seen = tokio::time::timeout(Duration::from_secs(20), seen).await;
+        assert!(seen.is_ok(), "{what}: {}", tailnet.borrow().nodes[0]);
+    };
+    let all = ["0.0.0.0/0", "10.0.0.0/8", "::/0"];
+    let subnet = "10.0.0.0/8".parse::<ipnet::IpNet>().unwrap();
+
+    // Prefs that an older version saved.
+    {
+        let mut be = node.be.lock().await;
+        be.prefs.advertise_routes = all.map(String::from).to_vec();
+        let config = be.build_config().await.unwrap();
+        assert_eq!(config.advertise_routes, [subnet]);
+        assert!(config.advertise_exit_node);
+    }
+    node.up(Some("tskey-auth-KEY")).await;
+    offered("start", &all).await;
+
+    // (the routes, the flag, what the engine gets, what control gets)
+    for (routes, flag, exit_node, wanted) in [
+        (Some(&all[1..2]), None, false, &all[1..2]),
+        (Some(&all[..]), None, true, &all[..]),
+        (Some(&all[1..2]), None, false, &all[1..2]),
+        (None, Some(true), true, &all[..]),
+        // The flag is still set.
+        (Some(&all[..]), None, true, &all[..]),
+        // The routes still offer it.
+        (None, Some(false), true, &all[..]),
+        (Some(&[][..]), None, false, &[][..]),
+    ] {
+        let name = format!("{routes:?}, {flag:?}");
+        let opts = SetOptions {
+            advertise_routes: routes.map(|routes| routes.iter().map(|r| r.to_string()).collect()),
+            advertise_exit_node: flag,
+            ..SetOptions::default()
+        };
+        let done = node.be.lock().await.begin_set(opts).await.unwrap();
+        let SetAction::Live(ops) = done.action else {
+            panic!("{name}: not live");
+        };
+        assert!(
+            ops.contains(&LiveSetOp::AdvertiseExitNode(exit_node)),
+            "{name}: {ops:?}"
+        );
+        let given = ops.iter().find_map(|op| match op {
+            LiveSetOp::AdvertiseRoutes(routes) => Some(routes.clone()),
+            _ => None,
+        });
+        let subnets = routes.map(|routes| vec![subnet; usize::from(routes.contains(&all[1]))]);
+        assert_eq!(given, subnets, "{name}");
+        offered(&name, wanted).await;
+    }
+
+    let file = json!({
+        "version": "alpha0", "ServerURL": server, "Locked": false, "AdvertiseRoutes": all,
+    });
+    super::tests::use_config(&mut *node.be.lock().await, &node.dir, &file.to_string());
+    super::drive_reload_config(&node.be).await.unwrap();
+    offered("the config file", &all).await;
+    let config = node.be.lock().await.build_config().await.unwrap();
+    assert!(config.advertise_exit_node && config.advertise_routes == [subnet]);
+    node.end().await;
 }

@@ -3,6 +3,54 @@
 What to do before or after an upgrade, newest version first. Every change is in
 [CHANGELOG.md](CHANGELOG.md).
 
+## 0.84.0
+
+### The reason of a disconnect goes to the admin
+
+This is only for a node whose system policy sets both `AlwaysOn.Enabled` and `AlwaysOn.OverrideWithReason`. There,
+`tnet down` and `tnet logout` need a `--reason`. Before, the text stayed in the log of `tailnetd`. Now the admin of the
+tailnet gets it, together with the name of the profile and the name of the user on this machine. The text is no longer in
+the log.
+
+- If the text cannot be saved for the admin, the command is refused and the node stays connected.
+- If the node is not connected, the admin gets the text when it connects again. `tnet logout` deletes what was not
+  sent, and so does a login with another account. The node also gives up after some failed tries, so the admin does
+  not get every text. If the control server gives its nodes no stable ID, a new node key counts as another account.
+
+### An app behind Serve or Funnel is told that its connection closes
+
+The app behind a service or a Funnel port now sees `Connection: close` on every request that does not switch to another
+protocol, such as WebSocket. `tailnetd` has always opened a new connection for each request, so there is nothing to do.
+
+### The app behind a service learns who the user is
+
+The app behind a web port of a service (`tnet serve --service`) now gets the login, the name and the picture of the tailnet
+user with each request, in the headers `Tailscale-User-Login`, `Tailscale-User-Name` and `Tailscale-User-Profile-Pic`, as in
+Go. If the app writes request headers to its log, these are now in there too. A tagged node has no user, so its requests come
+without them.
+
+## 0.83.0
+
+### `--operator` gives write access, and the help text said that it does not
+
+`tnet up --operator=<user>` and `tnet set --operator=<user>` let that user change the node without `sudo`: connect and
+disconnect it, and change its settings. That is so since 0.71.0, as in Go. But the help text and `docs/usage.md` still said
+that the setting is only stored and gives the user nothing. Only these texts change now.
+
+If you set an operator before 0.71.0, when it had no effect, that user got the access with the upgrade. To see who it is,
+run `tnet get operator`. To remove it, run `tnet set --operator=`. Each profile has its own operator, and both commands
+are for the current one.
+
+### The proxies reach more than before
+
+This is for a node that runs `tailnetd` with `--socks5-server` or `--outbound-http-proxy-listen`. Before, these proxies
+connected only to the name of a node, and the HTTP proxy only with `CONNECT`. Now they also reach IP addresses, accepted
+subnet routes and, through the exit node, the internet. The HTTP proxy also takes plain `http://` requests.
+
+The proxies have no password. If one of them listens on another address than `127.0.0.1`, everybody who can reach its port
+can now use all of this. To limit it, give the flag a port alone, such as `--socks5-server 1055`, or close the port in your
+firewall. `tailnetd` now writes a warning at the start for such a proxy.
+
 ## 0.82.1
 
 ### Linux: a start that fails after a crash keeps the host off the network

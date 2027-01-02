@@ -195,17 +195,18 @@ struct Args {
     hardware_attestation: Option<bool>,
     /// Run a SOCKS5 proxy on `[host:]port` that dials **over the tailnet** (Go `tailscaled
     /// --socks5-server`). A bare port (`1055`) binds `127.0.0.1:<port>`; pass an explicit address to
-    /// bind elsewhere (the proxy is UNAUTHENTICATED — the bind address is the security boundary, so it
-    /// defaults to loopback). CONNECT requests resolve a MagicDNS name or IP to a tailnet node and
-    /// splice over the overlay (the engine's dialer), so a netstack/no-TUN daemon can route an app's
-    /// traffic through the tailnet without root or a TUN device. Off unless given.
+    /// bind elsewhere. The proxy has no password: everybody who can reach the port can reach the
+    /// tailnet, and the internet through the exit node. It reaches names and IP addresses through the tailnet only: nodes,
+    /// accepted subnet routes, and everything else through the exit node. So a netstack/no-TUN daemon
+    /// can route an app's traffic through the tailnet without root or a TUN device. Off unless given.
     #[arg(long, value_name = "[HOST:]PORT")]
     socks5_server: Option<String>,
     /// Run an outbound HTTP proxy on `[host:]port` that dials **over the tailnet** (Go `tailscaled
     /// --outbound-http-proxy-listen`). The HTTP-proxy sibling of `--socks5-server` for clients that
-    /// speak the HTTP-proxy protocol (`https_proxy=...`, `curl -x`). Supports the `CONNECT` method
-    /// (HTTPS tunneling — the common case); a bare port binds `127.0.0.1`. Unauthenticated, so the
-    /// bind address is the security boundary. Off unless given.
+    /// speak the HTTP-proxy protocol (`https_proxy=...`, `curl -x`). It serves the
+    /// `CONNECT` method, which `https://` uses, and plain `http://` requests. A bare port binds
+    /// `127.0.0.1`. The proxy has no password: everybody who can reach the port can reach the tailnet,
+    /// and the internet through the exit node. Off unless given.
     #[arg(long, value_name = "[HOST:]PORT")]
     outbound_http_proxy_listen: Option<String>,
     /// Put the host back after a run that ended without doing so, for example after a crash, then exit

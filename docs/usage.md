@@ -192,12 +192,13 @@ installation, because the claim reaching control is the same one whether a comma
 That last part is a deliberate divergence, not a port: upstream's config loader does not run this
 check (see `Config::apply_to_prefs`), but a `--config` node is exactly the deployment with nobody
 reading command output, so the claim would otherwise be made silently and forever.
-`--operator`, `--report-posture`, `--webclient` and `--update-check` are **carried prefs**: they
-are persisted and reported (`tnet get`),
+`--report-posture` and `--webclient` are **carried prefs**: they are persisted and reported (`tnet get`),
 but nothing in this build acts on them yet — each flag's `--help` says exactly what it does and does
-not do. `--nickname` is the exception among them: like Go, it also renames the current login profile,
+not do. `--nickname` does more: like Go, it also renames the current login profile,
 so the name you pick is what `tnet switch --list` shows and what `tnet switch <name>` resolves
-against. `set` never re-authenticates and never changes whether the node is up or down.
+against. `--update-check` decides whether a program that watches the daemon hears of a newer version
+when the control server names one, as in Go. The daemon does not look for updates by itself. `set` never
+re-authenticates and never changes whether the node is up or down.
 
 ### Certificates for `tnet cert` and `tnet serve --https`
 
@@ -222,6 +223,44 @@ Repair the folder before the next restart.
 
 Let's Encrypt gives [at most 5 certificates in 7 days for the same names](https://letsencrypt.org/docs/rate-limits/).
 After that, the node can get no new one for up to 34 hours.
+
+### The SOCKS5 and HTTP proxies, and `tnet nc`
+
+`tailnetd --socks5-server 1055` and `tailnetd --outbound-http-proxy-listen 1056` let a program use the tailnet without
+root and without a TUN interface. `tnet nc <host> <port>` does the same for one connection. All three take a name or an
+IP address, and connect only through the tailnet:
+
+| Target | What happens |
+| --- | --- |
+| a node of the tailnet | connects |
+| an address in an accepted subnet route (`--accept-routes`) | connects through the subnet router, also when the host is in the same network |
+| anything else, with an exit node set | connects through the exit node, which also looks up the names |
+| anything else, with an exit node set that is gone | fails |
+| anything else, with no exit node | fails |
+| `localhost` and other loopback addresses | fails |
+
+Another address of the host counts as any other address.
+
+With an exit node set, the proxies reach anything else only through it, and fail if it is gone. They never connect from the
+host's own network. Names are asked through the exit node too, with one exception: with `--exit-node-allow-lan-access`, a
+DNS server in the local network of the host can be asked directly, also when the exit node is gone.
+
+Without an exit node, a name goes to the DNS servers of the tailnet. A server that is reached over HTTPS, such as
+`1.1.1.1`, is asked from the host's own network. On Linux in TUN mode, if the node can reach none of them, the name can
+go to the DNS servers of the host, as every other name on that host does. The connection is still refused if the address
+is not in the tailnet.
+
+The HTTP proxy takes `CONNECT`, which programs use for `https://`, and plain `http://` requests. It adds the address of
+the client to `X-Forwarded-For`, as Go's does.
+
+`tnet nc` prints the reason of a failure. The HTTP proxy sends it in the header `Tailscale-Connect-Error` for a `CONNECT`,
+and in the body of a `502` for a plain request. SOCKS5 can only send a number: 2 is a loopback address, 3 is no route or no
+exit node, 4 is no address for the name or no answer. The log of `tailnetd` has the reason, without the address, at most
+once a minute. It has none for a loopback address. At the level `debug`, the log also names the target of each failed SOCKS5
+request.
+
+The proxies have no password. Everybody who can reach the port can use them, so leave them on `127.0.0.1`, which is what a
+port alone means. On another address, `tailnetd` writes a warning at the start.
 
 ### The Linux firewall
 

@@ -11,14 +11,12 @@
 //! 3. Both set → an **empty** reason is refused (*disconnect not allowed: reason required*) and a
 //!    non-empty one is accepted **and** recorded as a `DISCONNECT_NODE` audit record.
 //!
-//! ## Where the audit record goes, and what is deliberately missing
+//! ## Where the audit record goes
 //!
-//! Go hands the record to an audit logger that ships it to the control plane. This daemon does not
-//! do that yet: the engine has `Device::send_audit_log` (ask #41 in `docs/ENGINE_ASKS.md`), but the
-//! queue that keeps a record until control has it is not built here. So the record is written to the
-//! **daemon's own log** by [`Backend::down`]/[`Backend::logout`], in Go's `details` wording, with
-//! Go's action name beside it. The refusals themselves need nothing from the engine and are what
-//! actually stops the disconnect; only the *delivery* of the record to control is deferred.
+//! [`Backend::down`] and [`Backend::logout`] hand the record to `audit.rs`, which saves it and sends it to
+//! the control server. In Go, the audit log is an extension that `tailscaled` has on Windows. Without it, the
+//! record goes to Go's own log (`ipn/ipnlocal/extension_host.go:517-540`). Here it goes to the admin on every system, and the text
+//! is never in the log of the daemon.
 //!
 //! The *re-connect* half of always-on mode is the other side of this gate, and it is split the way
 //! Go splits it: `applySysPolicyLocked` forcing `WantRunning` back to true lives in
@@ -54,10 +52,27 @@
 use super::syspolicy;
 use super::syspolicy::{PKEY_ALWAYS_ON, PKEY_ALWAYS_ON_OVERRIDE_WITH_REASON};
 
-/// Go `tailcfg.AuditNodeDisconnect`, the `ClientAuditAction` a permitted disconnect is logged
-/// under: `AuditNodeDisconnect = ClientAuditAction("DISCONNECT_NODE")` (`tailcfg/tailcfg.go`).
-/// Carried verbatim so a log this daemon writes and one Go ships to control name the same action.
-pub const AUDIT_NODE_DISCONNECT: &str = "DISCONNECT_NODE";
+/// Why a user disconnects the node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Reason<'a> {
+    /// The user's text, as it arrived over the LocalAPI.
+    pub text: &'a str,
+    /// The name of that user on this machine, if it is known (Go `actor.Username`).
+    pub user: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for Reason<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, user: None }
+    }
+}
+
+impl std::fmt::Debug for Reason<'_> {
+    /// Without the text, which must not get into a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reason").finish_non_exhaustive()
+    }
+}
 
 /// Who asked for the disconnect — the stand-in for Go's `ipnauth.Actor`, which is what decides
 /// whether the policy is consulted at all.
@@ -73,8 +88,8 @@ pub enum Actor<'a> {
     /// request context). `None` is a `--reason`-less invocation, which Go sees as the empty string.
     /// **Policy-checked.**
     Operator {
-        /// The operator's justification, verbatim as it arrived over the LocalAPI.
-        reason: Option<&'a str>,
+        /// The operator's justification.
+        reason: Option<Reason<'a>>,
     },
     /// The daemon reconciling intent it has **already persisted** on its own initiative — today only
     /// a `--config` reload that set `Enabled:false`, where `reload_config` has written
@@ -127,8 +142,8 @@ impl std::error::Error for DisconnectRefused {}
 
 /// Decide whether `actor` may disconnect this node — Go `ipnauth.CheckDisconnectPolicy`.
 ///
-/// `profile` is the current profile's display name (Go's `profile.Name()`) and `username` the
-/// actor's OS username, both of which appear only in the audit record. On success the return is the
+/// `profile` is the current profile's display name (Go's `profile.Name()`), which appears only in the
+/// audit record. On success the return is the
 /// audit record's `details` text when the policy **required** one (Go calls `auditFn` only on the
 /// both-keys-set path), or `None` when the policy had nothing to say — so a node with no policy
 /// file writes no audit record, exactly as in Go.
@@ -138,7 +153,6 @@ impl std::error::Error for DisconnectRefused {}
 pub fn check_disconnect_policy(
     actor: Actor<'_>,
     profile: &str,
-    username: Option<&str>,
 ) -> Result<Option<String>, DisconnectRefused> {
     // Go's `WithPolicyChecks` returns an `unrestricted` actor unwrapped, so the policy is never
     // consulted for it. Same here, and for the same reason (see `Actor::Daemon`).
@@ -148,9 +162,9 @@ pub fn check_disconnect_policy(
     decide(
         syspolicy::get_boolean(PKEY_ALWAYS_ON, false),
         syspolicy::get_boolean(PKEY_ALWAYS_ON_OVERRIDE_WITH_REASON, false),
-        reason,
+        reason.map(|reason| reason.text),
         profile,
-        username,
+        reason.and_then(|reason| reason.user),
     )
 }
 
@@ -160,7 +174,6 @@ pub(super) fn check_disconnect_for_test(
     settings: &[crate::localapi::PolicySetting],
     actor: Actor<'_>,
     profile: &str,
-    username: Option<&str>,
 ) -> Result<Option<String>, DisconnectRefused> {
     let Actor::Operator { reason } = actor else {
         return Ok(None);
@@ -168,7 +181,13 @@ pub(super) fn check_disconnect_for_test(
     let on = |key| syspolicy::configured_boolean(settings, key) == Some(true);
     let (always_on, override_with_reason) =
         (on(PKEY_ALWAYS_ON), on(PKEY_ALWAYS_ON_OVERRIDE_WITH_REASON));
-    decide(always_on, override_with_reason, reason, profile, username)
+    decide(
+        always_on,
+        override_with_reason,
+        reason.map(|reason| reason.text),
+        profile,
+        reason.and_then(|reason| reason.user),
+    )
 }
 
 /// The decision behind [`check_disconnect_policy`], over the two already-resolved policy booleans so
@@ -198,12 +217,7 @@ fn decide(
 
 /// Go's two `details` renderings for a `DISCONNECT_NODE` audit record, chosen by whether the actor
 /// has a username (`%q is being disconnected by %q: %v` / `%q is being disconnected: %v`).
-///
-/// The reason is [sanitized](sanitize_request_reason) on the way in. Go's record is a JSON field
-/// shipped to control; this fork's lands in a line-oriented daemon log, where a raw newline in
-/// operator-typed free text would forge a second record.
 fn audit_details(profile: &str, username: Option<&str>, reason: &str) -> String {
-    let reason = sanitize_request_reason(reason);
     let profile = syspolicy::quoted(profile);
     // Go's `if username, _ := actor.Username(); username != ""` — the empty string takes the short
     // form, so an empty `Some("")` must not render as `by ""`.
@@ -215,34 +229,6 @@ fn audit_details(profile: &str, username: Option<&str>, reason: &str) -> String 
         None => format!("{profile} is being disconnected: {reason}"),
     }
 }
-
-/// Harden an operator-supplied `--reason` text (Go's LocalAPI `RequestReason`, carried by both
-/// `logout` and `down`) for the daemon log. The reason is free text typed by whoever ran the
-/// command, and it lands in a log a human (or a log shipper) reads later,
-/// so it is untrusted for formatting: every control character — newline, CR, tab, ANSI escape —
-/// becomes `_` so one reason can never forge a second log line or steer a terminal, and the value is
-/// capped at [`MAX_LOGGED_REASON`] characters so a megabyte of "justification" cannot flood the log.
-/// Truncation is marked with a trailing `…` so a reader can tell the record is not the whole text.
-/// Same treatment (and same rationale) as the `bugreport` note's `sanitize_marker_note`.
-///
-/// It lives beside the policy that gives the reason its meaning because both the daemon's own
-/// "disconnect requested" log line ([`crate::server`]) and the audit record built here need exactly
-/// one definition of what a loggable reason is.
-pub(crate) fn sanitize_request_reason(reason: &str) -> String {
-    let mut out: String = reason
-        .chars()
-        .take(MAX_LOGGED_REASON)
-        .map(|c| if c.is_control() { '_' } else { c })
-        .collect();
-    if reason.chars().nth(MAX_LOGGED_REASON).is_some() {
-        out.push('…');
-    }
-    out
-}
-
-/// Character cap applied to a logged `--reason` (see [`sanitize_request_reason`]). Generous
-/// for a real justification, far below anything that would bloat the daemon log.
-pub(crate) const MAX_LOGGED_REASON: usize = 256;
 
 #[cfg(test)]
 mod tests {
@@ -340,26 +326,15 @@ mod tests {
         );
     }
 
-    /// The audit record is a log line built out of operator free text, so the text cannot be allowed
-    /// to end the line and start a new one.
+    /// The reason goes to the admin whole and as typed, as in Go.
     #[test]
-    fn an_audited_reason_cannot_forge_a_second_record() {
-        let Ok(Some(details)) = decide(
-            true,
-            true,
-            Some("returned to IT\nINFO forged: node re-registered"),
-            "example.com",
-            None,
-        ) else {
-            panic!("a reasoned disconnect under an override policy must be permitted");
-        };
-        assert!(
-            !details.contains('\n'),
-            "a newline must not survive into the audit record: {details:?}"
-        );
+    fn the_reason_is_not_changed() {
+        let reason = format!("returned to IT\n\u{1b}[2J{}", "j".repeat(5000));
         assert_eq!(
-            details,
-            r#""example.com" is being disconnected: returned to IT_INFO forged: node re-registered"#
+            decide(true, true, Some(&reason), "example.com", None),
+            Ok(Some(format!(
+                r#""example.com" is being disconnected: {reason}"#
+            )))
         );
     }
 
@@ -372,44 +347,8 @@ mod tests {
         // false anyway, which is why the assertion that carries the weight is the `decide` pair
         // above — this pins that `Actor::Daemon` never reaches them.
         assert_eq!(
-            check_disconnect_policy(Actor::Daemon, "example.com", None),
+            check_disconnect_policy(Actor::Daemon, "example.com"),
             Ok(None)
         );
-    }
-
-    #[test]
-    fn request_reason_is_sanitized_before_it_reaches_the_log() {
-        // The reason (`logout --reason`, `down --reason`) is operator free text that ends up in the
-        // daemon log, so a newline must not be able to forge a second log record and an escape must
-        // not be able to steer a terminal that later renders the log.
-        let forged = "returned to IT\nINFO forged: node re-registered";
-        let clean = sanitize_request_reason(forged);
-        assert!(
-            !clean.contains('\n'),
-            "a newline must not survive into the log line: {clean:?}"
-        );
-        assert_eq!(clean, "returned to IT_INFO forged: node re-registered");
-        assert_eq!(
-            sanitize_request_reason("laptop returned to IT"),
-            "laptop returned to IT",
-            "ordinary text must pass through untouched"
-        );
-        assert!(
-            !sanitize_request_reason("\u{1b}[2Jwiped").contains('\u{1b}'),
-            "ANSI escapes must be neutralized"
-        );
-
-        // Over-long input is capped and marked as truncated.
-        let long = "j".repeat(MAX_LOGGED_REASON + 50);
-        let capped = sanitize_request_reason(&long);
-        assert_eq!(capped.chars().count(), MAX_LOGGED_REASON + 1);
-        assert!(
-            capped.ends_with('…'),
-            "truncation must be visible: {capped:?}"
-        );
-        // Exactly at the cap: no truncation marker.
-        let exact = sanitize_request_reason(&"j".repeat(MAX_LOGGED_REASON));
-        assert_eq!(exact.chars().count(), MAX_LOGGED_REASON);
-        assert!(!exact.ends_with('…'));
     }
 }

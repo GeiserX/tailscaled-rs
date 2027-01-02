@@ -27,6 +27,27 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.84.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.83.0...v0.84.0) (2027-01-02)
+
+
+### Features
+
+* a service of tnet serve carries WebSocket and redirects, and names the user of the client ([#915](https://github.com/GeiserX/tailscaled-rs/issues/915)) ([007f40b](https://github.com/GeiserX/tailscaled-rs/commit/007f40bfe348b2dc58d49470cdee672837e883fd))
+* send the reason of a disconnect to the admin, if the policy asks for one ([#916](https://github.com/GeiserX/tailscaled-rs/issues/916)) ([8c59501](https://github.com/GeiserX/tailscaled-rs/commit/8c595012353b8d895004ce4a11901b768923d0bd))
+
+
+### Bug Fixes
+
+* **cli:** end nc with the connection, and refuse what Go refuses ([#912](https://github.com/GeiserX/tailscaled-rs/issues/912)) ([e64a1e1](https://github.com/GeiserX/tailscaled-rs/commit/e64a1e18ae2c117e76d91341cbc2c54f89f42aee))
+* Funnel and the HTTP proxy switch protocols only when the request allows it ([#913](https://github.com/GeiserX/tailscaled-rs/issues/913)) ([0fbbbdc](https://github.com/GeiserX/tailscaled-rs/commit/0fbbbdcf427564381002904ac3ac73c8dd76d8ec))
+
+## [0.83.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.82.1...v0.83.0) (2027-01-01)
+
+
+### Features
+
+* **proxy:** let the proxies and nc reach IP addresses, accepted routes and the exit node ([#908](https://github.com/GeiserX/tailscaled-rs/issues/908)) ([c3335f2](https://github.com/GeiserX/tailscaled-rs/commit/c3335f2f2e2588103ed6498223dd03272b2a8fb7))
+
 ## [0.82.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.82.0...v0.82.1) (2027-01-01)
 
 

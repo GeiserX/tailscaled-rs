@@ -73,6 +73,7 @@ use crate::localapi::{PeerReport, SelfReport, StatusReport};
 use crate::prefs::{ExitNodeChoice, Prefs};
 
 pub mod alwayson;
+mod audit;
 mod auto_start;
 mod captive;
 mod change_user;
@@ -1772,6 +1773,13 @@ async fn run_enrolment_loop(
                 }
             }
         }
+    }
+}
+
+/// For a stop that does not delete the key file: a writer that is not done stays in its slot.
+fn log_unfinished_writer(writer_done: Result<KeyWriterStop>) {
+    if let Err(e) = writer_done {
+        tracing::warn!(error = %e, "node-key writer not finished at teardown");
     }
 }
 
@@ -5199,6 +5207,8 @@ pub struct Backend {
     /// [`stop_device`](Backend::stop_device) before the device stops. Only ever populated in a daemon built with the `ssh`
     /// cargo feature; without it, spawning is a no-op and this stays `None`.
     ssh_task: Option<tokio::task::JoinHandle<()>>,
+    /// Sends the reason of a disconnect to the admin.
+    audit: audit::Audit,
     /// Whether this daemon can start a session as another user: [`change_user::check`]. A field so
     /// that tests can choose the answer.
     change_user: fn() -> Result<()>,
@@ -5739,21 +5749,23 @@ impl DeleteOutcome {
 /// file reads as "no persisted key" (the daemon then falls back to fresh auth rather than trusting
 /// garbage).
 async fn key_file_has_node_key(key_path: &std::path::Path) -> bool {
-    let Ok(bytes) = tokio::fs::read(key_path).await else {
-        // Missing (fresh node) or unreadable → treat as "no persisted key".
-        return false;
+    matches!(key_file_node_key(key_path).await, Ok(Some(_)))
+}
+
+/// The public node key of the key file. `None` if the file is missing (fresh node) or damaged.
+async fn key_file_node_key(
+    key_path: &std::path::Path,
+) -> std::io::Result<Option<tailscale::keys::NodePublicKey>> {
+    let bytes = match tokio::fs::read(key_path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
     };
     #[derive(serde::Deserialize)]
     struct KeyFile {
         key_state: tailscale::keys::PersistState,
     }
-    match serde_json::from_slice::<KeyFile>(&bytes) {
-        Ok(kf) => {
-            let _node_public = kf.key_state.node_key.public_key();
-            true
-        }
-        Err(_) => false,
-    }
+    let file = serde_json::from_slice::<KeyFile>(&bytes).ok();
+    Ok(file.map(|file| file.key_state.node_key.public_key()))
 }
 
 /// Which profile [`Backend::activate_profile`] switches to.
@@ -5925,6 +5937,7 @@ impl Backend {
             #[cfg(test)]
             host_hangs: None,
             host_cleanup: HostCleanup::default(),
+            audit: audit::Audit::default(),
             ssh_task: None,
             change_user: change_user::check,
             ssh_refused: None,
@@ -6439,6 +6452,47 @@ impl Backend {
         entries
     }
 
+    /// Go `checkProfileNameLocked` (`ipn/ipnlocal/local.go:5939-5954`): refuse a name that another profile
+    /// has. `switch` also takes an id, and looks for that first, so the id of another profile is taken too.
+    async fn check_nickname(&self, name: &str) -> Result<()> {
+        self.check_profile_name(name, Some(&self.current_profile))
+            .await
+    }
+
+    /// Refuse a `name` that a profile other than `own` has.
+    async fn check_profile_name(&self, name: &str, own: Option<&str>) -> Result<()> {
+        let is_own = |id: &str| own.is_some_and(|own| profile::same_profile(id, own));
+        let Ok(meta) = profile::load_profiles_file(&self.state_dir).await else {
+            return Ok(()); // the rename reports it
+        };
+        let id_taken = name == profile::DEFAULT_PROFILE_ID || meta.profiles.contains_key(name);
+        // The list can lack the current profile until its login is saved.
+        let current = [
+            Some(self.current_profile.as_str()),
+            self.prefs.node_nickname.as_deref(),
+        ];
+        let taken = (id_taken && !is_own(name))
+            || (!is_own(&self.current_profile) && current.contains(&Some(name)))
+            || (meta.profiles.iter()).any(|(id, other)| other.name == name && !is_own(id));
+        anyhow::ensure!(
+            name.is_empty() || !taken,
+            "profile name {} already in use",
+            syspolicy::quoted(name)
+        );
+        Ok(())
+    }
+
+    /// Go `checkFunnelEnabledLocked` (`ipn/ipnlocal/local.go:5524-5529`), for an edit that turns shields
+    /// up. Go asks at every edit. Here a node that already has both, from an older version, can still
+    /// change its other settings.
+    async fn check_shields_up(&self, shields_up: Option<bool>) -> Result<()> {
+        anyhow::ensure!(
+            shields_up != Some(true) || !serve::is_funnel_on(&self.serve_config().await),
+            "Cannot enable shields-up when Funnel is enabled."
+        );
+        Ok(())
+    }
+
     /// Set the display NAME of the current profile in `profiles.json` — the local half of Go's
     /// `--nickname` (`ipn/ipnlocal/profiles.go`, where `profileManager.SetPrefs` copies
     /// `ipn.Prefs.ProfileName` onto the current `LoginProfile`: `if prefsIn.ProfileName() != "" {
@@ -6538,9 +6592,8 @@ impl Backend {
     /// Create profile `id` and switch to it — the explicit form of what `switch` used to do by
     /// accident (`tnet switch --new <id>`).
     ///
-    /// A **fork extension with no upstream counterpart**: Go creates a profile through an interactive
-    /// `tailscale login`, which this fork does not have yet (`docs/PARITY_GAP_ANALYSIS.md` §4.5, bead
-    /// `tsd-91w`), and Go's `switch` refuses an unknown target outright. Keeping creation reachable
+    /// A **fork extension with no upstream counterpart**: Go creates a profile only through
+    /// `tailscale login`, and Go's `switch` refuses an unknown target outright. Keeping creation reachable
     /// but making it *asked for* is what separates the two cases a bare `switch <target>` used to
     /// conflate: a typo (refused, node untouched) and a deliberate new account (created).
     ///
@@ -6618,11 +6671,16 @@ impl Backend {
     /// settings, as `up --reset` does for that caller ([`UpOptions::preserve_tun_on_reset`]). A
     /// switch to a new profile is unchanged.
     ///
-    /// A locked config file refuses this, before anything changes. Go's `NewProfile` does not ask, and
+    /// A `nickname` that another profile has refuses this, and so does a locked config file, before anything
+    /// changes. Go's `NewProfile` does not ask, and
     /// only the login after it is refused, when the node has already left its profile.
-    pub async fn switch_to_empty_profile_as(&mut self, keep_tun: bool) -> Result<SwitchOutcome> {
+    pub async fn switch_to_empty_profile_as(
+        &mut self,
+        keep_tun: bool,
+        nickname: Option<&str>,
+    ) -> Result<SwitchOutcome> {
         self.check_config_unlocked()?;
-        self.switch_to_empty_profile_drawing(keep_tun, || {
+        self.switch_to_empty_profile_drawing(keep_tun, nickname, || {
             let mut bytes = [0u8; 2];
             getrandom::fill(&mut bytes).map(|()| bytes)
         })
@@ -6633,7 +6691,7 @@ impl Backend {
     /// change the TUN settings.
     #[cfg(test)]
     pub(crate) async fn switch_to_empty_profile(&mut self) -> Result<SwitchOutcome> {
-        self.switch_to_empty_profile_as(false).await
+        self.switch_to_empty_profile_as(false, None).await
     }
 
     /// [`switch_to_empty_profile_as`](Backend::switch_to_empty_profile_as) with the id's random
@@ -6641,13 +6699,22 @@ impl Backend {
     async fn switch_to_empty_profile_drawing<E: std::fmt::Display>(
         &mut self,
         keep_tun: bool,
+        nickname: Option<&str>,
         draw: impl FnMut() -> std::result::Result<[u8; 2], E>,
     ) -> Result<SwitchOutcome> {
         // Carry the active profile's operator grant across the empty-profile switch so a
         // non-root operator running `tnet login` remains authorized for the `--nickname` and `up`
         // requests that follow (and can switch back if login is cancelled).
         let prev_operator = self.prefs.operator_user.clone();
-        let outcome = if !self.is_enrolled() {
+        // Asked once, for the name and for the road: a login can be confirmed in between. The reset
+        // looks again before it stops the node.
+        let enrolled = self.is_enrolled();
+        if let Some(name) = nickname {
+            // A profile that has logged in is left behind, and keeps its name.
+            let own = (!enrolled).then_some(self.current_profile.as_str());
+            self.check_profile_name(name, own).await?;
+        }
+        let outcome = if !enrolled {
             self.reset_to_empty_profile(keep_tun, prev_operator.as_deref())
                 .await?
         } else {
@@ -6897,6 +6964,7 @@ impl Backend {
                 }
             }
         }
+        self.audit.forget(&self.state_dir, id);
         remove(&prefs_path, changed).await?;
         remove(&serve_path, changed).await?;
         // Only now, so that a temporary file that cannot be removed leaves no half of a profile.
@@ -7674,6 +7742,14 @@ impl Backend {
             &self.prefs,
             false,
         )?;
+        self.check_nickname(
+            opts.nickname
+                .as_ref()
+                .and_then(Option::as_deref)
+                .unwrap_or(""),
+        )
+        .await?;
+        self.check_shields_up(opts.shields_up).await?;
         // And refuse the edit when the prefs it would LEAVE BEHIND run an SSH server the host or
         // the operator has ruled out. Go's `editPrefsLockedOnEntry` applies the edit to a COPY of
         // the current prefs and hands that copy to `checkPrefsLocked` → `checkSSHPrefsLocked`, so
@@ -8056,29 +8132,19 @@ impl Backend {
                         .map_err(|e| anyhow!("set accept-dns failed: {e:?}"))?;
                     ops.push(LiveSetOp::AcceptDns(self.prefs.accept_dns));
                 }
-                if named_advertise_routes {
-                    // Already pre-validated as `ipnet::IpNet` at the top of `begin_set` (before any
-                    // mutation/persist), the byte-identical parse `build_config` uses — so this parse
-                    // cannot fail here.
-                    let routes: Vec<ipnet::IpNet> = self
-                        .prefs
-                        .advertise_routes
-                        .iter()
-                        .map(|s| {
-                            s.parse()
-                                .expect("advertise routes pre-validated in begin_set")
-                        })
-                        .collect();
-                    dev.set_advertise_routes(routes.clone())
-                        .await
-                        .map_err(|e| anyhow!("set advertise-routes failed: {e:?}"))?;
-                    ops.push(LiveSetOp::AdvertiseRoutes(routes));
-                }
-                if named_advertise_exit_node {
-                    dev.set_advertise_exit_node(self.prefs.advertise_exit_node)
+                if named_advertise_routes || named_advertise_exit_node {
+                    // The routes can offer an exit node as well as the flag, so either one decides it.
+                    let (routes, exit_node) = config::advertised(&self.prefs)?;
+                    if named_advertise_routes {
+                        dev.set_advertise_routes(routes.clone())
+                            .await
+                            .map_err(|e| anyhow!("set advertise-routes failed: {e:?}"))?;
+                        ops.push(LiveSetOp::AdvertiseRoutes(routes));
+                    }
+                    dev.set_advertise_exit_node(exit_node)
                         .await
                         .map_err(|e| anyhow!("set advertise-exit-node failed: {e:?}"))?;
-                    ops.push(LiveSetOp::AdvertiseExitNode(self.prefs.advertise_exit_node));
+                    ops.push(LiveSetOp::AdvertiseExitNode(exit_node));
                 }
                 if named_exit_node_allow_lan_access {
                     // Since engine v0.68.0 this changes the TUN exit-node routes (local LAN subnets
@@ -8676,6 +8742,7 @@ impl Backend {
         // (see [`prospective_ssh`]): it returns `ssh_enabled` to its default before the overrides
         // land, so `up --reset` is the way back up on such a host.
         self.check_ssh_prefs_gated(opts.ssh, opts.reset, ssh_gate)?;
+        self.check_shields_up(opts.shields_up).await?;
         // The engine refuses to build a device that advertises an app connector. Judge the value
         // this `up` leaves behind (`--reset` returns it to `false`), so a saved `true` from an
         // older daemon is refused here too, with the way out, instead of after teardown.
@@ -9108,6 +9175,9 @@ impl Backend {
             .await;
         self.device = Some(device.clone());
         self.device_server = Some(pending_config.control_server_url.clone());
+        let server = self.device_server.as_ref().map(login_server_name);
+        self.audit
+            .start(&self.state_dir, &self.current_profile, &device, server);
         {
             let mut state = pending_cache_coord.inner.lock().await;
             if state.wipe_epoch == pending_cache_wipe_epoch {
@@ -9639,29 +9709,61 @@ impl Backend {
     /// does qualify is the window after a disconnect this gate PERMITTED and before the next
     /// reconcile point, where a second `down` is genuinely a no-op.
     ///
-    /// A permitted disconnect that the policy *required a reason for* leaves Go's audit record. This
-    /// daemon does not send it to control yet (engine ask #41), so it goes to the daemon log
-    /// under Go's action name — written before the teardown, so a disconnect that then fails is
-    /// still explained.
-    async fn check_disconnect_policy(&self, actor: alwayson::Actor<'_>) -> Result<()> {
+    /// The result is the record for the admin, if the policy *required a reason*. The caller passes it to
+    /// [`record_disconnect`](Backend::record_disconnect) once nothing else refuses the command.
+    async fn check_disconnect_policy(&self, actor: alwayson::Actor<'_>) -> Result<Option<String>> {
         if !self.wants_running() {
-            return Ok(());
+            return Ok(None);
         }
-        // Go's `actor.Username()` is best-effort and, outside Windows, has no implementation — so
-        // Go itself takes the no-username branch on every platform this daemon runs on. The LocalAPI
-        // peer is identified here by uid rather than by name (see `crate::auth`); resolving that uid
-        // to a passwd entry is the one thing a username branch would need, and it is a call-site
-        // change when it arrives, not a reshaping of the record.
-        let username = None;
         let profile = self.current_profile_name().await;
-        if let Some(details) = self.decide_disconnect(actor, &profile, username)? {
-            tracing::info!(
-                action = alwayson::AUDIT_NODE_DISCONNECT,
-                details = %details,
-                "audit: always-on disconnect permitted by policy"
-            );
+        Ok(self.decide_disconnect(actor, &profile)?)
+    }
+
+    /// Save the record of a disconnect, before anything is torn down. An error refuses the disconnect, as
+    /// in Go (`ipn/ipnauth/policy.go:73`). `login` is what becomes of the login.
+    async fn record_disconnect(
+        &mut self,
+        details: Option<String>,
+        login: LoginAtStop,
+    ) -> Result<()> {
+        let Some(details) = details else {
+            return Ok(());
+        };
+        let (dir, profile) = (&self.state_dir, &self.current_profile);
+        if let Some(device) = &self.device {
+            let server = self.device_server.as_ref().map(login_server_name);
+            self.audit
+                .disconnect_device(dir, profile, (device, server), details)
+                .await?;
+        } else {
+            let server = self.recorded_login_server().filter(|name| !name.is_empty());
+            // An `up` that did not end recorded none.
+            let server = server.or_else(|| {
+                let configured = config::control_server(self.prefs.control_url.as_deref()).ok()?;
+                (!self.prefs.control_server_lost).then(|| login_server_name(&configured))
+            });
+            let key = match key_file_node_key(&self.key_path).await {
+                // A start can repair the mode of the file, but no login sends a record without a key.
+                Err(e) if login == LoginAtStop::Kept => {
+                    return Err(e)
+                        .with_context(|| format!("reading {}", self.key_path.display()))
+                        .context(audit::NOT_SAVED);
+                }
+                key => key.ok().flatten(),
+            };
+            let login = audit::Login::of_key(server, key);
+            self.audit.disconnect(dir, profile, login, details)?;
         }
+        // Without the text: it is for the admin.
+        tracing::info!("the always-on policy allows the disconnect: its reason goes to the admin");
         Ok(())
+    }
+
+    /// Before the engine stops, and while control still knows the login.
+    async fn stop_audit(&mut self, deadline: tokio::time::Instant) {
+        if let Some(device) = self.device.clone() {
+            self.audit.stop(&device, deadline).await;
+        }
     }
 
     /// What the system policy says about a disconnect.
@@ -9669,13 +9771,12 @@ impl Backend {
         &self,
         actor: alwayson::Actor<'_>,
         profile: &str,
-        username: Option<&str>,
     ) -> Result<Option<String>, alwayson::DisconnectRefused> {
         #[cfg(test)]
         if let Some(settings) = &self.test_sys_policy {
-            return alwayson::check_disconnect_for_test(settings, actor, profile, username);
+            return alwayson::check_disconnect_for_test(settings, actor, profile);
         }
-        alwayson::check_disconnect_policy(actor, profile, username)
+        alwayson::check_disconnect_policy(actor, profile)
     }
 
     /// Bring the node down (`WantRunning = false`) without logging out; tears down the engine.
@@ -9703,16 +9804,19 @@ impl Backend {
 
     /// [`down`](Backend::down) without the error for a failed save.
     async fn stop_node(&mut self, actor: alwayson::Actor<'_>) -> Result<()> {
-        self.check_disconnect_policy(actor).await?;
+        let record = self.check_disconnect_policy(actor).await?;
         if matches!(actor, alwayson::Actor::Operator { .. }) {
             self.check_config_unlocked()?;
         }
+        let deadline = shutdown_deadline();
+        self.record_disconnect(record, LoginAtStop::Kept).await?;
         // Go gates the always-on override + reconnect timer on the *transition*
         // (`mp.WantRunningSet && !mp.WantRunning && oldPrefs.WantRunning()`), so read the old value
         // before the flip below. A `down` on an already-down node is not a disconnect, nor is one on a node
         // that is logged out: the always-on policy can turn `want_running` on there.
         let was_running = self.wants_running();
-        self.stop_device().await;
+        let writer_done = self.tear_down_device_by(LoginAtStop::Kept, deadline).await;
+        log_unfinished_writer(writer_done);
         // Bump the generation so an `up` whose `Device::new` is still in flight (lock released) is
         // recognized as stale by `finish_up` and its device discarded — `down` wins. The bump also
         // notifies status watchers that the device was torn down.
@@ -9752,6 +9856,7 @@ impl Backend {
             // Without the old key the profile is a new node, which may go to any server.
             self.prefs.control_server_lost = false;
             self.prefs.no_key = true;
+            self.audit.forget(&self.state_dir, &self.current_profile);
         }
         wiped
     }
@@ -9927,13 +10032,17 @@ impl Backend {
         // logout is a disconnect (Go routes it through the same `editPrefsLocked` with
         // `WantRunning:false`, so the same `ipnauth.Disconnect` check applies), and a refusal must
         // leave the registration intact.
-        self.check_disconnect_policy(actor).await?;
+        let record = self.check_disconnect_policy(actor).await?;
         // Go answers a logout without a node key with success before it checks the lock, and changes
         // nothing (`ipn/ipnlocal/local.go:7602-7626`).
         if self.config_locked && !self.has_node_key {
             return Ok(());
         }
         self.check_config_unlocked()?;
+        let deadline = shutdown_deadline();
+        self.record_disconnect(record, LoginAtStop::Ended).await?;
+        // After the logout, control does not take the record any more.
+        self.stop_audit(deadline).await;
         // 1. Best-effort control-plane deregistration while the device is still alive. (Let-chain
         // rather than nested `if let` — clippy::collapsible_if; mirrors the `&&`-let style this
         // module already uses, e.g. the revert-guard arms.)
@@ -11051,6 +11160,9 @@ impl Backend {
         } else {
             ExitNodeFacts::default()
         };
+        if let Some(full) = full_prefs {
+            self.check_shields_up(Some(full.shields_up)).await?;
+        }
         let auto_update_refusal = selfupdate::auto_update_refusal();
         self.check_prefs_with_base_gated(
             full_prefs,
@@ -12007,6 +12119,15 @@ impl Backend {
 
     /// [`stop_device_checked`](Backend::stop_device_checked), with what becomes of the login.
     async fn tear_down_device(&mut self, login: LoginAtStop) -> Result<KeyWriterStop> {
+        self.tear_down_device_by(login, shutdown_deadline()).await
+    }
+
+    /// The same, for a command whose time is already running. The engine has until `deadline`.
+    async fn tear_down_device_by(
+        &mut self,
+        login: LoginAtStop,
+        deadline: tokio::time::Instant,
+    ) -> Result<KeyWriterStop> {
         // Step 0: keep the node's name from its netmap before the device goes. Go keeps its netmap
         // across a stop, so a serve write made while the node is down is still accepted and checked
         // against it (see `netmap_name`). The query is bounded like `status`'s.
@@ -12065,9 +12186,10 @@ impl Backend {
         // Step 1e: and every ping leg. A leg that is still running lost its race or has no answer
         // yet; a request still waiting for one gets an error.
         self.ping_legs.shutdown().await;
+        // Step 1f: and the audit records. This waits only if there are some and control does not answer.
+        self.stop_audit(deadline).await;
         // Step 2: stop the engine. Another request (an in-flight Taildrop send) can still hold the
         // device; `stop` ends the engine under it, so its key feed closes and its state is free.
-        let deadline = shutdown_deadline();
         self.client_version = self.last_client_version();
         if let Some(dev) = self.device.take() {
             let states = dev.watch_state();
@@ -12184,9 +12306,7 @@ impl Backend {
     /// file (`down`, shutdown, `up`, a profile switch): a writer that missed the deadline is logged and
     /// left in its slot.
     async fn stop_device(&mut self) {
-        if let Err(e) = self.stop_device_checked().await {
-            tracing::warn!(error = %e, "node-key writer not finished at teardown");
-        }
+        log_unfinished_writer(self.stop_device_checked().await);
     }
 
     /// Save the prefs, and record whether that worked ([`unsaved_prefs`](Backend::unsaved_prefs)).
@@ -13656,6 +13776,7 @@ mod tests {
             #[cfg(test)]
             host_hangs: None,
             host_cleanup: HostCleanup::default(),
+            audit: audit::Audit::default(),
             ssh_task: None,
             change_user: change_user::check,
             ssh_refused: None,
@@ -15595,7 +15716,7 @@ mod tests {
         let mut be = backend_for(&dir);
         be.prefs.want_running = true;
         be.down(alwayson::Actor::Operator {
-            reason: Some("laptop returned to IT"),
+            reason: Some("laptop returned to IT".into()),
         })
         .await
         .expect("an unmanaged node may always disconnect");
@@ -16530,7 +16651,7 @@ mod tests {
             ),
             (
                 "OPTIONS * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-                "404",
+                "200",
             ),
             (
                 "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\nConnection: close\r\n\r\n",
@@ -16908,7 +17029,8 @@ mod tests {
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut client = engine.connect(target, target).await.unwrap();
-            client.write_all(ask("websocket").as_bytes()).await.unwrap();
+            let empty = ask("websocket\r\nContent-Length: 0");
+            client.write_all(empty.as_bytes()).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
             let head = read_head(&mut server).await.unwrap();
             assert_eq!(header(&head, "Upgrade"), ["websocket"], "{head}");
@@ -16934,20 +17056,53 @@ mod tests {
 
             // Another version of HTTP is not a protocol to switch to: its requests would pass
             // unread. The request itself is served.
-            for http in ["h2c", "websocket, H2C", "HTTP/2.0"] {
+            // A request with a body does not switch either, and an empty name is no protocol.
+            for other in [
+                "h2c",
+                "websocket, H2C",
+                "HTTP/2.0",
+                "websocket\r\nContent-Length: 2",
+                "websocket\r\nTransfer-Encoding: chunked",
+                "",
+            ] {
                 let mut client = engine.connect(target, target).await.unwrap();
-                client.write_all(ask(http).as_bytes()).await.unwrap();
+                client.write_all(ask(other).as_bytes()).await.unwrap();
                 let (mut server, _) = listener.accept().await.unwrap();
                 let head = read_head(&mut server).await.unwrap();
                 assert!(header(&head, "Upgrade").is_empty(), "{head}");
+                assert_eq!(header(&head, "Connection"), ["close"], "{head}");
                 // A switch that nobody asked for is not passed on.
                 server
                     .write_all(format!("{switch}\r\n").as_bytes())
                     .await
                     .unwrap();
                 let answer = read_head(&mut client).await.unwrap();
-                assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+                assert!(answer.starts_with("HTTP/1.1 502 "), "{other}: {answer}");
             }
+            // The body arrives whole, and the client can send its next request on the same connection.
+            let mut client = engine.connect(target, target).await.unwrap();
+            for (length, body) in [
+                ("Content-Length: 2", "hi"),
+                ("Transfer-Encoding: chunked", "2\r\nhi\r\n0\r\n\r\n"),
+            ] {
+                let request = ask(&format!("websocket\r\n{length}")) + body;
+                client.write_all(request.as_bytes()).await.unwrap();
+                let (mut server, _) = listener.accept().await.unwrap();
+                read_head(&mut server).await.unwrap();
+                let mut got = vec![0; body.len()];
+                server.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, body.as_bytes(), "{length}");
+                let ok = b"HTTP/1.1 204 No Content\r\n\r\n";
+                server.write_all(ok).await.unwrap();
+                let answer = read_head(&mut client).await.unwrap();
+                assert!(answer.starts_with("HTTP/1.1 204 "), "{answer}");
+            }
+            // As Go, without a word to the backend.
+            client.write_all(ask("wébsocket").as_bytes()).await.unwrap();
+            let answer = read_head(&mut client).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            let more = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+            assert!(more.is_err(), "the backend was asked");
         })
         .await
         .unwrap();
@@ -17420,6 +17575,181 @@ mod tests {
             "ending the last foreground Funnel session must leave no Funnel ports"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn shields_up_is_refused_while_funnel_is_on() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-shields-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        be.netmap_name = Some("host.example.ts.net".into());
+        let shields = |up| SetOptions {
+            shields_up: Some(up),
+            ..Default::default()
+        };
+        let mut cfg = serve::ServeConfig::default();
+        cfg.tcp.insert(
+            "443".into(),
+            crate::localapi::TcpPortHandler {
+                https: true,
+                tcp_forward: "127.0.0.1:3000".into(),
+                ..Default::default()
+            },
+        );
+        // A serve without Funnel is no reason to refuse.
+        be.set_serve_config(&cfg).await.unwrap();
+        be.begin_set(shields(true)).await.unwrap();
+        be.begin_set(shields(false)).await.unwrap();
+
+        serve::set_funnel(&mut cfg, "host.example.ts.net", 443, true);
+        be.set_serve_config(&cfg).await.unwrap();
+        let text = "Cannot enable shields-up when Funnel is enabled.";
+        let set = be.begin_set(shields(true)).await.map(drop);
+        let up = UpOptions {
+            shields_up: Some(true),
+            ..Default::default()
+        };
+        let up = be.begin_up(up, None).await.map(drop);
+        let full = Prefs {
+            shields_up: true,
+            ..be.prefs.clone()
+        };
+        let check = be.check_prefs_with_base(Some(&full), None, None, None, None, None, None);
+        for refused in [set, up, check.await] {
+            assert_eq!(refused.unwrap_err().to_string(), text);
+        }
+        assert!(!be.prefs.shields_up);
+
+        // A node that has both already, from an older version, can still be changed.
+        be.prefs.shields_up = true;
+        let other = SetOptions {
+            hostname: Some("laptop".into()),
+            ..Default::default()
+        };
+        be.begin_set(other).await.unwrap();
+        be.begin_set(shields(false)).await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_nickname_of_another_profile_is_refused() {
+        let dir = std::env::temp_dir().join(format!("tailnetd-nick-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut be = backend_for(&dir);
+        let nick = |name: &str| SetOptions {
+            nickname: Some(Some(name.into())),
+            ..Default::default()
+        };
+        be.begin_set(nick("home")).await.unwrap();
+        be.create_profile("work").await.unwrap();
+        for name in ["home", profile::DEFAULT_PROFILE_ID] {
+            assert_eq!(
+                be.begin_set(nick(name))
+                    .await
+                    .map(drop)
+                    .unwrap_err()
+                    .to_string(),
+                format!("profile name {name:?} already in use")
+            );
+            assert_eq!(be.prefs.node_nickname, None, "nothing was changed");
+        }
+        // Its own id, a new name, the same name again and no name are all fine.
+        for name in ["work", "office", "office", ""] {
+            be.begin_set(nick(name)).await.unwrap();
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `tnet login --nickname` with a name that is taken leaves the node on its profile.
+    #[tokio::test]
+    async fn a_login_with_a_nickname_of_another_profile_does_not_switch() {
+        for (logged_in, own_name_refused) in [(true, true), (false, false)] {
+            let dir =
+                std::env::temp_dir().join(format!("tailnetd-login-nick-{}", std::process::id()));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.create_profile("work").await.unwrap();
+            be.prefs.has_logged_in = logged_in;
+            let named = SetOptions {
+                nickname: Some(Some("office".into())),
+                ..Default::default()
+            };
+            be.begin_set(named).await.unwrap();
+            for name in [profile::DEFAULT_PROFILE_ID, "office", "work"] {
+                if name != profile::DEFAULT_PROFILE_ID && !own_name_refused {
+                    continue;
+                }
+                let refused = be.switch_to_empty_profile_as(false, Some(name)).await;
+                let refused = refused.unwrap_err().to_string();
+                assert_eq!(refused, format!("profile name {name:?} already in use"));
+                assert_eq!(be.current_profile, "work", "the node stays on its profile");
+                assert_eq!(be.prefs.node_nickname.as_deref(), Some("office"));
+            }
+            // A profile that never logged in is not left behind, so its own name is free.
+            let free = if logged_in { "new" } else { "office" };
+            be.switch_to_empty_profile_as(false, Some(free))
+                .await
+                .unwrap();
+            assert_eq!(be.current_profile != "work", logged_in);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    /// A login can be confirmed at any moment. `tnet login --nickname` with the name of the current
+    /// profile then changes nothing, also when `profiles.json` does not have that profile yet.
+    #[tokio::test]
+    async fn a_login_confirmed_during_the_nickname_check_keeps_the_profile() {
+        use tailscale::DeviceState;
+        let in_use = "already in use";
+        let confirmed = "the login of profile \"work\" has just been confirmed, so nothing was \
+                         changed. Run the command again";
+        for (case, name, states, listed, error) in [
+            (
+                "during",
+                "office",
+                vec![DeviceState::Connecting, DeviceState::Running],
+                true,
+                confirmed,
+            ),
+            ("before", "office", vec![DeviceState::Running], true, in_use),
+            (
+                "unlisted",
+                "office",
+                vec![DeviceState::Running],
+                false,
+                in_use,
+            ),
+            ("id", "work", vec![DeviceState::Running], false, in_use),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "tailnetd-login-confirmed-{case}-{}",
+                std::process::id()
+            ));
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let mut be = backend_for(&dir);
+            be.create_profile("work").await.unwrap();
+            let named = SetOptions {
+                nickname: Some(Some("office".into())),
+                ..Default::default()
+            };
+            be.begin_set(named).await.unwrap();
+            if !listed {
+                let mut meta = profile::load_profiles_file(&dir).await.unwrap();
+                meta.profiles.remove("work");
+                profile::save_profiles_file(&dir, &meta).await.unwrap();
+            }
+            *be.test_device_states.lock().unwrap() = states.into();
+            let refused = be.switch_to_empty_profile_as(false, Some(name)).await;
+            assert_eq!(be.current_profile, "work", "{case}: the node stays");
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.ends_with(error), "{case}: {refused}");
+            assert_eq!(be.prefs.node_nickname.as_deref(), Some("office"), "{case}");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
     }
 
     #[tokio::test]
@@ -18467,7 +18797,7 @@ mod tests {
                 be.prefs.has_logged_in = true;
                 be.persist_prefs().await.unwrap();
                 let draw = || Ok::<_, std::convert::Infallible>([0x0a, 0x0b]);
-                be.switch_to_empty_profile_drawing(false, draw)
+                be.switch_to_empty_profile_drawing(false, None, draw)
                     .await
                     .unwrap();
                 be.prefs.want_running = true;
@@ -18609,7 +18939,7 @@ mod tests {
 
         let mut draws = [[0x0a, 0x0a], [0x0a, 0x0b]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -18642,7 +18972,7 @@ mod tests {
         assert_eq!(be.list_profiles().await.len(), 1);
 
         // A login that finishes is listed, under the nickname it was given.
-        be.switch_to_empty_profile_drawing(false, || {
+        be.switch_to_empty_profile_drawing(false, None, || {
             Ok::<_, std::convert::Infallible>([0x0c, 0x0d])
         })
         .await
@@ -18879,7 +19209,7 @@ mod tests {
 
         let mut draws = [[0xab, 0xcd], [0x12, 0x34]].into_iter();
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -23132,7 +23462,7 @@ mod tests {
 
             // An id that is drawn.
             let mut draws = [[0xca, 0xfe], [0x12, 0x34]].into_iter();
-            be.switch_to_empty_profile_drawing(false, || {
+            be.switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>(draws.next().expect("drew too often"))
             })
             .await
@@ -25982,13 +26312,13 @@ mod tests {
         let before = state(&be);
         assert!(before.1.is_some(), "the prefs are on disk");
 
-        let refused = be.switch_to_empty_profile_as(false).await;
+        let refused = be.switch_to_empty_profile_as(false, None).await;
         assert_eq!(state(&be), before, "nothing changed: {refused:?}");
         assert_eq!(format!("{:#}", refused.unwrap_err()), CONFIG_LOCKED);
 
         std::fs::write(&config, r#"{"version":"alpha0","Locked":false}"#).unwrap();
         be.reload_config().await.unwrap();
-        let switched = be.switch_to_empty_profile_as(false).await.unwrap();
+        let switched = be.switch_to_empty_profile_as(false, None).await.unwrap();
         assert!(matches!(switched, SwitchOutcome::Switched { .. }));
         assert_eq!(be.prefs.hostname, None);
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -27311,7 +27641,7 @@ mod tests {
             .insert(abcd_key.clone(), retry);
 
         let outcome = be
-            .switch_to_empty_profile_drawing(false, || {
+            .switch_to_empty_profile_drawing(false, None, || {
                 Ok::<_, std::convert::Infallible>([0xab, 0xcd])
             })
             .await
@@ -28400,7 +28730,7 @@ mod tests {
             be.ever_configured = true;
             be.persist_prefs().await.unwrap();
 
-            let outcome = be.switch_to_empty_profile_as(keep_tun).await.unwrap();
+            let outcome = be.switch_to_empty_profile_as(keep_tun, None).await.unwrap();
             assert!(matches!(outcome, SwitchOutcome::Switched { .. }));
             assert_eq!(
                 be.prefs.hostname, None,
@@ -28535,7 +28865,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("nowhere"), target_dir).unwrap();
 
         let err = be
-            .switch_to_empty_profile_drawing(false, || Ok::<_, &str>([0xab, 0xcd]))
+            .switch_to_empty_profile_drawing(false, None, || Ok::<_, &str>([0xab, 0xcd]))
             .await
             .expect_err("prefs save failure must fail the empty-profile switch");
         assert!(
@@ -28964,11 +29294,19 @@ mod tests {
         serve::save(&sc, &dir, "work").await.unwrap();
         let serve_file = serve::config_path(&dir, "work");
         assert!(serve_file.exists());
+        for (profile, why) in [("work", "ill"), (profile::DEFAULT_PROFILE_ID, "tired")] {
+            be.audit
+                .disconnect(&dir, profile, audit::Login::default(), why.into())
+                .unwrap();
+        }
 
         be.switch_profile(profile::DEFAULT_PROFILE_ID)
             .await
             .unwrap();
         be.delete_profile("work").await.unwrap();
+        let unsent = std::fs::read_to_string(dir.join(tailscale::DEFAULT_AUDIT_LOG_FILENAME));
+        let unsent = unsent.unwrap();
+        assert!(!unsent.contains("ill") && unsent.contains("tired"));
         assert!(
             !serve_file.exists(),
             "deleting a profile must remove its serve-config.json"

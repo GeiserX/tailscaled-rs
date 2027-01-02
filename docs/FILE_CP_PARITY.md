@@ -1,14 +1,14 @@
 # `tnet file cp` vs Go `tailscale file cp` — the residual drift map
 
 Scope: bead **`tsd-52k`** — the four residual Go-fidelity gaps left open by the PR #137 review
-(stdin streaming, rich pre-send errors, the offline warning, system-DNS fallback), listed as one row
-in [`PARITY_GAP_ANALYSIS.md` §4.5](PARITY_GAP_ANALYSIS.md). That row records the gaps by name but not
-by *shape*, and its gating note is wrong (see [§6](#6-correcting-the-parity-doc-note)). This document
+(stdin streaming, rich pre-send errors, the offline warning, system-DNS fallback), which
+`PARITY_GAP_ANALYSIS.md` listed as one row (§4.5) until v0.82.1. That row recorded the gaps by name but not
+by *shape*, and its gating note was wrong (see [§6](#6-correcting-the-parity-doc-note)). This document
 is the source-grounded version: for each item, what Go actually does, what this fork actually does,
 and what closing it costs — so the implementing change can be scoped without re-deriving any of it.
 
-**Sources read.** Go `tailscale` **v1.100.0** (the parity ledger now pins v1.102.4, and this page was
-not re-read against it): `cmd/tailscale/cli/file.go` (`runCp`,
+**Sources read.** Go `tailscale` **v1.100.0** (the parity document now names a newer version, and this
+page was not re-read against it): `cmd/tailscale/cli/file.go` (`runCp`,
 `watchOutgoingFiles`, `getTargetStableID`, `pickStdinFilename`, `runCpTargets`) and
 `cmd/tailscale/cli/ping.go` (`tailscaleIPFromArg`). This fork at the current tree:
 `src/bin/tnet.rs` (`run_file_cp`, `resolve_cp_file`, `parse_cp_target`, `format_file_targets`),
@@ -225,8 +225,8 @@ Ordering, therefore: Gap D waits on [ask #31](ENGINE_ASKS.md) and on nothing in 
 
 ## 6. Correcting the parity-doc note
 
-The §4.5 row reads *"stdin streaming needs a daemon→client stream-back protocol."* Both halves are
-wrong, which is why the item has looked larger and more daemon-shaped than it is:
+The §4.5 row read *"stdin streaming needs a daemon→client stream-back protocol."* Both halves were
+wrong, which is why the item had looked larger and more daemon-shaped than it is:
 
 - **Direction.** A `file cp` body flows **client→daemon**. A daemon→client stream is what `Watch`
   already does; it has nothing to do with sending a file.
@@ -234,7 +234,7 @@ wrong, which is why the item has looked larger and more daemon-shaped than it is
   `Request::Nc`. The blocker is the engine's fixed-length send path (§5, blocker 2), which is engine
   work under this bead's engine-pin rule.
 
-§4.5 is updated in this change to say so and to point here.
+§4.5 was then updated to say so and to point here. The section no longer exists.
 
 ---
 

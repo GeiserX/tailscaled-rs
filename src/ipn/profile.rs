@@ -72,7 +72,7 @@ pub(super) fn is_valid_profile_id(id: &str) -> bool {
 /// erroring. Two of the four are portable here; the two `NetworkProfile` passes are not, because the
 /// engine surfaces no per-profile tailnet — it carries no netmap `Domain` at all — which is the same
 /// gap that leaves Go's `Tailnet`/`Account` `--list` columns with nothing to print
-/// (`docs/PARITY_GAP_ANALYSIS.md` §4.5). So the passes here are Go's first and third:
+/// (`docs/PARITY_GAP_ANALYSIS.md`, "Commands and flags"). So the passes here are Go's first and third:
 /// 1. `target` is a valid id that names a known profile (the reserved [`DEFAULT_PROFILE_ID`], or a
 ///    key present in `profiles.json`) → that id. First, so an exact-id target is never shadowed by a
 ///    coincidental name — Go's ordering.

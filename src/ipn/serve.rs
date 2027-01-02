@@ -1080,12 +1080,14 @@ fn service_plan(service: &ServiceConfig, host: &str) -> anyhow::Result<Vec<Endpo
                         && !mount.split('/').any(|s| matches!(s, "." | "..")),
                     "invalid service mount {mount:?}"
                 );
+                let set = [&handler.proxy, &handler.text, &handler.redirect];
                 ensure!(
-                    handler.path.is_empty()
-                        && handler.redirect.is_empty()
-                        && (handler.text.is_empty() != handler.proxy.is_empty()),
-                    "expected a service proxy or text handler"
+                    handler.path.is_empty() && set.iter().filter(|s| !s.is_empty()).count() == 1,
+                    "expected one service proxy, text or redirect handler"
                 );
+                if !handler.redirect.is_empty() {
+                    service_redirect(&handler.redirect)?;
+                }
                 if !handler.proxy.is_empty() {
                     service_backend(&handler.proxy)?;
                 }
@@ -1309,6 +1311,7 @@ async fn run_service(
                 let (tls, host, endpoint) = (tls.clone(), host.clone(), endpoint.clone());
                 // A drain closes just the listener. Accepted streams own no Device or
                 // advertisement.
+                let client = Client::new(peer, Arc::downgrade(&device));
                 connections.run(source, async move {
                     let serve = async {
                         if let Some(tls) = tls {
@@ -1324,9 +1327,9 @@ async fn run_service(
                                     .is_some_and(|s| s.eq_ignore_ascii_case(&host)),
                                 "unexpected service SNI"
                             );
-                            service_connection(stream, endpoint, peer).await
+                            service_connection(stream, endpoint, client).await
                         } else {
-                            service_connection(stream, endpoint, peer).await
+                            service_connection(stream, endpoint, client).await
                         }
                     };
                     if let Err(error) = serve.await {
@@ -1367,15 +1370,17 @@ fn service_backend(raw: &str) -> anyhow::Result<url::Url> {
 }
 
 use http_body_util::BodyExt as _;
+use hyper::body::Body as _;
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
     header,
 };
 use hyper_util::rt::TokioIo;
-type WebResponse = Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
+pub(crate) type WebResponse =
+    Response<http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>>;
 
-fn reply(status: u16, body: String) -> WebResponse {
+pub(crate) fn reply(status: u16, body: String) -> WebResponse {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1390,7 +1395,7 @@ fn reply(status: u16, body: String) -> WebResponse {
 async fn service_connection<S>(
     stream: S,
     endpoint: Arc<Endpoint>,
-    peer: std::net::IpAddr,
+    client: Client,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -1398,26 +1403,49 @@ where
     if let ServiceTarget::Tcp(target) = &endpoint.target {
         return forward_tcp(stream, target).await;
     }
-    let service = hyper::service::service_fn(move |req| {
-        let endpoint = endpoint.clone();
-        async move {
-            let ServiceTarget::Web(web) = &endpoint.target else {
-                unreachable!()
-            };
-            let response = match service_request(req, web, endpoint.tls, peer).await {
-                Ok(response) => response,
-                Err(error) => {
-                    tracing::debug!(%error, "service backend failed");
-                    reply(502, "Bad Gateway".into())
-                }
-            };
+    let ServiceTarget::Web(web) = &endpoint.target else {
+        unreachable!()
+    };
+    web_connection(stream, |req| async {
+        match service_request(req, web, endpoint.tls, &client).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::debug!(%error, "service backend failed");
+                (reply(502, "Bad Gateway".into()), None)
+            }
+        }
+    })
+    .await
+}
+
+/// Serve the requests of one connection, and then the tunnel of an upgrade.
+async fn web_connection<S, A>(
+    stream: S,
+    answer: impl Fn(Request<Incoming>) -> A,
+) -> anyhow::Result<()>
+where
+    A: Future<Output = (WebResponse, Option<Tunnel>)>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let tunnel = Mutex::new(None);
+    let service = hyper::service::service_fn(|req| {
+        let answer = answer(req);
+        async {
+            let (response, upgraded) = answer.await;
+            *tunnel.lock().unwrap() = upgraded;
             Ok::<_, std::convert::Infallible>(response)
         }
     });
     http_server()
         .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
         .await?;
-    Ok(())
+    // Run it here and not in a task of its own, so that it counts as a connection of this port.
+    let tunnel = tunnel.into_inner().unwrap();
+    match tunnel {
+        Some(tunnel) => tunnel.await,
+        None => Ok(()),
+    }
 }
 
 /// Forward a TCP connection to `target`, a `host:port` (Go `tcpHandlerForServeTCP`,
@@ -1443,7 +1471,7 @@ const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// `ipn/ipnlocal/serve.go:823-837`), which can cut off an answer. Here the other side can go on. But a
 /// connection that only one side still holds must not stay for ever, so from then on it ends
 /// after [`IDLE_TIMEOUT`] without a byte.
-async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
+pub(crate) async fn splice<A, B>(a: A, b: B) -> std::io::Result<()>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1511,7 +1539,7 @@ async fn copy_to_end(
 /// The HTTP/1 server that faces a client. Header names are written the way Go writes them.
 ///
 /// A request has no time limit once its head is there. Go has no limit for the head either.
-fn http_server() -> hyper::server::conn::http1::Builder {
+pub(crate) fn http_server() -> hyper::server::conn::http1::Builder {
     let mut server = hyper::server::conn::http1::Builder::new();
     server
         .title_case_headers(true)
@@ -1521,7 +1549,7 @@ fn http_server() -> hyper::server::conn::http1::Builder {
 }
 
 /// What a public connection carries after the backend agreed to an upgrade.
-type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+pub(crate) type Tunnel = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
 /// Serve the requests of one public Funnel connection from `backend`, a `host:port`. `client` is the
 /// address the relay gave for the public client.
@@ -1537,48 +1565,35 @@ pub(super) async fn funnel_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let tunnel = Mutex::new(None);
-    let service = hyper::service::service_fn(async |req| {
-        let response = match funnel_request(req, backend, client).await {
-            Ok((response, upgraded)) => {
-                *tunnel.lock().unwrap() = upgraded;
-                response
-            }
+    web_connection(stream, |req| async {
+        match funnel_request(req, backend, client).await {
+            Ok(answer) => answer,
             Err(error) => {
                 tracing::warn!(%backend, %error, "funnel: the local backend failed");
-                reply(502, "Bad Gateway".into())
+                (reply(502, "Bad Gateway".into()), None)
             }
-        };
-        Ok::<_, std::convert::Infallible>(response)
-    });
-    http_server()
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await?;
-    // Run it here and not in a task of its own, so that it counts as a connection of this port.
-    let tunnel = tunnel.into_inner().unwrap();
-    match tunnel {
-        Some(tunnel) => tunnel.await,
-        None => Ok(()),
-    }
+        }
+    })
+    .await
 }
 
-/// Send one public request to `backend`. Go `ReverseProxy` with the `Rewrite` of
-/// `ipn/ipnlocal/serve.go:989-1016`.
-async fn funnel_request(
-    mut req: Request<Incoming>,
-    backend: &str,
-    client: Option<std::net::IpAddr>,
-) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
+/// Check the target of a request as Go's server does, and bring it into the form `/path?query`, with the host in
+/// the `Host` header. The answer is the one for a request that no handler gets.
+fn check_target(req: &mut Request<Incoming>) -> anyhow::Result<Option<WebResponse>> {
     // Go's server refuses these before the handler sees them (`net/http/server.go`, `readRequest`).
     let hosts = req.headers().get_all(header::HOST).iter().count();
-    let http_1_1 = req.version() == hyper::Version::HTTP_11;
-    if hosts > 1 || (hosts == 0 && http_1_1) {
-        return Ok((reply(400, "Bad Request".into()), None));
+    if hosts > 1 || (hosts == 0 && req.version() == hyper::Version::HTTP_11) {
+        return Ok(Some(reply(400, "Bad Request".into())));
     }
-    // `OPTIONS *` and CONNECT name no path, so no handler matches (`serve.go:883-891`).
+    // Go's server answers this one itself (`globalOptionsHandler`).
+    if req.method() == hyper::Method::OPTIONS && req.uri().path() == "*" {
+        let mut answer = reply(200, String::new());
+        answer.headers_mut().remove(header::CONTENT_TYPE);
+        return Ok(Some(answer));
+    }
+    // CONNECT names no path, so no handler matches (`serve.go:883-891`).
     if req.method() == hyper::Method::CONNECT || !req.uri().path().starts_with('/') {
-        return Ok((reply(404, "Not Found".into()), None));
+        return Ok(Some(reply(404, "Not Found".into())));
     }
     // In an absolute target the name in the target counts, not the header (Go `Request.Host`).
     if let Some(authority) = req.uri().authority() {
@@ -1589,10 +1604,41 @@ async fn funnel_request(
     if let Some(target) = req.uri().path_and_query().cloned() {
         *req.uri_mut() = target.into();
     }
-    let protocol = upgrade_protocol(req.headers()).filter(|p| http_1_1 && !is_http(p));
-    let client_side = hyper::upgrade::on(&mut req);
+    Ok(None)
+}
 
-    clean_headers(req.headers_mut(), true);
+/// The protocol that a client may switch to, and its side of the connection.
+///
+/// A request with a body does not switch. hyper reads what follows as the body, so the first bytes of the new
+/// protocol would get lost. The request goes on without the upgrade, which RFC 9110 section 7.8 allows.
+pub(crate) fn client_upgrade(
+    req: &mut Request<Incoming>,
+) -> anyhow::Result<(Option<header::HeaderValue>, hyper::upgrade::OnUpgrade)> {
+    let protocol = upgrade_protocol(req.headers());
+    let is_printable =
+        |p: &header::HeaderValue| p.as_bytes().iter().all(|b| matches!(b, b' '..=b'~'));
+    ensure!(
+        protocol.as_ref().is_none_or(is_printable),
+        "the client asked for an invalid protocol"
+    );
+    let may_switch = req.version() == hyper::Version::HTTP_11 && req.body().is_end_stream();
+    let protocol = protocol.filter(|p| may_switch && !is_http(p));
+    Ok((protocol, hyper::upgrade::on(req)))
+}
+
+/// Send one public request to `backend`. Go `ReverseProxy` with the `Rewrite` of
+/// `ipn/ipnlocal/serve.go:989-1016`.
+async fn funnel_request(
+    mut req: Request<Incoming>,
+    backend: &str,
+    client: Option<std::net::IpAddr>,
+) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
+    if let Some(answer) = check_target(&mut req)? {
+        return Ok((answer, None));
+    }
+    let (protocol, client_side) = client_upgrade(&mut req)?;
+
+    clean_request(req.headers_mut(), true);
     let headers = req.headers_mut();
     if let Some(host) = headers.get(header::HOST).cloned() {
         headers.insert("x-forwarded-host", host);
@@ -1617,7 +1663,17 @@ async fn funnel_request(
     *req.version_mut() = hyper::Version::HTTP_11;
 
     let socket = dial_backend(tokio::net::TcpStream::connect(backend)).await?;
-    let mut response = send_to_backend(socket, req).await?;
+    let response = send_to_backend(socket, req, true).await?;
+    answer_client(response, protocol, client_side)
+}
+
+/// Make the answer of a backend the answer for the client, with a tunnel when both agreed to the
+/// upgrade to `protocol`.
+pub(crate) fn answer_client(
+    mut response: Response<Incoming>,
+    protocol: Option<header::HeaderValue>,
+    client_side: hyper::upgrade::OnUpgrade,
+) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
     *response.version_mut() = hyper::Version::HTTP_11;
     let switched = upgrade_protocol(response.headers());
     let backend_side = hyper::upgrade::on(&mut response);
@@ -1643,17 +1699,18 @@ async fn funnel_request(
 }
 
 /// The protocol a message asks to switch to, when its `Connection` header names the upgrade (Go
-/// `upgradeType`, `net/http/httputil/reverseproxy.go`).
-fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
+/// `upgradeType`, `net/http/httputil/reverseproxy.go`). An empty one is no protocol.
+pub(crate) fn upgrade_protocol(headers: &hyper::HeaderMap) -> Option<header::HeaderValue> {
     let named = headers
         .get_all(header::CONNECTION)
         .iter()
         .flat_map(|v| v.as_bytes().split(|&b| b == b','))
         .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
-    headers.get(header::UPGRADE).filter(|_| named).cloned()
+    let protocol = headers.get(header::UPGRADE);
+    protocol.filter(|p| named && !p.is_empty()).cloned()
 }
 
-fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
+pub(crate) fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
     headers.insert(
         header::CONNECTION,
         header::HeaderValue::from_static("Upgrade"),
@@ -1664,7 +1721,7 @@ fn set_upgrade(headers: &mut hyper::HeaderMap, protocol: &header::HeaderValue) {
 /// Whether `protocol` offers another version of HTTP, such as `h2c`. The proxy ignores such an
 /// upgrade, which RFC 9110 section 7.8 allows, because it would not see the requests that follow.
 /// The engine's Serve proxy does not pass them on either.
-fn is_http(protocol: &header::HeaderValue) -> bool {
+pub(crate) fn is_http(protocol: &header::HeaderValue) -> bool {
     protocol.as_bytes().split(|&b| b == b',').any(|offer| {
         let name = offer.split(|&b| b == b'/').next().unwrap_or_default();
         [&b"h2c"[..], b"h2", b"http"]
@@ -1702,7 +1759,8 @@ fn service_mount<'a>(web: &'a WebServerConfig, path: &str) -> Option<(&'a str, &
 // Go httputil.ReverseProxy and ipn/ipnlocal/serve.go:989-1016,1149-1207,1226-1229.
 // Never forward caller-provided identity, including underscore variants. Header names are in lower
 // case here, and removing a name removes each of its values.
-fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
+// `Trailer` stays, because hyper sends only the trailers that it names. Go announces them again.
+pub(crate) fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
     // hyper reads the body as chunked when both are there. The length must not go along.
     if headers.contains_key(header::TRANSFER_ENCODING) {
         headers.remove(header::CONTENT_LENGTH);
@@ -1714,8 +1772,8 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
         .flat_map(|v| v.split(','))
         .filter_map(|s| s.trim().parse::<header::HeaderName>().ok())
         // Go keeps Host outside the header map, so `Connection: host` cannot
-        // strip it (ipn/ipnlocal/serve.go:1008, httputil.ReverseProxy).
-        .filter(|name| name != header::HOST)
+        // strip it (ipn/ipnlocal/serve.go:1008, httputil.ReverseProxy). The same for the trailers.
+        .filter(|name| name != header::HOST && name != header::TRAILER)
         .collect::<Vec<_>>();
     for key in headers.keys() {
         let k = key.as_str().replace('_', "-");
@@ -1727,15 +1785,9 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
                 | "proxy-authenticate"
                 | "proxy-authorization"
                 | "te"
-                | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
-        ) || (request
-            && (k.starts_with("tailscale-")
-                || matches!(
-                    k.as_str(),
-                    "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
-                )))
+        ) || (request && is_identity(&k))
         {
             remove.push(key.clone());
         }
@@ -1743,23 +1795,249 @@ fn clean_headers(headers: &mut hyper::HeaderMap, request: bool) {
     for key in remove {
         headers.remove(key);
     }
+    if request && headers.contains_key(header::TRAILER) {
+        let names = headers.get_all(header::TRAILER).iter();
+        let names = names
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','));
+        let names = names.map(str::trim).filter(|name| {
+            let name = name.to_ascii_lowercase().replace('_', "-");
+            !name.is_empty() && !is_identity(&name)
+        });
+        let names = names.collect::<Vec<_>>().join(", ");
+        headers.remove(header::TRAILER);
+        if let Ok(names) = names.parse::<header::HeaderValue>()
+            && !names.is_empty()
+        {
+            headers.insert(header::TRAILER, names);
+        }
+    }
+}
+
+/// Whether `name`, in lower case and with `-` for `_`, tells a backend who the client is.
+fn is_identity(name: &str) -> bool {
+    name.starts_with("tailscale-")
+        || matches!(
+            name,
+            "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
+        )
+}
+
+/// [`clean_headers`] for a request, with Go's `Te: trailers` for a client that takes trailers.
+pub(crate) fn clean_request(headers: &mut hyper::HeaderMap, identity: bool) {
+    let trailers = headers
+        .get_all(header::TE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"trailers"));
+    clean_headers(headers, identity);
+    if trailers {
+        headers.insert(header::TE, header::HeaderValue::from_static("trailers"));
+    }
+}
+
+/// The client of a service.
+pub(super) struct Client {
+    address: std::net::IpAddr,
+    /// Who it is, asked for each request, as in Go. If control gives the address to another node while a connection
+    /// is open, a request that was sent before gets the name of the new node.
+    pub(super) user: Box<dyn Fn() -> UserLookup + Send + Sync>,
+}
+
+pub(super) type UserLookup =
+    std::pin::Pin<Box<dyn Future<Output = Option<tailscale::UserProfile>> + Send>>;
+
+impl Client {
+    /// Go `addTailscaleIdentityHeaders` (`ipn/ipnlocal/serve.go:1189-1207`): only the user of a node has a name,
+    /// not a tagged node, and not a host behind a subnet router.
+    pub(super) fn new(
+        address: std::net::IpAddr,
+        device: std::sync::Weak<tailscale::Device>,
+    ) -> Self {
+        let user = move || {
+            let device = device.upgrade();
+            Box::pin(async move {
+                let who = async { device?.whois((address, 0).into()).await.ok()? };
+                let who = tokio::time::timeout(super::STATUS_QUERY_TIMEOUT, who).await;
+                let who = who.ok()??;
+                who.user_profile.filter(|_| who.node.tags.is_empty())
+            }) as UserLookup
+        };
+        Self {
+            address,
+            user: Box::new(user),
+        }
+    }
+}
+
+/// Tell the backend who the client is, with the headers of Go `addTailscaleIdentityHeaders`. What the client sent
+/// under these names is gone already ([`clean_headers`]).
+fn add_user(headers: &mut hyper::HeaderMap, user: &tailscale::UserProfile) {
+    let text = |text: &Option<String>| text.clone().unwrap_or_default();
+    for (name, value) in [
+        ("tailscale-user-login", q_encode(&user.login_name)),
+        ("tailscale-user-name", q_encode(&text(&user.display_name))),
+        ("tailscale-user-profile-pic", text(&user.profile_pic_url)),
+        (
+            "tailscale-headers-info",
+            "https://tailscale.com/s/serve-headers".to_owned(),
+        ),
+    ] {
+        // Control does not check the URL of the picture.
+        if let Ok(value) = value.parse::<header::HeaderValue>() {
+            headers.insert(name, value);
+        }
+    }
+}
+
+/// Go `mime.QEncoding.Encode("utf-8", text)`: RFC 2047 for a text that is not plain ASCII, in words of up to 75
+/// characters.
+fn q_encode(text: &str) -> String {
+    const WORD: usize = 75 - "=?utf-8?q?".len() - "?=".len();
+    if text.chars().all(|c| matches!(c, ' '..='~' | '\t')) {
+        return text.to_owned();
+    }
+    let mut words = vec![String::new()];
+    for c in text.chars() {
+        let encoded = match c {
+            ' ' => "_".to_owned(),
+            '!'..='~' if !matches!(c, '=' | '?' | '_') => c.to_string(),
+            _ => {
+                let bytes = c.to_string().into_bytes();
+                bytes.iter().map(|b| format!("={b:02X}")).collect()
+            }
+        };
+        if words.last().is_some_and(|w| w.len() + encoded.len() > WORD) {
+            words.push(String::new());
+        }
+        words.last_mut().expect("one word").push_str(&encoded);
+    }
+    let words = words.iter().map(|w| format!("=?utf-8?q?{w}?="));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// The status and the target of a redirect: `<url>` or `<3xx>:<url>` (Go `parseRedirectWithCode`,
+/// `ipn/ipnlocal/serve.go:1271-1281`). Go also takes a target that is relative to the path of the request.
+fn service_redirect(redirect: &str) -> anyhow::Result<(hyper::StatusCode, &str)> {
+    check_redirect_target(redirect)?;
+    let code = redirect.split_once(':').filter(|(code, _)| {
+        code.len() == 3 && code.starts_with('3') && code.bytes().all(|b| b.is_ascii_digit())
+    });
+    let (code, target) = code.unwrap_or(("302", redirect));
+    let scheme = target.split_once(':').map(|(scheme, _)| scheme);
+    let is_url = scheme.is_some_and(|s| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && (s.bytes()).all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    });
+    ensure!(
+        target.starts_with('/') || is_url,
+        "a service redirect needs a full URL or a path that starts with /, not {target:?}"
+    );
+    Ok((code.parse()?, target))
+}
+
+/// A `target` that is only a path, without `.`, `..` and double slashes, as Go `http.Redirect` sends it. `None` for
+/// a target with a host, or one that Go's `url.Parse` refuses: these stay as they are.
+fn clean_redirect(target: &str) -> Option<String> {
+    let authority = target.strip_prefix("//").unwrap_or_default();
+    let authority = authority.split(['/', '?', '#']).next()?;
+    let has_host = !authority.rsplit('@').next()?.is_empty();
+    let (url, fragment) = target.split_once('#').unwrap_or((target, ""));
+    let path = url.split('?').next()?;
+    let escapes_are_valid = |text: &str| {
+        let mut parts = text.split('%').skip(1);
+        parts.all(|part| {
+            let hex = part.as_bytes().get(..2);
+            hex.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+    };
+    let valid = escapes_are_valid(path) && escapes_are_valid(fragment);
+    if !target.starts_with('/') || has_host || !valid {
+        return None;
+    }
+    let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => drop(names.pop()),
+            name => names.push(name),
+        }
+    }
+    let mut clean = format!("/{}", names.join("/"));
+    if path.ends_with('/') && !names.is_empty() {
+        clean.push('/');
+    }
+    Some(clean + query)
+}
+
+/// Go `http.Redirect` to `target`, with the placeholders of `serveWebHandler` (`ipn/ipnlocal/serve.go:1297-1303`).
+fn redirect_reply(
+    method: &hyper::Method,
+    (status, target): (hyper::StatusCode, &str),
+    host: &str,
+    request_uri: &str,
+) -> anyhow::Result<WebResponse> {
+    let target = target
+        .replace("${HOST}", host)
+        .replace("${REQUEST_URI}", request_uri);
+    let target = clean_redirect(&target).unwrap_or(target);
+    let location: String = target.bytes().fold(String::new(), |mut to, b| {
+        match b {
+            b if b.is_ascii() => to.push(b.into()),
+            b => to.push_str(&format!("%{b:02x}")),
+        }
+        to
+    });
+    let mut body = String::new();
+    if method == hyper::Method::GET && status != hyper::StatusCode::NOT_MODIFIED {
+        let link = target
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&#34;")
+            .replace('\'', "&#39;");
+        let text = status.canonical_reason().unwrap_or_default();
+        body = format!("<a href=\"{link}\">{text}</a>.\n\n");
+    }
+    let mut response = reply(status.as_u16(), body);
+    let headers = response.headers_mut();
+    headers.insert(header::LOCATION, location.parse()?);
+    headers.remove(header::CONTENT_TYPE);
+    if matches!(*method, hyper::Method::GET | hyper::Method::HEAD)
+        && status != hyper::StatusCode::NOT_MODIFIED
+    {
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+    }
+    Ok(response)
 }
 
 async fn service_request(
     mut req: Request<Incoming>,
     web: &WebServerConfig,
     tls: bool,
-    peer: std::net::IpAddr,
-) -> anyhow::Result<WebResponse> {
-    if req.method() == hyper::Method::CONNECT || req.headers().contains_key(header::UPGRADE) {
-        return Ok(reply(501, "Unsupported upgrade".into()));
+    client: &Client,
+) -> anyhow::Result<(WebResponse, Option<Tunnel>)> {
+    let request_uri = req.uri().to_string();
+    if let Some(answer) = check_target(&mut req)? {
+        return Ok((answer, None));
     }
     let Some((mount, handler)) = service_mount(web, req.uri().path()) else {
-        return Ok(reply(404, "Not Found".into()));
+        return Ok((reply(404, "Not Found".into()), None));
     };
     if !handler.text.is_empty() {
-        return Ok(reply(200, handler.text.clone()));
+        return Ok((reply(200, handler.text.clone()), None));
     }
+    if !handler.redirect.is_empty() {
+        let host = req.headers().get(header::HOST);
+        let host = host.and_then(|host| host.to_str().ok()).unwrap_or_default();
+        let to = service_redirect(&handler.redirect)?;
+        return Ok((redirect_reply(req.method(), to, host, &request_uri)?, None));
+    }
+    let (protocol, client_side) = client_upgrade(&mut req)?;
     let backend = service_backend(&handler.proxy)?;
     let path = req
         .uri()
@@ -1776,17 +2054,28 @@ async fn service_request(
         target.push_str(query);
     }
     *req.uri_mut() = target.parse()?;
-    clean_headers(req.headers_mut(), true);
+    clean_request(req.headers_mut(), true);
+    // As Go's transport, whatever the client speaks. HTTP/1.1 needs a Host, and HTTP/1.0 may have none.
+    *req.version_mut() = hyper::Version::HTTP_11;
     if let Some(host) = req.headers().get(header::HOST).cloned() {
         req.headers_mut().insert("x-forwarded-host", host);
+    } else {
+        let host = &backend[url::Position::BeforeHost..url::Position::AfterPort];
+        req.headers_mut().insert(header::HOST, host.parse()?);
     }
     req.headers_mut()
-        .insert("x-forwarded-for", peer.to_string().parse()?);
+        .insert("x-forwarded-for", client.address.to_string().parse()?);
     if tls {
         req.headers_mut().insert(
             "x-forwarded-proto",
             header::HeaderValue::from_static("https"),
         );
+    }
+    if let Some(user) = (client.user)().await {
+        add_user(req.headers_mut(), &user);
+    }
+    if let Some(protocol) = &protocol {
+        set_upgrade(req.headers_mut(), protocol);
     }
     let host = backend.host_str().unwrap().trim_matches(['[', ']']);
     let socket = dial_backend(tokio::net::TcpStream::connect((
@@ -1794,14 +2083,14 @@ async fn service_request(
         backend.port_or_known_default().unwrap(),
     )))
     .await?;
-    let mut response = if backend.scheme() == "https" {
+    let response = if backend.scheme() == "https" {
         let tls = tokio_rustls::TlsConnector::from(backend_tls_config()?);
-        send_to_backend(tls.connect(host.to_owned().try_into()?, socket).await?, req).await?
+        let socket = tls.connect(host.to_owned().try_into()?, socket).await?;
+        send_to_backend(socket, req, true).await?
     } else {
-        send_to_backend(socket, req).await?
+        send_to_backend(socket, req, true).await?
     };
-    clean_headers(response.headers_mut(), false);
-    Ok(response.map(|b| b.boxed_unsync()))
+    answer_client(response, protocol, client_side)
 }
 
 // Go ipn/ipnlocal/serve.go:698 bounds a backend dial at 10 s.
@@ -1833,8 +2122,15 @@ fn backend_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
-/// Send `req` over a connection of its own. The answer comes back as the backend sent it.
-async fn send_to_backend<S>(socket: S, req: Request<Incoming>) -> anyhow::Result<Response<Incoming>>
+/// Send `req` over a connection of its own. The answer comes back as the backend sent it. `identity`:
+/// also keep the identity headers of the client out of the trailers, as [`clean_request`] does it for
+/// the headers. hyper drops these trailers already, because `Trailer` no longer names them. This is the
+/// second barrier.
+pub(crate) async fn send_to_backend<S>(
+    socket: S,
+    mut req: Request<Incoming>,
+    identity: bool,
+) -> anyhow::Result<Response<Incoming>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
@@ -1846,16 +2142,33 @@ where
         // It ends with the answer, or when the client goes away and drops the answer.
         let _ = connection.with_upgrades().await;
     });
-    // Keep untrusted request trailers out of the backend's identity headers too.
+    // No other request uses this connection. A backend must not look for one in what it did not read of the body.
+    if !req.headers().contains_key(header::UPGRADE) {
+        let close = header::HeaderValue::from_static("close");
+        req.headers_mut().insert(header::CONNECTION, close);
+    }
+    // Without this, hyper sends no body for a GET or a HEAD.
+    if !req.body().is_end_stream() && !req.headers().contains_key(header::CONTENT_LENGTH) {
+        let chunked = header::HeaderValue::from_static("chunked");
+        req.headers_mut().insert(header::TRANSFER_ENCODING, chunked);
+    }
     let req = req.map(|body| {
-        body.map_frame(|mut frame| {
+        body.map_frame(move |mut frame| {
             if let Some(trailers) = frame.trailers_mut() {
-                clean_headers(trailers, true);
+                clean_headers(trailers, identity);
             }
             frame
         })
     });
     Ok(sender.send_request(req).await?)
+}
+
+/// Whether `message` has its last chunk and its trailers, if its head says that it is chunked.
+#[cfg(test)]
+pub(crate) fn is_whole_if_chunked(message: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(message).to_ascii_lowercase();
+    !message.contains("\r\ntransfer-encoding: chunked\r\n")
+        || (message.contains("\r\n0\r\n") && message.ends_with("\r\n\r\n"))
 }
 
 #[cfg(test)]
@@ -2148,6 +2461,436 @@ mod tests {
         }
     }
 
+    /// A client without a user, such as a tagged node.
+    fn anybody() -> Client {
+        Client {
+            address: "127.0.0.1".parse().unwrap(),
+            user: Box::new(|| Box::pin(async { None })),
+        }
+    }
+
+    fn http_service(handler: HttpHandler) -> Arc<Endpoint> {
+        let mut web = WebServerConfig::default();
+        web.handlers.insert("/".into(), handler);
+        Arc::new(Endpoint {
+            mode: tailscale::ServiceMode::Http { port: 80 },
+            tls: false,
+            target: ServiceTarget::Web(web),
+        })
+    }
+
+    fn to_backend(listener: &tokio::net::TcpListener) -> Arc<Endpoint> {
+        http_service(HttpHandler {
+            proxy: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        })
+    }
+
+    /// A service that fails never dials the backend, and then the test must end.
+    async fn accept(
+        listener: &tokio::net::TcpListener,
+    ) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+        let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        accepted.expect("the service dials the backend").unwrap()
+    }
+
+    /// Read up to the end of a head.
+    async fn head(from: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(from.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    /// The values are those of Go's `mime.QEncoding.Encode("utf-8", text)`.
+    #[test]
+    fn a_name_is_encoded_as_in_go() {
+        for (text, want) in [
+            ("", ""),
+            ("alice@example.com", "alice@example.com"),
+            ("a=b?c_d", "a=b?c_d"),
+            ("tab\tx", "tab\tx"),
+            ("Zoë Müller", "=?utf-8?q?Zo=C3=AB_M=C3=BCller?="),
+            ("a=b?c_d é", "=?utf-8?q?a=3Db=3Fc=5Fd_=C3=A9?="),
+            ("new\nline", "=?utf-8?q?new=0Aline?="),
+            ("emoji 😀", "=?utf-8?q?emoji_=F0=9F=98=80?="),
+            // One character more than a word can hold.
+            (
+                "éaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "=?utf-8?q?=C3=A9aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?= \
+                 =?utf-8?q?a?=",
+            ),
+            (
+                "日本語の名前がとても長い利用者のための表示名です",
+                "=?utf-8?q?=E6=97=A5=E6=9C=AC=E8=AA=9E=E3=81=AE=E5=90=8D=E5=89=8D=E3=81=8C?= \
+                 =?utf-8?q?=E3=81=A8=E3=81=A6=E3=82=82=E9=95=B7=E3=81=84=E5=88=A9=E7=94=A8?= \
+                 =?utf-8?q?=E8=80=85=E3=81=AE=E3=81=9F=E3=82=81=E3=81=AE=E8=A1=A8=E7=A4=BA?= \
+                 =?utf-8?q?=E5=90=8D=E3=81=A7=E3=81=99?=",
+            ),
+        ] {
+            assert_eq!(q_encode(text), want, "{text}");
+        }
+    }
+
+    /// The backend hears who the user is, and never what a client says about that.
+    #[tokio::test]
+    async fn a_service_backend_gets_the_user_of_the_client() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake = "Tailscale-User-Login: fake\r\nTAILSCALE_USER_NAME: fake\r\n\
+                    Tailscale_User-Profile_Pic: fake\r\nTailscale-Headers-Info: fake\r\n\
+                    Tailscale-Funnel-Request: fake\r\nTailscale-App-Capabilities: fake\r\n";
+        let user = |picture: &str| tailscale::UserProfile {
+            login_name: "zoë@example.com".into(),
+            display_name: Some("Zoë".into()),
+            profile_pic_url: Some(picture.into()),
+            ..profile()
+        };
+        let named = "tailscale-user-login: =?utf-8?q?zo=C3=AB@example.com?=\r\ntailscale-user-name: =?utf-8?q?Zo=C3=AB?=\r\n";
+        let info = "tailscale-headers-info: https://tailscale.com/s/serve-headers\r\n";
+        for (user, want) in [
+            (None, String::new()),
+            (
+                Some(user("https://example.com/p")),
+                format!("{named}tailscale-user-profile-pic: https://example.com/p\r\n{info}"),
+            ),
+            (Some(user("a\r\nX-Evil: 1")), format!("{named}{info}")),
+            (
+                Some(profile()),
+                format!(
+                    "tailscale-user-login: \r\ntailscale-user-name: \r\n\
+                     tailscale-user-profile-pic: \r\n{info}"
+                ),
+            ),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let who = Client {
+                user: Box::new(move || {
+                    let user = user.clone();
+                    Box::pin(async move { user })
+                }),
+                ..anybody()
+            };
+            let ask = format!("GET / HTTP/1.1\r\nHost: app\r\n{fake}\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            let served = tokio::spawn(service_connection(server, to_backend(&listener), who));
+            let (mut at, _) = accept(&listener).await;
+            let sent = head(&mut at).await;
+            let mut got = String::new();
+            for line in sent.split_inclusive("\r\n") {
+                let (name, value) = line.split_once(':').unwrap_or((line, ""));
+                let name = name.to_ascii_lowercase();
+                if name.starts_with("tailscale") {
+                    got += &format!("{name}:{value}");
+                }
+            }
+            assert_eq!(got, want, "{sent}");
+            assert!(!sent.contains("fake") && !sent.contains("Evil"), "{sent}");
+            served.abort();
+        }
+    }
+
+    fn profile() -> tailscale::UserProfile {
+        tailscale::UserProfile {
+            id: 40,
+            login_name: String::new(),
+            display_name: None,
+            profile_pic_url: None,
+            groups: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_redirects_as_go() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let link = |to: &str, text: &str| format!("<a href=\"{to}\">{text}</a>.\n\n");
+        for (redirect, ask, status, location, body) in [
+            (
+                "https://example.com/new",
+                "GET /old",
+                "302 Found",
+                "https://example.com/new",
+                link("https://example.com/new", "Found"),
+            ),
+            (
+                "301:https://${HOST}/<f>${REQUEST_URI}",
+                "GET /a\"b?c=d&e='",
+                "301 Moved Permanently",
+                "https://app:80/<f>/a\"b?c=d&e='",
+                link(
+                    "https://app:80/&lt;f&gt;/a&#34;b?c=d&amp;e=&#39;",
+                    "Moved Permanently",
+                ),
+            ),
+            (
+                "308:/é",
+                "GET /",
+                "308 Permanent Redirect",
+                "/%c3%a9",
+                link("/é", "Permanent Redirect"),
+            ),
+            (
+                "307:/new",
+                "POST /",
+                "307 Temporary Redirect",
+                "/new",
+                String::new(),
+            ),
+            ("/new", "HEAD /", "302 Found", "/new", String::new()),
+            (
+                "304:/new",
+                "GET /",
+                "304 Not Modified",
+                "/new",
+                String::new(),
+            ),
+            (
+                "/archive/${REQUEST_URI}",
+                "GET /today?q=/a/../b",
+                "302 Found",
+                "/archive/today?q=/a/../b",
+                link("/archive/today?q=/a/../b", "Found"),
+            ),
+        ] {
+            let endpoint = http_service(HttpHandler {
+                redirect: redirect.into(),
+                ..Default::default()
+            });
+            let (mut client, server) = tokio::io::duplex(4096);
+            let ask = format!("{ask} HTTP/1.1\r\nHost: app:80\r\nConnection: close\r\n\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            service_connection(server, endpoint, anybody())
+                .await
+                .unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).await.unwrap();
+            let (head, rest) = got.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{got}");
+            assert!(
+                head.contains(&format!("\r\nLocation: {location}\r\n")),
+                "{got}"
+            );
+            assert_eq!(rest, body, "{got}");
+            let html = head.contains("\r\nContent-Type: text/html; charset=utf-8");
+            let has_type = !ask.starts_with("POST") && !status.starts_with("304");
+            assert_eq!(html, has_type, "{got}");
+            assert_eq!(html, head.contains("Content-Type"), "{got}");
+        }
+        for (redirect, ok) in [
+            ("https://a.example/", true),
+            ("399:/", true),
+            ("com.example.app://open", true),
+            ("a+b-c://open", true),
+            ("mailto:help@example.com", true),
+            ("301:tel:+15551234567", true),
+            ("1a://open", false),
+            (":open", false),
+            ("new/page:1", false),
+            ("a?b=c:d", false),
+            ("200:https://a.example/", false),
+            ("new/page", false),
+            ("${REQUEST_URI}", false),
+            ("a?b=http://c", false),
+            ("https://a.example/\r\nX: 1", false),
+        ] {
+            assert_eq!(service_redirect(redirect).is_ok(), ok, "{redirect}");
+            let service = serde_json::from_value(serde_json::json!({
+                "TCP": {"80": {"HTTP": true}},
+                "Web": {"app:80": {"Handlers": {"/": {"Redirect": redirect}}}},
+            }));
+            let plan = service_plan(&service.unwrap(), "app");
+            assert_eq!(plan.is_ok(), ok, "{redirect}");
+        }
+    }
+
+    /// The targets are those of Go's `http.Redirect`.
+    #[test]
+    fn a_redirect_to_a_path_is_cleaned_as_in_go() {
+        for (target, want) in [
+            ("/", "/"),
+            ("/a/../b", "/b"),
+            ("/a/../b/", "/b/"),
+            ("/a/./b//c", "/a/b/c"),
+            ("/../..", "/"),
+            ("/a/..", "/"),
+            ("/a/../", "/"),
+            ("/archive//today?q=/a/../b", "/archive/today?q=/a/../b"),
+            ("//host/a/../b", "//host/a/../b"),
+            ("///a", "/a"),
+            ("/a/../%zz", "/a/../%zz"),
+            ("/a/../b#x", "/b#x"),
+            ("/a/../b#%z", "/a/../b#%z"),
+            ("/a/../b?q=%z", "/b?q=%z"),
+            ("//", "/"),
+            ("//a@/b", "/a@/b"),
+        ] {
+            assert_eq!(
+                clean_redirect(target).as_deref().unwrap_or(target),
+                want,
+                "{target}"
+            );
+        }
+    }
+
+    /// Both sides of an upgrade can send at once, and the end of one side reaches the other.
+    #[tokio::test]
+    async fn a_service_carries_a_websocket_until_the_client_leaves() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let served = tokio::spawn(service_connection(server, to_backend(&listener), anybody()));
+        let exchange = async {
+            let ask = b"GET /ws HTTP/1.1\r\nHost: app\r\nConnection: keep-alive, Upgrade\r\n\
+                        Upgrade: websocket\r\nSec-WebSocket-Key: a\r\n\r\n";
+            client.write_all(ask).await.unwrap();
+            let (mut at, _) = listener.accept().await.unwrap();
+            let asked = head(&mut at).await.to_ascii_lowercase();
+            assert!(asked.contains("\r\nconnection: upgrade\r\n"), "{asked}");
+            assert!(asked.contains("\r\nupgrade: websocket\r\n"), "{asked}");
+            assert!(asked.contains("\r\nsec-websocket-key: a\r\n"), "{asked}");
+            // The first bytes of the backend come with its answer.
+            let answer = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                           Upgrade: WebSocket\r\nSec-WebSocket-Accept: b\r\n\r\nhello";
+            at.write_all(answer).await.unwrap();
+            let got = head(&mut client).await.to_ascii_lowercase();
+            assert!(got.starts_with("http/1.1 101 "), "{got}");
+            assert!(got.contains("\r\nsec-websocket-accept: b\r\n"), "{got}");
+            let mut bytes = [0; 5];
+            client.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"hello");
+            client.write_all(b"there").await.unwrap();
+            at.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"there");
+            drop(client);
+            assert_eq!(at.read(&mut bytes).await.unwrap(), 0);
+            drop(at);
+        };
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, exchange).await.unwrap();
+        let ended = tokio::time::timeout(limit, served).await;
+        ended.expect("the connection ends").unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_service_opens_a_websocket_only_when_the_backend_agrees() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket";
+        // (version and headers of the client, whether the backend hears of it, its answer, the answer for the client)
+        for (ask, heard, answer, want) in [
+            (
+                format!("1.1\r\n{upgrade}"),
+                true,
+                "403 Forbidden\r\nContent-Length: 0",
+                "403",
+            ),
+            (
+                format!("1.1\r\n{upgrade}"),
+                true,
+                "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other",
+                "502",
+            ),
+            // Not an upgrade: a body, no name, no `Connection`, an old version, or another version of HTTP.
+            (
+                format!("1.1\r\n{upgrade}\r\nContent-Length: 2"),
+                false,
+                "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket",
+                "502",
+            ),
+            (
+                format!("1.1\r\n{upgrade}\r\nTransfer-Encoding: chunked"),
+                false,
+                "200 OK\r\nContent-Length: 0",
+                "200",
+            ),
+            (
+                "1.1\r\nConnection: Upgrade\r\nUpgrade: ".into(),
+                false,
+                "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ",
+                "502",
+            ),
+            (
+                "1.1\r\nUpgrade: websocket".into(),
+                false,
+                "200 OK\r\nContent-Length: 0",
+                "200",
+            ),
+            (
+                format!("1.0\r\n{upgrade}"),
+                false,
+                "200 OK\r\nContent-Length: 0",
+                "200",
+            ),
+            (
+                "1.1\r\nConnection: Upgrade\r\nUpgrade: h2c".into(),
+                false,
+                "200 OK\r\nContent-Length: 0",
+                "200",
+            ),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let served = tokio::spawn(service_connection(server, to_backend(&listener), anybody()));
+            let request = format!("GET / HTTP/{ask}\r\nHost: app\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (mut at, _) = accept(&listener).await;
+            let asked = head(&mut at).await.to_ascii_lowercase();
+            assert_eq!(asked.contains("\r\nupgrade: "), heard, "{ask}: {asked}");
+            let closes = asked.contains("\r\nconnection: close\r\n");
+            assert_eq!(closes, !heard, "{ask}: {asked}");
+            let answer = format!("HTTP/1.1 {answer}\r\n\r\n");
+            at.write_all(answer.as_bytes()).await.unwrap();
+            let got = head(&mut client).await;
+            assert_eq!(got.split(' ').nth(1), Some(want), "{ask}: {got}");
+            served.abort();
+        }
+        // The backend is down.
+        let endpoint = to_backend(&listener);
+        drop(listener);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let request =
+            format!("GET / HTTP/1.1\r\n{upgrade}\r\nHost: app\r\nConnection: close\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        service_connection(server, endpoint, anybody())
+            .await
+            .unwrap();
+        let mut got = String::new();
+        client.read_to_string(&mut got).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 502 "), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_service_refuses_what_has_no_path_or_no_clear_host() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (ask, want) in [
+            ("GET / HTTP/1.1\r\n", "400"),
+            ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n", "400"),
+            ("CONNECT a:80 HTTP/1.1\r\nHost: a\r\n", "404"),
+            ("CONNECT / HTTP/1.1\r\nHost: a\r\n", "404"),
+            ("OPTIONS * HTTP/1.1\r\nHost: a\r\n", "200"),
+            // The host of the target counts.
+            ("GET http://b/c HTTP/1.1\r\nHost: a\r\n", "302"),
+        ] {
+            let endpoint = http_service(HttpHandler {
+                redirect: "http://${HOST}/".into(),
+                ..Default::default()
+            });
+            let (mut client, server) = tokio::io::duplex(4096);
+            let request = format!("{ask}Connection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            service_connection(server, endpoint, anybody())
+                .await
+                .unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).await.unwrap();
+            assert_eq!(got.split(' ').nth(1), Some(want), "{ask}: {got}");
+            if want == "302" {
+                assert!(got.contains("\r\nLocation: http://b/\r\n"), "{got}");
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_http_client_without_a_request_gives_its_place_back() {
         const LIMIT: Duration = Duration::from_secs(65);
@@ -2279,11 +3022,7 @@ mod tests {
             target: ServiceTarget::Web(web),
         });
         let (mut client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(service_connection(
-            server,
-            endpoint,
-            "127.0.0.1".parse().unwrap(),
-        ));
+        let task = tokio::spawn(service_connection(server, endpoint, anybody()));
         client.write_all(b"GET /api/v1?a=b HTTP/1.1\r\nHost: app\r\nConnection: close\r\nTailscale-User-Login: fake\r\nTailscale_User_Name: fake\r\nX-Forwarded-For: fake\r\n\r\n").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             let (mut upstream, _) = backend.accept().await.unwrap();
@@ -2307,6 +3046,145 @@ mod tests {
         .unwrap();
     }
 
+    /// Go sends a body with each method, and the trailers that the other side announced, both ways. A
+    /// client cannot give itself an identity in a trailer.
+    #[tokio::test]
+    async fn serve_and_funnel_send_a_chunked_body_and_its_trailers_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap().to_string();
+        for (funnel, method) in [
+            (false, "POST"),
+            (false, "GET"),
+            (true, "POST"),
+            (true, "GET"),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let address = address.clone();
+            let task = tokio::spawn(async move {
+                if funnel {
+                    return funnel_connection(server, &address, None).await;
+                }
+                let mut web = WebServerConfig::default();
+                let proxy = HttpHandler {
+                    proxy: format!("http://{address}"),
+                    ..Default::default()
+                };
+                web.handlers.insert("/".into(), proxy);
+                let endpoint = Arc::new(Endpoint {
+                    mode: tailscale::ServiceMode::Http { port: 80 },
+                    tls: false,
+                    target: ServiceTarget::Web(web),
+                });
+                service_connection(server, endpoint, anybody()).await
+            });
+            let request = format!(
+                "{method} / HTTP/1.1\r\nHost: app\r\nConnection: close\r\nTE: trailers\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Trailer: X-Sum, Tailscale-User-Login, Tailscale_User_Name, X-Forwarded-For\r\n\r\n\
+                 2\r\nhi\r\n0\r\nX-Sum: 1\r\nTailscale-User-Login: fake\r\n\
+                 Tailscale_User_Name: fake\r\nX-Forwarded-For: fake\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut upstream, _) = backend.accept().await.unwrap();
+                let mut sent = Vec::new();
+                while !sent.windows(4).any(|w| w == b"\r\n\r\n") || !is_whole_if_chunked(&sent) {
+                    assert_ne!(upstream.read_buf(&mut sent).await.unwrap(), 0);
+                }
+                let sent = String::from_utf8(sent).unwrap().to_ascii_lowercase();
+                let case = format!("funnel={funnel} {method}: {sent}");
+                assert!(sent.contains("\r\n\r\n2\r\nhi\r\n0\r\n"), "{case}");
+                assert!(sent.contains("\r\nx-sum: 1\r\n"), "{case}");
+                assert!(sent.contains("\r\nte: trailers\r\n"), "{case}");
+                // Neither the values nor the names.
+                assert!(sent.contains("\r\ntrailer: x-sum\r\n"), "{case}");
+                assert!(!sent.contains("fake"), "{case}");
+                upstream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Done\r\n\r\n\
+                          3\r\nabc\r\n0\r\nX-Done: yes\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut got = String::new();
+                client.read_to_string(&mut got).await.unwrap();
+                let got = got.to_ascii_lowercase();
+                assert!(got.contains("\r\ntrailer: x-done\r\n"), "{case}{got}");
+                assert!(got.ends_with("\r\n0\r\nx-done: yes\r\n\r\n"), "{case}{got}");
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .expect("the exchange ends");
+        }
+    }
+
+    #[test]
+    fn the_trailer_header_names_no_identity_and_stays_otherwise() {
+        for (trailer, identity, want) in [
+            ("X-Sum, Tailscale-User-Login", true, Some("X-Sum")),
+            ("Tailscale_User_Name,x-forwarded-for", true, None),
+            (
+                "X-Sum, Tailscale-User-Login",
+                false,
+                Some("X-Sum, Tailscale-User-Login"),
+            ),
+        ] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(header::CONNECTION, "close, Trailer".parse().unwrap());
+            headers.insert(header::TRAILER, trailer.parse().unwrap());
+            clean_headers(&mut headers, identity);
+            let got = headers.get(header::TRAILER).map(|v| v.to_str().unwrap());
+            assert_eq!(got, want, "{trailer}");
+        }
+    }
+
+    /// Go's transport speaks HTTP/1.1 to the backend, whatever the client speaks.
+    #[tokio::test]
+    async fn serve_service_sends_an_http_1_0_request_as_1_1() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap().to_string();
+        for (host, want) in [("Host: app\r\n", "app"), ("", address.as_str())] {
+            let mut web = WebServerConfig::default();
+            let proxy = HttpHandler {
+                proxy: format!("http://{address}"),
+                ..Default::default()
+            };
+            web.handlers.insert("/".into(), proxy);
+            let endpoint = Arc::new(Endpoint {
+                mode: tailscale::ServiceMode::Http { port: 80 },
+                tls: false,
+                target: ServiceTarget::Web(web),
+            });
+            let (mut client, server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(service_connection(server, endpoint, anybody()));
+            let request = format!("POST / HTTP/1.0\r\n{host}Content-Length: 2\r\n\r\nhi");
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut upstream, _) = backend.accept().await.unwrap();
+                let mut sent = Vec::new();
+                while !sent.ends_with(b"\r\n\r\nhi") {
+                    assert_ne!(upstream.read_buf(&mut sent).await.unwrap(), 0);
+                }
+                let sent = String::from_utf8(sent).unwrap();
+                assert!(sent.starts_with("POST / HTTP/1.1\r\n"), "{sent}");
+                assert!(sent.contains(&format!("\r\nHost: {want}\r\n")), "{sent}");
+                let answer =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+                upstream.write_all(answer).await.unwrap();
+                let mut got = String::new();
+                client.read_to_string(&mut got).await.unwrap();
+                // HTTP/1.0 has no chunks.
+                assert!(got.starts_with("HTTP/1.0 200 OK\r\n"), "{got}");
+                assert!(got.ends_with("\r\n\r\nabc"), "{got}");
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .expect("the exchange ends");
+        }
+    }
+
     #[tokio::test]
     async fn serve_service_tcp_splices_both_directions() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2317,11 +3195,7 @@ mod tests {
             target: ServiceTarget::Tcp(local.local_addr().unwrap().to_string()),
         };
         let (mut client, server) = tokio::io::duplex(32);
-        let task = tokio::spawn(service_connection(
-            server,
-            Arc::new(endpoint),
-            "127.0.0.1".parse().unwrap(),
-        ));
+        let task = tokio::spawn(service_connection(server, Arc::new(endpoint), anybody()));
         tokio::time::timeout(Duration::from_secs(5), async {
             let (mut backend, _) = local.accept().await.unwrap();
             client.write_u8(1).await.unwrap();

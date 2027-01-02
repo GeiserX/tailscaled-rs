@@ -162,8 +162,6 @@ this file rather than file a bead.
 
 ## 5. Ledger note
 
-`PARITY_GAP_ANALYSIS.md` §4.6 carries the row that filed this question, and §6 is the
-intentional-deviation list. Neither is edited here — the next ledger pass should collapse that §4.6
-row to a pointer at this document, and add to §6: **the six host-integration `configure` subcommands
-are out of scope by decision, and `sysext`/`mac-vpn` are present as Go's own refusals rather than as
-implementations.**
+[`PARITY_GAP_ANALYSIS.md`](PARITY_GAP_ANALYSIS.md#out-of-scope) lists the six host-integration `configure`
+subcommands as out of scope and points here. `sysext` and `mac-vpn` are present as Go's own refusals, not as
+implementations.
