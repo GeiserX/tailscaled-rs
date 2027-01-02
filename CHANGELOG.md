@@ -27,6 +27,13 @@ Releases are driven by [Conventional Commits](https://www.conventionalcommits.or
   (and are called out under **Changed**) rather than forcing a major bump. The major
   version stays at `0` until the LocalAPI, prefs schema, and CLI are declared stable.
 
+## [0.84.1](https://github.com/GeiserX/tailscaled-rs/compare/v0.84.0...v0.84.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **tun:** keep the system tunnel when you switch profiles ([#917](https://github.com/GeiserX/tailscaled-rs/issues/917)) ([8b013c9](https://github.com/GeiserX/tailscaled-rs/commit/8b013c941dc1cdc9ac7ceb10742184bdf08622c8))
+
 ## [0.84.0](https://github.com/GeiserX/tailscaled-rs/compare/v0.83.0...v0.84.0) (2027-01-02)
 
 
