@@ -193,7 +193,7 @@ not the genuine one — and the two can disagree.
 The Tailscale control protocol is a moving target keyed by a single integer, the
 **`CapabilityVersion`** (capver): every behavioral change to the client⇄control contract bumps it.
 The daemon **inherits** whatever capver its pinned engine advertises — currently **152** (engine
-commit `a57a6d43`, version `0.76.2`); the full mechanism and discipline are documented in
+commit `14bff156`, version `0.77.0`); the full mechanism and discipline are documented in
 [`docs/ENGINE.md` §2](ENGINE.md#2-capability-version-tracking-discipline).
 
 Two independent fidelity gaps stack here:

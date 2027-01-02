@@ -2560,6 +2560,10 @@ pub struct StatusReport {
     /// This node's tailnet IPv6, once a netmap has been received (Go `Status.TailscaleIPs[1]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_ipv6: Option<String>,
+    /// Whether the tailnet approved this node as an exit node (Go `Self.ExitNodeOption`). `None` before
+    /// the first netmap. `prefs` says whether the node offers one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_exit_node_approved: Option<bool>,
     /// The exit node traffic is **currently** egressing through, resolved to the peer's display name
     /// where possible (friendlier than a raw id) for the human `tnet status` line. `None` when no exit
     /// node is engaged. Distinct from the *configured* `prefs.exit_node` selector: this is what is
@@ -6242,6 +6246,7 @@ mod tests {
             login: None,
             prefs: Default::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,
@@ -6294,6 +6299,7 @@ mod tests {
             login: None,
             prefs: Default::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,
@@ -6336,6 +6342,7 @@ mod tests {
             login: None,
             prefs: Default::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,
@@ -6372,6 +6379,7 @@ mod tests {
             login: None,
             prefs: Default::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,
@@ -6405,6 +6413,7 @@ mod tests {
             login: None,
             prefs: Default::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,
@@ -6436,6 +6445,7 @@ mod tests {
             login: None,
             prefs: Default::default(),
             self_ipv6: None,
+            self_exit_node_approved: None,
             active_exit_node: None,
             active_exit_node_id: None,
             active_exit_node_online: None,

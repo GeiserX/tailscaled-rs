@@ -7,7 +7,7 @@ This page lists the differences between this project (`tailnetd` and `tnet`) and
 | --- | --- |
 | Go | v1.106.8, commit `0b1472be1ee128b85c6214f3076941d7ac5f877e` |
 | This daemon | 0.84.0 |
-| The engine | v0.76.2, see [the current pin](ENGINE.md#what-current-is-right-now) |
+| The engine | v0.77.0, see [the current pin](ENGINE.md#what-current-is-right-now) |
 | Date | 2027-01-02 |
 
 Three other pages hold the details:
@@ -31,7 +31,6 @@ The flags that are only stored are [listed below](#commands-and-flags).
 
 | Gap | What happens today | Go | Waits for |
 | --- | --- | --- | --- |
-| Exit node for others | A node can advertise itself as an exit node, but it forwards no traffic. It also answers no DNS questions of its clients. | `ipn/ipnlocal/peerapi.go:419` | both |
 | `scp`, `sftp` and forwarding over Tailscale SSH | The SSH server runs shells and commands. It has no `sftp` subsystem, which a current `scp` needs too, and no port, socket or agent forwarding. | `ssh/tailssh/tailssh.go:647-660`, `ssh/tailssh/process_unix.go:160` | engine |
 | Most targets of `tnet serve` | A node serves an HTTPS proxy at `/`, a fixed redirect and a plain TCP forward. The rest is refused, see [Serve and Funnel](#serve-and-funnel). | `ipn/serve.go` | both |
 | Windows | There is no Windows build. | `cmd/tailscaled/tailscaled_windows.go` | both (ask #18) |

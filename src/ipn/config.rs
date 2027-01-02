@@ -1007,9 +1007,11 @@ pub(super) fn build_config_with_key(
     // Forward every port of the advertised routes. The engine forwards in user space in both transport
     // modes, as Go does where it does not leave it to the kernel (`handleSubnetsInNetstack`,
     // `cmd/tailscaled/tailscaled.go:831-845,881,950`), and forwards nothing without this. Always set:
-    // it has no runtime setter, and `set --advertise-routes` does not rebuild the device. An exit
-    // node's traffic is not a subnet route: that still needs `forward_exit_egress`.
+    // it has no runtime setter, and `set --advertise-routes` does not rebuild the device.
     config.forward_all_ports = true;
+    // The same for an exit node. Without `--advertise-exit-node` the engine refuses this traffic and
+    // the DNS questions of peers, so here it is always set as well.
+    config.forward_exit_egress = true;
     // ACL tags requested at registration (Go `--advertise-tags`). Stored as raw `tag:<name>` strings
     // in prefs (validated at the `up`/`set` boundary), mapped verbatim to the engine's
     // `requested_tags`. Empty = a user-owned node.
@@ -1695,8 +1697,8 @@ mod tests {
         );
     }
 
-    /// A node forwards what it advertises. The flag is set without routes too, because they can come
-    /// later without a new device. Internet traffic of peers stays refused.
+    /// A node forwards what it advertises. The flags are set without routes and without an exit node
+    /// too, because both can come later without a new device.
     #[tokio::test]
     async fn advertised_routes_are_forwarded() {
         for advertise_routes in [vec![], vec!["10.0.0.0/24".to_string()]] {
@@ -1706,7 +1708,8 @@ mod tests {
             })
             .await;
             assert!(cfg.forward_all_ports);
-            assert!(!cfg.forward_exit_egress);
+            assert!(cfg.forward_exit_egress);
+            assert!(!cfg.advertise_exit_node);
         }
     }
 

@@ -3320,6 +3320,12 @@ pub(crate) fn status_health(
     health
 }
 
+/// Go `tsaddr.ContainsExitRoutes` of `AllowedIPs`: both default routes, offered and approved.
+fn has_exit_routes(node: &tailscale::StatusNode) -> bool {
+    let has = |default| node.allowed_routes.contains(&default);
+    has(crate::routes::all_ipv4()) && has(crate::routes::all_ipv6())
+}
+
 /// Go `NetworkMap.AnyPeersAdvertiseRoutes` for one peer (`types/netmap/netmap.go:187-197`): is it the
 /// primary router for anything beyond single Tailscale IPs? A standby router has no primary routes.
 fn peer_advertises_routes(p: &tailscale::StatusNode) -> bool {
@@ -3573,7 +3579,14 @@ async fn build_device_with_wait_timeout(
     };
     #[cfg(test)]
     tests::record_build_finished(&pending.cache_dir);
-    built.map_err(|e| engine_error(&e, format!("engine start failed: {e:?}")))
+    let built = built.map_err(|e| engine_error(&e, format!("engine start failed: {e:?}")))?;
+    if pending.config.advertise_exit_node {
+        tracing::info!(
+            "this node offers an exit node: once an admin approves it, peers reach the internet with \
+             the public address of this host"
+        );
+    }
+    Ok(built)
 }
 
 /// Gracefully shut down an orphaned device returned by [`Backend::finish_up`] (a device built for a
@@ -10378,6 +10391,7 @@ impl Backend {
             self_ipv4: Option<String>,
             self_name: Option<String>,
             self_ipv6: Option<String>,
+            self_exit_node_approved: Option<bool>,
             active_exit_node: Option<String>,
             active_exit_node_id: Option<String>,
             active_exit_node_online: Option<bool>,
@@ -10392,6 +10406,7 @@ impl Backend {
             self_ipv4,
             self_name,
             self_ipv6,
+            self_exit_node_approved,
             active_exit_node,
             active_exit_node_id,
             active_exit_node_online,
@@ -10441,6 +10456,7 @@ impl Backend {
                             self_ipv4,
                             self_name,
                             self_ipv6,
+                            self_exit_node_approved: s.self_node.as_ref().map(has_exit_routes),
                             active_exit_node,
                             active_exit_node_id,
                             active_exit_node_online,
@@ -10481,6 +10497,7 @@ impl Backend {
             // `tnet get` via `prefs_view()` so both surfaces report one identical projection.
             prefs: self.prefs_view(),
             self_ipv6,
+            self_exit_node_approved,
             active_exit_node,
             active_exit_node_id,
             active_exit_node_online,
@@ -13117,6 +13134,22 @@ mod tests {
         tailscale::StatusNode {
             primary_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
             ..route_test_node(id, routes)
+        }
+    }
+
+    #[test]
+    fn an_exit_node_is_approved_with_both_default_routes() {
+        for (routes, want) in [
+            (&["100.64.0.1/32"][..], false),
+            (&["0.0.0.0/0"], false),
+            (&["::/0", "10.0.0.0/8"], false),
+            (&["100.64.0.1/32", "0.0.0.0/0", "::/0"], true),
+        ] {
+            assert_eq!(
+                has_exit_routes(&route_test_node("n", routes)),
+                want,
+                "{routes:?}"
+            );
         }
     }
 
